@@ -1,0 +1,59 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug (OpenOCD: 选择 DAP / ST-Link)",
+            "cwd": "${workspaceFolder}",
+            "type": "cortex-debug",
+            "request": "launch",
+            "servertype": "openocd",
+            "device": "STM32F407VE",
+            "executable": "${workspaceFolder}/build/Debug/CXY_Emm42.elf",
+            "configFiles": [
+                "interface/${input:debuggerProbe}.cfg",
+                "openocd.cfg"
+            ],
+            "runToEntryPoint": "main",
+            "preLaunchTask": "CMake: Build",
+            "liveWatch": {
+                "enabled": true,
+                "samplesPerSecond": 4
+            }
+        },
+        {
+            "name": "Attach (OpenOCD: 选择 DAP / ST-Link)",
+            "cwd": "${workspaceFolder}",
+            "type": "cortex-debug",
+            "request": "attach",
+            "servertype": "openocd",
+            "device": "STM32F407VE",
+            "executable": "${workspaceFolder}/build/Debug/CXY_Emm42.elf",
+            "configFiles": [
+                "interface/${input:debuggerProbe}.cfg",
+                "openocd.cfg"
+            ],
+            "liveWatch": {
+                "enabled": true,
+                "samplesPerSecond": 4
+            }
+        }
+    ],
+    "inputs": [
+        {
+            "id": "debuggerProbe",
+            "type": "pickString",
+            "description": "选择调试器 (按回车默认 CMSIS-DAP，或上下键切换 ST-Link)",
+            "options": [
+                {
+                    "label": "CMSIS-DAP (DAPLink - SWD)",
+                    "value": "cmsis-dap"
+                },
+                {
+                    "label": "ST-Link (V2 / V2.1 / V3 - SWD)",
+                    "value": "stlink"
+                }
+            ],
+            "default": "cmsis-dap"
+        }
+    ]
+}

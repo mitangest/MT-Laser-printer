@@ -1,0 +1,24 @@
+# 构建输出目录与编译产物
+build/
+*.o
+*.d
+*.su
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+
+# STM32CubeMX 与 IDE 临时缓存
+mx.scratch
+.cache/
+*.swp
+*.swo
+*~
+
+# 系统生成文件
+.DS_Store
+Thumbs.db
+
+# 保留 STM32Cube for VS Code 工具链配置
+!.settings

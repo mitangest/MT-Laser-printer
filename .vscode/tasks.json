@@ -1,0 +1,99 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build & Flash (OpenOCD)",
+            "type": "shell",
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "shell": {
+                    "executable": "powershell.exe",
+                    "args": [
+                        "-NoProfile",
+                        "-Command"
+                    ]
+                }
+            },
+            "command": "$ErrorActionPreference = 'Stop'; $probe = '${input:debuggerProbe}'; $cm = if ((Get-Command cube-cmake -ErrorAction SilentlyContinue) -and (Get-Command cube -ErrorAction SilentlyContinue)) { 'cube-cmake' } else { 'cmake' }; if (-not (Test-Path 'build/Debug/CMakeCache.txt')) { Write-Host '[1/2] Configuring CMake (Debug)...' -ForegroundColor Yellow; & $cm --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; Write-Host '[1/2] Building firmware...' -ForegroundColor Cyan; & $cm --build --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $ocd = if (Get-Command openocd -ErrorAction SilentlyContinue) { 'openocd' } else { Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages/xpack-dev-tools.openocd-xpack_Microsoft.Winget.Source_8wekyb3d8bbwe/xpack-openocd-0.12.0-7/bin/openocd.exe' }; Write-Host ('[2/2] Flashing build/Debug/CXY_Emm42.elf via ' + $probe + '...') -ForegroundColor Green; & $ocd -f ('interface/' + $probe + '.cfg') -f openocd.cfg -c 'program build/Debug/CXY_Emm42.elf verify reset exit'; exit $LASTEXITCODE",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "detail": "按下 Ctrl+Shift+B 弹窗选择 CMSIS-DAP 或 ST-Link 进行编译并烧录"
+        },
+        {
+            "label": "CMake: Build",
+            "type": "shell",
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "shell": {
+                    "executable": "powershell.exe",
+                    "args": [
+                        "-NoProfile",
+                        "-Command"
+                    ]
+                }
+            },
+            "command": "$cm = if ((Get-Command cube-cmake -ErrorAction SilentlyContinue) -and (Get-Command cube -ErrorAction SilentlyContinue)) { 'cube-cmake' } else { 'cmake' }; if (-not (Test-Path 'build/Debug/CMakeCache.txt')) { & $cm --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; & $cm --build --preset Debug; exit $LASTEXITCODE",
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "detail": "仅增量编译（供 F5 调试前自动调用）"
+        },
+        {
+            "label": "Flash Only (No Build)",
+            "type": "shell",
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "shell": {
+                    "executable": "powershell.exe",
+                    "args": [
+                        "-NoProfile",
+                        "-Command"
+                    ]
+                }
+            },
+            "command": "$probe = '${input:debuggerProbe}'; $ocd = if (Get-Command openocd -ErrorAction SilentlyContinue) { 'openocd' } else { Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages/xpack-dev-tools.openocd-xpack_Microsoft.Winget.Source_8wekyb3d8bbwe/xpack-openocd-0.12.0-7/bin/openocd.exe' }; & $ocd -f ('interface/' + $probe + '.cfg') -f openocd.cfg -c 'program build/Debug/CXY_Emm42.elf verify reset exit'; exit $LASTEXITCODE",
+            "problemMatcher": [],
+            "detail": "不重新编译，弹窗选择 CMSIS-DAP 或 ST-Link 直接烧录"
+        },
+        {
+            "label": "Reset MCU (OpenOCD)",
+            "type": "shell",
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "shell": {
+                    "executable": "powershell.exe",
+                    "args": [
+                        "-NoProfile",
+                        "-Command"
+                    ]
+                }
+            },
+            "command": "$probe = '${input:debuggerProbe}'; $ocd = if (Get-Command openocd -ErrorAction SilentlyContinue) { 'openocd' } else { Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages/xpack-dev-tools.openocd-xpack_Microsoft.Winget.Source_8wekyb3d8bbwe/xpack-openocd-0.12.0-7/bin/openocd.exe' }; & $ocd -f ('interface/' + $probe + '.cfg') -f openocd.cfg -c 'init; reset run; exit'; exit $LASTEXITCODE",
+            "problemMatcher": [],
+            "detail": "弹窗选择 CMSIS-DAP 或 ST-Link 复位芯片"
+        }
+    ],
+    "inputs": [
+        {
+            "id": "debuggerProbe",
+            "type": "pickString",
+            "description": "选择调试器 (按回车默认 CMSIS-DAP，或上下键切换 ST-Link)",
+            "options": [
+                {
+                    "label": "CMSIS-DAP (DAPLink - SWD)",
+                    "value": "cmsis-dap"
+                },
+                {
+                    "label": "ST-Link (V2 / V2.1 / V3 - SWD)",
+                    "value": "stlink"
+                }
+            ],
+            "default": "cmsis-dap"
+        }
+    ]
+}
