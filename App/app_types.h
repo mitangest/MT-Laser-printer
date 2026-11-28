@@ -19,9 +19,9 @@ extern "C" {
 
 typedef enum
 {
-    MOTOR_1 = 0,        /* 电机 1（CoreXY A）：USART1 (PB6=TX, PB7=RX)        */
-    MOTOR_2 = 1,        /* 电机 2（CoreXY B）：USART3 (PB10=TX, PB11=RX)      */
-    MOTOR_3 = 2,        /* 电机 3（Z轴丝杆）：PD1=TX(DWT), PD2=RX(UART5_RX)   */
+    MOTOR_1 = 0,        /* 电机 1（CoreXY A）：USART1 (PB6=TX, PB7=RX)  */
+    MOTOR_2 = 1,        /* 电机 2（CoreXY B）：USART3 (PB10=TX, PB11=RX) */
+    MOTOR_3 = 2,        /* 电机 3（Z轴丝杆）：USART6 (PC6=TX, PC7=RX)   */
     MOTOR_COUNT = 3
 } MotorId_t;
 

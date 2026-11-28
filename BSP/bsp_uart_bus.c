@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    bsp_uart_bus.c
-  * @brief   四路串口底层总线实现与 HAL UART 中断分发
+  * @brief   4 路全双工硬件串口 DMA+IDLE 接收与队列式链式 DMA 发送总线实现
   ******************************************************************************
   */
 
@@ -10,22 +10,49 @@
 #include "usart.h"
 #include <string.h>
 
-#define BSP_UART_MAX_RING_SIZE      ESP_RX_RING_SIZE
+/* ======================== 各通道静态 DMA 与软件环形缓冲区 ======================== */
+
+static uint8_t s_m1_rx_dma[MOTOR_UART_RX_DMA_SIZE];
+static uint8_t s_m1_tx_ring[MOTOR_UART_TX_RING_SIZE];
+static uint8_t s_m1_tx_dma[MOTOR_UART_TX_DMA_SIZE];
+
+static uint8_t s_m2_rx_dma[MOTOR_UART_RX_DMA_SIZE];
+static uint8_t s_m2_tx_ring[MOTOR_UART_TX_RING_SIZE];
+static uint8_t s_m2_tx_dma[MOTOR_UART_TX_DMA_SIZE];
+
+static uint8_t s_m3_rx_dma[MOTOR_UART_RX_DMA_SIZE];
+static uint8_t s_m3_tx_ring[MOTOR_UART_TX_RING_SIZE];
+static uint8_t s_m3_tx_dma[MOTOR_UART_TX_DMA_SIZE];
+
+static uint8_t s_esp_rx_dma[ESP_UART_RX_DMA_SIZE];
+static uint8_t s_esp_tx_ring[ESP_UART_TX_RING_SIZE];
+static uint8_t s_esp_tx_dma[ESP_UART_TX_DMA_SIZE];
 
 typedef struct
 {
     UART_HandleTypeDef *huart;
-    GPIO_TypeDef       *sw_tx_port;
-    uint16_t            sw_tx_pin;
-    uint16_t            ring_size;
-    uint8_t             rx_byte;
-    volatile uint8_t    rx_ring[BSP_UART_MAX_RING_SIZE];
-    volatile uint16_t   rx_head;
+
+    /* RX: 硬件 Circular DMA 缓冲区 + 软件消费指针 */
+    uint8_t            *rx_dma_buf;
+    uint16_t            rx_dma_size;
     volatile uint16_t   rx_tail;
     volatile uint8_t    rx_rearm_needed;
+
+    /* TX: 软件发送环形队列 + 线性 DMA 工作缓冲 */
+    uint8_t            *tx_ring_buf;
+    uint16_t            tx_ring_size;
+    volatile uint16_t   tx_head;
+    volatile uint16_t   tx_tail;
+    uint8_t            *tx_dma_buf;
+    uint16_t            tx_dma_size;
+    volatile uint8_t    tx_busy;
+
+    BspUartDiag_t       diag;
 } BspUartCtx_t;
 
 static BspUartCtx_t s_uarts[BSP_UART_COUNT];
+
+/* ======================== 内部辅助函数 ======================== */
 
 static BspUartCtx_t *FindCtxByHandle(const UART_HandleTypeDef *huart)
 {
@@ -39,86 +66,176 @@ static BspUartCtx_t *FindCtxByHandle(const UART_HandleTypeDef *huart)
     return NULL;
 }
 
-static void ArmRxIT(BspUartCtx_t *ctx)
+static uint16_t TxRingUsed(const BspUartCtx_t *ctx)
+{
+    uint16_t head = ctx->tx_head;
+    uint16_t tail = ctx->tx_tail;
+    return (head >= tail) ? (uint16_t)(head - tail) : (uint16_t)(ctx->tx_ring_size - tail + head);
+}
+
+static uint16_t TxRingFree(const BspUartCtx_t *ctx)
+{
+    /* 保留 1 字节空槽区分满/空状态 */
+    return (uint16_t)(ctx->tx_ring_size - 1U - TxRingUsed(ctx));
+}
+
+static void StartRxDma(BspUartCtx_t *ctx)
+{
+    if ((ctx == NULL) || (ctx->huart == NULL) || (ctx->huart->hdmarx == NULL))
+    {
+        return;
+    }
+
+    /* 清理可能遗留的线路错误标志 */
+    __HAL_UART_CLEAR_OREFLAG(ctx->huart);
+    __HAL_UART_CLEAR_IDLEFLAG(ctx->huart);
+
+    ctx->rx_tail = 0U;
+    if (HAL_UARTEx_ReceiveToIdle_DMA(ctx->huart, ctx->rx_dma_buf, ctx->rx_dma_size) == HAL_OK)
+    {
+        ctx->rx_rearm_needed = 0U;
+    }
+    else
+    {
+        ctx->rx_rearm_needed = 1U;
+    }
+}
+
+/* 从 tx_ring 取出连续数据块启动下一轮硬件 TX DMA（极短临界区 < 0.5us，绝不关中断等发送） */
+static void KickTxDma(BspUartCtx_t *ctx)
 {
     if ((ctx == NULL) || (ctx->huart == NULL))
     {
         return;
     }
 
-    if (ctx->huart->RxState == HAL_UART_STATE_READY)
+    uint16_t chunk = 0U;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    if ((ctx->tx_busy == 0U) && (ctx->tx_tail != ctx->tx_head) &&
+        (ctx->huart->gState == HAL_UART_STATE_READY))
     {
-        if (HAL_UART_Receive_IT(ctx->huart, &ctx->rx_byte, 1U) == HAL_OK)
+        uint16_t tail = ctx->tx_tail;
+        uint16_t head = ctx->tx_head;
+        uint16_t size = ctx->tx_ring_size;
+        uint16_t max_chunk = ctx->tx_dma_size;
+
+        while ((tail != head) && (chunk < max_chunk))
         {
-            ctx->rx_rearm_needed = 0U;
+            ctx->tx_dma_buf[chunk++] = ctx->tx_ring_buf[tail];
+            tail++;
+            if (tail >= size)
+            {
+                tail = 0U;
+            }
+        }
+
+        if (chunk > 0U)
+        {
+            ctx->tx_tail = tail;
+            ctx->tx_busy = 1U;
+        }
+    }
+
+    if (primask == 0U)
+    {
+        __enable_irq();
+    }
+
+    if (chunk > 0U)
+    {
+        if (HAL_UART_Transmit_DMA(ctx->huart, ctx->tx_dma_buf, chunk) == HAL_OK)
+        {
+            ctx->diag.tx_bytes += chunk;
         }
         else
         {
-            ctx->rx_rearm_needed = 1U;
+            ctx->tx_busy = 0U;
+            ctx->diag.dma_err_cnt++;
         }
     }
 }
 
-static void SendSoftTxDwt(GPIO_TypeDef *port, uint16_t pin, const uint8_t *buf, uint16_t len)
+static uint8_t EnqueueTxBytes(BspUartCtx_t *ctx, const uint8_t *buf, uint16_t len)
 {
-    const uint32_t bit_cycles = (SystemCoreClock + (STM32_M3_BAUD / 2UL)) / STM32_M3_BAUD;
-    const uint32_t set_mask   = (uint32_t)pin;
-    const uint32_t rst_mask   = (uint32_t)pin << 16U;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
 
-    for (uint16_t i = 0U; i < len; i++)
+    if (TxRingFree(ctx) < len)
     {
-        uint8_t  b       = buf[i];
-        uint32_t primask = __get_PRIMASK();
-        __disable_irq();
-
-        uint32_t t0 = DWT->CYCCNT;
-        /* 起始位 (0) */
-        port->BSRR = rst_mask;
-        t0 += bit_cycles;
-        while ((int32_t)(DWT->CYCCNT - t0) < 0) {}
-
-        /* 8 位数据 (LSB 先发) */
-        for (uint8_t bit = 0U; bit < 8U; bit++)
-        {
-            port->BSRR = ((b & 0x01U) != 0U) ? set_mask : rst_mask;
-            b >>= 1U;
-            t0 += bit_cycles;
-            while ((int32_t)(DWT->CYCCNT - t0) < 0) {}
-        }
-
-        /* 停止位 (1)：拉高瞬间立即放开中断窗口，确保每字节间隙及时响应 USART2/TIM6 */
-        port->BSRR = set_mask;
         if (primask == 0U)
         {
             __enable_irq();
         }
-
-        t0 += bit_cycles + (bit_cycles >> 2U);
-        while ((int32_t)(DWT->CYCCNT - t0) < 0) {}
+        return 0U;
     }
+
+    uint16_t head = ctx->tx_head;
+    uint16_t size = ctx->tx_ring_size;
+    for (uint16_t i = 0U; i < len; i++)
+    {
+        ctx->tx_ring_buf[head] = buf[i];
+        head++;
+        if (head >= size)
+        {
+            head = 0U;
+        }
+    }
+    ctx->tx_head = head;
+
+    if (primask == 0U)
+    {
+        __enable_irq();
+    }
+    return 1U;
 }
+
+/* ======================== 对外总线接口实现 ======================== */
 
 void BspUart_Init(void)
 {
     memset(s_uarts, 0, sizeof(s_uarts));
 
-    s_uarts[BSP_UART_M1].huart      = &huart1;
-    s_uarts[BSP_UART_M1].ring_size  = RX_RING_SIZE;
+    /* M1 (CoreXY A): USART1 */
+    s_uarts[BSP_UART_M1].huart        = &huart1;
+    s_uarts[BSP_UART_M1].rx_dma_buf   = s_m1_rx_dma;
+    s_uarts[BSP_UART_M1].rx_dma_size  = (uint16_t)sizeof(s_m1_rx_dma);
+    s_uarts[BSP_UART_M1].tx_ring_buf  = s_m1_tx_ring;
+    s_uarts[BSP_UART_M1].tx_ring_size = (uint16_t)sizeof(s_m1_tx_ring);
+    s_uarts[BSP_UART_M1].tx_dma_buf   = s_m1_tx_dma;
+    s_uarts[BSP_UART_M1].tx_dma_size  = (uint16_t)sizeof(s_m1_tx_dma);
 
-    s_uarts[BSP_UART_M2].huart      = &huart3;
-    s_uarts[BSP_UART_M2].ring_size  = RX_RING_SIZE;
+    /* M2 (CoreXY B): USART3 */
+    s_uarts[BSP_UART_M2].huart        = &huart3;
+    s_uarts[BSP_UART_M2].rx_dma_buf   = s_m2_rx_dma;
+    s_uarts[BSP_UART_M2].rx_dma_size  = (uint16_t)sizeof(s_m2_rx_dma);
+    s_uarts[BSP_UART_M2].tx_ring_buf  = s_m2_tx_ring;
+    s_uarts[BSP_UART_M2].tx_ring_size = (uint16_t)sizeof(s_m2_tx_ring);
+    s_uarts[BSP_UART_M2].tx_dma_buf   = s_m2_tx_dma;
+    s_uarts[BSP_UART_M2].tx_dma_size  = (uint16_t)sizeof(s_m2_tx_dma);
 
-    s_uarts[BSP_UART_M3].huart      = &huart5;
-    s_uarts[BSP_UART_M3].sw_tx_port = M3_UART_TX_GPIO_Port;
-    s_uarts[BSP_UART_M3].sw_tx_pin  = M3_UART_TX_Pin;
-    s_uarts[BSP_UART_M3].ring_size  = RX_RING_SIZE;
+    /* M3 (Z轴丝杆): USART6 (PC6=TX, PC7=RX) */
+    s_uarts[BSP_UART_M3].huart        = &huart6;
+    s_uarts[BSP_UART_M3].rx_dma_buf   = s_m3_rx_dma;
+    s_uarts[BSP_UART_M3].rx_dma_size  = (uint16_t)sizeof(s_m3_rx_dma);
+    s_uarts[BSP_UART_M3].tx_ring_buf  = s_m3_tx_ring;
+    s_uarts[BSP_UART_M3].tx_ring_size = (uint16_t)sizeof(s_m3_tx_ring);
+    s_uarts[BSP_UART_M3].tx_dma_buf   = s_m3_tx_dma;
+    s_uarts[BSP_UART_M3].tx_dma_size  = (uint16_t)sizeof(s_m3_tx_dma);
 
-    s_uarts[BSP_UART_ESP].huart     = &huart2;
-    s_uarts[BSP_UART_ESP].ring_size = ESP_RX_RING_SIZE;
+    /* ESP32-B 无线双向: USART2 */
+    s_uarts[BSP_UART_ESP].huart        = &huart2;
+    s_uarts[BSP_UART_ESP].rx_dma_buf   = s_esp_rx_dma;
+    s_uarts[BSP_UART_ESP].rx_dma_size  = (uint16_t)sizeof(s_esp_rx_dma);
+    s_uarts[BSP_UART_ESP].tx_ring_buf  = s_esp_tx_ring;
+    s_uarts[BSP_UART_ESP].tx_ring_size = (uint16_t)sizeof(s_esp_tx_ring);
+    s_uarts[BSP_UART_ESP].tx_dma_buf   = s_esp_tx_dma;
+    s_uarts[BSP_UART_ESP].tx_dma_size  = (uint16_t)sizeof(s_esp_tx_dma);
 
     for (uint8_t i = 0U; i < (uint8_t)BSP_UART_COUNT; i++)
     {
-        ArmRxIT(&s_uarts[i]);
+        StartRxDma(&s_uarts[i]);
     }
 }
 
@@ -130,44 +247,24 @@ HAL_StatusTypeDef BspUart_SendBlocking(BspUartCh_t ch, const uint8_t *buf, uint1
     }
 
     BspUartCtx_t *ctx = &s_uarts[ch];
-
-    if (ctx->sw_tx_port != NULL)
-    {
-        SendSoftTxDwt(ctx->sw_tx_port, ctx->sw_tx_pin, buf, len);
-        BspUart_EnsureRxArmed(ch);
-        return HAL_OK;
-    }
-
-    if ((ctx->huart == NULL) || (ctx->huart->Instance == NULL))
+    if ((ctx->huart == NULL) || (len >= ctx->tx_ring_size))
     {
         return HAL_ERROR;
     }
 
-    /* 寄存器级无锁串口直发：不触碰 huart->Lock，彻底杜绝发送期间阻塞 HAL_UART_Receive_IT 导致丢字节 */
-    USART_TypeDef *uart = ctx->huart->Instance;
-    uint32_t start_ms   = HAL_GetTick();
-
-    for (uint16_t i = 0U; i < len; i++)
+    /* 常规情况下立即入队并触发 TX DMA 并行发射（零阻塞）；仅当背靠背突发装满队列时短等空位 */
+    uint32_t start_ms = HAL_GetTick();
+    while (EnqueueTxBytes(ctx, buf, len) == 0U)
     {
-        while ((uart->SR & USART_SR_TXE) == 0U)
-        {
-            if ((HAL_GetTick() - start_ms) >= MOTOR_UART_TX_TIMEOUT_MS)
-            {
-                return HAL_TIMEOUT;
-            }
-        }
-        uart->DR = (uint16_t)buf[i];
-    }
-
-    while ((uart->SR & USART_SR_TC) == 0U)
-    {
+        KickTxDma(ctx);
         if ((HAL_GetTick() - start_ms) >= MOTOR_UART_TX_TIMEOUT_MS)
         {
+            ctx->diag.tx_drop_cnt++;
             return HAL_TIMEOUT;
         }
     }
 
-    BspUart_EnsureRxArmed(ch);
+    KickTxDma(ctx);
     return HAL_OK;
 }
 
@@ -179,12 +276,40 @@ HAL_StatusTypeDef BspUart_SendAsyncIT(BspUartCh_t ch, const uint8_t *buf, uint16
     }
 
     BspUartCtx_t *ctx = &s_uarts[ch];
-    if ((ctx->huart == NULL) || (ctx->huart->gState != HAL_UART_STATE_READY))
+    if ((ctx->huart == NULL) || (len >= ctx->tx_ring_size))
     {
+        return HAL_ERROR;
+    }
+
+    if (EnqueueTxBytes(ctx, buf, len) == 0U)
+    {
+        ctx->diag.tx_drop_cnt++;
         return HAL_BUSY;
     }
 
-    return HAL_UART_Transmit_IT(ctx->huart, (uint8_t *)buf, len);
+    KickTxDma(ctx);
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t timeout_ms)
+{
+    if (ch >= BSP_UART_COUNT)
+    {
+        return HAL_ERROR;
+    }
+
+    BspUartCtx_t *ctx = &s_uarts[ch];
+    uint32_t start_ms = HAL_GetTick();
+
+    while ((ctx->tx_busy != 0U) || (ctx->tx_head != ctx->tx_tail))
+    {
+        KickTxDma(ctx);
+        if ((HAL_GetTick() - start_ms) >= timeout_ms)
+        {
+            return HAL_TIMEOUT;
+        }
+    }
+    return HAL_OK;
 }
 
 uint8_t BspUart_IsTxReady(BspUartCh_t ch)
@@ -193,7 +318,10 @@ uint8_t BspUart_IsTxReady(BspUartCh_t ch)
     {
         return 0U;
     }
-    return (s_uarts[ch].huart->gState == HAL_UART_STATE_READY) ? 1U : 0U;
+    const BspUartCtx_t *ctx = &s_uarts[ch];
+    return ((ctx->tx_busy == 0U) &&
+            (ctx->tx_head == ctx->tx_tail) &&
+            (ctx->huart->gState == HAL_UART_STATE_READY)) ? 1U : 0U;
 }
 
 void BspUart_EnsureRxArmed(BspUartCh_t ch)
@@ -202,11 +330,28 @@ void BspUart_EnsureRxArmed(BspUartCh_t ch)
     {
         return;
     }
+
     BspUartCtx_t *ctx = &s_uarts[ch];
-    if ((ctx->huart != NULL) &&
-        ((ctx->rx_rearm_needed != 0U) || (ctx->huart->RxState == HAL_UART_STATE_READY)))
+    if (ctx->huart == NULL)
     {
-        ArmRxIT(ctx);
+        return;
+    }
+
+    /* 仅在主循环上下文重装异常中止的 RX DMA，100% 避免中断与主循环抢 huart->Lock */
+    if ((ctx->rx_rearm_needed != 0U) || (ctx->huart->RxState == HAL_UART_STATE_READY))
+    {
+        if (ctx->huart->RxState != HAL_UART_STATE_READY)
+        {
+            (void)HAL_UART_AbortReceive(ctx->huart);
+        }
+        ctx->diag.rearm_cnt++;
+        StartRxDma(ctx);
+    }
+
+    /* 兜底续踢待发 TX 队列 */
+    if ((ctx->tx_busy == 0U) && (ctx->tx_tail != ctx->tx_head))
+    {
+        KickTxDma(ctx);
     }
 }
 
@@ -218,19 +363,59 @@ uint8_t BspUart_ReadByte(BspUartCh_t ch, uint8_t *out_byte)
     }
 
     BspUartCtx_t *ctx = &s_uarts[ch];
-    if (ctx->rx_tail == ctx->rx_head)
+    if ((ctx->huart == NULL) || (ctx->huart->hdmarx == NULL))
     {
         return 0U;
     }
 
-    *out_byte    = ctx->rx_ring[ctx->rx_tail];
-    ctx->rx_tail = (uint16_t)((ctx->rx_tail + 1U) % ctx->ring_size);
+    /* 直接追踪 Circular DMA 硬件剩余计数值 NDTR，实时计算最新写入偏移 hw_head */
+    uint16_t rem     = (uint16_t)__HAL_DMA_GET_COUNTER(ctx->huart->hdmarx);
+    uint16_t hw_head = (uint16_t)((ctx->rx_dma_size - rem) % ctx->rx_dma_size);
+
+    if (ctx->rx_tail == hw_head)
+    {
+        return 0U;
+    }
+
+    *out_byte = ctx->rx_dma_buf[ctx->rx_tail];
+    uint16_t next_tail = (uint16_t)(ctx->rx_tail + 1U);
+    if (next_tail >= ctx->rx_dma_size)
+    {
+        next_tail = 0U;
+    }
+    ctx->rx_tail = next_tail;
+    ctx->diag.rx_bytes++;
     return 1U;
 }
 
-/* ======================== HAL UART 中断回调分发 ======================== */
+const BspUartDiag_t *BspUart_GetDiag(BspUartCh_t ch)
+{
+    if (ch >= BSP_UART_COUNT)
+    {
+        return NULL;
+    }
+    return &s_uarts[ch].diag;
+}
 
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+/* ======================== HAL UART DMA 中断回调 ======================== */
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+    (void)Size;
+    BspUartCtx_t *ctx = FindCtxByHandle(huart);
+    if (ctx == NULL)
+    {
+        return;
+    }
+
+    /* Circular DMA 模式下硬件永不停止搬运，无需重装；此处仅记录 IDLE 事件供观测 */
+    if (HAL_UARTEx_GetRxEventType(huart) == HAL_UART_RXEVENT_IDLE)
+    {
+        ctx->diag.rx_idle_cnt++;
+    }
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     BspUartCtx_t *ctx = FindCtxByHandle(huart);
     if (ctx == NULL)
@@ -238,17 +423,11 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         return;
     }
 
-    uint16_t next_head = (uint16_t)((ctx->rx_head + 1U) % ctx->ring_size);
-    if (next_head != ctx->rx_tail)
-    {
-        ctx->rx_ring[ctx->rx_head] = ctx->rx_byte;
-        ctx->rx_head               = next_head;
-    }
+    ctx->tx_busy = 0U;
+    ctx->diag.tx_dma_cplt_cnt++;
 
-    if (HAL_UART_Receive_IT(ctx->huart, &ctx->rx_byte, 1U) != HAL_OK)
-    {
-        ctx->rx_rearm_needed = 1U;
-    }
+    /* 若发送期间队列又入队新指令，立即链式续发下一批 DMA */
+    KickTxDma(ctx);
 }
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
@@ -259,9 +438,25 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         return;
     }
 
+    uint32_t err = HAL_UART_GetError(huart);
+    if ((err & HAL_UART_ERROR_ORE) != 0UL) ctx->diag.ore_cnt++;
+    if ((err & HAL_UART_ERROR_FE)  != 0UL) ctx->diag.fe_cnt++;
+    if ((err & HAL_UART_ERROR_NE)  != 0UL) ctx->diag.ne_cnt++;
+    if ((err & HAL_UART_ERROR_PE)  != 0UL) ctx->diag.pe_cnt++;
+    if ((err & HAL_UART_ERROR_DMA) != 0UL) ctx->diag.dma_err_cnt++;
+
+    /* STM32F4 读 SR 后读 DR 一次清除 ORE/FE/NE/PE 全部硬件错误标志 */
     __HAL_UART_CLEAR_OREFLAG(huart);
-    if (HAL_UART_Receive_IT(ctx->huart, &ctx->rx_byte, 1U) != HAL_OK)
+
+    /* 若 RX DMA 被错误处理中止，交由主循环 BspUart_EnsureRxArmed 安全重装，杜绝锁冲突 */
+    if (huart->RxState == HAL_UART_STATE_READY)
     {
         ctx->rx_rearm_needed = 1U;
+    }
+
+    /* 若 TX 侧因 DMA 错误卡住，复位 tx_busy 允许主循环恢复 */
+    if (huart->gState == HAL_UART_STATE_READY)
+    {
+        ctx->tx_busy = 0U;
     }
 }

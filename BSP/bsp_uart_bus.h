@@ -1,7 +1,11 @@
 /**
   ******************************************************************************
   * @file    bsp_uart_bus.h
-  * @brief   四路串口总线统一抽象（M1 USART1 / M2 USART3 / M3 DWT软TX+UART5 / ESP USART2）
+  * @brief   4 路全双工硬件串口 DMA 总线抽象
+  *          - M1 (USART1, PB6/PB7):  RX=DMA2_S2_C4(Circ), TX=DMA2_S7_C4(Norm)
+  *          - M2 (USART3, PB10/PB11):RX=DMA1_S1_C4(Circ), TX=DMA1_S3_C4(Norm)
+  *          - M3 (USART6, PC6/PC7):  RX=DMA2_S1_C5(Circ), TX=DMA2_S6_C5(Norm)
+  *          - ESP(USART2, PD5/PD6):  RX=DMA1_S5_C4(Circ), TX=DMA1_S6_C4(Norm)
   ******************************************************************************
   */
 
@@ -17,30 +21,51 @@ extern "C" {
 
 typedef enum
 {
-    BSP_UART_M1  = 0,   /* USART1: PB6(TX), PB7(RX) */
+    BSP_UART_M1  = 0,   /* USART1: PB6(TX), PB7(RX)   */
     BSP_UART_M2  = 1,   /* USART3: PB10(TX), PB11(RX) */
-    BSP_UART_M3  = 2,   /* PD1(DWT软TX), PD2(UART5_RX) */
-    BSP_UART_ESP = 3,   /* USART2: PD5(TX), PD6(RX) */
+    BSP_UART_M3  = 2,   /* USART6: PC6(TX), PC7(RX)   */
+    BSP_UART_ESP = 3,   /* USART2: PD5(TX), PD6(RX)   */
     BSP_UART_COUNT = 4
 } BspUartCh_t;
 
-/* 初始化四路串口接收中断与环形缓冲 */
+typedef struct
+{
+    uint32_t tx_bytes;
+    uint32_t rx_bytes;
+    uint32_t rx_idle_cnt;
+    uint32_t tx_dma_cplt_cnt;
+    uint32_t tx_drop_cnt;
+    uint32_t ore_cnt;
+    uint32_t fe_cnt;
+    uint32_t ne_cnt;
+    uint32_t pe_cnt;
+    uint32_t dma_err_cnt;
+    uint32_t rearm_cnt;
+} BspUartDiag_t;
+
+/* 初始化 4 路串口 Circular RX DMA 与队列式 TX DMA 上下文 */
 void BspUart_Init(void);
 
-/* 同步无锁发送（M1/M2 使用寄存器直发不触碰 HAL Lock；M3 使用 DWT 晶振级精准软发送） */
+/* 电机命令发送：入队并立即启动硬件 TX DMA（零阻塞并行发射，仅当队列满时短等待腾空） */
 HAL_StatusTypeDef BspUart_SendBlocking(BspUartCh_t ch, const uint8_t *buf, uint16_t len);
 
-/* 非阻塞中断发送（用于 ESP32-B 遥测上报，调用方需保证 buf 在发送期间有效） */
+/* 非阻塞 DMA 发送（用于 ESP32-B 遥测上报，队列空间不足立即返回 HAL_BUSY） */
 HAL_StatusTypeDef BspUart_SendAsyncIT(BspUartCh_t ch, const uint8_t *buf, uint16_t len);
 
-/* 查询异步发送通道是否空闲 */
+/* 等待指定通道 TX DMA 队列全部发送完成 */
+HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t timeout_ms);
+
+/* 查询指定通道 TX 是否空闲（无在途 DMA 且发送队列为空） */
 uint8_t BspUart_IsTxReady(BspUartCh_t ch);
 
-/* 检查并在需要时重装单字节中断接收 */
+/* 主循环维护：若发生串口硬件错误导致 RX DMA 中止，在主循环安全重装；同时续踢 TX 队列 */
 void BspUart_EnsureRxArmed(BspUartCh_t ch);
 
-/* 从指定通道环形缓冲读取 1 字节，有数据返回 1，否则返回 0 */
+/* 零拷贝直读 Circular RX DMA 缓冲 1 字节，有数据返回 1，否则返回 0 */
 uint8_t BspUart_ReadByte(BspUartCh_t ch, uint8_t *out_byte);
+
+/* 查询指定通道串口健康与错误诊断计数 */
+const BspUartDiag_t *BspUart_GetDiag(BspUartCh_t ch);
 
 #ifdef __cplusplus
 }

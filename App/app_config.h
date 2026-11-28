@@ -34,9 +34,10 @@ extern "C" {
 #define COREXY_MAX_X_MM             280.0f  /* 右上限最大 X 坐标 */
 #define COREXY_MAX_Y_MM             180.0f  /* 下上限最大 Y 坐标 */
 
-/* ======================== 2. 电机通信协议与默认细分 ======================== */
+/* ======================== 2. 电机通信协议与串口 DMA 缓冲区 ======================== */
 
-#define STM32_M3_BAUD               115200UL
+#define MOTOR_UART_BAUD             115200UL
+#define ESP_UART_BAUD               115200UL
 #define EMM42_DEFAULT_PROTOCOL      EMM42_PROTO_EMM_V5
 #define EMM42_AUTO_ADAPT_PROTOCOL   1U
 #define MOTOR_DEFAULT_ADDR          0x01U
@@ -47,7 +48,14 @@ extern "C" {
 #define MOTOR_MICROSTEPS            64UL
 #define MOTOR_PULSES_PER_REV        (MOTOR_FULL_STEPS_PER_REV * MOTOR_MICROSTEPS)
 
-#define RX_RING_SIZE                128U
+#define MOTOR_UART_RX_DMA_SIZE      128U    /* M1/M2/M3 Circular DMA 接收环形缓冲 */
+#define MOTOR_UART_TX_RING_SIZE     128U    /* M1/M2/M3 软件发送队列 */
+#define MOTOR_UART_TX_DMA_SIZE      64U     /* M1/M2/M3 单次 TX DMA 发送块缓冲 */
+#define ESP_UART_RX_DMA_SIZE        512U    /* ESP32-B Circular DMA 接收环形缓冲 */
+#define ESP_UART_TX_RING_SIZE       512U    /* ESP32-B 软件发送队列 */
+#define ESP_UART_TX_DMA_SIZE        256U    /* ESP32-B 单次 TX DMA 发送块缓冲 */
+
+#define RX_RING_SIZE                MOTOR_UART_RX_DMA_SIZE
 #define RX_MAX_FRAME_LEN            36U
 #define RX_FRAME_TIMEOUT_MS         25U
 
@@ -113,6 +121,15 @@ extern "C" {
 #define ESP_TELEM_MOTION_MS         55U
 #define ESP_TELEM_URGENT_MIN_MS     25U
 #define REM_HOLD_WATCHDOG_MS        450U
+
+/* OLED 硬件 I2C1 参数配置 (PB8=SCL, PB9=SDA, AF4, Fast Mode 400kHz) */
+#define OLED_I2C_INSTANCE           I2C1
+#define OLED_I2C_GPIO_PORT          GPIOB
+#define OLED_I2C_SCL_PIN            GPIO_PIN_8
+#define OLED_I2C_SDA_PIN            GPIO_PIN_9
+#define OLED_I2C_GPIO_AF            GPIO_AF4_I2C1
+#define OLED_I2C_CLOCK_HZ           400000UL
+#define OLED_I2C_TIMEOUT_MS         4U
 
 /* ======================== 6. 调度器与数学常量 ======================== */
 

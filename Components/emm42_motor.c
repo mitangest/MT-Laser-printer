@@ -35,9 +35,17 @@ typedef struct
     uint32_t          last_pulses;
     uint8_t           last_abs;
     uint8_t           protocol_adapted;
+    uint8_t           bad_fmt_streak;
 } MotorObj_t;
 
 static MotorObj_t s_motors[MOTOR_COUNT];
+
+static uint8_t IsValidMicrostep(uint32_t mstep)
+{
+    return ((mstep == 1UL) || (mstep == 2UL) || (mstep == 4UL) ||
+            (mstep == 8UL) || (mstep == 16UL) || (mstep == 32UL) ||
+            (mstep == 64UL) || (mstep == 128UL) || (mstep == 256UL)) ? 1U : 0U;
+}
 
 static inline uint8_t MapHwDir(const MotorObj_t *obj, uint8_t logical_dir)
 {
@@ -194,14 +202,19 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                 {
                     uint32_t full_steps = (obj->frame_buf[4] == 50U) ? 400UL : 200UL;
                     uint32_t mstep      = (obj->frame_buf[9] == 0U) ? 256UL : (uint32_t)obj->frame_buf[9];
-                    obj->state.microsteps     = (uint16_t)mstep;
-                    obj->state.pulses_per_rev = full_steps * mstep;
-                    obj->state.cfg_valid      = 1U;
+                    if (IsValidMicrostep(mstep) != 0U)
+                    {
+                        obj->state.microsteps     = (uint16_t)mstep;
+                        obj->state.pulses_per_rev = full_steps * mstep;
+                        obj->state.cfg_valid      = 1U;
+                        obj->bad_fmt_streak       = 0U;
+                    }
                 }
             }
             else if (obj->frame_buf[1] == EMM_CMD_READ_POS)
             {
                 obj->state.pos_valid = 1U;
+                obj->bad_fmt_streak  = 0U;
             }
             else
             {
@@ -211,26 +224,39 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                 {
                     obj->state.hw_enabled_flag  = (obj->frame_buf[2] & 0x01U) ? 1U : 0U;
                     obj->state.in_position_flag = (obj->frame_buf[2] & 0x02U) ? 1U : 0U;
+                    obj->bad_fmt_streak         = 0U;
                 }
                 else if ((obj->frame_buf[1] == EMM_CMD_POS_CTRL) &&
                          (obj->frame_buf[2] == EMM_STATUS_IN_POS))
                 {
                     obj->state.in_position_flag = 1U;
+                    obj->bad_fmt_streak         = 0U;
+                }
+                else if (obj->frame_buf[1] != EMM_CMD_ERROR_REPLY)
+                {
+                    obj->bad_fmt_streak = 0U;
                 }
 
 #if (EMM42_AUTO_ADAPT_PROTOCOL != 0U)
+                /* 防误翻保护：仅在尚未通过 0x42 验真且连续 2 次收到 00 EE 6B 时才自动切换 V5<->V2 */
                 if ((obj->frame_buf[1] == EMM_CMD_ERROR_REPLY) &&
                     (obj->frame_buf[2] == EMM_STATUS_BAD_FORMAT) &&
-                    (obj->protocol_adapted == 0U))
+                    (obj->protocol_adapted == 0U) &&
+                    (obj->state.cfg_valid == 0U))
                 {
-                    obj->protocol_adapted = 1U;
-                    obj->state.protocol   = (obj->state.protocol == EMM42_PROTO_EMM_V5)
-                                                ? EMM42_PROTO_X42_V2
-                                                : EMM42_PROTO_EMM_V5;
-                    obj->frame_len    = 0U;
-                    obj->expected_len = 0U;
-                    RetryAdaptedAction(id);
-                    return;
+                    obj->bad_fmt_streak++;
+                    if (obj->bad_fmt_streak >= 2U)
+                    {
+                        obj->protocol_adapted = 1U;
+                        obj->bad_fmt_streak   = 0U;
+                        obj->state.protocol   = (obj->state.protocol == EMM42_PROTO_EMM_V5)
+                                                    ? EMM42_PROTO_X42_V2
+                                                    : EMM42_PROTO_EMM_V5;
+                        obj->frame_len    = 0U;
+                        obj->expected_len = 0U;
+                        RetryAdaptedAction(id);
+                        return;
+                    }
                 }
 #endif
             }

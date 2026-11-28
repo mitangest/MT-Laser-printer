@@ -1,17 +1,20 @@
 /**
   ******************************************************************************
   * @file    bsp_oled_ssd1306.c
-  * @brief   0.96寸 4针 SSD1306 OLED 软件 I2C 驱动（支持差分页刷新与单页步进非阻塞刷新）
+  * @brief   0.96寸 4针 SSD1306 OLED 硬件 I2C1 驱动 (PB8=SCL, PB9=SDA, AF4, 400kHz)
+  *          内置 I2C BUSY 9-Pulse 硬件总线解锁、短超时防卡死、热插拔自动重连与单页步进刷新
   ******************************************************************************
   */
 
 #include "bsp_oled_ssd1306.h"
+#include "app_config.h"
 #include "bsp_oled_font.h"
 #include <string.h>
 
 #define OLED_I2C_ADDR_PRIMARY       0x78U
 #define OLED_I2C_ADDR_ALT           0x7AU
 #define OLED_PAGE_COUNT             8U
+#define I2C_ERR_FLAGS_MASK          (I2C_SR1_AF | I2C_SR1_ARLO | I2C_SR1_BERR | I2C_SR1_OVR)
 
 static uint8_t  s_gram[OLED_PAGE_COUNT][128];
 static uint8_t  s_sent_gram[OLED_PAGE_COUNT][128];
@@ -21,90 +24,284 @@ static uint8_t  s_i2c_addr        = OLED_I2C_ADDR_PRIMARY;
 static uint8_t  s_oled_online     = 0U;
 static uint32_t s_last_probe_ms   = 0U;
 
-/* ======================== 软件 I2C 底层时序 (PB12=SCL, PB13=SDA) ======================== */
+/* ======================== 硬件 I2C1 底层驱动 (PB8=SCL, PB9=SDA) ======================== */
 
-static inline void I2C_Delay(void)
+static void I2C1_RecoverDelay(void)
 {
-    /* 168MHz 下约 1.5us，对应 I2C 速率约 300kHz，兼顾抗干扰与单页 ~3.5ms 刷新 */
-    for (volatile uint32_t i = 0U; i < 36U; i++)
+    /* 168MHz 下约 5us 半周期，对应总线解锁时钟约 100kHz */
+    for (volatile uint32_t i = 0U; i < 160U; i++)
     {
         __NOP();
     }
 }
 
-static inline void SCL_H(void) { OLED_SCL_GPIO_Port->BSRR = (uint32_t)OLED_SCL_Pin; }
-static inline void SCL_L(void) { OLED_SCL_GPIO_Port->BSRR = (uint32_t)OLED_SCL_Pin << 16U; }
-static inline void SDA_H(void) { OLED_SDA_GPIO_Port->BSRR = (uint32_t)OLED_SDA_Pin; }
-static inline void SDA_L(void) { OLED_SDA_GPIO_Port->BSRR = (uint32_t)OLED_SDA_Pin << 16U; }
-static inline uint8_t SDA_READ(void)
+static void I2C1_ConfigPinsAf(void)
 {
-    return ((OLED_SDA_GPIO_Port->IDR & OLED_SDA_Pin) != 0U) ? 1U : 0U;
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin       = OLED_I2C_SCL_PIN | OLED_I2C_SDA_PIN;
+    gpio.Mode      = GPIO_MODE_AF_OD;
+    gpio.Pull      = GPIO_PULLUP;
+    gpio.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+    gpio.Alternate = OLED_I2C_GPIO_AF;
+    HAL_GPIO_Init(OLED_I2C_GPIO_PORT, &gpio);
 }
 
-static void I2C_Start(void)
+static void I2C1_HwConfigure(void)
 {
-    SDA_H();
-    SCL_H();
-    I2C_Delay();
-    SDA_L();
-    I2C_Delay();
-    SCL_L();
-}
+    I2C_TypeDef *i2c = OLED_I2C_INSTANCE;
 
-static void I2C_Stop(void)
-{
-    SCL_L();
-    SDA_L();
-    I2C_Delay();
-    SCL_H();
-    I2C_Delay();
-    SDA_H();
-    I2C_Delay();
-}
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_I2C1_CLK_ENABLE();
 
-static uint8_t I2C_WriteByte(uint8_t byte)
-{
-    for (uint8_t i = 0U; i < 8U; i++)
+    /* 通过 RCC 硬复位彻底清除 STM32F4 I2C 可能遗留的 BUSY/锁死状态 */
+    __HAL_RCC_I2C1_FORCE_RESET();
+    __NOP();
+    __NOP();
+    __HAL_RCC_I2C1_RELEASE_RESET();
+
+    I2C1_ConfigPinsAf();
+
+    /* 确保外设关闭后再写时序寄存器 */
+    i2c->CR1 &= ~I2C_CR1_PE;
+
+    uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
+    if (pclk1 < 2000000UL)
     {
-        if ((byte & 0x80U) != 0U)
-        {
-            SDA_H();
-        }
-        else
-        {
-            SDA_L();
-        }
-        byte <<= 1U;
-        I2C_Delay();
-        SCL_H();
-        I2C_Delay();
-        SCL_L();
+        pclk1 = 42000000UL;
     }
 
-    SDA_H();
-    I2C_Delay();
-    SCL_H();
-    I2C_Delay();
-    uint8_t ack = (SDA_READ() == 0U) ? 1U : 0U;
-    SCL_L();
-    return ack;
+    uint32_t freq_mhz = pclk1 / 1000000UL;
+    if (freq_mhz < 2UL)  freq_mhz = 2UL;
+    if (freq_mhz > 50UL) freq_mhz = 50UL;
+
+    i2c->CR2 = freq_mhz & I2C_CR2_FREQ_Msk;
+
+    /* Fast Mode (400kHz, DUTY=0 -> Tlow/Thigh=2)：42MHz / (3 * 400kHz) = 35 (精确 400.0kHz) */
+    uint32_t speed_hz = OLED_I2C_CLOCK_HZ;
+    if (speed_hz > 100000UL)
+    {
+        uint32_t ccr = (pclk1 + (3UL * speed_hz) - 1UL) / (3UL * speed_hz);
+        if (ccr < 1UL) ccr = 1UL;
+        i2c->CCR   = I2C_CCR_FS | (ccr & I2C_CCR_CCR_Msk);
+        i2c->TRISE = (((freq_mhz * 300UL) / 1000UL) + 1UL) & I2C_TRISE_TRISE_Msk;
+    }
+    else
+    {
+        uint32_t ccr = (pclk1 + (2UL * speed_hz) - 1UL) / (2UL * speed_hz);
+        if (ccr < 4UL) ccr = 4UL;
+        i2c->CCR   = ccr & I2C_CCR_CCR_Msk;
+        i2c->TRISE = (freq_mhz + 1UL) & I2C_TRISE_TRISE_Msk;
+    }
+
+    /* 7 位寻址模式，RM0090 要求 OAR1 bit14 保持为 1 */
+    i2c->OAR1 = 0x4000U;
+    i2c->OAR2 = 0x0000U;
+
+    /* 使能硬件 I2C1 */
+    i2c->CR1 = I2C_CR1_PE;
+}
+
+/* 9-Pulse 硬件总线解锁：若热插拔或复位瞬间从机死锁拉低 SDA，用 9 个 SCL 脉冲释放总线 */
+static void I2C1_RecoverBus(void)
+{
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    OLED_I2C_INSTANCE->CR1 &= ~I2C_CR1_PE;
+
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin   = OLED_I2C_SCL_PIN | OLED_I2C_SDA_PIN;
+    gpio.Mode  = GPIO_MODE_OUTPUT_OD;
+    gpio.Pull  = GPIO_PULLUP;
+    gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    HAL_GPIO_Init(OLED_I2C_GPIO_PORT, &gpio);
+
+    OLED_I2C_GPIO_PORT->BSRR = (uint32_t)(OLED_I2C_SCL_PIN | OLED_I2C_SDA_PIN);
+    I2C1_RecoverDelay();
+
+    for (uint8_t i = 0U; i < 9U; i++)
+    {
+        if ((OLED_I2C_GPIO_PORT->IDR & OLED_I2C_SDA_PIN) != 0U)
+        {
+            break;
+        }
+        OLED_I2C_GPIO_PORT->BSRR = (uint32_t)OLED_I2C_SCL_PIN << 16U;
+        I2C1_RecoverDelay();
+        OLED_I2C_GPIO_PORT->BSRR = (uint32_t)OLED_I2C_SCL_PIN;
+        I2C1_RecoverDelay();
+    }
+
+    /* 生成一个完整 STOP 条件 */
+    OLED_I2C_GPIO_PORT->BSRR = (uint32_t)OLED_I2C_SDA_PIN << 16U;
+    I2C1_RecoverDelay();
+    OLED_I2C_GPIO_PORT->BSRR = (uint32_t)OLED_I2C_SCL_PIN;
+    I2C1_RecoverDelay();
+    OLED_I2C_GPIO_PORT->BSRR = (uint32_t)OLED_I2C_SDA_PIN;
+    I2C1_RecoverDelay();
+
+    I2C1_HwConfigure();
+}
+
+static uint8_t I2C1_WaitBusFree(void)
+{
+    I2C_TypeDef *i2c = OLED_I2C_INSTANCE;
+    uint32_t start_ms = HAL_GetTick();
+
+    while (((i2c->SR2 & I2C_SR2_BUSY) != 0U) || ((i2c->CR1 & I2C_CR1_STOP) != 0U))
+    {
+        if ((HAL_GetTick() - start_ms) >= OLED_I2C_TIMEOUT_MS)
+        {
+            I2C1_RecoverBus();
+            return (((i2c->SR2 & I2C_SR2_BUSY) == 0U) && ((i2c->CR1 & I2C_CR1_STOP) == 0U)) ? 1U : 0U;
+        }
+    }
+    return 1U;
+}
+
+static void I2C1_AbortStop(void)
+{
+    I2C_TypeDef *i2c = OLED_I2C_INSTANCE;
+    i2c->SR1 &= ~I2C_ERR_FLAGS_MASK;
+    i2c->CR1 |= I2C_CR1_STOP;
+
+    uint32_t start_ms = HAL_GetTick();
+    while ((i2c->CR1 & I2C_CR1_STOP) != 0U)
+    {
+        if ((HAL_GetTick() - start_ms) >= 2U)
+        {
+            I2C1_RecoverBus();
+            break;
+        }
+    }
+}
+
+/* 硬件 I2C1 主机写事务：send_ctrl=0 时仅探测设备地址，send_ctrl=1 时先发 ctrl_byte 再连发 data[0..len-1] */
+static uint8_t I2C1_MasterWrite(uint8_t dev_addr_8bit, uint8_t send_ctrl, uint8_t ctrl_byte,
+                                const uint8_t *data, uint16_t len)
+{
+    I2C_TypeDef *i2c = OLED_I2C_INSTANCE;
+
+    if (I2C1_WaitBusFree() == 0U)
+    {
+        return 0U;
+    }
+
+    i2c->SR1 &= ~I2C_ERR_FLAGS_MASK;
+
+    /* 1. 发起 START 并等待 SB */
+    i2c->CR1 |= I2C_CR1_START;
+    uint32_t start_ms = HAL_GetTick();
+    while ((i2c->SR1 & I2C_SR1_SB) == 0U)
+    {
+        if ((i2c->SR1 & I2C_ERR_FLAGS_MASK) != 0U)
+        {
+            I2C1_AbortStop();
+            return 0U;
+        }
+        if ((HAL_GetTick() - start_ms) >= OLED_I2C_TIMEOUT_MS)
+        {
+            I2C1_RecoverBus();
+            return 0U;
+        }
+    }
+
+    /* 2. 发送 8 位写地址并等待 ADDR (或捕获 NACK/总线错误) */
+    i2c->DR = (uint8_t)(dev_addr_8bit & 0xFEU);
+    start_ms = HAL_GetTick();
+    for (;;)
+    {
+        uint32_t sr1 = i2c->SR1;
+        if ((sr1 & I2C_SR1_ADDR) != 0U)
+        {
+            /* 按 RM0090 规定顺序依次读 SR1、SR2 清除 ADDR 标志 */
+            (void)i2c->SR1;
+            (void)i2c->SR2;
+            break;
+        }
+        if ((sr1 & I2C_ERR_FLAGS_MASK) != 0U)
+        {
+            I2C1_AbortStop();
+            return 0U;
+        }
+        if ((HAL_GetTick() - start_ms) >= OLED_I2C_TIMEOUT_MS)
+        {
+            I2C1_RecoverBus();
+            return 0U;
+        }
+    }
+
+    /* 3. 若仅为地址探测，立即发 STOP 结束 */
+    if (send_ctrl == 0U)
+    {
+        i2c->CR1 |= I2C_CR1_STOP;
+        return 1U;
+    }
+
+    /* 4. 发送 SSD1306 控制字节 (0x00=命令流, 0x40=显存数据流) */
+    start_ms = HAL_GetTick();
+    while ((i2c->SR1 & I2C_SR1_TXE) == 0U)
+    {
+        if ((i2c->SR1 & I2C_ERR_FLAGS_MASK) != 0U)
+        {
+            I2C1_AbortStop();
+            return 0U;
+        }
+        if ((HAL_GetTick() - start_ms) >= OLED_I2C_TIMEOUT_MS)
+        {
+            I2C1_RecoverBus();
+            return 0U;
+        }
+    }
+    i2c->DR = ctrl_byte;
+
+    /* 5. 连续发送数据负载 */
+    for (uint16_t i = 0U; i < len; i++)
+    {
+        start_ms = HAL_GetTick();
+        while ((i2c->SR1 & I2C_SR1_TXE) == 0U)
+        {
+            if ((i2c->SR1 & I2C_ERR_FLAGS_MASK) != 0U)
+            {
+                I2C1_AbortStop();
+                return 0U;
+            }
+            if ((HAL_GetTick() - start_ms) >= OLED_I2C_TIMEOUT_MS)
+            {
+                I2C1_RecoverBus();
+                return 0U;
+            }
+        }
+        i2c->DR = data[i];
+    }
+
+    /* 6. 等待最后一字节移位完成 (BTF) 并安全发送 STOP */
+    start_ms = HAL_GetTick();
+    while ((i2c->SR1 & I2C_SR1_BTF) == 0U)
+    {
+        if ((i2c->SR1 & I2C_ERR_FLAGS_MASK) != 0U)
+        {
+            I2C1_AbortStop();
+            return 0U;
+        }
+        if ((HAL_GetTick() - start_ms) >= OLED_I2C_TIMEOUT_MS)
+        {
+            I2C1_RecoverBus();
+            return 0U;
+        }
+    }
+
+    i2c->CR1 |= I2C_CR1_STOP;
+    return 1U;
 }
 
 static uint8_t OLED_ProbeAddress(void)
 {
-    I2C_Start();
-    uint8_t ok = I2C_WriteByte(OLED_I2C_ADDR_PRIMARY);
-    I2C_Stop();
-    if (ok != 0U)
+    if (I2C1_MasterWrite(OLED_I2C_ADDR_PRIMARY, 0U, 0x00U, NULL, 0U) != 0U)
     {
         s_i2c_addr = OLED_I2C_ADDR_PRIMARY;
         return 1U;
     }
 
-    I2C_Start();
-    ok = I2C_WriteByte(OLED_I2C_ADDR_ALT);
-    I2C_Stop();
-    if (ok != 0U)
+    if (I2C1_MasterWrite(OLED_I2C_ADDR_ALT, 0U, 0x00U, NULL, 0U) != 0U)
     {
         s_i2c_addr = OLED_I2C_ADDR_ALT;
         return 1U;
@@ -113,18 +310,9 @@ static uint8_t OLED_ProbeAddress(void)
     return 0U;
 }
 
-static uint8_t OLED_WriteCmd(uint8_t cmd)
+static uint8_t OLED_WriteCmdStream(const uint8_t *cmds, uint16_t len)
 {
-    I2C_Start();
-    if (I2C_WriteByte(s_i2c_addr) == 0U)
-    {
-        I2C_Stop();
-        return 0U;
-    }
-    (void)I2C_WriteByte(0x00U);
-    (void)I2C_WriteByte(cmd);
-    I2C_Stop();
-    return 1U;
+    return I2C1_MasterWrite(s_i2c_addr, 1U, 0x00U, cmds, len);
 }
 
 static uint8_t OLED_HwInitRegs(void)
@@ -147,14 +335,7 @@ static uint8_t OLED_HwInitRegs(void)
         0xAFU         /* 开启显示 */
     };
 
-    for (uint32_t i = 0U; i < sizeof(init_seq); i++)
-    {
-        if (OLED_WriteCmd(init_seq[i]) == 0U)
-        {
-            return 0U;
-        }
-    }
-    return 1U;
+    return OLED_WriteCmdStream(init_seq, (uint16_t)sizeof(init_seq));
 }
 
 static uint8_t OLED_EnsureOnline(uint32_t now)
@@ -183,9 +364,13 @@ static uint8_t OLED_EnsureOnline(uint32_t now)
 
 static uint8_t OLED_FlushSinglePage(uint8_t page, uint32_t now)
 {
-    if ((OLED_WriteCmd((uint8_t)(0xB0U + page)) == 0U) ||
-        (OLED_WriteCmd(0x00U) == 0U) ||
-        (OLED_WriteCmd(0x10U) == 0U))
+    const uint8_t page_cmds[3] = {
+        (uint8_t)(0xB0U + page),
+        0x00U,
+        0x10U
+    };
+
+    if (OLED_WriteCmdStream(page_cmds, (uint16_t)sizeof(page_cmds)) == 0U)
     {
         s_oled_online     = 0U;
         s_force_full_sync = 1U;
@@ -193,22 +378,13 @@ static uint8_t OLED_FlushSinglePage(uint8_t page, uint32_t now)
         return 0U;
     }
 
-    I2C_Start();
-    if (I2C_WriteByte(s_i2c_addr) == 0U)
+    if (I2C1_MasterWrite(s_i2c_addr, 1U, 0x40U, s_gram[page], 128U) == 0U)
     {
-        I2C_Stop();
         s_oled_online     = 0U;
         s_force_full_sync = 1U;
         s_last_probe_ms   = now;
         return 0U;
     }
-
-    (void)I2C_WriteByte(0x40U); /* 连续写入显存数据流 */
-    for (uint16_t col = 0U; col < 128U; col++)
-    {
-        (void)I2C_WriteByte(s_gram[page][col]);
-    }
-    I2C_Stop();
 
     memcpy(s_sent_gram[page], s_gram[page], 128U);
     return 1U;
@@ -233,9 +409,14 @@ static const uint8_t *FindCnGlyph(uint8_t b0, uint8_t b1, uint8_t b2)
 
 void OLED_Init(void)
 {
-    SCL_H();
-    SDA_H();
-    HAL_Delay(25U); /* 等待 OLED 上电稳定 */
+    I2C1_HwConfigure();
+    if (((OLED_I2C_INSTANCE->SR2 & I2C_SR2_BUSY) != 0U) ||
+        ((OLED_I2C_GPIO_PORT->IDR & OLED_I2C_SDA_PIN) == 0U))
+    {
+        I2C1_RecoverBus();
+    }
+
+    HAL_Delay(25U); /* 等待 OLED 上电电荷泵稳定 */
 
     OLED_ClearBuffer();
     s_last_probe_ms = HAL_GetTick();

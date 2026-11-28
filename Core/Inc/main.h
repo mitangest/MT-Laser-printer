@@ -77,9 +77,9 @@ void Error_Handler(void);
 #define M2_UART_TX_GPIO_Port GPIOB
 #define M2_UART_RX_Pin GPIO_PIN_11
 #define M2_UART_RX_GPIO_Port GPIOB
-#define OLED_SCL_Pin GPIO_PIN_12
+#define OLED_SCL_Pin GPIO_PIN_8
 #define OLED_SCL_GPIO_Port GPIOB
-#define OLED_SDA_Pin GPIO_PIN_13
+#define OLED_SDA_Pin GPIO_PIN_9
 #define OLED_SDA_GPIO_Port GPIOB
 #define LED_G_Pin GPIO_PIN_15
 #define LED_G_GPIO_Port GPIOA
@@ -91,12 +91,13 @@ void Error_Handler(void);
 #define M1_UART_TX_GPIO_Port GPIOB
 #define M1_UART_RX_Pin GPIO_PIN_7
 #define M1_UART_RX_GPIO_Port GPIOB
+#define M3_UART_TX_Pin GPIO_PIN_6
+#define M3_UART_TX_GPIO_Port GPIOC
+#define M3_UART_RX_Pin GPIO_PIN_7
+#define M3_UART_RX_GPIO_Port GPIOC
 
 /* USER CODE BEGIN Private defines */
-#define M3_UART_TX_Pin GPIO_PIN_1
-#define M3_UART_TX_GPIO_Port GPIOD
-#define M3_UART_RX_Pin GPIO_PIN_2
-#define M3_UART_RX_GPIO_Port GPIOD
+/* M3 已切换至原生硬件 USART6 (PC6=TX, PC7=RX, AF8_USART6)，原 PD1/PD2 已释放 */
 /* USER CODE END Private defines */
 
 #ifdef __cplusplus
