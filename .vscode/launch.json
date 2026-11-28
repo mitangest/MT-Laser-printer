@@ -2,58 +2,54 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Debug (OpenOCD: 选择 DAP / ST-Link)",
-            "cwd": "${workspaceFolder}",
-            "type": "cortex-debug",
+            "name": "STM32Cube: Launch ST-Link GDB Server",
+            "type": "stlinkgdbtarget",
             "request": "launch",
-            "servertype": "openocd",
-            "device": "STM32F407VE",
-            "executable": "${workspaceFolder}/build/Debug/CXY_Emm42.elf",
-            "configFiles": [
-                "interface/${input:debuggerProbe}.cfg",
-                "openocd.cfg"
-            ],
-            "runToEntryPoint": "main",
-            "preLaunchTask": "CMake: Build",
+            "origin": "snippet",
+            "cwd": "${workspaceFolder}",
+            "preBuild": "${command:st-stm32-ide-debug-launch.build}",
+            "runEntry": "main",
+            "serverInterface": "SWD",
+            "serverVerify": true,
             "liveWatch": {
                 "enabled": true,
-                "samplesPerSecond": 4
-            }
+                "samplesPerSecond": "4"
+            },
+            "imagesAndSymbols": [
+                {
+                    "imageFileName": "${command:st-stm32-ide-debug-launch.get-projects-binary-from-context1}"
+                }
+            ]
         },
         {
-            "name": "Attach (OpenOCD: 选择 DAP / ST-Link)",
-            "cwd": "${workspaceFolder}",
-            "type": "cortex-debug",
+            "name": "STM32Cube: Attach ST-Link GDB Server",
+            "type": "stlinkgdbtarget",
             "request": "attach",
-            "servertype": "openocd",
-            "device": "STM32F407VE",
-            "executable": "${workspaceFolder}/build/Debug/CXY_Emm42.elf",
-            "configFiles": [
-                "interface/${input:debuggerProbe}.cfg",
-                "openocd.cfg"
-            ],
+            "origin": "snippet",
+            "cwd": "${workspaceFolder}",
             "liveWatch": {
                 "enabled": true,
-                "samplesPerSecond": 4
-            }
-        }
-    ],
-    "inputs": [
-        {
-            "id": "debuggerProbe",
-            "type": "pickString",
-            "description": "选择调试器 (按回车默认 CMSIS-DAP，或上下键切换 ST-Link)",
-            "options": [
+                "samplesPerSecond": "4"
+            },
+            "imagesAndSymbols": [
                 {
-                    "label": "CMSIS-DAP (DAPLink - SWD)",
-                    "value": "cmsis-dap"
-                },
-                {
-                    "label": "ST-Link (V2 / V2.1 / V3 - SWD)",
-                    "value": "stlink"
+                    "symbolFileName": "${command:st-stm32-ide-debug-launch.get-projects-binary-from-context1}"
                 }
-            ],
-            "default": "cmsis-dap"
+            ]
+        },
+        {
+            "name": "STM32Cube: Launch J-Link GDB Server",
+            "type": "jlinkgdbtarget",
+            "request": "launch",
+            "origin": "snippet",
+            "cwd": "${workspaceFolder}",
+            "preBuild": "${command:st-stm32-ide-debug-launch.build}",
+            "runEntry": "main",
+            "imagesAndSymbols": [
+                {
+                    "imageFileName": "${command:st-stm32-ide-debug-launch.get-projects-binary-from-context1}"
+                }
+            ]
         }
     ]
 }

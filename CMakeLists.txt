@@ -18,8 +18,13 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "Debug")
 endif()
 
-# Set the project name
-set(CMAKE_PROJECT_NAME CXY_Emm42)
+# 设置工程名：自动与工作区目录名保持一致，确保 STM32Cube Build Analyzer 正确识别 <目录名>.elf 与 .map
+get_filename_component(WORKSPACE_DIR_NAME "${CMAKE_SOURCE_DIR}" NAME)
+if(WORKSPACE_DIR_NAME MATCHES "^[A-Za-z0-9._-]+$")
+    set(CMAKE_PROJECT_NAME "${WORKSPACE_DIR_NAME}")
+else()
+    set(CMAKE_PROJECT_NAME CXY_Emm42)
+endif()
 
 # Enable compile command to ease indexing with e.g. clangd
 set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)

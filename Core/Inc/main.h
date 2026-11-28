@@ -59,10 +59,6 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 #define LIMIT_Y_Pin GPIO_PIN_2
 #define LIMIT_Y_GPIO_Port GPIOE
-#define ESP_UART_TX_Pin GPIO_PIN_5
-#define ESP_UART_TX_GPIO_Port GPIOD
-#define ESP_UART_RX_Pin GPIO_PIN_6
-#define ESP_UART_RX_GPIO_Port GPIOD
 #define KEY2_Pin GPIO_PIN_5
 #define KEY2_GPIO_Port GPIOA
 #define KEY1_Pin GPIO_PIN_6
@@ -87,6 +83,10 @@ void Error_Handler(void);
 #define OLED_SDA_GPIO_Port GPIOB
 #define LED_G_Pin GPIO_PIN_15
 #define LED_G_GPIO_Port GPIOA
+#define ESP_UART_TX_Pin GPIO_PIN_5
+#define ESP_UART_TX_GPIO_Port GPIOD
+#define ESP_UART_RX_Pin GPIO_PIN_6
+#define ESP_UART_RX_GPIO_Port GPIOD
 #define M1_UART_TX_Pin GPIO_PIN_6
 #define M1_UART_TX_GPIO_Port GPIOB
 #define M1_UART_RX_Pin GPIO_PIN_7

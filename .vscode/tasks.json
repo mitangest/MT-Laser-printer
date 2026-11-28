@@ -2,7 +2,7 @@
     "version": "2.0.0",
     "tasks": [
         {
-            "label": "Build & Flash (OpenOCD)",
+            "label": "Build & Flash (ST-Link)",
             "type": "shell",
             "options": {
                 "cwd": "${workspaceFolder}",
@@ -14,7 +14,7 @@
                     ]
                 }
             },
-            "command": "$ErrorActionPreference = 'Stop'; $probe = '${input:debuggerProbe}'; $cm = if ((Get-Command cube-cmake -ErrorAction SilentlyContinue) -and (Get-Command cube -ErrorAction SilentlyContinue)) { 'cube-cmake' } else { 'cmake' }; if (-not (Test-Path 'build/Debug/CMakeCache.txt')) { Write-Host '[1/2] Configuring CMake (Debug)...' -ForegroundColor Yellow; & $cm --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; Write-Host '[1/2] Building firmware...' -ForegroundColor Cyan; & $cm --build --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $ocd = if (Get-Command openocd -ErrorAction SilentlyContinue) { 'openocd' } else { Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages/xpack-dev-tools.openocd-xpack_Microsoft.Winget.Source_8wekyb3d8bbwe/xpack-openocd-0.12.0-7/bin/openocd.exe' }; Write-Host ('[2/2] Flashing build/Debug/CXY_Emm42.elf via ' + $probe + '...') -ForegroundColor Green; & $ocd -f ('interface/' + $probe + '.cfg') -f openocd.cfg -c 'program build/Debug/CXY_Emm42.elf verify reset exit'; exit $LASTEXITCODE",
+            "command": "$ErrorActionPreference = 'Stop'; if (-not $env:CUBE_BUNDLE_PATH) { $env:CUBE_BUNDLE_PATH = Join-Path $env:LOCALAPPDATA 'stm32cube/bundles' }; $cubeBin = Get-ChildItem (Join-Path $env:USERPROFILE '.vscode/extensions/stmicroelectronics.stm32cube-ide-core-*/resources/binaries/win32/x86_64') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1; if ($cubeBin -and ($env:PATH -notlike ('*' + $cubeBin.FullName + '*'))) { $env:PATH = $cubeBin.FullName + ';' + $env:PATH }; $cm = if (Get-Command cube-cmake -ErrorAction SilentlyContinue) { 'cube-cmake' } else { (Get-ChildItem (Join-Path $env:USERPROFILE '.vscode/extensions/stmicroelectronics.stm32cube-ide-build-cmake-*/resources/cube-cmake/win32/x86_64/cube-cmake.exe') -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName) }; if (-not $cm) { $cm = 'cmake' }; if (-not (Test-Path 'build/Debug/CMakeCache.txt')) { Write-Host '[1/2] Configuring CMake (Debug)...' -ForegroundColor Yellow; & $cm --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; Write-Host '[1/2] Building firmware...' -ForegroundColor Cyan; & $cm --build --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $elf = Get-ChildItem 'build/Debug' -Filter '*.elf' | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if (-not $elf) { throw '未找到 build/Debug/*.elf 固件文件' }; $prog = if (Get-Command STM32_Programmer_CLI -ErrorAction SilentlyContinue) { 'STM32_Programmer_CLI' } else { Get-ChildItem (Join-Path $env:CUBE_BUNDLE_PATH 'programmer/*/bin/STM32_Programmer_CLI.exe') -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName }; if (-not $prog) { throw '未找到 STM32_Programmer_CLI，请确认 STM32Cube programmer bundle 已安装' }; Write-Host ('[2/2] Flashing ' + $elf.FullName + ' via ST-Link (SWD)...') -ForegroundColor Green; & $prog -c port=SWD mode=UR -w $elf.FullName -v -rst; exit $LASTEXITCODE",
             "group": {
                 "kind": "build",
                 "isDefault": true
@@ -22,7 +22,7 @@
             "problemMatcher": [
                 "$gcc"
             ],
-            "detail": "按下 Ctrl+Shift+B 弹窗选择 CMSIS-DAP 或 ST-Link 进行编译并烧录"
+            "detail": "按下 Ctrl+Shift+B 使用 STM32Cube 工具链编译并通过 ST-Link (SWD) 烧录校验复位"
         },
         {
             "label": "CMake: Build",
@@ -37,14 +37,14 @@
                     ]
                 }
             },
-            "command": "$cm = if ((Get-Command cube-cmake -ErrorAction SilentlyContinue) -and (Get-Command cube -ErrorAction SilentlyContinue)) { 'cube-cmake' } else { 'cmake' }; if (-not (Test-Path 'build/Debug/CMakeCache.txt')) { & $cm --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; & $cm --build --preset Debug; exit $LASTEXITCODE",
+            "command": "$ErrorActionPreference = 'Stop'; if (-not $env:CUBE_BUNDLE_PATH) { $env:CUBE_BUNDLE_PATH = Join-Path $env:LOCALAPPDATA 'stm32cube/bundles' }; $cubeBin = Get-ChildItem (Join-Path $env:USERPROFILE '.vscode/extensions/stmicroelectronics.stm32cube-ide-core-*/resources/binaries/win32/x86_64') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1; if ($cubeBin -and ($env:PATH -notlike ('*' + $cubeBin.FullName + '*'))) { $env:PATH = $cubeBin.FullName + ';' + $env:PATH }; $cm = if (Get-Command cube-cmake -ErrorAction SilentlyContinue) { 'cube-cmake' } else { (Get-ChildItem (Join-Path $env:USERPROFILE '.vscode/extensions/stmicroelectronics.stm32cube-ide-build-cmake-*/resources/cube-cmake/win32/x86_64/cube-cmake.exe') -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName) }; if (-not $cm) { $cm = 'cmake' }; if (-not (Test-Path 'build/Debug/CMakeCache.txt')) { & $cm --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; & $cm --build --preset Debug; exit $LASTEXITCODE",
             "problemMatcher": [
                 "$gcc"
             ],
-            "detail": "仅增量编译（供 F5 调试前自动调用）"
+            "detail": "使用 STM32Cube CMake 工具链增量编译 Debug 固件"
         },
         {
-            "label": "Flash Only (No Build)",
+            "label": "Flash Only (ST-Link)",
             "type": "shell",
             "options": {
                 "cwd": "${workspaceFolder}",
@@ -56,12 +56,12 @@
                     ]
                 }
             },
-            "command": "$probe = '${input:debuggerProbe}'; $ocd = if (Get-Command openocd -ErrorAction SilentlyContinue) { 'openocd' } else { Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages/xpack-dev-tools.openocd-xpack_Microsoft.Winget.Source_8wekyb3d8bbwe/xpack-openocd-0.12.0-7/bin/openocd.exe' }; & $ocd -f ('interface/' + $probe + '.cfg') -f openocd.cfg -c 'program build/Debug/CXY_Emm42.elf verify reset exit'; exit $LASTEXITCODE",
+            "command": "$ErrorActionPreference = 'Stop'; if (-not $env:CUBE_BUNDLE_PATH) { $env:CUBE_BUNDLE_PATH = Join-Path $env:LOCALAPPDATA 'stm32cube/bundles' }; $elf = Get-ChildItem 'build/Debug' -Filter '*.elf' | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if (-not $elf) { throw '未找到 build/Debug/*.elf 固件文件，请先编译' }; $prog = if (Get-Command STM32_Programmer_CLI -ErrorAction SilentlyContinue) { 'STM32_Programmer_CLI' } else { Get-ChildItem (Join-Path $env:CUBE_BUNDLE_PATH 'programmer/*/bin/STM32_Programmer_CLI.exe') -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName }; if (-not $prog) { throw '未找到 STM32_Programmer_CLI' }; Write-Host ('Flashing ' + $elf.FullName + ' via ST-Link (SWD)...') -ForegroundColor Green; & $prog -c port=SWD mode=UR -w $elf.FullName -v -rst; exit $LASTEXITCODE",
             "problemMatcher": [],
-            "detail": "不重新编译，弹窗选择 CMSIS-DAP 或 ST-Link 直接烧录"
+            "detail": "不重新编译，直接通过 ST-Link (SWD) 烧录最新编译的固件"
         },
         {
-            "label": "Reset MCU (OpenOCD)",
+            "label": "Reset MCU (ST-Link)",
             "type": "shell",
             "options": {
                 "cwd": "${workspaceFolder}",
@@ -73,27 +73,46 @@
                     ]
                 }
             },
-            "command": "$probe = '${input:debuggerProbe}'; $ocd = if (Get-Command openocd -ErrorAction SilentlyContinue) { 'openocd' } else { Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages/xpack-dev-tools.openocd-xpack_Microsoft.Winget.Source_8wekyb3d8bbwe/xpack-openocd-0.12.0-7/bin/openocd.exe' }; & $ocd -f ('interface/' + $probe + '.cfg') -f openocd.cfg -c 'init; reset run; exit'; exit $LASTEXITCODE",
+            "command": "$ErrorActionPreference = 'Stop'; if (-not $env:CUBE_BUNDLE_PATH) { $env:CUBE_BUNDLE_PATH = Join-Path $env:LOCALAPPDATA 'stm32cube/bundles' }; $prog = if (Get-Command STM32_Programmer_CLI -ErrorAction SilentlyContinue) { 'STM32_Programmer_CLI' } else { Get-ChildItem (Join-Path $env:CUBE_BUNDLE_PATH 'programmer/*/bin/STM32_Programmer_CLI.exe') -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName }; if (-not $prog) { throw '未找到 STM32_Programmer_CLI' }; & $prog -c port=SWD mode=UR -rst; exit $LASTEXITCODE",
             "problemMatcher": [],
-            "detail": "弹窗选择 CMSIS-DAP 或 ST-Link 复位芯片"
+            "detail": "通过 ST-Link (SWD) 硬件复位目标芯片"
+        },
+        {
+            "label": "Build & Flash (OpenOCD - 备用)",
+            "type": "shell",
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "shell": {
+                    "executable": "powershell.exe",
+                    "args": [
+                        "-NoProfile",
+                        "-Command"
+                    ]
+                }
+            },
+            "command": "$ErrorActionPreference = 'Stop'; $probe = '${input:debuggerProbe}'; if (-not $env:CUBE_BUNDLE_PATH) { $env:CUBE_BUNDLE_PATH = Join-Path $env:LOCALAPPDATA 'stm32cube/bundles' }; $cubeBin = Get-ChildItem (Join-Path $env:USERPROFILE '.vscode/extensions/stmicroelectronics.stm32cube-ide-core-*/resources/binaries/win32/x86_64') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1; if ($cubeBin -and ($env:PATH -notlike ('*' + $cubeBin.FullName + '*'))) { $env:PATH = $cubeBin.FullName + ';' + $env:PATH }; $cm = if (Get-Command cube-cmake -ErrorAction SilentlyContinue) { 'cube-cmake' } else { (Get-ChildItem (Join-Path $env:USERPROFILE '.vscode/extensions/stmicroelectronics.stm32cube-ide-build-cmake-*/resources/cube-cmake/win32/x86_64/cube-cmake.exe') -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName) }; if (-not $cm) { $cm = 'cmake' }; if (-not (Test-Path 'build/Debug/CMakeCache.txt')) { & $cm --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; & $cm --build --preset Debug; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $elf = Get-ChildItem 'build/Debug' -Filter '*.elf' | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if (-not $elf) { throw '未找到 build/Debug/*.elf' }; $ocd = if (Get-Command openocd -ErrorAction SilentlyContinue) { 'openocd' } else { Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages/xpack-dev-tools.openocd-xpack_Microsoft.Winget.Source_8wekyb3d8bbwe/xpack-openocd-0.12.0-7/bin/openocd.exe' }; $elfPath = $elf.FullName -replace '\\\\', '/'; & $ocd -f ('interface/' + $probe + '.cfg') -f openocd.cfg -c ('program \"' + $elfPath + '\" verify reset exit'); exit $LASTEXITCODE",
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "detail": "备用 OpenOCD 烧录任务（需先安装 OpenOCD，支持 CMSIS-DAP 或 ST-Link）"
         }
     ],
     "inputs": [
         {
             "id": "debuggerProbe",
             "type": "pickString",
-            "description": "选择调试器 (按回车默认 CMSIS-DAP，或上下键切换 ST-Link)",
+            "description": "选择调试器 (用于 OpenOCD 备用任务)",
             "options": [
-                {
-                    "label": "CMSIS-DAP (DAPLink - SWD)",
-                    "value": "cmsis-dap"
-                },
                 {
                     "label": "ST-Link (V2 / V2.1 / V3 - SWD)",
                     "value": "stlink"
+                },
+                {
+                    "label": "CMSIS-DAP (DAPLink - SWD)",
+                    "value": "cmsis-dap"
                 }
             ],
-            "default": "cmsis-dap"
+            "default": "stlink"
         }
     ]
 }
