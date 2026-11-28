@@ -38,13 +38,14 @@ typedef struct
     volatile uint16_t   rx_tail;
     volatile uint8_t    rx_rearm_needed;
 
-    /* TX: 软件发送环形队列 + 线性 DMA 工作缓冲 */
+    /* TX: 软件发送环形队列 + 线性 DMA 工作缓冲（含失败重试保留长度） */
     uint8_t            *tx_ring_buf;
     uint16_t            tx_ring_size;
     volatile uint16_t   tx_head;
     volatile uint16_t   tx_tail;
     uint8_t            *tx_dma_buf;
     uint16_t            tx_dma_size;
+    volatile uint16_t   tx_dma_pending_len;
     volatile uint8_t    tx_busy;
 
     BspUartDiag_t       diag;
@@ -86,7 +87,6 @@ static void StartRxDma(BspUartCtx_t *ctx)
         return;
     }
 
-    /* 清理可能遗留的线路错误标志 */
     __HAL_UART_CLEAR_OREFLAG(ctx->huart);
     __HAL_UART_CLEAR_IDLEFLAG(ctx->huart);
 
@@ -101,7 +101,7 @@ static void StartRxDma(BspUartCtx_t *ctx)
     }
 }
 
-/* 从 tx_ring 取出连续数据块启动下一轮硬件 TX DMA（极短临界区 < 0.5us，绝不关中断等发送） */
+/* 启动下一轮硬件 TX DMA：若上轮发送失败保留有 tx_dma_pending_len 则原样重试，绝不丢字节 */
 static void KickTxDma(BspUartCtx_t *ctx)
 {
     if ((ctx == NULL) || (ctx->huart == NULL))
@@ -109,32 +109,41 @@ static void KickTxDma(BspUartCtx_t *ctx)
         return;
     }
 
-    uint16_t chunk = 0U;
+    uint16_t chunk   = 0U;
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
 
-    if ((ctx->tx_busy == 0U) && (ctx->tx_tail != ctx->tx_head) &&
-        (ctx->huart->gState == HAL_UART_STATE_READY))
+    if ((ctx->tx_busy == 0U) && (ctx->huart->gState == HAL_UART_STATE_READY))
     {
-        uint16_t tail = ctx->tx_tail;
-        uint16_t head = ctx->tx_head;
-        uint16_t size = ctx->tx_ring_size;
-        uint16_t max_chunk = ctx->tx_dma_size;
-
-        while ((tail != head) && (chunk < max_chunk))
+        if (ctx->tx_dma_pending_len > 0U)
         {
-            ctx->tx_dma_buf[chunk++] = ctx->tx_ring_buf[tail];
-            tail++;
-            if (tail >= size)
-            {
-                tail = 0U;
-            }
-        }
-
-        if (chunk > 0U)
-        {
-            ctx->tx_tail = tail;
+            /* 复用上次启动失败保留的工作块原样重试 */
+            chunk        = ctx->tx_dma_pending_len;
             ctx->tx_busy = 1U;
+        }
+        else if (ctx->tx_tail != ctx->tx_head)
+        {
+            uint16_t tail      = ctx->tx_tail;
+            uint16_t head      = ctx->tx_head;
+            uint16_t size      = ctx->tx_ring_size;
+            uint16_t max_chunk = ctx->tx_dma_size;
+
+            while ((tail != head) && (chunk < max_chunk))
+            {
+                ctx->tx_dma_buf[chunk++] = ctx->tx_ring_buf[tail];
+                tail++;
+                if (tail >= size)
+                {
+                    tail = 0U;
+                }
+            }
+
+            if (chunk > 0U)
+            {
+                ctx->tx_tail            = tail;
+                ctx->tx_dma_pending_len = chunk;
+                ctx->tx_busy            = 1U;
+            }
         }
     }
 
@@ -151,6 +160,7 @@ static void KickTxDma(BspUartCtx_t *ctx)
         }
         else
         {
+            /* 保留 tx_dma_pending_len 不清零，等待下次 KickTxDma 原样重试 */
             ctx->tx_busy = 0U;
             ctx->diag.dma_err_cnt++;
         }
@@ -268,6 +278,45 @@ HAL_StatusTypeDef BspUart_SendBlocking(BspUartCh_t ch, const uint8_t *buf, uint1
     return HAL_OK;
 }
 
+HAL_StatusTypeDef BspUart_SendUrgent(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
+{
+    if ((ch >= BSP_UART_COUNT) || (buf == NULL) || (len == 0U))
+    {
+        return HAL_ERROR;
+    }
+
+    BspUartCtx_t *ctx = &s_uarts[ch];
+    if ((ctx->huart == NULL) || (len >= ctx->tx_ring_size) || (len > ctx->tx_dma_size))
+    {
+        return HAL_ERROR;
+    }
+
+    /* 清空 tx_ring 中尚未发出的普通运动帧；若当前未在发且存在旧失败块亦一并放弃，立即置顶急停帧 */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    ctx->tx_head = 0U;
+    ctx->tx_tail = 0U;
+    if (ctx->tx_busy == 0U)
+    {
+        ctx->tx_dma_pending_len = 0U;
+    }
+
+    for (uint16_t i = 0U; i < len; i++)
+    {
+        ctx->tx_ring_buf[i] = buf[i];
+    }
+    ctx->tx_head = len;
+
+    if (primask == 0U)
+    {
+        __enable_irq();
+    }
+
+    KickTxDma(ctx);
+    return HAL_OK;
+}
+
 HAL_StatusTypeDef BspUart_SendAsyncIT(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
 {
     if ((ch >= BSP_UART_COUNT) || (buf == NULL) || (len == 0U))
@@ -301,7 +350,9 @@ HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t timeout_ms)
     BspUartCtx_t *ctx = &s_uarts[ch];
     uint32_t start_ms = HAL_GetTick();
 
-    while ((ctx->tx_busy != 0U) || (ctx->tx_head != ctx->tx_tail))
+    while ((ctx->tx_busy != 0U) ||
+           (ctx->tx_dma_pending_len != 0U) ||
+           (ctx->tx_head != ctx->tx_tail))
     {
         KickTxDma(ctx);
         if ((HAL_GetTick() - start_ms) >= timeout_ms)
@@ -320,6 +371,7 @@ uint8_t BspUart_IsTxReady(BspUartCh_t ch)
     }
     const BspUartCtx_t *ctx = &s_uarts[ch];
     return ((ctx->tx_busy == 0U) &&
+            (ctx->tx_dma_pending_len == 0U) &&
             (ctx->tx_head == ctx->tx_tail) &&
             (ctx->huart->gState == HAL_UART_STATE_READY)) ? 1U : 0U;
 }
@@ -348,8 +400,8 @@ void BspUart_EnsureRxArmed(BspUartCh_t ch)
         StartRxDma(ctx);
     }
 
-    /* 兜底续踢待发 TX 队列 */
-    if ((ctx->tx_busy == 0U) && (ctx->tx_tail != ctx->tx_head))
+    /* 兜底续踢待发/待重试 TX 队列 */
+    if ((ctx->tx_busy == 0U) && ((ctx->tx_dma_pending_len != 0U) || (ctx->tx_tail != ctx->tx_head)))
     {
         KickTxDma(ctx);
     }
@@ -368,7 +420,6 @@ uint8_t BspUart_ReadByte(BspUartCh_t ch, uint8_t *out_byte)
         return 0U;
     }
 
-    /* 直接追踪 Circular DMA 硬件剩余计数值 NDTR，实时计算最新写入偏移 hw_head */
     uint16_t rem     = (uint16_t)__HAL_DMA_GET_COUNTER(ctx->huart->hdmarx);
     uint16_t hw_head = (uint16_t)((ctx->rx_dma_size - rem) % ctx->rx_dma_size);
 
@@ -408,7 +459,6 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
         return;
     }
 
-    /* Circular DMA 模式下硬件永不停止搬运，无需重装；此处仅记录 IDLE 事件供观测 */
     if (HAL_UARTEx_GetRxEventType(huart) == HAL_UART_RXEVENT_IDLE)
     {
         ctx->diag.rx_idle_cnt++;
@@ -423,10 +473,11 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
         return;
     }
 
-    ctx->tx_busy = 0U;
+    ctx->tx_dma_pending_len = 0U;
+    ctx->tx_busy            = 0U;
     ctx->diag.tx_dma_cplt_cnt++;
 
-    /* 若发送期间队列又入队新指令，立即链式续发下一批 DMA */
+    /* 若发送期间队列又入队新指令（含紧急急停帧），立即链式续发下一批 DMA */
     KickTxDma(ctx);
 }
 
@@ -445,16 +496,13 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     if ((err & HAL_UART_ERROR_PE)  != 0UL) ctx->diag.pe_cnt++;
     if ((err & HAL_UART_ERROR_DMA) != 0UL) ctx->diag.dma_err_cnt++;
 
-    /* STM32F4 读 SR 后读 DR 一次清除 ORE/FE/NE/PE 全部硬件错误标志 */
     __HAL_UART_CLEAR_OREFLAG(huart);
 
-    /* 若 RX DMA 被错误处理中止，交由主循环 BspUart_EnsureRxArmed 安全重装，杜绝锁冲突 */
     if (huart->RxState == HAL_UART_STATE_READY)
     {
         ctx->rx_rearm_needed = 1U;
     }
 
-    /* 若 TX 侧因 DMA 错误卡住，复位 tx_busy 允许主循环恢复 */
     if (huart->gState == HAL_UART_STATE_READY)
     {
         ctx->tx_busy = 0U;

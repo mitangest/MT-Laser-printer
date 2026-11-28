@@ -312,6 +312,7 @@ HAL_StatusTypeDef Emm42Motor_Enable(MotorId_t id, uint8_t enable)
         if (obj->state.enabled == 0U)
         {
             (void)Emm42Motor_ClearPosition(id);
+            (void)BspUart_FlushTx(obj->uart_ch, 5U);
             HAL_Delay(3U);
         }
     }
@@ -320,6 +321,7 @@ HAL_StatusTypeDef Emm42Motor_Enable(MotorId_t id, uint8_t enable)
         if (obj->state.enabled != 0U)
         {
             (void)Emm42Motor_EmergencyStop(id);
+            (void)BspUart_FlushTx(obj->uart_ch, 5U);
             HAL_Delay(2U);
         }
     }
@@ -344,6 +346,7 @@ HAL_StatusTypeDef Emm42Motor_MovePulses(MotorId_t id, uint8_t dir, uint16_t rpm,
     if (obj->state.enabled == 0U)
     {
         (void)Emm42Motor_Enable(id, 1U);
+        (void)BspUart_FlushTx(obj->uart_ch, 5U);
         HAL_Delay(3U);
     }
 
@@ -411,6 +414,7 @@ HAL_StatusTypeDef Emm42Motor_Start(MotorId_t id)
     if (obj->state.enabled == 0U)
     {
         (void)Emm42Motor_Enable(id, 1U);
+        (void)BspUart_FlushTx(obj->uart_ch, 5U);
         HAL_Delay(3U);
     }
 
@@ -453,7 +457,7 @@ HAL_StatusTypeDef Emm42Motor_EmergencyStop(MotorId_t id)
     obj->last_action = MOTOR_ACT_STOP;
     uint8_t cmd[8];
     uint16_t len = EmmProto_PackStopNow(cmd, obj->state.addr);
-    HAL_StatusTypeDef ret = BspUart_SendBlocking(obj->uart_ch, cmd, len);
+    HAL_StatusTypeDef ret = BspUart_SendUrgent(obj->uart_ch, cmd, len);
     obj->state.running = 0U;
     return ret;
 }

@@ -7,7 +7,6 @@
 
 #include "bsp_input.h"
 #include "app_config.h"
-#include "bsp_led.h"
 #include "tim.h"
 
 typedef struct
@@ -226,7 +225,6 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     {
         if (Key_Scan1ms(&s_keys[i]) != 0U)
         {
-            BspLed_Toggle();
             g_key_press_cnt[i]++;
             s_keys[i].edge_event = 1U;
             s_last_hw_key        = (uint8_t)(i + 1U);

@@ -8,6 +8,7 @@
 #include "motion_homing.h"
 #include "app_config.h"
 #include "bsp_input.h"
+#include "bsp_uart_bus.h"
 #include "corexy_kinematics.h"
 #include "emm42_motor.h"
 #include <string.h>
@@ -67,6 +68,8 @@ static void FinishXYZeroOrigin(void)
     kin->cur_x_mm = 0.0f;
     kin->cur_y_mm = 0.0f;
     CoreXYKin_SyncZeroAnchorHere();
+    (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+    (void)BspUart_FlushTx(BSP_UART_M2, 5U);
     HAL_Delay(4U);
 
     kin->last_disp_x_mm10 = 0;
@@ -121,6 +124,8 @@ void MotionHoming_StartMode(uint8_t mode_idx, uint32_t now)
     if ((m1->enabled == 0U) || (m2->enabled == 0U))
     {
         HookEnableAll(1U);
+        (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+        (void)BspUart_FlushTx(BSP_UART_M2, 5U);
         HAL_Delay(4U);
     }
 
@@ -131,12 +136,12 @@ void MotionHoming_StartMode(uint8_t mode_idx, uint32_t now)
         {
             s_home.state   = HOMING_X_BACKOFF_START;
             s_home.wait_ms = now + 20U;
-            HookMarkUiDirty(1U);
+            HookMarkUiDirty(0U);
         }
         else
         {
             s_home.state = HOMING_X_FAST;
-            HookMarkUiDirty(1U);
+            HookMarkUiDirty(0U);
             (void)Emm42Motor_SetVelocity(MOTOR_1, 0U, HOMING_RPM, HOMING_ACC);
             (void)Emm42Motor_SetVelocity(MOTOR_2, 0U, HOMING_RPM, HOMING_ACC);
             Emm42Motor_SetRunningFlag(MOTOR_1, 1U);
@@ -150,12 +155,12 @@ void MotionHoming_StartMode(uint8_t mode_idx, uint32_t now)
         {
             s_home.state   = HOMING_Y_BACKOFF_START;
             s_home.wait_ms = now + 20U;
-            HookMarkUiDirty(1U);
+            HookMarkUiDirty(0U);
         }
         else
         {
             s_home.state = HOMING_Y_FAST;
-            HookMarkUiDirty(1U);
+            HookMarkUiDirty(0U);
             (void)Emm42Motor_SetVelocity(MOTOR_1, 1U, HOMING_RPM, HOMING_ACC);
             (void)Emm42Motor_SetVelocity(MOTOR_2, 0U, HOMING_RPM, HOMING_ACC);
             Emm42Motor_SetRunningFlag(MOTOR_1, 1U);
@@ -211,6 +216,8 @@ void MotionHoming_Update(uint32_t now)
             s_home.boot_last_probe_ms = now;
 
             HookEnableAll(1U);
+            (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+            (void)BspUart_FlushTx(BSP_UART_M2, 5U);
             HAL_Delay(6U);
 
             s_home.backoff_tries = 0U;
@@ -225,7 +232,7 @@ void MotionHoming_Update(uint32_t now)
             else
             {
                 s_home.state = HOMING_X_FAST;
-                HookMarkUiDirty(1U);
+                HookMarkUiDirty(0U);
                 (void)Emm42Motor_SetVelocity(MOTOR_1, 0U, HOMING_RPM, HOMING_ACC);
                 (void)Emm42Motor_SetVelocity(MOTOR_2, 0U, HOMING_RPM, HOMING_ACC);
                 Emm42Motor_SetRunningFlag(MOTOR_1, 1U);
@@ -255,6 +262,8 @@ void MotionHoming_Update(uint32_t now)
                 Emm42Motor_ClearEnabledFlag(MOTOR_1);
                 Emm42Motor_ClearEnabledFlag(MOTOR_2);
                 HookEnableAll(1U);
+                (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+                (void)BspUart_FlushTx(BSP_UART_M2, 5U);
                 HAL_Delay(6U);
                 (void)Emm42Motor_SetVelocity(MOTOR_1, 0U, HOMING_RPM, HOMING_ACC);
                 (void)Emm42Motor_SetVelocity(MOTOR_2, 0U, HOMING_RPM, HOMING_ACC);
@@ -277,7 +286,7 @@ void MotionHoming_Update(uint32_t now)
             s_home.backoff_tries++;
             s_home.state   = HOMING_X_BACKOFF_WAIT;
             s_home.wait_ms = now + HOMING_BACKOFF_WAIT_MS;
-            HookMarkUiDirty(1U);
+            HookMarkUiDirty(0U);
             (void)CoreXYKin_DualMoveAngleDeg(1U, backoff_deg, 1U, backoff_deg,
                                              HOMING_BACKOFF_RPM, HOMING_ACC);
         }
@@ -289,7 +298,7 @@ void MotionHoming_Update(uint32_t now)
             if (lim_x == 0U)
             {
                 s_home.state = HOMING_X_SLOW;
-                HookMarkUiDirty(1U);
+                HookMarkUiDirty(0U);
                 (void)Emm42Motor_SetVelocity(MOTOR_1, 0U, HOMING_SLOW_RPM, 0U);
                 (void)Emm42Motor_SetVelocity(MOTOR_2, 0U, HOMING_SLOW_RPM, 0U);
                 Emm42Motor_SetRunningFlag(MOTOR_1, 1U);
@@ -343,7 +352,7 @@ void MotionHoming_Update(uint32_t now)
             else
             {
                 s_home.state = HOMING_Y_FAST;
-                HookMarkUiDirty(1U);
+                HookMarkUiDirty(0U);
                 (void)Emm42Motor_SetVelocity(MOTOR_1, 1U, HOMING_RPM, HOMING_ACC);
                 (void)Emm42Motor_SetVelocity(MOTOR_2, 0U, HOMING_RPM, HOMING_ACC);
                 Emm42Motor_SetRunningFlag(MOTOR_1, 1U);
@@ -370,7 +379,7 @@ void MotionHoming_Update(uint32_t now)
             s_home.backoff_tries++;
             s_home.state   = HOMING_Y_BACKOFF_WAIT;
             s_home.wait_ms = now + HOMING_BACKOFF_WAIT_MS;
-            HookMarkUiDirty(1U);
+            HookMarkUiDirty(0U);
             (void)CoreXYKin_DualMoveAngleDeg(0U, backoff_deg, 1U, backoff_deg,
                                              HOMING_BACKOFF_RPM, HOMING_ACC);
         }
@@ -382,7 +391,7 @@ void MotionHoming_Update(uint32_t now)
             if (lim_y == 0U)
             {
                 s_home.state = HOMING_Y_SLOW;
-                HookMarkUiDirty(1U);
+                HookMarkUiDirty(0U);
                 (void)Emm42Motor_SetVelocity(MOTOR_1, 1U, HOMING_SLOW_RPM, 0U);
                 (void)Emm42Motor_SetVelocity(MOTOR_2, 0U, HOMING_SLOW_RPM, 0U);
                 Emm42Motor_SetRunningFlag(MOTOR_1, 1U);

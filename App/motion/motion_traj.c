@@ -411,7 +411,7 @@ void MotionTraj_GotoLatchAbort(uint32_t now)
     HookNotifyCoord();
 }
 
-void MotionTraj_GotoUpdate(uint32_t now)
+void MotionTraj_GotoSafetyCheck(uint32_t now)
 {
     if (s_goto.active == 0U)
     {
@@ -440,8 +440,25 @@ void MotionTraj_GotoUpdate(uint32_t now)
         {
             HookSetToast("碰限位!已急停");
         }
+    }
+}
+
+void MotionTraj_GotoUpdate(uint32_t now)
+{
+    if (s_goto.active == 0U)
+    {
         return;
     }
+
+    MotionTraj_GotoSafetyCheck(now);
+    if (s_goto.active == 0U)
+    {
+        return;
+    }
+
+    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
+    float total_dx = s_goto.target_x_mm - s_goto.start_x_mm;
+    float total_dy = s_goto.target_y_mm - s_goto.start_y_mm;
 
     uint32_t dt_ms = now - s_goto.last_step_tick;
     if (dt_ms < CIRCLE_STEP_DT_MS)
@@ -576,7 +593,7 @@ uint8_t MotionTraj_DemoStart(DemoShape_t shape)
             s_demo.last_step_dt_ms    = 0U;
             s_demo.ramp_elapsed_ms    = 0U;
             s_demo.state              = DEMO_TO_CENTER;
-            HookMarkUiDirty(1U);
+            HookMarkUiDirty(0U);
             s_demo.last_step_tick = HAL_GetTick();
             return 1U;
         }
@@ -598,7 +615,7 @@ uint8_t MotionTraj_DemoStart(DemoShape_t shape)
     s_demo.ramp_elapsed_ms = 0U;
     s_demo.state           = DEMO_RAMP_IN;
 
-    HookMarkUiDirty(1U);
+    HookMarkUiDirty(0U);
     s_demo.last_step_tick = HAL_GetTick();
     return 1U;
 }
@@ -608,7 +625,7 @@ void MotionTraj_DemoStop(void)
     if ((s_demo.state == DEMO_TO_CENTER) || (s_demo.state == DEMO_CENTER_SETTLE))
     {
         s_demo.state = DEMO_IDLE;
-        HookMarkUiDirty(1U);
+        HookMarkUiDirty(0U);
     }
     else if ((s_demo.state == DEMO_RAMP_IN) || (s_demo.state == DEMO_CRUISE))
     {
@@ -617,7 +634,7 @@ void MotionTraj_DemoStop(void)
         s_demo.stop_dy_turns   = s_demo.cur_dy_turns;
         s_demo.ramp_elapsed_ms = 0U;
         s_demo.state           = DEMO_RAMP_OUT;
-        HookMarkUiDirty(1U);
+        HookMarkUiDirty(0U);
         s_demo.last_step_tick = HAL_GetTick();
     }
 }
@@ -798,7 +815,7 @@ void MotionTraj_DemoUpdate(uint32_t now)
             s_demo.last_step_dt_ms = 0U;
             s_demo.ramp_elapsed_ms = 0U;
             s_demo.state           = DEMO_RAMP_IN;
-            HookMarkUiDirty(1U);
+            HookMarkUiDirty(0U);
             s_demo.last_step_tick = HAL_GetTick();
         }
         return;

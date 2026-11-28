@@ -8,6 +8,7 @@
 #include "motion_manager.h"
 #include "app_config.h"
 #include "bsp_input.h"
+#include "bsp_uart_bus.h"
 #include "corexy_kinematics.h"
 #include "emm42_ctrl.h"
 #include "emm42_motor.h"
@@ -180,9 +181,13 @@ static void EnsureCoreXYEnabledAndAnchored(void)
     if (was_disabled != 0U)
     {
         CoreXYKin_SyncZeroAnchorHere();
+        (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+        (void)BspUart_FlushTx(BSP_UART_M2, 5U);
         HAL_Delay(3U);
         (void)Emm42Motor_EnableDirect(MOTOR_1, 1U);
         (void)Emm42Motor_EnableDirect(MOTOR_2, 1U);
+        (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+        (void)BspUart_FlushTx(BSP_UART_M2, 5U);
         s_mgr.all_enabled = 1U;
         HookMarkUiDirty(0U);
         HAL_Delay(4U);
@@ -801,7 +806,8 @@ void Motion_SafetyTick(uint32_t now)
     /* 3. 长按移动硬限位毫秒级保护 */
     CoordHold_CheckLimitSafety(now);
 
-    /* 4. 图形演示硬限位保护 */
+    /* 4. 定点 GOTO 与图形演示硬限位 1 ms 保护 */
+    MotionTraj_GotoSafetyCheck(now);
     MotionTraj_DemoSafetyCheck(now);
 
     /* 5. 单次点动防撞保护计时器 */
@@ -968,13 +974,19 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
         return HAL_OK;
 
     case MOTION_CMD_GOTO_ABS:
+    {
         if ((MotionHoming_IsBusy() != 0U) || (MotionTraj_IsDemoActive() != 0U))
         {
             return HAL_BUSY;
         }
-        ResetHoldMotionState(1U);
-        HookRequestMenu(UI_MENU_COORD, 0U, 0U);
-        return MotionTraj_GotoStart(cmd->x, cmd->y, cmd->rpm);
+        HAL_StatusTypeDef ret = MotionTraj_GotoStart(cmd->x, cmd->y, cmd->rpm);
+        if (ret == HAL_OK)
+        {
+            ResetHoldMotionState(1U);
+            HookRequestMenu(UI_MENU_COORD, 0U, 0U);
+        }
+        return ret;
+    }
 
     case MOTION_CMD_GOTO_REL:
     {
@@ -983,9 +995,13 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
             return HAL_BUSY;
         }
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
-        ResetHoldMotionState(1U);
-        HookRequestMenu(UI_MENU_COORD, 0U, 0U);
-        return MotionTraj_GotoStart(kin->cur_x_mm + cmd->x, kin->cur_y_mm + cmd->y, cmd->rpm);
+        HAL_StatusTypeDef ret = MotionTraj_GotoStart(kin->cur_x_mm + cmd->x, kin->cur_y_mm + cmd->y, cmd->rpm);
+        if (ret == HAL_OK)
+        {
+            ResetHoldMotionState(1U);
+            HookRequestMenu(UI_MENU_COORD, 0U, 0U);
+        }
+        return ret;
     }
 
     case MOTION_CMD_GOTO_STOP:
@@ -998,11 +1014,15 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
         {
             return HAL_BUSY;
         }
+        if (MotionTraj_DemoStart(cmd->shape) == 0U)
+        {
+            return HAL_ERROR;
+        }
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
         ClearJogGuards();
         HookRequestMenu(UI_MENU_DEMO, (uint8_t)cmd->shape, 0U);
-        return (MotionTraj_DemoStart(cmd->shape) != 0U) ? HAL_OK : HAL_ERROR;
+        return HAL_OK;
 
     case MOTION_CMD_DEMO_STOP:
         MotionTraj_DemoStop();
@@ -1225,11 +1245,14 @@ void Emm42_SetAllEnable(uint8_t enable)
         if ((m1->enabled == 0U) || (m2->enabled == 0U))
         {
             CoreXYKin_SyncZeroAnchorHere();
+            (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+            (void)BspUart_FlushTx(BSP_UART_M2, 5U);
             HAL_Delay(3U);
         }
         if (m3->enabled == 0U)
         {
             ZAxis_SyncZeroAnchorHere();
+            (void)BspUart_FlushTx(BSP_UART_M3, 5U);
             HAL_Delay(2U);
         }
 
@@ -1256,6 +1279,9 @@ void Emm42_SetAllEnable(uint8_t enable)
             (void)Emm42Motor_EmergencyStop(MOTOR_1);
             (void)Emm42Motor_EmergencyStop(MOTOR_2);
             (void)Emm42Motor_EmergencyStop(MOTOR_3);
+            (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+            (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+            (void)BspUart_FlushTx(BSP_UART_M3, 5U);
             HAL_Delay(2U);
         }
 

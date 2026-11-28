@@ -7,6 +7,7 @@
 
 #include "z_axis_ctrl.h"
 #include "app_config.h"
+#include "bsp_uart_bus.h"
 #include "corexy_kinematics.h"
 #include "emm42_motor.h"
 #include <math.h>
@@ -44,8 +45,10 @@ static void EnsureEnabledAndAnchored(void)
     if ((st != NULL) && (st->enabled == 0U))
     {
         ZAxis_SyncZeroAnchorHere();
+        (void)BspUart_FlushTx(BSP_UART_M3, 5U);
         HAL_Delay(2U);
         (void)Emm42Motor_EnableDirect(MOTOR_3, 1U);
+        (void)BspUart_FlushTx(BSP_UART_M3, 5U);
         HAL_Delay(3U);
     }
 }
@@ -70,8 +73,10 @@ static uint8_t StepOnce(uint32_t dt_ms)
     float rel_turns = s_z.cur_turns - s_z.anchor_turns;
     if (fabsf(rel_turns) > 50000.0f)
     {
-        /* 极长连续单向旋转保护：超过 5 万圈自动重锚定防 32 位脉冲溢出 */
+        /* 极长连续单向旋转保护：超过 5 万圈自动重锚定防 32 位脉冲溢出，并等待驱动器清零落位 */
         ZAxis_SyncZeroAnchorHere();
+        (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+        HAL_Delay(2U);
         s_z.cur_turns = prev_turns + d_turns;
         rel_turns     = d_turns;
     }

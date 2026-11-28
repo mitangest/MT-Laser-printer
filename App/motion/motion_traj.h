@@ -33,6 +33,7 @@ HAL_StatusTypeDef MotionTraj_GotoStart(float target_x_mm, float target_y_mm, uin
 void    MotionTraj_GotoStop(void);
 void    MotionTraj_GotoForceIdle(void);
 void    MotionTraj_GotoLatchAbort(uint32_t now);
+void    MotionTraj_GotoSafetyCheck(uint32_t now);
 void    MotionTraj_GotoUpdate(uint32_t now);
 uint8_t MotionTraj_IsGotoActive(void);
 

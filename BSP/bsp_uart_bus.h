@@ -49,6 +49,9 @@ void BspUart_Init(void);
 /* 电机命令发送：入队并立即启动硬件 TX DMA（零阻塞并行发射，仅当队列满时短等待腾空） */
 HAL_StatusTypeDef BspUart_SendBlocking(BspUartCh_t ch, const uint8_t *buf, uint16_t len);
 
+/* 紧急插队发送（专供急停命令）：清空发送队列中尚未发出的普通帧并最高优先触发 DMA */
+HAL_StatusTypeDef BspUart_SendUrgent(BspUartCh_t ch, const uint8_t *buf, uint16_t len);
+
 /* 非阻塞 DMA 发送（用于 ESP32-B 遥测上报，队列空间不足立即返回 HAL_BUSY） */
 HAL_StatusTypeDef BspUart_SendAsyncIT(BspUartCh_t ch, const uint8_t *buf, uint16_t len);
 
