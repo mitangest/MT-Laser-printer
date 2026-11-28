@@ -49,14 +49,43 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user sources here
-    Core/Src/emm42_ctrl.c
-    Core/Src/oled_ssd1306.c
+    # 板级驱动层 (BSP)
+    BSP/bsp_led.c
+    BSP/bsp_uart_bus.c
+    BSP/bsp_input.c
+    BSP/bsp_oled_ssd1306.c
+
+    # 器件驱动层 (Components)
+    Components/emm42_proto.c
+    Components/emm42_motor.c
+
+    # 运动控制与状态机层 (App/motion)
+    App/motion/corexy_kinematics.c
+    App/motion/z_axis_ctrl.c
+    App/motion/motion_homing.c
+    App/motion/motion_traj.c
+    App/motion/motion_manager.c
+
+    # 通信与遥测层 (App/comm)
+    App/comm/esp_link.c
+    App/comm/telemetry.c
+
+    # 人机交互层 (App/ui)
+    App/ui/oled_menu.c
+
+    # 任务调度与应用装配层 (App)
+    App/scheduler.c
+    App/app_main.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined include paths
+    BSP
+    Components
+    App
+    App/motion
+    App/comm
+    App/ui
 )
 
 # Add project symbols (macros)
