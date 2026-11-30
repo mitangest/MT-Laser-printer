@@ -18,12 +18,12 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "Debug")
 endif()
 
-# 设置工程名：自动与工作区目录名保持一致，确保 STM32Cube Build Analyzer 正确识别 <目录名>.elf 与 .map
+# 设置工程名：工作区目录名不含空格时自动同名，否则回退为安全目标名 MT_Laser_printer（兼容 STM32Cube Build Analyzer 与 CMake 目标约束）
 get_filename_component(WORKSPACE_DIR_NAME "${CMAKE_SOURCE_DIR}" NAME)
 if(WORKSPACE_DIR_NAME MATCHES "^[A-Za-z0-9._-]+$")
     set(CMAKE_PROJECT_NAME "${WORKSPACE_DIR_NAME}")
 else()
-    set(CMAKE_PROJECT_NAME CXY_Emm42)
+    set(CMAKE_PROJECT_NAME MT_Laser_printer)
 endif()
 
 # Enable compile command to ease indexing with e.g. clangd
@@ -118,3 +118,19 @@ if(OPENOCD_EXECUTABLE)
         USES_TERMINAL
     )
 endif()
+
+# 生成Hex文件
+add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.hex
+    COMMENT "Building ${CMAKE_PROJECT_NAME}.hex"
+)
+# 生成Bin文件
+add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O binary -S $<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.bin
+    COMMENT "Building ${CMAKE_PROJECT_NAME}.bin"
+)
+# 生成List文件
+add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_OBJDUMP} -h -S $<TARGET_FILE_NAME:${CMAKE_PROJECT_NAME}> > ${CMAKE_PROJECT_NAME}.list
+    COMMENT "Building ${CMAKE_PROJECT_NAME}.list"
+)
