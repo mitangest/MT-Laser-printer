@@ -1,14 +1,18 @@
 /**
   ******************************************************************************
-  * @file    esp_link.c
-  * @brief   ESP32 <-> STM32 (USART2) 规范文本协议解析、ACK/NAK/EVT 响应与 OTA 跳转实现
+  * @file    host_link.c
+  * @brief   USB Host <-> STM32 (CDC) 规范文本协议解析、ACK/NAK/EVT 响应与 OTA 跳转实现
   ******************************************************************************
   */
 
-#include "esp_link.h"
+#include "host_link.h"
 #include "app_config.h"
 #include "app_types.h"
 #include "boot_shared.h"
+#include "bsp_usb_cdc.h"
+#include "host_protocol.h"
+#include <errno.h>
+#include <limits.h>
 #include "bsp_uart_bus.h"
 #include "motion_manager.h"
 #include "telemetry.h"
@@ -18,47 +22,25 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef void (*EspCmdHandler_t)(uint32_t seq, const char *arg, uint32_t now);
+typedef void (*HostCmdHandler_t)(uint32_t seq, const char *arg, uint32_t now);
 
 typedef struct
 {
     const char     *prefix;
     const char     *cmd_name;
     uint8_t         exact_match; /* 1=全字匹配, 0=前缀匹配 */
-    EspCmdHandler_t handler;
-} EspCmdRoute_t;
+    HostCmdHandler_t handler;
+} HostCmdRoute_t;
 
-static char     s_line_buf[ESP_LINE_MAX_LEN];
-static char     s_upper_buf[ESP_LINE_MAX_LEN];
-static char     s_frame_tx_buf[256];
-static char     s_resp_body_buf[224];
-static uint16_t s_line_len        = 0U;
-static uint32_t s_last_rx_byte_ms = 0U;
-
-/* ======================== 底层校验、编帧与辅助解析 ======================== */
-
-uint8_t EspLink_CalcXor(const char *s, size_t len)
-{
-    uint8_t cs = 0U;
-    for (size_t i = 0U; i < len; i++)
-    {
-        cs ^= (uint8_t)s[i];
-    }
-    return cs;
-}
-
-static uint8_t ParseHexByteStrict(const char *s, uint8_t *out_val)
-{
-    if ((s == NULL) || (!isxdigit((unsigned char)s[0])) || (!isxdigit((unsigned char)s[1])) || (s[2] != '\0'))
-    {
-        return 0U;
-    }
-
-    uint8_t hi = (uint8_t)(isdigit((unsigned char)s[0]) ? (s[0] - '0') : (toupper((unsigned char)s[0]) - 'A' + 10));
-    uint8_t lo = (uint8_t)(isdigit((unsigned char)s[1]) ? (s[1] - '0') : (toupper((unsigned char)s[1]) - 'A' + 10));
-    *out_val = (uint8_t)((hi << 4) | lo);
-    return 1U;
-}
+static char s_frame_tx_buf[HOST_FRAME_CAPACITY];
+static char s_resp_body_buf[280];
+static char s_cached_response[HOST_FRAME_CAPACITY];
+static size_t s_cached_length;
+static HostRx_t s_rx;
+static HostSequence_t s_sequence;
+static uint8_t s_handling;
+static uint8_t s_session_ready;
+static uint32_t s_last_command_ms;
 
 static uint8_t ParseFloatStrict(const char *s, float *out_val, const char **end_out)
 {
@@ -101,7 +83,7 @@ static uint8_t ParseFloatStrict(const char *s, float *out_val, const char **end_
         }
     }
 
-    if (has_digit == 0U)
+    if ((has_digit == 0U) || !isfinite(val) || ((*s != '\0') && (*s != ',')))
     {
         return 0U;
     }
@@ -123,8 +105,9 @@ static uint8_t ParseIntStrict(const char *s, int32_t *out_val, const char **end_
 
     while ((*s != '\0') && isspace((unsigned char)*s)) s++;
     char *endptr = NULL;
+    errno = 0;
     long v = strtol(s, &endptr, 10);
-    if ((endptr == s) || (endptr == NULL))
+    if ((endptr == s) || (errno == ERANGE) || (v < INT32_MIN) || (v > INT32_MAX) || ((end_out == NULL) && (*endptr != '\0')))
     {
         return 0U;
     }
@@ -136,36 +119,18 @@ static uint8_t ParseIntStrict(const char *s, int32_t *out_val, const char **end_
     return 1U;
 }
 
-static uint8_t IsSupportedOtaBaud(uint32_t baud)
+uint8_t HostLink_SendFrame(const char *payload)
 {
-    return ((baud == 115200UL) || (baud == 230400UL) ||
-            (baud == 460800UL) || (baud == 921600UL)) ? 1U : 0U;
+    size_t len = HostProto_Encode(s_frame_tx_buf, sizeof(s_frame_tx_buf), payload);
+    if (!len) return 0U;
+    if (s_handling && (!strncmp(payload, "ACK,", 4) || !strncmp(payload, "NAK,", 4))) {
+        memcpy(s_cached_response, s_frame_tx_buf, len);
+        s_cached_length = len;
+    }
+    return BspUsbCdc_SendAsync((const uint8_t *)s_frame_tx_buf, (uint16_t)len);
 }
 
-uint8_t EspLink_SendFrame(const char *payload)
-{
-    if ((payload == NULL) || (payload[0] == '\0'))
-    {
-        return 0U;
-    }
-
-    size_t plen = strlen(payload);
-    if ((plen + 8U) >= sizeof(s_frame_tx_buf))
-    {
-        return 0U;
-    }
-
-    uint8_t cs = EspLink_CalcXor(payload, plen);
-    int flen = snprintf(s_frame_tx_buf, sizeof(s_frame_tx_buf), "$%s*%02X\r\n", payload, (unsigned)cs);
-    if ((flen <= 0) || ((size_t)flen >= sizeof(s_frame_tx_buf)))
-    {
-        return 0U;
-    }
-
-    return (BspUart_SendAsyncIT(BSP_UART_ESP, (const uint8_t *)s_frame_tx_buf, (uint16_t)flen) == HAL_OK) ? 1U : 0U;
-}
-
-void EspLink_SendAck(uint32_t seq, const char *cmd_name, const char *extra_kv)
+void HostLink_SendAck(uint32_t seq, const char *cmd_name, const char *extra_kv)
 {
     const char *cname = (cmd_name != NULL) ? cmd_name : "CMD";
     if ((extra_kv != NULL) && (extra_kv[0] != '\0'))
@@ -178,19 +143,19 @@ void EspLink_SendAck(uint32_t seq, const char *cmd_name, const char *extra_kv)
         (void)snprintf(s_resp_body_buf, sizeof(s_resp_body_buf), "ACK,%lu,%s",
                        (unsigned long)seq, cname);
     }
-    (void)EspLink_SendFrame(s_resp_body_buf);
+    (void)HostLink_SendFrame(s_resp_body_buf);
 }
 
-void EspLink_SendNak(uint32_t seq, const char *cmd_name, EspErrCode_t err, const char *reason)
+void HostLink_SendNak(uint32_t seq, const char *cmd_name, HostErrCode_t err, const char *reason)
 {
     const char *cname = (cmd_name != NULL) ? cmd_name : "CMD";
     const char *rstr  = (reason != NULL) ? reason : "ERR";
     (void)snprintf(s_resp_body_buf, sizeof(s_resp_body_buf), "NAK,%lu,%s,%u,%s",
                    (unsigned long)seq, cname, (unsigned)err, rstr);
-    (void)EspLink_SendFrame(s_resp_body_buf);
+    (void)HostLink_SendFrame(s_resp_body_buf);
 }
 
-void EspLink_SendEvent(const char *event_code, const char *detail)
+void HostLink_SendEvent(const char *event_code, const char *detail)
 {
     const char *ec = (event_code != NULL) ? event_code : "INFO";
     if ((detail != NULL) && (detail[0] != '\0'))
@@ -201,7 +166,7 @@ void EspLink_SendEvent(const char *event_code, const char *detail)
     {
         (void)snprintf(s_resp_body_buf, sizeof(s_resp_body_buf), "EVT,%s", ec);
     }
-    (void)EspLink_SendFrame(s_resp_body_buf);
+    (void)HostLink_SendFrame(s_resp_body_buf);
 }
 
 static HAL_StatusTypeDef DispatchMotion(const MotionCmd_t *cmd, uint32_t now)
@@ -215,15 +180,15 @@ static void ReplyMotionStatus(uint32_t seq, const char *cmd_name, HAL_StatusType
 {
     if (st == HAL_OK)
     {
-        EspLink_SendAck(seq, cmd_name, NULL);
+        HostLink_SendAck(seq, cmd_name, NULL);
     }
     else if (st == HAL_BUSY)
     {
-        EspLink_SendNak(seq, cmd_name, ESP_ERR_BUSY, "MOTION_BUSY");
+        HostLink_SendNak(seq, cmd_name, HOST_ERR_BUSY, "MOTION_BUSY");
     }
     else
     {
-        EspLink_SendNak(seq, cmd_name, ESP_ERR_REJECTED, "MOTION_REJECTED");
+        HostLink_SendNak(seq, cmd_name, HOST_ERR_REJECTED, "MOTION_REJECTED");
     }
 }
 
@@ -234,7 +199,7 @@ static void Cmd_Ping(uint32_t seq, const char *arg, uint32_t now)
     (void)arg;
     char extra[48];
     (void)snprintf(extra, sizeof(extra), "UPTIME=%lu", (unsigned long)now);
-    EspLink_SendAck(seq, "PING", extra);
+    HostLink_SendAck(seq, "PING", extra);
 }
 
 static void Cmd_Ver(uint32_t seq, const char *arg, uint32_t now)
@@ -243,23 +208,23 @@ static void Cmd_Ver(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[64];
     (void)snprintf(extra, sizeof(extra), "FW=%s,PROTO=%u",
-                   APP_FW_VERSION_STR, (unsigned)ESP_TEXT_PROTO_VER);
-    EspLink_SendAck(seq, "VER", extra);
+                   APP_FW_VERSION_STR, (unsigned)HOST_PROTO_VERSION);
+    HostLink_SendAck(seq, "VER", extra);
 }
 
 static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
     (void)now;
-    char extra[160];
+    char extra[240];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,BL=1,LIM=0,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=0,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
                    APP_FW_VERSION_STR,
-                   (unsigned)ESP_TEXT_PROTO_VER,
+                   (unsigned)HOST_PROTO_VERSION,
                    (double)COREXY_MAX_X_MM,
                    (double)COREXY_MAX_Y_MM,
                    (unsigned long)APP_FLASH_BASE);
-    EspLink_SendAck(seq, "INFO", extra);
+    HostLink_SendAck(seq, "INFO", extra);
 }
 
 static void Cmd_TelemetryCtrl(uint32_t seq, const char *arg, uint32_t now)
@@ -268,40 +233,27 @@ static void Cmd_TelemetryCtrl(uint32_t seq, const char *arg, uint32_t now)
     if ((strcmp(arg, "ON") == 0) || (strcmp(arg, "1") == 0))
     {
         Telemetry_SetEnabled(1U);
-        EspLink_SendAck(seq, "TEL", "EN=1");
+        HostLink_SendAck(seq, "TEL", "EN=1");
     }
     else if ((strcmp(arg, "OFF") == 0) || (strcmp(arg, "0") == 0))
     {
         Telemetry_SetEnabled(0U);
-        EspLink_SendAck(seq, "TEL", "EN=0");
+        HostLink_SendAck(seq, "TEL", "EN=0");
     }
     else if (strcmp(arg, "NOW") == 0)
     {
-        EspLink_SendAck(seq, "TEL", "NOW");
+        HostLink_SendAck(seq, "TEL", "NOW");
         Telemetry_ForceSendNow();
     }
     else
     {
-        EspLink_SendNak(seq, "TEL", ESP_ERR_BAD_ARG, "EXPECT_ON_OFF_NOW");
+        HostLink_SendNak(seq, "TEL", HOST_ERR_BAD_ARG, "EXPECT_ON_OFF_NOW");
     }
 }
 
 static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
 {
-    uint32_t req_baud = ESP_UART_BAUD;
-    if ((arg != NULL) && (arg[0] != '\0'))
-    {
-        int32_t parsed = 0;
-        const char *endp = NULL;
-        if ((ParseIntStrict(arg, &parsed, &endp) == 0U) || (*endp != '\0') ||
-            (parsed <= 0) || (IsSupportedOtaBaud((uint32_t)parsed) == 0U))
-        {
-            EspLink_SendNak(seq, "OTA_ENTER", ESP_ERR_BAD_ARG, "BAD_BAUD");
-            return;
-        }
-        req_baud = (uint32_t)parsed;
-    }
-
+    (void)arg;
     /* 1. 最高安全优先级：急停三台电机并冲刷串口确保停稳 */
     MotionCmd_t estop_cmd = { .type = MOTION_CMD_ESTOP, .from_remote = 1U };
     (void)Motion_DispatchCmd(&estop_cmd, now);
@@ -310,19 +262,14 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
     (void)BspUart_FlushTx(BSP_UART_M3, 20U);
     HAL_Delay(20U);
 
-    /* 2. 关闭周期遥测，避免重启前夹杂异步遥测帧干扰 ESP32 切换二进制模式 */
+    /* 2. 关闭周期遥测，避免重启前夹杂异步遥测帧干扰 USB 主机切换二进制模式 */
     Telemetry_SetEnabled(0U);
 
-    /* 3. 回复确认帧与跳转事件，并等待 USART2 彻底发完 */
-    char extra[32];
-    (void)snprintf(extra, sizeof(extra), "BAUD=%lu", (unsigned long)req_baud);
-    EspLink_SendAck(seq, "OTA_ENTER", extra);
-    EspLink_SendEvent("OTA_REBOOT", "ENTERING_BL");
-    (void)BspUart_FlushTx(BSP_UART_ESP, 100U);
-    HAL_Delay(15U);
-
-    /* 4. 写跨软复位 RAM 信箱并执行系统软复位进入 Bootloader (0x08000000) */
-    BootMailbox_WriteRequest(BOOT_REASON_APP_CMD, req_baud);
+    HostLink_SendAck(seq, "OTA_ENTER", "TRANSPORT=USB,PID=5741");
+    HostLink_SendEvent("OTA_REBOOT", "ENTERING_BL");
+    (void)BspUsbCdc_FlushTx(150U);
+    BspUsbCdc_DeInitForReset(40U);
+    BootMailbox_WriteRequest(BOOT_REASON_APP_CMD, 0U);
     __DSB();
     NVIC_SystemReset();
     for (;;)
@@ -367,7 +314,7 @@ static void Cmd_Enable(uint32_t seq, const char *arg, uint32_t now)
     }
     else
     {
-        EspLink_SendNak(seq, "EN", ESP_ERR_BAD_ARG, "EXPECT_1_0_TOGGLE");
+        HostLink_SendNak(seq, "EN", HOST_ERR_BAD_ARG, "EXPECT_1_0_TOGGLE");
         return;
     }
 
@@ -406,8 +353,8 @@ static void Cmd_Hold(uint32_t seq, const char *arg, uint32_t now)
             if (ParseFloatStrict(next1 + 1, &uy, &next2) != 0U)
             {
                 rpm_sep = ((next2 != NULL) && (*next2 == ',')) ? next2 : NULL;
-                float len = sqrtf(ux * ux + uy * uy);
-                if (len > 0.1f)
+                float len = hypotf(ux, uy);
+                if (isfinite(len) && len > 0.1f)
                 {
                     parsed_ux = ux / len;
                     parsed_uy = uy / len;
@@ -425,21 +372,25 @@ static void Cmd_Hold(uint32_t seq, const char *arg, uint32_t now)
     else if (arg[0] == 'L')                                                d = COORD_HOLD_LEFT;
     else if (arg[0] == 'R')                                                d = COORD_HOLD_RIGHT;
 
+    if (d != COORD_HOLD_VEC) {
+        size_t direction_len = rpm_sep ? (size_t)(rpm_sep - arg) : strlen(arg);
+        if (direction_len != ((d >= COORD_HOLD_UL && d <= COORD_HOLD_DR) ? 2U : 1U)) d = COORD_HOLD_NONE;
+    }
     if (rpm_sep != NULL)
     {
         int32_t rpm_in = 0;
         if ((ParseIntStrict(rpm_sep + 1, &rpm_in, NULL) == 0U) ||
             (rpm_in < 8) || (rpm_in > (int32_t)CIRCLE_MAX_RPM))
         {
-            EspLink_SendNak(seq, "HOLD", ESP_ERR_BAD_ARG, "BAD_RPM");
+            HostLink_SendNak(seq, "HOLD", HOST_ERR_BAD_ARG, "BAD_RPM");
             return;
         }
         cmd.rpm = (uint16_t)rpm_in;
     }
 
-    if ((d == COORD_HOLD_NONE) && (cmd.rpm == 0U))
+    if (d == COORD_HOLD_NONE)
     {
-        EspLink_SendNak(seq, "HOLD", ESP_ERR_BAD_ARG, "BAD_DIR");
+        HostLink_SendNak(seq, "HOLD", HOST_ERR_BAD_ARG, "BAD_DIR");
         return;
     }
 
@@ -481,15 +432,15 @@ static void Cmd_ZHold(uint32_t seq, const char *arg, uint32_t now)
         if ((ParseIntStrict(rpm_sep + 1, &rpm_in, NULL) == 0U) ||
             (rpm_in < 8) || (rpm_in > (int32_t)Z_HOLD_MAX_RPM))
         {
-            EspLink_SendNak(seq, "Z_HOLD", ESP_ERR_BAD_ARG, "BAD_RPM");
+            HostLink_SendNak(seq, "Z_HOLD", HOST_ERR_BAD_ARG, "BAD_RPM");
             return;
         }
         cmd.rpm = (uint16_t)rpm_in;
     }
 
-    if ((zd == Z_HOLD_NONE) && (cmd.rpm == 0U))
+    if ((zd == Z_HOLD_NONE) || (arg[1] != '\0' && arg[1] != ','))
     {
-        EspLink_SendNak(seq, "Z_HOLD", ESP_ERR_BAD_ARG, "BAD_DIR");
+        HostLink_SendNak(seq, "Z_HOLD", HOST_ERR_BAD_ARG, "BAD_DIR");
         return;
     }
 
@@ -563,14 +514,14 @@ static void Cmd_GotoAbs(uint32_t seq, const char *arg, uint32_t now)
     float ty = 0.0f;
     if ((ParseFloatStrict(arg, &tx, &next) == 0U) || (next == NULL) || (*next != ','))
     {
-        EspLink_SendNak(seq, "GOTO", ESP_ERR_BAD_ARG, "EXPECT_X_Y");
+        HostLink_SendNak(seq, "GOTO", HOST_ERR_BAD_ARG, "EXPECT_X_Y");
         return;
     }
 
     const char *next2 = NULL;
     if (ParseFloatStrict(next + 1, &ty, &next2) == 0U)
     {
-        EspLink_SendNak(seq, "GOTO", ESP_ERR_BAD_ARG, "BAD_Y");
+        HostLink_SendNak(seq, "GOTO", HOST_ERR_BAD_ARG, "BAD_Y");
         return;
     }
 
@@ -580,7 +531,7 @@ static void Cmd_GotoAbs(uint32_t seq, const char *arg, uint32_t now)
         int32_t r = 0;
         if ((ParseIntStrict(next2 + 1, &r, NULL) == 0U) || (r < 8) || (r > (int32_t)CIRCLE_MAX_RPM))
         {
-            EspLink_SendNak(seq, "GOTO", ESP_ERR_BAD_ARG, "BAD_RPM");
+            HostLink_SendNak(seq, "GOTO", HOST_ERR_BAD_ARG, "BAD_RPM");
             return;
         }
         rpm = (uint16_t)r;
@@ -596,14 +547,14 @@ static void Cmd_StepRel(uint32_t seq, const char *arg, uint32_t now)
     float dy = 0.0f;
     if ((ParseFloatStrict(arg, &dx, &next) == 0U) || (next == NULL) || (*next != ','))
     {
-        EspLink_SendNak(seq, "STEP", ESP_ERR_BAD_ARG, "EXPECT_DX_DY");
+        HostLink_SendNak(seq, "STEP", HOST_ERR_BAD_ARG, "EXPECT_DX_DY");
         return;
     }
 
     const char *next2 = NULL;
     if (ParseFloatStrict(next + 1, &dy, &next2) == 0U)
     {
-        EspLink_SendNak(seq, "STEP", ESP_ERR_BAD_ARG, "BAD_DY");
+        HostLink_SendNak(seq, "STEP", HOST_ERR_BAD_ARG, "BAD_DY");
         return;
     }
 
@@ -613,7 +564,7 @@ static void Cmd_StepRel(uint32_t seq, const char *arg, uint32_t now)
         int32_t r = 0;
         if ((ParseIntStrict(next2 + 1, &r, NULL) == 0U) || (r < 8) || (r > (int32_t)CIRCLE_MAX_RPM))
         {
-            EspLink_SendNak(seq, "STEP", ESP_ERR_BAD_ARG, "BAD_RPM");
+            HostLink_SendNak(seq, "STEP", HOST_ERR_BAD_ARG, "BAD_RPM");
             return;
         }
         rpm = (uint16_t)r;
@@ -649,7 +600,7 @@ static void Cmd_SetZero(uint32_t seq, const char *arg, uint32_t now)
         HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
         if (st == HAL_OK)
         {
-            EspLink_SendAck(seq, "SET_ZERO", "MODE=Z");
+            HostLink_SendAck(seq, "SET_ZERO", "MODE=Z");
         }
         else
         {
@@ -666,7 +617,7 @@ static void Cmd_SetZero(uint32_t seq, const char *arg, uint32_t now)
     else if (strcmp(arg, "CLEAR") == 0) cmd.param_u8 = (uint8_t)ZERO_MODE_CLEAR;
     else
     {
-        EspLink_SendNak(seq, "SET_ZERO", ESP_ERR_BAD_ARG, "EXPECT_XY_X_Y_Z_ALL_CLEAR");
+        HostLink_SendNak(seq, "SET_ZERO", HOST_ERR_BAD_ARG, "EXPECT_XY_X_Y_Z_ALL_CLEAR");
         return;
     }
 
@@ -675,7 +626,7 @@ static void Cmd_SetZero(uint32_t seq, const char *arg, uint32_t now)
     {
         char extra[24];
         (void)snprintf(extra, sizeof(extra), "MODE=%s", arg);
-        EspLink_SendAck(seq, "SET_ZERO", extra);
+        HostLink_SendAck(seq, "SET_ZERO", extra);
     }
     else
     {
@@ -694,7 +645,7 @@ static void Cmd_Demo(uint32_t seq, const char *arg, uint32_t now)
         return;
     }
 
-    if (strncmp(arg, "START", 5) == 0)
+    if ((strcmp(arg, "START") == 0) || (strncmp(arg, "START,", 6) == 0))
     {
         DemoShape_t shape = Motion_GetSelectedShape();
         const char *comma = strchr(arg, ',');
@@ -704,7 +655,7 @@ static void Cmd_Demo(uint32_t seq, const char *arg, uint32_t now)
             if ((ParseIntStrict(comma + 1, &idx, NULL) == 0U) ||
                 (idx < 0) || (idx >= (int32_t)DEMO_SHAPE_COUNT))
             {
-                EspLink_SendNak(seq, "DEMO", ESP_ERR_BAD_ARG, "BAD_SHAPE");
+                HostLink_SendNak(seq, "DEMO", HOST_ERR_BAD_ARG, "BAD_SHAPE");
                 return;
             }
             shape = (DemoShape_t)idx;
@@ -717,7 +668,7 @@ static void Cmd_Demo(uint32_t seq, const char *arg, uint32_t now)
         return;
     }
 
-    EspLink_SendNak(seq, "DEMO", ESP_ERR_BAD_ARG, "EXPECT_START_STOP");
+    HostLink_SendNak(seq, "DEMO", HOST_ERR_BAD_ARG, "EXPECT_START_STOP");
 }
 
 static void Cmd_Shape(uint32_t seq, const char *arg, uint32_t now)
@@ -727,33 +678,32 @@ static void Cmd_Shape(uint32_t seq, const char *arg, uint32_t now)
     Motion_GetSnapshot(&snap);
     if (snap.demo_phase != DEMO_IDLE)
     {
-        EspLink_SendNak(seq, "SHAPE", ESP_ERR_BUSY, "DEMO_RUNNING");
+        HostLink_SendNak(seq, "SHAPE", HOST_ERR_BUSY, "DEMO_RUNNING");
         return;
     }
 
     int32_t idx = 0;
     if ((ParseIntStrict(arg, &idx, NULL) == 0U) || (idx < 0) || (idx >= (int32_t)DEMO_SHAPE_COUNT))
     {
-        EspLink_SendNak(seq, "SHAPE", ESP_ERR_BAD_ARG, "RANGE_0_6");
+        HostLink_SendNak(seq, "SHAPE", HOST_ERR_BAD_ARG, "RANGE_0_6");
         return;
     }
 
     Motion_SetSelectedShape((DemoShape_t)idx);
     char extra[16];
     (void)snprintf(extra, sizeof(extra), "SHAPE=%ld", (long)idx);
-    EspLink_SendAck(seq, "SHAPE", extra);
+    HostLink_SendAck(seq, "SHAPE", extra);
 }
 
 /* ======================== 命令路由表 ======================== */
 
-static const EspCmdRoute_t s_cmd_routes[] = {
+static const HostCmdRoute_t s_cmd_routes[] = {
     /* 系统、诊断与 OTA 入口 */
     { "PING",        "PING",        1U, Cmd_Ping          },
     { "VER",         "VER",         1U, Cmd_Ver           },
     { "INFO",        "INFO",        1U, Cmd_Info          },
     { "TEL=",        "TEL",         0U, Cmd_TelemetryCtrl },
     { "OTA_ENTER",   "OTA_ENTER",   1U, Cmd_OtaEnter      },
-    { "OTA_ENTER=",  "OTA_ENTER",   0U, Cmd_OtaEnter      },
     { "BOOT",        "OTA_ENTER",   1U, Cmd_OtaEnter      },
 
     /* 急停、常规停与锁轴使能 */
@@ -781,141 +731,108 @@ static const EspCmdRoute_t s_cmd_routes[] = {
     { "SHAPE=",      "SHAPE",       0U, Cmd_Shape         }
 };
 
-/* 解析一行文本命令（支持 $CMD,<seq>,<OP>*CS、$CMD,<OP>*CS、$<OP>*CS 与调试裸文本） */
-static void HandleLine(char *raw_line, uint32_t now)
+/* Protocol v3: one outstanding command, strictly increasing sequence numbers.
+ * Only the most recent response is replayed; older commands never run again. */
+static void StopHostMotion(void)
 {
-    while ((*raw_line != '\0') && isspace((unsigned char)*raw_line)) raw_line++;
-    size_t len = strlen(raw_line);
-    while ((len > 0U) && isspace((unsigned char)raw_line[len - 1U])) raw_line[--len] = '\0';
-    if (len == 0U)
-    {
+    MotionCmd_t cmd = { .type = MOTION_CMD_ESTOP, .from_remote = 1U };
+    (void)Motion_DispatchCmd(&cmd, HAL_GetTick());
+}
+
+static void ResetSession(void)
+{
+    memset(&s_rx, 0, sizeof(s_rx));
+    memset(&s_sequence, 0, sizeof(s_sequence));
+    s_cached_length = 0U;
+    s_session_ready = 0U;
+    s_handling = 0U;
+    Telemetry_SetEnabled(0U);
+}
+
+static void HandleLine(char *line, uint32_t now)
+{
+    uint32_t seq;
+    char *command;
+    if (!HostProto_Decode(line, &seq, &command)) {
+        HostLink_SendNak(0U, "FRAME", HOST_ERR_BAD_CS, "BAD_FRAME");
         return;
     }
-
-    char *body = raw_line;
-    if (body[0] == '$')
-    {
-        body++;
-        char *star = strrchr(body, '*');
-        if (star != NULL)
-        {
-            *star = '\0';
-            uint8_t recv_cs = 0U;
-            if (ParseHexByteStrict(star + 1, &recv_cs) == 0U)
-            {
-                EspLink_SendNak(0U, "FRAME", ESP_ERR_BAD_CS, "BAD_CS_FMT");
-                return;
-            }
-            uint8_t calc_cs = EspLink_CalcXor(body, strlen(body));
-            if (calc_cs != recv_cs)
-            {
-                EspLink_SendNak(0U, "FRAME", ESP_ERR_BAD_CS, "BAD_CS");
-                return;
-            }
-        }
+    /* ESTOP remains available even before a handshake or after a timeout. */
+    if (!strcmp(command, "ESTOP")) StopHostMotion();
+    if (!s_session_ready && strcmp(command, "HELLO") && strcmp(command, "ESTOP")) {
+        HostLink_SendNak(seq, "SESSION", HOST_ERR_REJECTED, "HELLO_REQUIRED");
+        return;
     }
-
-    size_t blen = strlen(body);
-    if (blen >= sizeof(s_upper_buf))
-    {
-        blen = sizeof(s_upper_buf) - 1U;
+    HostSequenceResult_t order = HostProto_Sequence(&s_sequence, seq, command);
+    if (order == HOST_SEQ_DUPLICATE) {
+        if (s_cached_length) (void)BspUsbCdc_SendAsync((const uint8_t *)s_cached_response, (uint16_t)s_cached_length);
+        return;
     }
-    for (size_t i = 0U; i < blen; i++)
-    {
-        s_upper_buf[i] = (char)toupper((unsigned char)body[i]);
+    if (order != HOST_SEQ_NEW) {
+        HostLink_SendNak(seq, "SEQ", HOST_ERR_BAD_ARG, order == HOST_SEQ_STALE ? "STALE_SEQ" : "SEQ_CONFLICT");
+        return;
     }
-    s_upper_buf[blen] = '\0';
-
-    const char *p = s_upper_buf;
-    uint32_t seq  = 0U;
-
-    /* 剥离可选 "CMD," 前缀 */
-    if (strncmp(p, "CMD,", 4) == 0)
-    {
-        p += 4;
-    }
-
-    /* 解析可选纯数字序列号 "<seq>,"（如 CMD,42,GOTO=100,50） */
-    if (isdigit((unsigned char)p[0]))
-    {
-        const char *q = p;
-        while (isdigit((unsigned char)*q)) q++;
-        if (*q == ',')
-        {
-            seq = (uint32_t)strtoul(p, NULL, 10);
-            p   = q + 1;
-        }
-    }
-
-    Motion_MarkUserInteracted();
-
-    const size_t route_cnt = sizeof(s_cmd_routes) / sizeof(s_cmd_routes[0]);
-    for (size_t i = 0U; i < route_cnt; i++)
-    {
-        const EspCmdRoute_t *r = &s_cmd_routes[i];
-        size_t plen = strlen(r->prefix);
-        if (r->exact_match != 0U)
-        {
-            if (strcmp(p, r->prefix) == 0)
-            {
-                r->handler(seq, "", now);
-                return;
+    s_cached_length = 0U;
+    s_handling = 1U;
+    s_last_command_ms = now;
+    if (!strcmp(command, "HELLO")) {
+        s_session_ready = 1U;
+        HostLink_SendAck(seq, "HELLO", "PROTO=3,CRC=CCITT_FALSE,WINDOW=1,HB_MS=1000,MAX_CMD=191,APP_MAX=458752");
+    } else {
+        Motion_MarkUserInteracted();
+        size_t i;
+        for (i = 0U; i < sizeof(s_cmd_routes) / sizeof(s_cmd_routes[0]); i++) {
+            const HostCmdRoute_t *route = &s_cmd_routes[i];
+            size_t n = strlen(route->prefix);
+            if ((route->exact_match && !strcmp(command, route->prefix)) ||
+                (!route->exact_match && !strncmp(command, route->prefix, n))) {
+                route->handler(seq, route->exact_match ? "" : command + n, now);
+                break;
             }
         }
-        else
-        {
-            if (strncmp(p, r->prefix, plen) == 0)
-            {
-                r->handler(seq, p + plen, now);
-                return;
-            }
-        }
+        if (i == sizeof(s_cmd_routes) / sizeof(s_cmd_routes[0]))
+            HostLink_SendNak(seq, "CMD", HOST_ERR_UNKNOWN_CMD, "UNKNOWN");
     }
-
-    EspLink_SendNak(seq, "CMD", ESP_ERR_UNKNOWN_CMD, "UNKNOWN");
+    s_handling = 0U;
 }
 
-/* ======================== 对外生命周期与轮询接口 ======================== */
-
-void EspLink_Init(void)
+void HostLink_Init(void)
 {
-    s_line_len        = 0U;
-    s_last_rx_byte_ms = HAL_GetTick();
+    ResetSession();
+    s_last_command_ms = HAL_GetTick();
 }
 
-void EspLink_ProcessRx(uint32_t now)
+void HostLink_ProcessRx(uint32_t now)
 {
-    BspUart_EnsureRxArmed(BSP_UART_ESP);
-
-    uint8_t b = 0U;
-    while (BspUart_ReadByte(BSP_UART_ESP, &b) != 0U)
-    {
-        char c = (char)b;
-        s_last_rx_byte_ms = now;
-
-        if ((c == '\n') || (c == '\r'))
-        {
-            if (s_line_len > 0U)
-            {
-                s_line_buf[s_line_len] = '\0';
-                HandleLine(s_line_buf, now);
-                s_line_len = 0U;
-            }
-        }
-        else if (s_line_len < (ESP_LINE_MAX_LEN - 1U))
-        {
-            s_line_buf[s_line_len++] = c;
-        }
-        else
-        {
-            s_line_len = 0U;
-        }
+    BspUsbCdc_Poll(now);
+    if (BspUsbCdc_ConsumeDisconnectEvent()) {
+        StopHostMotion();
+        ResetSession();
     }
-
-    if ((s_line_len > 0U) && ((now - s_last_rx_byte_ms) >= 60U))
-    {
-        s_line_buf[s_line_len] = '\0';
-        HandleLine(s_line_buf, now);
-        s_line_len = 0U;
+    if (BspUsbCdc_ConsumeConnectEvent()) {
+        ResetSession();
+        HostLink_SendEvent("CONNECTED", "PROTO=3,HELLO_REQUIRED");
+    }
+    if (BspUsbCdc_ConsumeRxFault()) {
+        StopHostMotion();
+        s_rx.length = 0U;
+        s_rx.discard = 1U;
+        s_session_ready = 0U;
+        Telemetry_SetEnabled(0U);
+        HostLink_SendEvent("RX_OVERFLOW", "HELLO_REQUIRED");
+    }
+    if (s_session_ready && (uint32_t)(now - s_last_command_ms) >= HOST_HEARTBEAT_TIMEOUT_MS) {
+        StopHostMotion();
+        s_session_ready = 0U;
+        Telemetry_SetEnabled(0U);
+        HostLink_SendEvent("LINK_TIMEOUT", "HELLO_REQUIRED");
+    }
+    HostProto_Expire(&s_rx, now);
+    uint8_t byte;
+    /* Bound work per scheduler iteration so a busy host cannot starve motion. */
+    for (unsigned budget = 0U; budget < 512U && BspUsbCdc_ReadByte(&byte); budget++) {
+        int result = HostProto_Feed(&s_rx, byte, now);
+        if (result > 0) HandleLine(s_rx.line, now);
+        else if (result < 0) HostLink_SendNak(0U, "FRAME", HOST_ERR_BAD_ARG, "DISCARDED_FRAME");
     }
 }

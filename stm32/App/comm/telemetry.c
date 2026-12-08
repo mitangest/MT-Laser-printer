@@ -1,22 +1,22 @@
 /**
   ******************************************************************************
   * @file    telemetry.c
-  * @brief   ESP32 异步遥测帧打包（$TEL,...*CS\r\n）、速度估算与节流上报实现
+  * @brief   USB 异步遥测帧打包（@3,TEL,...*CRC16\r\n）、速度估算与节流上报实现
   ******************************************************************************
   */
 
 #include "telemetry.h"
 #include "app_config.h"
-#include "bsp_uart_bus.h"
+#include "bsp_usb_cdc.h"
 #include "corexy_kinematics.h"
-#include "esp_link.h"
+#include "host_link.h"
 #include "motion_manager.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 static volatile uint8_t s_urgent       = 0U;
-static uint8_t          s_enabled      = 1U;
+static uint8_t          s_enabled      = 0U;
 static uint32_t         s_last_tx_tick = 0U;
 static uint32_t         s_vel_tick     = 0U;
 static float            s_vel_prev_x   = 0.0f;
@@ -111,7 +111,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 
     if ((blen > 0) && ((size_t)blen < sizeof(s_body_buf)))
     {
-        if (EspLink_SendFrame(s_body_buf) != 0U)
+        if (HostLink_SendFrame(s_body_buf) != 0U)
         {
             s_last_tx_tick = now;
             s_urgent       = 0U;
@@ -124,7 +124,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 void Telemetry_Init(void)
 {
     s_urgent       = 1U;
-    s_enabled      = 1U;
+    s_enabled      = 0U;
     s_last_tx_tick = 0U;
     s_vel_tick     = HAL_GetTick();
     s_vel_prev_x   = 0.0f;
@@ -179,7 +179,7 @@ void Telemetry_Tick(uint32_t now)
     {
         return;
     }
-    if (BspUart_IsTxReady(BSP_UART_ESP) == 0U)
+    if (BspUsbCdc_IsTxReady() == 0U)
     {
         return;
     }

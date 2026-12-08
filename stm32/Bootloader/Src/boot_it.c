@@ -1,11 +1,11 @@
 /**
   ******************************************************************************
   * @file    boot_it.c
-  * @brief   Bootloader 极简中断服务程序（SysTick 与 USART2）
+  * @brief   Bootloader 极简中断服务程序（SysTick 与 OTG_FS）
   ******************************************************************************
   */
 
-#include "boot_uart.h"
+#include "boot_usb.h"
 #include "stm32f4xx_hal.h"
 
 void NMI_Handler(void)          { while (1) {} }
@@ -22,7 +22,7 @@ void SysTick_Handler(void)
     HAL_IncTick();
 }
 
-void USART2_IRQHandler(void)
+void OTG_FS_IRQHandler(void)
 {
-    BootUart_IRQHandler();
+    BootUsb_IRQHandler();
 }

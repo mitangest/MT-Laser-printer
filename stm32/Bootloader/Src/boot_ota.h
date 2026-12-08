@@ -17,12 +17,12 @@ extern "C" {
 #include <stdint.h>
 
 /* 初始化 OTA 会话状态机 */
-void BootOta_Init(BootReason_t enter_reason, uint8_t app_valid, uint32_t cur_app_ver, uint8_t arm_baud_revert);
+void BootOta_Init(BootReason_t enter_reason, uint8_t app_valid, uint32_t cur_app_ver, uint8_t reserved);
 
 /* 主动发送 OTA_EVT_READY (0x80) 就绪广播帧 */
 void BootOta_SendReadyEvent(void);
 
-/* 轮询解析串口接收字节并推进 OTA 状态机与波特率自动回退 */
+/* 轮询解析 USB 接收字节并推进 OTA 状态机；断连后需重新 BEGIN */
 void BootOta_Poll(uint32_t now);
 
 /* 查询主机是否已与 Bootloader 成功握手（收到过任意合法帧） */

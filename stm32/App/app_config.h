@@ -36,7 +36,6 @@ extern "C" {
 /* ======================== 2. 电机通信协议与串口 DMA 缓冲区 ======================== */
 
 #define MOTOR_UART_BAUD             115200UL
-#define ESP_UART_BAUD               115200UL
 #define EMM42_DEFAULT_PROTOCOL      EMM42_PROTO_EMM_V5
 #define EMM42_AUTO_ADAPT_PROTOCOL   1U
 #define MOTOR_DEFAULT_ADDR          0x01U
@@ -50,9 +49,6 @@ extern "C" {
 #define MOTOR_UART_RX_DMA_SIZE      128U    /* M1/M2/M3 Circular DMA 接收环形缓冲 */
 #define MOTOR_UART_TX_RING_SIZE     128U    /* M1/M2/M3 软件发送队列 */
 #define MOTOR_UART_TX_DMA_SIZE      64U     /* M1/M2/M3 单次 TX DMA 发送块缓冲 */
-#define ESP_UART_RX_DMA_SIZE        512U    /* ESP32-B Circular DMA 接收环形缓冲 */
-#define ESP_UART_TX_RING_SIZE       512U    /* ESP32-B 软件发送队列 */
-#define ESP_UART_TX_DMA_SIZE        256U    /* ESP32-B 单次 TX DMA 发送块缓冲 */
 
 #define RX_RING_SIZE                MOTOR_UART_RX_DMA_SIZE
 #define RX_MAX_FRAME_LEN            36U
@@ -94,17 +90,15 @@ extern "C" {
 #define CFG_RETRY_INTERVAL_MS       1000U
 #define ESTOP_REANCHOR_DELAY_MS     45U
 
-/* 固件版本与 ESP32 文本通信协议版本 */
-#define APP_FW_VER_MAJOR            2U
-#define APP_FW_VER_MINOR            1U
+/* 固件版本与 USB 主机通信协议版本 */
+#define APP_FW_VER_MAJOR            3U
+#define APP_FW_VER_MINOR            0U
 #define APP_FW_VER_PATCH            0U
 #define APP_FW_VERSION_U32          (((uint32_t)APP_FW_VER_MAJOR << 16) | \
                                      ((uint32_t)APP_FW_VER_MINOR << 8)  | \
                                      ((uint32_t)APP_FW_VER_PATCH))
-#define APP_FW_VERSION_STR          "2.1.0"
-#define ESP_TEXT_PROTO_VER          2U
+#define APP_FW_VERSION_STR          "3.0.0"
 
-#define ESP_LINE_MAX_LEN            192U
 #define ESP_TELEM_INTERVAL_MS       80U
 #define ESP_TELEM_MOTION_MS         55U
 #define ESP_TELEM_URGENT_MIN_MS     25U

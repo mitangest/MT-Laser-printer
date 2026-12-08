@@ -35,10 +35,12 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # 共享分区、CRC 与 OTA 协议层 (Shared)
     Shared/crc_util.c
     Shared/boot_shared.c
+    Shared/usb_phy_util.c
 
     # 板级驱动层 (BSP)
     BSP/bsp_led.c
     BSP/bsp_uart_bus.c
+    BSP/bsp_usb_cdc.c
 
     # 器件驱动层 (Components)
     Components/emm42_proto.c
@@ -51,7 +53,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/motion/motion_manager.c
 
     # 通信与遥测层 (App/comm)
-    App/comm/esp_link.c
+    App/comm/host_link.c
+    Shared/host_protocol.c
     App/comm/telemetry.c
 
     # 调度器与应用装配层 (App)
@@ -85,7 +88,7 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     m
 )
 
-# 生成 App .hex / .bin / .list 产物（.bin 为 ESP32 OTA 远程升级固件包）
+# 生成 App .hex / .bin / .list 产物（.bin 为 USB OTA 远程升级固件包）
 add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${CMAKE_PROJECT_NAME}> "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.hex"
     COMMAND ${CMAKE_OBJCOPY} -I ihex -O binary --gap-fill 0xFF "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.hex" "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.bin"
@@ -102,11 +105,14 @@ set(BOOT_OUT_DIR "${CMAKE_BINARY_DIR}/bootloader")
 add_executable(${BOOT_TARGET}
     Bootloader/Src/boot_main.c
     Bootloader/Src/boot_it.c
-    Bootloader/Src/boot_uart.c
+    Bootloader/Src/boot_usb.c
+    Bootloader/Src/boot_usb_desc.c
+    USB_DEVICE/Target/usbd_conf.c
     Bootloader/Src/boot_flash.c
     Bootloader/Src/boot_ota.c
     Shared/crc_util.c
     Shared/boot_shared.c
+    Shared/usb_phy_util.c
     Core/Src/syscalls.c
     Core/Src/sysmem.c
     startup_stm32f407xx.s
@@ -133,6 +139,7 @@ target_link_options(${BOOT_TARGET} PRIVATE
 
 target_link_libraries(${BOOT_TARGET}
     STM32_Drivers
+    USB_Device_Library
     stm32cubemx
 )
 

@@ -92,7 +92,7 @@ typedef struct __attribute__((packed))
     uint16_t max_chunk_size;    /* 最大支持单包分片长度 (512) */
     uint8_t  enter_reason;      /* BootReason_t */
     uint8_t  app_valid;         /* 1=当前存在可运行 App, 0=无有效 App */
-    uint32_t cur_baudrate;      /* 当前串口波特率 */
+    uint32_t cur_baudrate;      /* USB 固定为 0；保留二进制字段布局 */
 } OtaInfoPayload_t;
 
 /* OTA_CMD_BEGIN (0x02) 请求载荷 (16 B) */
@@ -129,7 +129,7 @@ typedef struct __attribute__((packed))
 /* OTA_CMD_SET_BAUD (0x07) 请求载荷 (4 B) */
 typedef struct __attribute__((packed))
 {
-    uint32_t baudrate;          /* 允许值: 115200, 230400, 460800, 921600 */
+    uint32_t baudrate;          /* 历史串口字段；USB 固件拒绝 SET_BAUD */
 } OtaSetBaudReq_t;
 
 /* OTA_RSP_ACK (0x81) 通用头部 (2 B)，后接对应命令的可选附加载荷 */

@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    bsp_uart_bus.c
-  * @brief   4 路全双工硬件串口 DMA+IDLE 接收与队列式链式 DMA 发送总线实现
+  * @brief   3 路全双工硬件串口 DMA+IDLE 接收与队列式链式 DMA 发送总线实现
   ******************************************************************************
   */
 
@@ -24,9 +24,6 @@ static uint8_t s_m3_rx_dma[MOTOR_UART_RX_DMA_SIZE];
 static uint8_t s_m3_tx_ring[MOTOR_UART_TX_RING_SIZE];
 static uint8_t s_m3_tx_dma[MOTOR_UART_TX_DMA_SIZE];
 
-static uint8_t s_esp_rx_dma[ESP_UART_RX_DMA_SIZE];
-static uint8_t s_esp_tx_ring[ESP_UART_TX_RING_SIZE];
-static uint8_t s_esp_tx_dma[ESP_UART_TX_DMA_SIZE];
 
 typedef struct
 {
@@ -235,13 +232,6 @@ void BspUart_Init(void)
     s_uarts[BSP_UART_M3].tx_dma_size  = (uint16_t)sizeof(s_m3_tx_dma);
 
     /* ESP32-B 无线双向: USART2 */
-    s_uarts[BSP_UART_ESP].huart        = &huart2;
-    s_uarts[BSP_UART_ESP].rx_dma_buf   = s_esp_rx_dma;
-    s_uarts[BSP_UART_ESP].rx_dma_size  = (uint16_t)sizeof(s_esp_rx_dma);
-    s_uarts[BSP_UART_ESP].tx_ring_buf  = s_esp_tx_ring;
-    s_uarts[BSP_UART_ESP].tx_ring_size = (uint16_t)sizeof(s_esp_tx_ring);
-    s_uarts[BSP_UART_ESP].tx_dma_buf   = s_esp_tx_dma;
-    s_uarts[BSP_UART_ESP].tx_dma_size  = (uint16_t)sizeof(s_esp_tx_dma);
 
     for (uint8_t i = 0U; i < (uint8_t)BSP_UART_COUNT; i++)
     {

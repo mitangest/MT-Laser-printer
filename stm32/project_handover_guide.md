@@ -1,3 +1,5 @@
+> **历史参考（USB 迁移前）**：当前固件已改为 USB CDC、App 协议 v3，USART2 上位机接口停用。下文串口通信、固件命名与旧模块路径不再代表当前实现；请以 [USB 主机协议](docs/usb_host_protocol.md) 和 [当前 README](README.md) 为准。
+
 # MT Laser printer 项目接手与开发维护指南
 
 > 本文档面向接手本项目的嵌入式开发工程师，全面记录 **MT Laser printer** 固件的硬件平台、Bootloader + App 双目标分区架构、分层软件架构、状态机与调度设计、串口 DMA 与中断规划、核心控制算法、ESP32 双向与 OTA 通信协议、调试烧录流程及二次开发避坑要点。

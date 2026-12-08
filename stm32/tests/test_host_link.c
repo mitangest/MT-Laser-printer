@@ -1,0 +1,90 @@
+/* Exercise the real routing and framing code with a simulated USB stream. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "crc_util.h"
+#include "../App/comm/host_link.c"
+
+static uint32_t tick;
+static unsigned moves, stops;
+static uint8_t connect_event, disconnect_event, overflow_event, telemetry_enabled;
+static char input[4096], output[8192];
+static size_t input_len, input_pos, output_len;
+
+uint32_t HAL_GetTick(void) { return tick; }
+void HAL_Delay(uint32_t ms) { tick += ms; }
+void NVIC_SystemReset(void) { assert(!"unexpected reset"); }
+void BootMailbox_WriteRequest(BootReason_t reason, uint32_t baud) { (void)reason; (void)baud; }
+HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t ms) { (void)ch; (void)ms; return HAL_OK; }
+void BspUsbCdc_Poll(uint32_t now) { (void)now; }
+uint8_t BspUsbCdc_ConsumeConnectEvent(void) { uint8_t v=connect_event; connect_event=0; return v; }
+uint8_t BspUsbCdc_ConsumeDisconnectEvent(void) { uint8_t v=disconnect_event; disconnect_event=0; return v; }
+uint8_t BspUsbCdc_ConsumeRxFault(void) { uint8_t v=overflow_event; overflow_event=0; return v; }
+uint8_t BspUsbCdc_ReadByte(uint8_t *b) { if (input_pos == input_len) return 0; *b=(uint8_t)input[input_pos++]; return 1; }
+uint8_t BspUsbCdc_SendAsync(const uint8_t *data, uint16_t len) {
+    assert(output_len + len < sizeof(output)); memcpy(output+output_len,data,len); output_len+=len; output[output_len]=0; return 1;
+}
+uint8_t BspUsbCdc_FlushTx(uint32_t ms) { (void)ms; return 1; }
+void BspUsbCdc_DeInitForReset(uint32_t ms) { (void)ms; }
+HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now) {
+    (void)now;
+    if (cmd->type == MOTION_CMD_ESTOP) stops++; else moves++;
+    return HAL_OK;
+}
+void Motion_MarkUserInteracted(void) {}
+void Motion_GetSnapshot(MotionSnapshot_t *out) { memset(out,0,sizeof(*out)); }
+DemoShape_t Motion_GetSelectedShape(void) { return 0; }
+void Motion_SetSelectedShape(DemoShape_t s) { (void)s; }
+uint8_t Motion_IsAllEnabled(void) { return 0; }
+void Telemetry_SetEnabled(uint8_t value) { telemetry_enabled=value; }
+void Telemetry_ForceSendNow(void) {}
+
+static void feed(const char *data, size_t n) {
+    assert(n <= sizeof(input)); memcpy(input,data,n); input_pos=0; input_len=n;
+    while (input_pos < input_len) HostLink_ProcessRx(tick);
+}
+static void send_command(uint32_t seq, const char *cmd) {
+    char body[256], frame[320]; snprintf(body,sizeof(body),"CMD,%lu,%s",(unsigned long)seq,cmd);
+    size_t n=HostProto_Encode(frame,sizeof(frame),body); assert(n); feed(frame,n);
+}
+static void clear_output(void) { output_len=0; output[0]=0; }
+
+int main(void) {
+    assert(Crc16_Ccitt((const uint8_t *)"123456789",9)==0x29B1);
+    HostLink_Init(); connect_event=1; HostLink_ProcessRx(0);
+    send_command(1,"STEP=1,2"); assert(moves==0 && strstr(output,"HELLO_REQUIRED"));
+    send_command(1,"HELLO"); assert(s_session_ready);
+    clear_output(); send_command(2,"STEP=1,2"); assert(moves==1);
+    char response[320]; strcpy(response,output);
+    clear_output(); send_command(2,"STEP=1,2"); assert(moves==1 && !strcmp(response,output));
+    clear_output(); send_command(2,"STEP=9,9"); assert(moves==1 && strstr(output,"SEQ_CONFLICT"));
+    clear_output(); send_command(1,"STEP=1,2"); assert(moves==1 && strstr(output,"STALE_SEQ"));
+    send_command(3,"GOTO=1,2JUNK"); send_command(4,"HOLD=UPJUNK");
+    send_command(5,"Z_HOLD=UPJUNK"); send_command(6,"DEMO=STARTJUNK");
+    send_command(7,"GOTO=1,2,9999999999999999999999999999"); assert(moves==1);
+    char frame[320]; size_t n=HostProto_Encode(frame,sizeof(frame),"CMD,8,STEP=1,2");
+    frame[10]^=1; feed(frame,n); assert(moves==1);
+    feed("STEP=1,2\n",9); assert(moves==1);
+    n=HostProto_Encode(frame,sizeof(frame),"CMD,8,STEP=1,2");
+    feed(frame,8); tick=251; feed(frame+8,n-8); assert(moves==1);
+    send_command(8,"STEP=1,2"); assert(moves==2);
+    char garbage[400]; memset(garbage,'X',sizeof(garbage)); feed(garbage,sizeof(garbage));
+    send_command(9,"STEP=1,2"); assert(moves==2); /* Entire suffix discarded. */
+    send_command(9,"STEP=1,2"); assert(moves==3);
+    tick=1251; HostLink_ProcessRx(tick); assert(stops && !s_session_ready && !telemetry_enabled);
+    send_command(9,"STEP=1,2"); assert(moves==3);
+    send_command(10,"HELLO"); send_command(11,"STEP=1,2"); assert(moves==4);
+    unsigned before=stops; disconnect_event=1; HostLink_ProcessRx(tick); assert(stops>before && !s_session_ready);
+    connect_event=1; HostLink_ProcessRx(tick); send_command(1,"HELLO");
+    send_command(2,"TEL=ON"); assert(telemetry_enabled);
+    overflow_event=1; HostLink_ProcessRx(tick); assert(!s_session_ready && !telemetry_enabled);
+    feed("\n",1); send_command(3,"HELLO"); assert(s_session_ready);
+    /* Sequence overflow, embedded NUL, and malformed CRC never dispatch. */
+    n=HostProto_Encode(frame,sizeof(frame),"CMD,4294967296,STEP=1,2"); feed(frame,n); assert(moves==4);
+    n=HostProto_Encode(frame,sizeof(frame),"CMD,4,STEP=1,2"); frame[12]=0; feed(frame,n); assert(moves==4);
+    float f; int32_t i;
+    assert(!ParseFloatStrict("NAN",&f,NULL)); assert(!ParseFloatStrict("1E9",&f,NULL));
+    assert(!ParseIntStrict("8JUNK",&i,NULL));
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments and disconnect passed");
+    return 0;
+}

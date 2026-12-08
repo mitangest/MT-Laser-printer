@@ -1,3 +1,5 @@
+> **历史参考（USB 迁移前）**：当前固件已改为 USB CDC、App 协议 v3，USART2 上位机接口停用。下文串口通信、固件命名与旧模块路径不再代表当前实现；请以 [USB 主机协议](usb_host_protocol.md) 和 [当前 README](../README.md) 为准。
+
 # ESP32 ↔ STM32 串口通信与远程 OTA 固件升级协议规范（v2.0）
 
 > 本文档面向 **ESP32 端固件开发工程师 / AI Agent**，完整定义 **MT-Laser-printer** 系统中 ESP32 与 STM32F407VET6 之间通过 `USART2` 进行**日常控制/遥测（文本模式）**与**远程固件升级（Bootloader 二进制模式）**的全部物理层、帧格式、命令集、事件码、错误码、Flash 分区、状态机时序及参考代码。

@@ -7,13 +7,12 @@
 
 #include "boot_ota.h"
 #include "boot_flash.h"
-#include "boot_uart.h"
+#include "boot_usb.h"
 #include "crc_util.h"
 #include "stm32f4xx_hal.h"
 #include <string.h>
 
 #define OTA_INTER_BYTE_TIMEOUT_MS   200UL
-#define OTA_BAUD_REVERT_TIMEOUT_MS  3500UL
 
 typedef enum
 {
@@ -67,20 +66,17 @@ typedef struct
     uint16_t          last_len;
     uint8_t           has_last_chunk;
 
-    /* 高速波特率未确认自动回退看门狗 */
-    uint32_t          baud_revert_deadline;
 } OtaCtx_t;
 
 static OtaCtx_t s_ota;
 static uint8_t  s_tx_frame[OTA_FRAME_OVERHEAD + 64U];
+static uint8_t s_reply_cache[OTA_FRAME_OVERHEAD + 64U];
+static uint8_t s_request_cache[OTA_MAX_PAYLOAD_SIZE];
+static uint16_t s_reply_len, s_request_len, s_request_seq;
+static uint8_t s_request_cmd, s_request_valid, s_record_reply;
+
 
 /* ======================== 底层组帧与发送 ======================== */
-
-static uint8_t IsSupportedBaud(uint32_t baud)
-{
-    return ((baud == 115200UL) || (baud == 230400UL) ||
-            (baud == 460800UL) || (baud == 921600UL)) ? 1U : 0U;
-}
 
 static void SendFrame(uint8_t cmd, uint16_t seq, const void *payload, uint16_t len)
 {
@@ -107,7 +103,9 @@ static void SendFrame(uint8_t cmd, uint16_t seq, const void *payload, uint16_t l
     s_tx_frame[8U + len] = (uint8_t)(crc & 0xFFU);
     s_tx_frame[9U + len] = (uint8_t)(crc >> 8);
 
-    BootUart_Send(s_tx_frame, (uint16_t)(OTA_FRAME_OVERHEAD + len));
+    uint16_t frame_len = (uint16_t)(OTA_FRAME_OVERHEAD + len);
+    if (s_record_reply) { memcpy(s_reply_cache, s_tx_frame, frame_len); s_reply_len = frame_len; }
+    BootUsb_Send(s_tx_frame, frame_len);
 }
 
 static void SendAck(uint16_t seq, uint8_t orig_cmd, const void *extra, uint16_t extra_len)
@@ -147,15 +145,20 @@ static void FillInfoPayload(OtaInfoPayload_t *info)
     info->max_chunk_size  = OTA_MAX_CHUNK_SIZE;
     info->enter_reason    = (uint8_t)s_ota.enter_reason;
     info->app_valid       = s_ota.app_valid;
-    info->cur_baudrate    = BootUart_GetBaudrate();
+    info->cur_baudrate    = 0UL;
 }
 
 /* ======================== 命令分发处理 ======================== */
 
-static void HandleValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, uint16_t len, uint32_t now)
+static void ExecuteValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, uint16_t len, uint32_t now)
 {
+    (void)now;
+    if (((cmd == OTA_CMD_HELLO) || (cmd == OTA_CMD_VERIFY) ||
+         (cmd == OTA_CMD_REBOOT) || (cmd == OTA_CMD_ABORT)) && len != 0U) {
+        SendNack(seq, cmd, OTA_ERR_BAD_LEN, len);
+        return;
+    }
     s_ota.host_connected       = 1U;
-    s_ota.baud_revert_deadline = 0UL; /* 收到合法帧即确认当前波特率可用 */
 
     switch ((OtaCmd_t)cmd)
     {
@@ -178,7 +181,7 @@ static void HandleValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, 
         OtaBeginReq_t req;
         memcpy(&req, payload, sizeof(req));
 
-        if ((req.total_size < APP_MIN_IMAGE_SIZE) || (req.total_size > APP_MAX_IMAGE_SIZE))
+        if ((req.flags != 0U) || (req.total_size < APP_MIN_IMAGE_SIZE) || (req.total_size > APP_MAX_IMAGE_SIZE))
         {
             SendNack(seq, cmd, OTA_ERR_SIZE_RANGE, req.total_size);
             break;
@@ -356,30 +359,8 @@ static void HandleValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, 
         break;
 
     case OTA_CMD_SET_BAUD:
-    {
-        if (len != (uint16_t)sizeof(OtaSetBaudReq_t))
-        {
-            SendNack(seq, cmd, OTA_ERR_BAD_LEN, len);
-            break;
-        }
-
-        OtaSetBaudReq_t req;
-        memcpy(&req, payload, sizeof(req));
-        if (IsSupportedBaud(req.baudrate) == 0U)
-        {
-            SendNack(seq, cmd, OTA_ERR_BAD_BAUD, req.baudrate);
-            break;
-        }
-
-        SendAck(seq, cmd, &req, (uint16_t)sizeof(req));
-        HAL_Delay(10U);
-        BootUart_SetBaudrate(req.baudrate);
-        if (req.baudrate != 115200UL)
-        {
-            s_ota.baud_revert_deadline = now + OTA_BAUD_REVERT_TIMEOUT_MS;
-        }
+        SendNack(seq, cmd, OTA_ERR_UNKNOWN_CMD, cmd); /* USB has no baud rate. */
         break;
-    }
 
     default:
         SendNack(seq, cmd, OTA_ERR_UNKNOWN_CMD, cmd);
@@ -387,18 +368,34 @@ static void HandleValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, 
     }
 }
 
+static void HandleValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, uint16_t len, uint32_t now)
+{
+    if (s_request_valid && seq == s_request_seq) {
+        if (cmd == s_request_cmd && len == s_request_len && !memcmp(payload, s_request_cache, len))
+            BootUsb_Send(s_reply_cache, s_reply_len);
+        else SendNack(seq, cmd, OTA_ERR_BAD_STATE, seq);
+        return;
+    }
+    if (!seq || (s_request_valid && seq < s_request_seq)) {
+        SendNack(seq, cmd, OTA_ERR_BAD_STATE, seq);
+        return;
+    }
+    s_request_valid = 1U; s_request_seq = seq; s_request_cmd = cmd; s_request_len = len;
+    memcpy(s_request_cache, payload, len); s_reply_len = 0U; s_record_reply = 1U;
+    ExecuteValidFrame(cmd, seq, payload, len, now);
+    s_record_reply = 0U;
+}
+
 /* ======================== 对外接口 ======================== */
 
-void BootOta_Init(BootReason_t enter_reason, uint8_t app_valid, uint32_t cur_app_ver, uint8_t arm_baud_revert)
+void BootOta_Init(BootReason_t enter_reason, uint8_t app_valid, uint32_t cur_app_ver, uint8_t reserved)
 {
     memset(&s_ota, 0, sizeof(s_ota));
+    s_request_valid = 0U; s_record_reply = 0U;
     s_ota.enter_reason = enter_reason;
     s_ota.app_valid    = app_valid;
     s_ota.cur_app_ver  = cur_app_ver;
-    if ((arm_baud_revert != 0U) && (BootUart_GetBaudrate() != 115200UL))
-    {
-        s_ota.baud_revert_deadline = HAL_GetTick() + OTA_BAUD_REVERT_TIMEOUT_MS;
-    }
+    (void)reserved;
 }
 
 void BootOta_SendReadyEvent(void)
@@ -410,15 +407,14 @@ void BootOta_SendReadyEvent(void)
 
 void BootOta_Poll(uint32_t now)
 {
-    /* 高速波特率未握手确认超时 -> 自动回退 115200 防止失联 */
-    if ((s_ota.baud_revert_deadline != 0UL) && ((int32_t)(now - s_ota.baud_revert_deadline) >= 0))
-    {
-        s_ota.baud_revert_deadline = 0UL;
-        s_ota.rx_state             = RX_WAIT_SOF0;
-        BootUart_SetBaudrate(115200UL);
-        BootOta_SendReadyEvent();
+    if (BootUsb_ConsumeResetEvent()) {
+        s_request_valid = 0U;
+        s_ota.rx_state = RX_WAIT_SOF0;
+        s_ota.host_connected = 0U;
+        s_ota.session = OTA_SESSION_IDLE;
+        s_ota.has_last_chunk = 0U;
+        s_ota.app_valid = BootFlash_ValidateApp(&s_ota.cur_app_ver, NULL);
     }
-
     /* 帧内字节间隔超时自动复位解析器 */
     if ((s_ota.rx_state != RX_WAIT_SOF0) && ((now - s_ota.rx_last_byte_ms) >= OTA_INTER_BYTE_TIMEOUT_MS))
     {
@@ -426,7 +422,7 @@ void BootOta_Poll(uint32_t now)
     }
 
     uint8_t b = 0U;
-    while (BootUart_ReadByte(&b) != 0U)
+    while (BootUsb_ReadByte(&b) != 0U)
     {
         s_ota.rx_last_byte_ms = now;
 

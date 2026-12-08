@@ -6,7 +6,7 @@
   * 进入 Bootloader 条件：
   *   1. App 收到 OTA_ENTER 写入 RAM Mailbox (0x2001FFC0) 后软复位
   *   2. App 向量表非法或 Sector 3 元数据/全镜像 CRC32 校验不通过
-  *   3. 上电 250 ms 静默握手窗口内收到 ESP32 下发的二进制 OTA_CMD_HELLO 帧
+  *   3. 上电 2500 ms USB 握手窗口内收到有效升级帧
   * 否则自动清理外设时钟并无缝跳转至 App (0x08010000)。
   ******************************************************************************
   */
@@ -14,15 +14,21 @@
 #include "boot_flash.h"
 #include "boot_ota.h"
 #include "boot_shared.h"
-#include "boot_uart.h"
+#include "boot_usb.h"
 #include "stm32f4xx_hal.h"
 
-#define BOOT_HANDSHAKE_WINDOW_MS    250UL
+#define BOOT_HANDSHAKE_WINDOW_MS    2500UL
 #define BOOT_READY_BEACON_MS        1000UL
 
 /* Bootloader 自身仅使用状态灯 LED_G (PA15) */
 #define BOOT_LED_PORT               GPIOA
 #define BOOT_LED_PIN                GPIO_PIN_15
+
+void Error_Handler(void)
+{
+    __disable_irq();
+    for (;;) { } /* USB requires a functioning HSE / PLL; recover through SWD. */
+}
 
 static void BootClock_Config(void)
 {
@@ -32,7 +38,7 @@ static void BootClock_Config(void)
     __HAL_RCC_PWR_CLK_ENABLE();
     __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
 
-    /* 优先使用外部 8MHz HSE -> PLL 168MHz；若 HSE 故障降级保留 16MHz HSI 防止变砖 */
+    /* 外部 8MHz HSE -> SYSCLK 168MHz / USB 48MHz；时钟失败停留故障入口 */
     osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
     osc.HSEState       = RCC_HSE_ON;
     osc.PLL.PLLState   = RCC_PLL_ON;
@@ -40,10 +46,10 @@ static void BootClock_Config(void)
     osc.PLL.PLLM       = 4;
     osc.PLL.PLLN       = 168;
     osc.PLL.PLLP       = RCC_PLLP_DIV2;
-    osc.PLL.PLLQ       = 4;
+    osc.PLL.PLLQ       = 7;
     if (HAL_RCC_OscConfig(&osc) != HAL_OK)
     {
-        return;
+        Error_Handler();
     }
 
     clk.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
@@ -52,7 +58,7 @@ static void BootClock_Config(void)
     clk.AHBCLKDivider  = RCC_SYSCLK_DIV1;
     clk.APB1CLKDivider = RCC_HCLK_DIV4;
     clk.APB2CLKDivider = RCC_HCLK_DIV2;
-    (void)HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_5);
+    if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_5) != HAL_OK) Error_Handler();
 }
 
 static void BootGpio_Init(void)
@@ -68,17 +74,24 @@ static void BootGpio_Init(void)
     HAL_GPIO_WritePin(BOOT_LED_PORT, BOOT_LED_PIN, GPIO_PIN_RESET);
 }
 
+__attribute__((naked, noreturn)) static void Boot_EnterApp(uint32_t msp, uint32_t entry)
+{
+    /* No C stack access after replacing MSP: r0/r1 are the AAPCS arguments. */
+    __asm volatile ("msr msp, r0\n"
+                    "dsb\n"
+                    "isb\n"
+                    "bx r1\n");
+}
+
 static void Boot_JumpToApp(void)
 {
-    typedef void (*AppEntryFn_t)(void);
-
     uint32_t app_msp   = *(const volatile uint32_t *)APP_FLASH_BASE;
     uint32_t app_entry = *(const volatile uint32_t *)(APP_FLASH_BASE + 4UL);
 
+    BootUsb_DeInit(); /* Requires SysTick for the disconnect pulse. */
     __disable_irq();
 
     /* 1. 关闭并反初始化 Bootloader 使用的全部外设与 SysTick */
-    BootUart_DeInit();
     HAL_GPIO_DeInit(BOOT_LED_PORT, BOOT_LED_PIN);
 
     SysTick->CTRL = 0UL;
@@ -99,14 +112,7 @@ static void Boot_JumpToApp(void)
     SCB->VTOR = APP_FLASH_BASE;
     __DSB();
     __ISB();
-    __set_MSP(app_msp);
-
-    AppEntryFn_t entry = (AppEntryFn_t)app_entry;
-    entry();
-
-    for (;;)
-    {
-    }
+    Boot_EnterApp(app_msp, app_entry);
 }
 
 int main(void)
@@ -120,8 +126,7 @@ int main(void)
     BootGpio_Init();
 
     uint32_t mb_reason = (uint32_t)BOOT_REASON_NONE;
-    uint32_t mb_baud   = 115200UL;
-    uint8_t  has_mb    = BootMailbox_ConsumeRequest(&mb_reason, &mb_baud);
+    uint8_t  has_mb    = BootMailbox_ConsumeRequest(&mb_reason, NULL);
 
     uint32_t app_fw_ver = 0UL;
     uint8_t  has_meta   = 0U;
@@ -129,13 +134,11 @@ int main(void)
 
     uint8_t      stay_in_boot = 0U;
     BootReason_t reason       = BOOT_REASON_NONE;
-    uint32_t     init_baud    = 115200UL;
 
     if (has_mb != 0U)
     {
         stay_in_boot = 1U;
         reason       = (BootReason_t)mb_reason;
-        init_baud    = mb_baud;
     }
     else if (app_valid == 0U)
     {
@@ -143,9 +146,9 @@ int main(void)
         reason       = BOOT_REASON_APP_INVALID;
     }
 
-    BootUart_Init(init_baud);
+    BootUsb_Init();
 
-    /* 若 App 有效且无强进条件，提供 250 ms 静默截停窗口（允许 ESP32 在复位瞬间发 HELLO 截停） */
+    /* 若 App 有效且无强进条件，提供 2500 ms USB 枚举与 HELLO 截停窗口 */
     if (stay_in_boot == 0U)
     {
         BootOta_Init(BOOT_REASON_HOST_SYNC, app_valid, app_fw_ver, 0U);
@@ -172,7 +175,7 @@ int main(void)
         BootOta_SendReadyEvent();
     }
 
-    /* 停留在 Bootloader 等待并执行 ESP32 二进制 OTA 升级 */
+    /* 停留在 Bootloader 等待并执行 USB CDC 二进制 OTA 升级 */
     uint32_t last_beacon_ms = HAL_GetTick();
     uint32_t last_led_ms    = last_beacon_ms;
 
@@ -183,11 +186,12 @@ int main(void)
 
         if (BootOta_IsRebootRequested() != 0U)
         {
-            HAL_Delay(15U);
+            HAL_Delay(30U);
+            BootUsb_DeInit();
             NVIC_SystemReset();
         }
 
-        /* 尚未握手前每秒广播一次 OTA_EVT_READY 供 ESP32 自动同步 */
+        /* 尚未握手前每秒广播一次 OTA_EVT_READY 供 USB 主机自动同步 */
         if ((BootOta_IsHostConnected() == 0U) && ((now - last_beacon_ms) >= BOOT_READY_BEACON_MS))
         {
             last_beacon_ms = now;

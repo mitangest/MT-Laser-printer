@@ -67,10 +67,6 @@ void Error_Handler(void);
 #define M3_TX_GPIO_Port GPIOC
 #define M3_RX_Pin GPIO_PIN_2
 #define M3_RX_GPIO_Port GPIOD
-#define ESP_UART_TX_Pin GPIO_PIN_5
-#define ESP_UART_TX_GPIO_Port GPIOD
-#define ESP_UART_RX_Pin GPIO_PIN_6
-#define ESP_UART_RX_GPIO_Port GPIOD
 #define M1_UART_TX_Pin GPIO_PIN_6
 #define M1_UART_TX_GPIO_Port GPIOB
 #define M1_UART_RX_Pin GPIO_PIN_7

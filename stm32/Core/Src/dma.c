@@ -3,7 +3,7 @@
   ******************************************************************************
   * @file    dma.c
   * @brief   DMA1 / DMA2 控制器时钟使能与 8 路串口全双工 DMA 中断优先级初始化
-  *          DMA1: UART5_RX(S0C4), USART3_RX(S1C4), USART3_TX(S3C4), USART2_RX(S5C4), USART2_TX(S6C4), UART5_TX(S7C4)
+  *          DMA1: UART5_RX(S0C4), USART3_RX(S1C4), USART3_TX(S3C4), UART5_TX(S7C4)
   *          DMA2: USART1_RX(S2C4), USART1_TX(S7C4)
   ******************************************************************************
   */
@@ -44,12 +44,6 @@ void MX_DMA_Init(void)
   /* DMA1_Stream3_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream3_IRQn, 4, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream3_IRQn);
-  /* DMA1_Stream5_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Stream5_IRQn, 3, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Stream5_IRQn);
-  /* DMA1_Stream6_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 3, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Stream6_IRQn);
   /* DMA1_Stream7_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream7_IRQn, 4, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream7_IRQn);
