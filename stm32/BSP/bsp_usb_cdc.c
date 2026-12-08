@@ -37,7 +37,6 @@ static volatile uint8_t  s_tx_stalled    = 0U;
 /* 默认 Line Coding: 115200 bps, 1 stop bit, no parity, 8 data bits */
 static uint8_t           s_line_coding[7] = { 0x00U, 0xC2U, 0x01U, 0x00U, 0x00U, 0x00U, 0x08U };
 static volatile uint8_t  s_dtr_active       = 0U;
-static volatile uint8_t  s_rx_seen          = 0U;
 static volatile uint8_t  s_prev_host_active = 0U;
 static volatile uint8_t  s_connect_evt      = 0U;
 static volatile uint8_t  s_disconnect_evt   = 0U;
@@ -103,6 +102,7 @@ static void TryKickTxLocked(void)
 void BspUsbCdc_Init(void)
 {
     memset(&s_diag, 0, sizeof(s_diag));
+    s_rx_fault         = 0U;
     s_rx_head          = 0U;
     s_rx_tail          = 0U;
     s_tx_head          = 0U;
@@ -110,7 +110,6 @@ void BspUsbCdc_Init(void)
     s_tx_busy          = 0U;
     s_tx_stalled       = 0U;
     s_dtr_active       = 0U;
-    s_rx_seen          = 0U;
     s_prev_host_active = 0U;
     s_connect_evt      = 0U;
     s_disconnect_evt   = 0U;
@@ -173,7 +172,6 @@ void BspUsbCdc_Poll(uint32_t now)
     if (BspUsbCdc_IsConfigured() == 0U)
     {
         s_dtr_active = 0U;
-        s_rx_seen    = 0U;
         ResetTxQueue();
         return;
     }
@@ -286,7 +284,6 @@ void BspUsbCdc_DeInitForReset(uint32_t disconnect_ms)
 
     ResetTxQueue();
     s_dtr_active = 0U;
-    s_rx_seen    = 0U;
 
     /* 即使 PCB 焊了外置 R6(1.5kΩ) 也能强行拉低 D+，触发 RDK X5 立即干净断连 */
     UsbPhy_ForceDisconnectPulse(disconnect_ms);
@@ -298,7 +295,7 @@ void BspUsbCdc_OnInitIsr(void)
 {
     s_rx_head = s_rx_tail = 0U;
     s_rx_fault = 0U;
-    s_dtr_active = s_rx_seen = 0U;
+    s_dtr_active = 0U;
     s_tx_busy    = 0U;
     s_tx_stalled = 0U;
     s_tx_head    = 0U;
@@ -309,12 +306,11 @@ void BspUsbCdc_OnDeInitIsr(void)
 {
     s_rx_head = s_rx_tail = 0U;
     s_prev_host_active = 0U;
-    if ((s_dtr_active != 0U) || (s_rx_seen != 0U))
+    if (s_dtr_active != 0U)
     {
         s_disconnect_evt = 1U;
     }
     s_dtr_active = 0U;
-    s_rx_seen    = 0U;
     s_tx_busy    = 0U;
     s_tx_stalled = 0U;
     s_tx_head    = 0U;
@@ -347,7 +343,6 @@ void BspUsbCdc_OnControlIsr(uint8_t cmd, uint8_t *pbuf, uint16_t length)
             if ((s_dtr_active != 0U) && (new_dtr == 0U))
             {
                 s_disconnect_evt = 1U;
-                s_rx_seen        = 0U;
                 s_rx_tail = s_rx_head;
                 s_prev_host_active = 0U;
                 s_tx_head        = s_tx_tail;
@@ -379,7 +374,6 @@ void BspUsbCdc_OnRxIsr(const uint8_t *buf, uint32_t len)
         s_rx_tail = s_rx_head;
         return;
     }
-    s_rx_seen = 1U;
     s_diag.rx_bytes += len;
 
     for (uint32_t i = 0U; i < len; i++)

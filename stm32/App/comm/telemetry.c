@@ -172,8 +172,8 @@ void Telemetry_Tick(uint32_t now)
                            (snap.goto_active != 0U) ||
                            (snap.demo_phase != DEMO_IDLE)) ? 1U : 0U;
 
-    uint32_t base_int = (motion_busy != 0U) ? ESP_TELEM_MOTION_MS : ESP_TELEM_INTERVAL_MS;
-    uint32_t interval = (s_urgent != 0U) ? ESP_TELEM_URGENT_MIN_MS : base_int;
+    uint32_t base_int = (motion_busy != 0U) ? HOST_TELEM_MOTION_MS : HOST_TELEM_INTERVAL_MS;
+    uint32_t interval = (s_urgent != 0U) ? HOST_TELEM_URGENT_MIN_MS : base_int;
 
     if ((now - s_last_tx_tick) < interval)
     {

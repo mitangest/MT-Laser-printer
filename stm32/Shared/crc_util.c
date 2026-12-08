@@ -7,9 +7,8 @@
 
 #include "crc_util.h"
 
-uint16_t Crc16_Ccitt(const uint8_t *data, size_t len)
+uint16_t Crc16_CcittUpdate(uint16_t crc, const uint8_t *data, size_t len)
 {
-    uint16_t crc = 0xFFFFU;
     if (data == NULL)
     {
         return crc;
@@ -31,6 +30,11 @@ uint16_t Crc16_Ccitt(const uint8_t *data, size_t len)
         }
     }
     return crc;
+}
+
+uint16_t Crc16_Ccitt(const uint8_t *data, size_t len)
+{
+    return Crc16_CcittUpdate(0xFFFFU, data, len);
 }
 
 /* 16 项半字节查表（64 字节 Flash），兼顾 Bootloader 极小体积与高速校验 */

@@ -10,8 +10,8 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "Debug")
 endif()
 
-# 固定工程目标名为 MT-Laser-printer（位于 stm32/ 子目录时仍稳定输出 MT-Laser-printer.bin / _full.hex）
-set(CMAKE_PROJECT_NAME "stm32") #MT-Laser-printer
+# 固定目标名，产物为 stm32.bin / stm32_boot.bin / stm32_full.hex。
+set(CMAKE_PROJECT_NAME "stm32")
 
 # Enable compile command to ease indexing with e.g. clangd
 set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
@@ -88,13 +88,18 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     m
 )
 
-# 生成 App .hex / .bin / .list 产物（.bin 为 USB OTA 远程升级固件包）
-add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${CMAKE_PROJECT_NAME}> "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.hex"
-    COMMAND ${CMAKE_OBJCOPY} -I ihex -O binary --gap-fill 0xFF "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.hex" "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.bin"
-    COMMAND ${CMAKE_OBJDUMP} -h -S $<TARGET_FILE:${CMAKE_PROJECT_NAME}> > "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}.list"
-    COMMENT "Generating App firmware (.hex/.bin/.list) @ 0x08010000"
-)
+# Both images use the same conversion rules; keep output paths target-specific.
+function(add_firmware_outputs target output_dir)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${target}> "${output_dir}/${target}.hex"
+        COMMAND ${CMAKE_OBJCOPY} -I ihex -O binary --gap-fill 0xFF "${output_dir}/${target}.hex" "${output_dir}/${target}.bin"
+        COMMAND ${CMAKE_OBJDUMP} -h -S $<TARGET_FILE:${target}> > "${output_dir}/${target}.list"
+        COMMENT "Generating ${target} firmware (.hex/.bin/.list)"
+        VERBATIM
+    )
+endfunction()
+
+add_firmware_outputs(${CMAKE_PROJECT_NAME} "${CMAKE_BINARY_DIR}")
 
 # ==============================================================================
 # 2. Bootloader 引导固件目标 (Flash: 0x08000000, 48 KB — 输出至 bootloader/ 子目录)
@@ -143,12 +148,7 @@ target_link_libraries(${BOOT_TARGET}
     stm32cubemx
 )
 
-add_custom_command(TARGET ${BOOT_TARGET} POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${BOOT_TARGET}> "${BOOT_OUT_DIR}/${BOOT_TARGET}.hex"
-    COMMAND ${CMAKE_OBJCOPY} -I ihex -O binary --gap-fill 0xFF "${BOOT_OUT_DIR}/${BOOT_TARGET}.hex" "${BOOT_OUT_DIR}/${BOOT_TARGET}.bin"
-    COMMAND ${CMAKE_OBJDUMP} -h -S $<TARGET_FILE:${BOOT_TARGET}> > "${BOOT_OUT_DIR}/${BOOT_TARGET}.list"
-    COMMENT "Generating Bootloader firmware (.hex/.bin/.list) @ 0x08000000"
-)
+add_firmware_outputs(${BOOT_TARGET} "${BOOT_OUT_DIR}")
 
 # ==============================================================================
 # 3. 合并完整烧录镜像目标 (*_full.hex / *_full.bin = Bootloader + App)

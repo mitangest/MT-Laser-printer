@@ -52,7 +52,13 @@
 #define APP_RX_DATA_SIZE  2048
 #define APP_TX_DATA_SIZE  2048
 /* USER CODE BEGIN EXPORTED_DEFINES */
-
+/* FS OUT receives one 64-byte packet; BSP owns the 2048-byte RX/TX queues.
+ * TX uses the BSP's persistent work buffer. This initial buffer has length 0.
+ * Keep overrides in USER CODE so CubeMX regeneration preserves the sizing. */
+#undef APP_RX_DATA_SIZE
+#define APP_RX_DATA_SIZE CDC_DATA_FS_MAX_PACKET_SIZE
+#undef APP_TX_DATA_SIZE
+#define APP_TX_DATA_SIZE 1U
 /* USER CODE END EXPORTED_DEFINES */
 
 /**

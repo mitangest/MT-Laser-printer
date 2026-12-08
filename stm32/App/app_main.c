@@ -9,7 +9,6 @@
 #include "app_config.h"
 #include "bsp_led.h"
 #include "bsp_uart_bus.h"
-#include "emm42_ctrl.h"
 #include "emm42_motor.h"
 #include "host_link.h"
 #include "motion_manager.h"
@@ -92,16 +91,4 @@ void App_Init(void)
 void App_Loop(void)
 {
     Scheduler_RunOnce();
-}
-
-/* ======================== 兼容旧版 main.c 入口 ======================== */
-
-void Emm42_Init(void)
-{
-    App_Init();
-}
-
-void Emm42_Process(void)
-{
-    App_Loop();
 }

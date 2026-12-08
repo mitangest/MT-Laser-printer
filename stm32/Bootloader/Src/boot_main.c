@@ -151,7 +151,7 @@ int main(void)
     /* 若 App 有效且无强进条件，提供 2500 ms USB 枚举与 HELLO 截停窗口 */
     if (stay_in_boot == 0U)
     {
-        BootOta_Init(BOOT_REASON_HOST_SYNC, app_valid, app_fw_ver, 0U);
+        BootOta_Init(BOOT_REASON_HOST_SYNC, app_valid, app_fw_ver);
         uint32_t win_start = HAL_GetTick();
         while ((HAL_GetTick() - win_start) < BOOT_HANDSHAKE_WINDOW_MS)
         {
@@ -171,7 +171,7 @@ int main(void)
     }
     else
     {
-        BootOta_Init(reason, app_valid, app_fw_ver, 1U);
+        BootOta_Init(reason, app_valid, app_fw_ver);
         BootOta_SendReadyEvent();
     }
 

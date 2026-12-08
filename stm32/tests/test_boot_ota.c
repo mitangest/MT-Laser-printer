@@ -31,7 +31,12 @@ static void request(uint8_t cmd,uint16_t seq,const void *payload,uint16_t len,in
     assert(Crc16_Ccitt(tx+2,tx_len-4)==(uint16_t)(tx[tx_len-2]|(tx[tx_len-1]<<8)));
 }
 int main(void) {
-    BootOta_Init(BOOT_REASON_APP_INVALID,0,0,0);
+    const uint8_t vector[] = "123456789";
+    for (size_t split=0; split<=9; split++) {
+        uint16_t crc=Crc16_Ccitt(vector,split);
+        assert(Crc16_CcittUpdate(crc,vector+split,9-split)==0x29B1);
+    }
+    BootOta_Init(BOOT_REASON_APP_INVALID,0,0);
     request(1,1,NULL,0,0); assert(tx[3]==OTA_RSP_ACK);
     OtaBeginReq_t begin={.total_size=APP_FLASH_SIZE+1,.chunk_size=512};
     request(2,2,&begin,sizeof(begin),0); assert(tx[3]==OTA_RSP_NACK && !erases);

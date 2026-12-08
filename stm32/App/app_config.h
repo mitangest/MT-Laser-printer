@@ -35,7 +35,6 @@ extern "C" {
 
 /* ======================== 2. 电机通信协议与串口 DMA 缓冲区 ======================== */
 
-#define MOTOR_UART_BAUD             115200UL
 #define EMM42_DEFAULT_PROTOCOL      EMM42_PROTO_EMM_V5
 #define EMM42_AUTO_ADAPT_PROTOCOL   1U
 #define MOTOR_DEFAULT_ADDR          0x01U
@@ -50,13 +49,11 @@ extern "C" {
 #define MOTOR_UART_TX_RING_SIZE     128U    /* M1/M2/M3 软件发送队列 */
 #define MOTOR_UART_TX_DMA_SIZE      64U     /* M1/M2/M3 单次 TX DMA 发送块缓冲 */
 
-#define RX_RING_SIZE                MOTOR_UART_RX_DMA_SIZE
 #define RX_MAX_FRAME_LEN            36U
 #define RX_FRAME_TIMEOUT_MS         25U
 
 /* ======================== 3. 点动、长按与 Z 轴参数 ======================== */
 
-#define COREXY_JOG_TURNS            1.0f    /* 单次点动默认圈数 (40.0 mm) */
 #define MOTOR_DEFAULT_RPM           60U     /* 默认点动转速 */
 #define MOTOR_DEFAULT_DIR           0U
 #define MOTOR_DEFAULT_ACC           8U      /* 柔和加减速档位 */
@@ -68,7 +65,6 @@ extern "C" {
 #define COORD_HOLD_DT_MS            10U     /* 流式插补步进周期 10 ms (100 Hz) */
 #define COORD_SLOW_ZONE_MM          6.0f    /* 靠近软件边界前自动平滑降速缓触区间 */
 #define COORD_SLOW_MIN_RPM          8U      /* 贴近 0.0mm 软件下限时的最低缓触转速 */
-#define COORD_HOLD_ACC              15U
 
 /* Z 轴丝杆长按参数 */
 #define Z_HOLD_DEFAULT_RPM          60U     /* 电机3 默认转速 */
@@ -99,9 +95,9 @@ extern "C" {
                                      ((uint32_t)APP_FW_VER_PATCH))
 #define APP_FW_VERSION_STR          "3.0.0"
 
-#define ESP_TELEM_INTERVAL_MS       80U
-#define ESP_TELEM_MOTION_MS         55U
-#define ESP_TELEM_URGENT_MIN_MS     25U
+#define HOST_TELEM_INTERVAL_MS       80U
+#define HOST_TELEM_MOTION_MS         55U
+#define HOST_TELEM_URGENT_MIN_MS     25U
 #define REM_HOLD_WATCHDOG_MS        450U
 
 /* ======================== 6. 调度器与数学常量 ======================== */

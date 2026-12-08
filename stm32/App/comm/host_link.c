@@ -27,7 +27,6 @@ typedef void (*HostCmdHandler_t)(uint32_t seq, const char *arg, uint32_t now);
 typedef struct
 {
     const char     *prefix;
-    const char     *cmd_name;
     uint8_t         exact_match; /* 1=全字匹配, 0=前缀匹配 */
     HostCmdHandler_t handler;
 } HostCmdRoute_t;
@@ -330,10 +329,7 @@ static void Cmd_Hold(uint32_t seq, const char *arg, uint32_t now)
     {
         cmd.type = MOTION_CMD_REM_HOLD_STOP;
         HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
-        if ((seq != 0U) || (st != HAL_OK))
-        {
-            ReplyMotionStatus(seq, "HOLD", st);
-        }
+        ReplyMotionStatus(seq, "HOLD", st);
         return;
     }
 
@@ -399,11 +395,7 @@ static void Cmd_Hold(uint32_t seq, const char *arg, uint32_t now)
     cmd.x        = parsed_ux;
     cmd.y        = parsed_uy;
     HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
-    /* 高频摇杆/长按在 seq==0 且成功时静默，避免刷屏占带宽 */
-    if ((seq != 0U) || (st != HAL_OK))
-    {
-        ReplyMotionStatus(seq, "HOLD", st);
-    }
+    ReplyMotionStatus(seq, "HOLD", st);
 }
 
 static void Cmd_ZHold(uint32_t seq, const char *arg, uint32_t now)
@@ -414,10 +406,7 @@ static void Cmd_ZHold(uint32_t seq, const char *arg, uint32_t now)
     {
         cmd.type = MOTION_CMD_Z_HOLD_STOP;
         HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
-        if ((seq != 0U) || (st != HAL_OK))
-        {
-            ReplyMotionStatus(seq, "Z_HOLD", st);
-        }
+        ReplyMotionStatus(seq, "Z_HOLD", st);
         return;
     }
 
@@ -447,10 +436,7 @@ static void Cmd_ZHold(uint32_t seq, const char *arg, uint32_t now)
     cmd.type  = MOTION_CMD_Z_HOLD_SET;
     cmd.z_dir = zd;
     HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
-    if ((seq != 0U) || (st != HAL_OK))
-    {
-        ReplyMotionStatus(seq, "Z_HOLD", st);
-    }
+    ReplyMotionStatus(seq, "Z_HOLD", st);
 }
 
 static void Cmd_ZZero(uint32_t seq, const char *arg, uint32_t now)
@@ -507,77 +493,42 @@ static void Cmd_GotoYMax(uint32_t seq, const char *arg, uint32_t now)
     Cmd_GotoPreset(seq, "GOTO_YMAX", snap.x_mm, COREXY_MAX_Y_MM, 85U, now);
 }
 
-static void Cmd_GotoAbs(uint32_t seq, const char *arg, uint32_t now)
+/* GOTO and STEP share syntax and validation; preserve command-specific defaults/errors. */
+static void Cmd_MoveXY(uint32_t seq, const char *arg, uint32_t now, uint8_t relative)
 {
-    const char *next = NULL;
-    float tx = 0.0f;
-    float ty = 0.0f;
-    if ((ParseFloatStrict(arg, &tx, &next) == 0U) || (next == NULL) || (*next != ','))
-    {
-        HostLink_SendNak(seq, "GOTO", HOST_ERR_BAD_ARG, "EXPECT_X_Y");
+    const char *name = relative ? "STEP" : "GOTO";
+    MotionCmd_t cmd = {
+        .type = relative ? MOTION_CMD_GOTO_REL : MOTION_CMD_GOTO_ABS,
+        .rpm = relative ? 65U : 80U
+    };
+    const char *next;
+    if (!ParseFloatStrict(arg, &cmd.x, &next) || *next != ',') {
+        HostLink_SendNak(seq, name, HOST_ERR_BAD_ARG, relative ? "EXPECT_DX_DY" : "EXPECT_X_Y");
         return;
     }
-
-    const char *next2 = NULL;
-    if (ParseFloatStrict(next + 1, &ty, &next2) == 0U)
-    {
-        HostLink_SendNak(seq, "GOTO", HOST_ERR_BAD_ARG, "BAD_Y");
+    if (!ParseFloatStrict(next + 1, &cmd.y, &next)) {
+        HostLink_SendNak(seq, name, HOST_ERR_BAD_ARG, relative ? "BAD_DY" : "BAD_Y");
         return;
     }
-
-    uint16_t rpm = 80U;
-    if ((next2 != NULL) && (*next2 == ','))
-    {
-        int32_t r = 0;
-        if ((ParseIntStrict(next2 + 1, &r, NULL) == 0U) || (r < 8) || (r > (int32_t)CIRCLE_MAX_RPM))
-        {
-            HostLink_SendNak(seq, "GOTO", HOST_ERR_BAD_ARG, "BAD_RPM");
+    if (*next == ',') {
+        int32_t rpm;
+        if (!ParseIntStrict(next + 1, &rpm, NULL) || rpm < 8 || rpm > (int32_t)CIRCLE_MAX_RPM) {
+            HostLink_SendNak(seq, name, HOST_ERR_BAD_ARG, "BAD_RPM");
             return;
         }
-        rpm = (uint16_t)r;
+        cmd.rpm = (uint16_t)rpm;
     }
+    ReplyMotionStatus(seq, name, DispatchMotion(&cmd, now));
+}
 
-    Cmd_GotoPreset(seq, "GOTO", tx, ty, rpm, now);
+static void Cmd_GotoAbs(uint32_t seq, const char *arg, uint32_t now)
+{
+    Cmd_MoveXY(seq, arg, now, 0U);
 }
 
 static void Cmd_StepRel(uint32_t seq, const char *arg, uint32_t now)
 {
-    const char *next = NULL;
-    float dx = 0.0f;
-    float dy = 0.0f;
-    if ((ParseFloatStrict(arg, &dx, &next) == 0U) || (next == NULL) || (*next != ','))
-    {
-        HostLink_SendNak(seq, "STEP", HOST_ERR_BAD_ARG, "EXPECT_DX_DY");
-        return;
-    }
-
-    const char *next2 = NULL;
-    if (ParseFloatStrict(next + 1, &dy, &next2) == 0U)
-    {
-        HostLink_SendNak(seq, "STEP", HOST_ERR_BAD_ARG, "BAD_DY");
-        return;
-    }
-
-    uint16_t rpm = 65U;
-    if ((next2 != NULL) && (*next2 == ','))
-    {
-        int32_t r = 0;
-        if ((ParseIntStrict(next2 + 1, &r, NULL) == 0U) || (r < 8) || (r > (int32_t)CIRCLE_MAX_RPM))
-        {
-            HostLink_SendNak(seq, "STEP", HOST_ERR_BAD_ARG, "BAD_RPM");
-            return;
-        }
-        rpm = (uint16_t)r;
-    }
-
-    MotionCmd_t cmd = {
-        .type = MOTION_CMD_GOTO_REL,
-        .x    = dx,
-        .y    = dy,
-        .rpm  = rpm
-    };
-    HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
-    ReplyMotionStatus(seq, "STEP", st);
+    Cmd_MoveXY(seq, arg, now, 1U);
 }
 
 static void Cmd_XyZero(uint32_t seq, const char *arg, uint32_t now)
@@ -699,36 +650,36 @@ static void Cmd_Shape(uint32_t seq, const char *arg, uint32_t now)
 
 static const HostCmdRoute_t s_cmd_routes[] = {
     /* 系统、诊断与 OTA 入口 */
-    { "PING",        "PING",        1U, Cmd_Ping          },
-    { "VER",         "VER",         1U, Cmd_Ver           },
-    { "INFO",        "INFO",        1U, Cmd_Info          },
-    { "TEL=",        "TEL",         0U, Cmd_TelemetryCtrl },
-    { "OTA_ENTER",   "OTA_ENTER",   1U, Cmd_OtaEnter      },
-    { "BOOT",        "OTA_ENTER",   1U, Cmd_OtaEnter      },
+    { "PING",        1U, Cmd_Ping          },
+    { "VER",         1U, Cmd_Ver           },
+    { "INFO",        1U, Cmd_Info          },
+    { "TEL=",        0U, Cmd_TelemetryCtrl },
+    { "OTA_ENTER",   1U, Cmd_OtaEnter      },
+    { "BOOT",        1U, Cmd_OtaEnter      },
 
     /* 急停、常规停与锁轴使能 */
-    { "ESTOP",       "ESTOP",       1U, Cmd_Estop         },
-    { "STOP",        "STOP",        1U, Cmd_Stop          },
-    { "GOTO_STOP",   "STOP",        1U, Cmd_Stop          },
-    { "EN=",         "EN",          0U, Cmd_Enable        },
+    { "ESTOP",       1U, Cmd_Estop         },
+    { "STOP",        1U, Cmd_Stop          },
+    { "GOTO_STOP",   1U, Cmd_Stop          },
+    { "EN=",         0U, Cmd_Enable        },
 
     /* XY 连续/摇杆移动与 Z 轴丝杆 */
-    { "HOLD=",       "HOLD",        0U, Cmd_Hold          },
-    { "Z_HOLD=",     "Z_HOLD",      0U, Cmd_ZHold         },
-    { "Z_ZERO",      "Z_ZERO",      1U, Cmd_ZZero         },
+    { "HOLD=",       0U, Cmd_Hold          },
+    { "Z_HOLD=",     0U, Cmd_ZHold         },
+    { "Z_ZERO",      1U, Cmd_ZZero         },
 
     /* 定点、软件设零与图形演示 */
-    { "XY_ZERO",     "XY_ZERO",     1U, Cmd_XyZero        },
-    { "SET_ZERO=",   "SET_ZERO",    0U, Cmd_SetZero       },
-    { "GOTO_ZERO",   "GOTO_ZERO",   1U, Cmd_GotoZero      },
-    { "GOTO_CENTER", "GOTO_CENTER", 1U, Cmd_GotoCenter    },
-    { "GOTO_XMAX",   "GOTO_XMAX",   1U, Cmd_GotoXMax      },
-    { "GOTO_YMAX",   "GOTO_YMAX",   1U, Cmd_GotoYMax      },
-    { "GOTO_MAX",    "GOTO_MAX",    1U, Cmd_GotoMax       },
-    { "GOTO=",       "GOTO",        0U, Cmd_GotoAbs       },
-    { "STEP=",       "STEP",        0U, Cmd_StepRel       },
-    { "DEMO=",       "DEMO",        0U, Cmd_Demo          },
-    { "SHAPE=",      "SHAPE",       0U, Cmd_Shape         }
+    { "XY_ZERO",     1U, Cmd_XyZero        },
+    { "SET_ZERO=",   0U, Cmd_SetZero       },
+    { "GOTO_ZERO",   1U, Cmd_GotoZero      },
+    { "GOTO_CENTER", 1U, Cmd_GotoCenter    },
+    { "GOTO_XMAX",   1U, Cmd_GotoXMax      },
+    { "GOTO_YMAX",   1U, Cmd_GotoYMax      },
+    { "GOTO_MAX",    1U, Cmd_GotoMax       },
+    { "GOTO=",       0U, Cmd_GotoAbs       },
+    { "STEP=",       0U, Cmd_StepRel       },
+    { "DEMO=",       0U, Cmd_Demo          },
+    { "SHAPE=",      0U, Cmd_Shape         }
 };
 
 /* Protocol v3: one outstanding command, strictly increasing sequence numbers.
@@ -758,12 +709,12 @@ static void HandleLine(char *line, uint32_t now)
         return;
     }
     /* ESTOP remains available even before a handshake or after a timeout. */
-    if (!strcmp(command, "ESTOP")) StopHostMotion();
     if (!s_session_ready && strcmp(command, "HELLO") && strcmp(command, "ESTOP")) {
         HostLink_SendNak(seq, "SESSION", HOST_ERR_REJECTED, "HELLO_REQUIRED");
         return;
     }
     HostSequenceResult_t order = HostProto_Sequence(&s_sequence, seq, command);
+    if (order != HOST_SEQ_NEW && !strcmp(command, "ESTOP")) StopHostMotion();
     if (order == HOST_SEQ_DUPLICATE) {
         if (s_cached_length) (void)BspUsbCdc_SendAsync((const uint8_t *)s_cached_response, (uint16_t)s_cached_length);
         return;

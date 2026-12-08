@@ -7,6 +7,7 @@
 
 static uint32_t tick;
 static unsigned moves, stops;
+static MotionCmd_t last_motion;
 static uint8_t connect_event, disconnect_event, overflow_event, telemetry_enabled;
 static char input[4096], output[8192];
 static size_t input_len, input_pos, output_len;
@@ -28,6 +29,7 @@ uint8_t BspUsbCdc_FlushTx(uint32_t ms) { (void)ms; return 1; }
 void BspUsbCdc_DeInitForReset(uint32_t ms) { (void)ms; }
 HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now) {
     (void)now;
+    last_motion = *cmd;
     if (cmd->type == MOTION_CMD_ESTOP) stops++; else moves++;
     return HAL_OK;
 }
@@ -85,6 +87,26 @@ int main(void) {
     float f; int32_t i;
     assert(!ParseFloatStrict("NAN",&f,NULL)); assert(!ParseFloatStrict("1E9",&f,NULL));
     assert(!ParseIntStrict("8JUNK",&i,NULL));
+    /* ESTOP must execute exactly once per frame, including retry/stale cases. */
+    before=stops; clear_output(); send_command(4,"ESTOP");
+    assert(stops==before+1 && strstr(output,"ACK,4,ESTOP"));
+    before=stops; send_command(4,"ESTOP"); assert(stops==before+1);
+    before=stops; clear_output(); send_command(2,"ESTOP");
+    assert(stops==before+1 && strstr(output,"STALE_SEQ"));
+    before=stops; clear_output(); send_command(5,"PING"); send_command(5,"ESTOP");
+    assert(stops==before+1 && strstr(output,"SEQ_CONFLICT"));
+    send_command(6,"GOTO=12.5,-3.25");
+    assert(last_motion.type==MOTION_CMD_GOTO_ABS && last_motion.rpm==80);
+    assert(last_motion.x==12.5f && last_motion.y==-3.25f && last_motion.from_remote);
+    send_command(7,"STEP=-1,2");
+    assert(last_motion.type==MOTION_CMD_GOTO_REL && last_motion.rpm==65);
+    send_command(8,"STEP=1,2,60"); assert(last_motion.rpm==60);
+    unsigned previous_moves=moves;
+    clear_output(); send_command(9,"GOTO=1,"); assert(strstr(output,"BAD_Y"));
+    send_command(10,"STEP=1,2,60,1"); send_command(11,"GOTO=1,2,");
+    assert(moves==previous_moves);
+    tick+=1000; HostLink_ProcessRx(tick);
+    before=stops; send_command(12,"ESTOP"); assert(stops==before+1 && !s_session_ready);
     puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments and disconnect passed");
     return 0;
 }

@@ -17,7 +17,7 @@ extern "C" {
 #include <stdint.h>
 
 /* 初始化 OTA 会话状态机 */
-void BootOta_Init(BootReason_t enter_reason, uint8_t app_valid, uint32_t cur_app_ver, uint8_t reserved);
+void BootOta_Init(BootReason_t enter_reason, uint8_t app_valid, uint32_t cur_app_ver);
 
 /* 主动发送 OTA_EVT_READY (0x80) 就绪广播帧 */
 void BootOta_SendReadyEvent(void);

@@ -150,9 +150,8 @@ static void FillInfoPayload(OtaInfoPayload_t *info)
 
 /* ======================== 命令分发处理 ======================== */
 
-static void ExecuteValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, uint16_t len, uint32_t now)
+static void ExecuteValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, uint16_t len)
 {
-    (void)now;
     if (((cmd == OTA_CMD_HELLO) || (cmd == OTA_CMD_VERIFY) ||
          (cmd == OTA_CMD_REBOOT) || (cmd == OTA_CMD_ABORT)) && len != 0U) {
         SendNack(seq, cmd, OTA_ERR_BAD_LEN, len);
@@ -368,7 +367,7 @@ static void ExecuteValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload,
     }
 }
 
-static void HandleValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, uint16_t len, uint32_t now)
+static void HandleValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, uint16_t len)
 {
     if (s_request_valid && seq == s_request_seq) {
         if (cmd == s_request_cmd && len == s_request_len && !memcmp(payload, s_request_cache, len))
@@ -382,20 +381,19 @@ static void HandleValidFrame(uint8_t cmd, uint16_t seq, const uint8_t *payload, 
     }
     s_request_valid = 1U; s_request_seq = seq; s_request_cmd = cmd; s_request_len = len;
     memcpy(s_request_cache, payload, len); s_reply_len = 0U; s_record_reply = 1U;
-    ExecuteValidFrame(cmd, seq, payload, len, now);
+    ExecuteValidFrame(cmd, seq, payload, len);
     s_record_reply = 0U;
 }
 
 /* ======================== 对外接口 ======================== */
 
-void BootOta_Init(BootReason_t enter_reason, uint8_t app_valid, uint32_t cur_app_ver, uint8_t reserved)
+void BootOta_Init(BootReason_t enter_reason, uint8_t app_valid, uint32_t cur_app_ver)
 {
     memset(&s_ota, 0, sizeof(s_ota));
     s_request_valid = 0U; s_record_reply = 0U;
     s_ota.enter_reason = enter_reason;
     s_ota.app_valid    = app_valid;
     s_ota.cur_app_ver  = cur_app_ver;
-    (void)reserved;
 }
 
 void BootOta_SendReadyEvent(void)
@@ -518,24 +516,8 @@ void BootOta_Poll(uint32_t now)
             s_ota.rx_crc  |= (uint16_t)((uint16_t)b << 8);
             s_ota.rx_state = RX_WAIT_SOF0;
 
-            /* 计算 VER..PAYLOAD 的流式 CRC16-CCITT */
-            uint16_t crc = 0xFFFFU;
-            for (uint16_t i = 0U; i < 6U; i++)
-            {
-                crc ^= (uint16_t)((uint16_t)s_ota.rx_hdr[i] << 8);
-                for (uint8_t bit = 0U; bit < 8U; bit++)
-                {
-                    crc = ((crc & 0x8000U) != 0U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
-                }
-            }
-            for (uint16_t i = 0U; i < s_ota.rx_len; i++)
-            {
-                crc ^= (uint16_t)((uint16_t)s_ota.rx_payload[i] << 8);
-                for (uint8_t bit = 0U; bit < 8U; bit++)
-                {
-                    crc = ((crc & 0x8000U) != 0U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
-                }
-            }
+            uint16_t crc = Crc16_Ccitt(s_ota.rx_hdr, sizeof(s_ota.rx_hdr));
+            crc = Crc16_CcittUpdate(crc, s_ota.rx_payload, s_ota.rx_len);
 
             if (crc != s_ota.rx_crc)
             {
@@ -543,7 +525,7 @@ void BootOta_Poll(uint32_t now)
             }
             else
             {
-                HandleValidFrame(s_ota.rx_hdr[1], s_ota.rx_seq, s_ota.rx_payload, s_ota.rx_len, now);
+                HandleValidFrame(s_ota.rx_hdr[1], s_ota.rx_seq, s_ota.rx_payload, s_ota.rx_len);
             }
             break;
         }

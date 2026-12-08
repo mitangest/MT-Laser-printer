@@ -70,6 +70,6 @@ python stm32/tools/usb_host.py flash stm32/build/Release/stm32.bin
 
 重新生成 CubeMX 后必须检查自定义双目标 CMake、两份链接脚本、信箱、用户回调和 App 向量表重定位。删除文件按本仓库要求通过 Windows 回收站完成。
 
-旧 [串口协议](串口通信协议说明书.md)、[ESP32 协议](docs/esp32_stm32_protocol.md) 和 [交接指南](project_handover_guide.md) 保留作历史参考，通信部分已由 USB v3 规范替代。
+[交接指南](project_handover_guide.md) 保留作历史参考，通信部分已由 USB v3 规范替代；最新清理结果见 [代码审查记录](docs/code_review.md)。
 
 当前验证包括 Debug/Release 构建、原生 C 状态机测试、Python 工具测试和固件镜像检查；尚未进行目标板 USB 枚举、三轴运动、断连停车或真实 Flash 升级实测。

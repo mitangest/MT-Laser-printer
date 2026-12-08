@@ -21,6 +21,8 @@ extern "C" {
   *         测试向量: "123456789" -> 0x29B1
   */
 uint16_t Crc16_Ccitt(const uint8_t *data, size_t len);
+/* Continue CRC over discontiguous buffers; initial state is 0xFFFF. */
+uint16_t Crc16_CcittUpdate(uint16_t crc, const uint8_t *data, size_t len);
 
 /**
   * @brief  标准 IEEE 802.3 CRC32 (流式与一次性接口)

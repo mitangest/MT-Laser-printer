@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    motion_manager.c
-  * @brief   统一运动状态机仲裁器、CoordHold 长按/摇杆引擎与兼容外部控制 API 实现
+  * @brief   统一运动状态机仲裁器、CoordHold 长按/摇杆引擎与运动命令分发实现
   ******************************************************************************
   */
 
@@ -9,7 +9,6 @@
 #include "app_config.h"
 #include "bsp_uart_bus.h"
 #include "corexy_kinematics.h"
-#include "emm42_ctrl.h"
 #include "emm42_motor.h"
 #include "motion_traj.h"
 #include "z_axis_ctrl.h"
@@ -52,6 +51,10 @@ typedef struct
 } MotionMgrCtx_t;
 
 static MotionMgrCtx_t s_mgr;
+
+static void SetAllEnable(uint8_t enable);
+static void ToggleAllEnable(void);
+static void EmergencyStopAll(void);
 
 /* ======================== Hook 转发辅助 ======================== */
 
@@ -147,7 +150,7 @@ static void EnsureCoreXYEnabledAndAnchored(void)
 
 static void Bridge_EstopAll(void)
 {
-    Emm42_EmergencyStopAll();
+    EmergencyStopAll();
 }
 
 static void Bridge_UpdateRtRpm(uint16_t rpm)
@@ -548,7 +551,7 @@ void Motion_KeepAliveTick(uint32_t now)
         if ((now - s_mgr.last_guard_tick) >= BOOT_DISABLE_GUARD_MS)
         {
             s_mgr.last_guard_tick = now;
-            Emm42_SetAllEnable(0U);
+            SetAllEnable(0U);
             HAL_Delay(2U);
 
             for (uint8_t i = 0U; i < (uint8_t)MOTOR_COUNT; i++)
@@ -640,7 +643,7 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
         MotionTraj_GotoForceIdle();
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
         ZAxis_StopRemote();
-        Emm42_SetAllEnable(cmd->param_u8);
+        SetAllEnable(cmd->param_u8);
         HookNotifyUrgent();
         return HAL_OK;
 
@@ -651,7 +654,7 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
         ResetHoldMotionState(1U);
         ZAxis_AbortAll(now, 0U);
         s_mgr.coord_wait_release = 1U;
-        Emm42_ToggleAllEnable();
+        ToggleAllEnable();
         HookNotifyUrgent();
         return HAL_OK;
 
@@ -879,79 +882,9 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
     out->state_code   = ComputeStateCode();
 }
 
-/* ======================== 兼容原 emm42_ctrl.h 全量外部 API ======================== */
+/* ======================== 内部电机使能与急停 ======================== */
 
-HAL_StatusTypeDef Emm42_MotorEnable(MotorId_t id, uint8_t enable)
-{
-    HAL_StatusTypeDef ret = Emm42Motor_Enable(id, enable);
-    if (ret == HAL_OK)
-    {
-        s_mgr.all_enabled = Emm42Motor_IsAnyEnabled();
-    }
-    return ret;
-}
-
-HAL_StatusTypeDef Emm42_MotorMovePulses(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc,
-                                        uint32_t pulses, uint8_t is_absolute)
-{
-    return Emm42Motor_MovePulses(id, dir, rpm, acc, pulses, is_absolute);
-}
-
-HAL_StatusTypeDef Emm42_MotorMoveAngleDeg(MotorId_t id, uint8_t dir, float angle_deg,
-                                          uint16_t rpm, uint8_t acc, uint8_t is_absolute)
-{
-    return Emm42Motor_MoveAngleDeg(id, dir, angle_deg, rpm, acc, is_absolute);
-}
-
-HAL_StatusTypeDef Emm42_DualMoveAngleDeg(uint8_t dir1, float angle1_deg,
-                                         uint8_t dir2, float angle2_deg,
-                                         uint16_t rpm, uint8_t acc)
-{
-    return CoreXYKin_DualMoveAngleDeg(dir1, angle1_deg, dir2, angle2_deg, rpm, acc);
-}
-
-HAL_StatusTypeDef Emm42_MotorSetVelocity(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc)
-{
-    return Emm42Motor_SetVelocity(id, dir, rpm, acc);
-}
-
-HAL_StatusTypeDef Emm42_MotorStart(MotorId_t id)
-{
-    HAL_StatusTypeDef ret = Emm42Motor_Start(id);
-    if (ret == HAL_OK)
-    {
-        s_mgr.all_enabled = 1U;
-    }
-    return ret;
-}
-
-HAL_StatusTypeDef Emm42_MotorStop(MotorId_t id)
-{
-    return Emm42Motor_Stop(id);
-}
-
-HAL_StatusTypeDef Emm42_MotorEmergencyStop(MotorId_t id)
-{
-    return Emm42Motor_EmergencyStop(id);
-}
-
-HAL_StatusTypeDef Emm42_MotorToggleRun(MotorId_t id)
-{
-    return Emm42Motor_ToggleRun(id);
-}
-
-HAL_StatusTypeDef Emm42_MotorReadStatusFlags(MotorId_t id) { return Emm42Motor_ReadStatusFlags(id); }
-HAL_StatusTypeDef Emm42_MotorReadPosition(MotorId_t id)    { return Emm42Motor_ReadPosition(id); }
-HAL_StatusTypeDef Emm42_MotorReadConfig(MotorId_t id)      { return Emm42Motor_ReadConfig(id); }
-HAL_StatusTypeDef Emm42_MotorClearPosition(MotorId_t id)   { return Emm42Motor_ClearPosition(id); }
-HAL_StatusTypeDef Emm42_MotorClearStall(MotorId_t id)      { return Emm42Motor_ClearStall(id); }
-
-void Emm42_MotorSetTargetRPM(MotorId_t id, uint16_t rpm)         { Emm42Motor_SetTargetRPM(id, rpm); }
-void Emm42_MotorSetDirection(MotorId_t id, uint8_t dir)          { Emm42Motor_SetDirection(id, dir); }
-void Emm42_MotorSetProtocol(MotorId_t id, Emm42_Protocol_t proto){ Emm42Motor_SetProtocol(id, proto); }
-const MotorState_t *Emm42_GetMotorState(MotorId_t id)            { return Emm42Motor_GetState(id); }
-
-void Emm42_SetAllEnable(uint8_t enable)
+static void SetAllEnable(uint8_t enable)
 {
     uint8_t en = (enable != 0U) ? 1U : 0U;
 
@@ -1007,29 +940,19 @@ void Emm42_SetAllEnable(uint8_t enable)
     s_mgr.all_enabled = en;
 }
 
-void Emm42_ToggleAllEnable(void)
+static void ToggleAllEnable(void)
 {
     if ((s_mgr.all_enabled != 0U) || (Emm42Motor_IsAnyEnabled() != 0U))
     {
-        Emm42_SetAllEnable(0U);
+        SetAllEnable(0U);
     }
     else
     {
-        Emm42_SetAllEnable(1U);
+        SetAllEnable(1U);
     }
 }
 
-void Emm42_StopAll(void)
-{
-    LatchAllAbortPositions(HAL_GetTick());
-    MotionTraj_DemoForceIdle();
-    MotionTraj_GotoForceIdle();
-    s_mgr.rt_rpm = 0U;
-    (void)Emm42Motor_Stop(MOTOR_1);
-    (void)Emm42Motor_Stop(MOTOR_2);
-}
-
-void Emm42_EmergencyStopAll(void)
+static void EmergencyStopAll(void)
 {
     uint32_t now = HAL_GetTick();
     const MotorState_t *m3 = Emm42Motor_GetState(MOTOR_3);
@@ -1045,216 +968,4 @@ void Emm42_EmergencyStopAll(void)
     {
         ZAxis_AbortAll(now, 1U);
     }
-}
-
-uint8_t Emm42_IsAllEnabled(void)
-{
-    return s_mgr.all_enabled;
-}
-
-HAL_StatusTypeDef CoreXY_MoveLeftTurns(float turns)
-{
-    if (turns <= 0.0f) return HAL_OK;
-    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->x_homed_ok != 0U) && (kin->cur_x_mm <= 0.01f))
-    {
-        return HAL_ERROR;
-    }
-#endif
-    EnsureCoreXYEnabledAndAnchored();
-    float prev_x_mm = kin->cur_x_mm;
-    kin->cur_x_mm  -= turns * COREXY_BELT_MM_PER_REV;
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->x_homed_ok != 0U) && (kin->cur_x_mm < 0.0f))
-    {
-        kin->cur_x_mm = 0.0f;
-    }
-#endif
-    HAL_StatusTypeDef ret = CoreXYKin_MoveToAbsCurrentMM(MOTOR_DEFAULT_RPM, MOTOR_DEFAULT_ACC, 0U);
-    if (ret != HAL_OK)
-    {
-        kin->cur_x_mm = prev_x_mm;
-    }
-    return ret;
-}
-
-HAL_StatusTypeDef CoreXY_MoveRightTurns(float turns)
-{
-    if (turns <= 0.0f) return HAL_OK;
-    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->x_homed_ok != 0U) && (kin->cur_x_mm >= (COREXY_MAX_X_MM - 0.01f)))
-    {
-        return HAL_ERROR;
-    }
-#endif
-    EnsureCoreXYEnabledAndAnchored();
-    float prev_x_mm = kin->cur_x_mm;
-    kin->cur_x_mm  += turns * COREXY_BELT_MM_PER_REV;
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->x_homed_ok != 0U) && (kin->cur_x_mm > COREXY_MAX_X_MM))
-    {
-        kin->cur_x_mm = COREXY_MAX_X_MM;
-    }
-#endif
-    HAL_StatusTypeDef ret = CoreXYKin_MoveToAbsCurrentMM(MOTOR_DEFAULT_RPM, MOTOR_DEFAULT_ACC, 0U);
-    if (ret != HAL_OK)
-    {
-        kin->cur_x_mm = prev_x_mm;
-    }
-    return ret;
-}
-
-HAL_StatusTypeDef CoreXY_MoveBackTurns(float turns)
-{
-    if (turns <= 0.0f) return HAL_OK;
-    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->y_homed_ok != 0U) && (kin->cur_y_mm >= (COREXY_MAX_Y_MM - 0.01f)))
-    {
-        return HAL_ERROR;
-    }
-#endif
-    EnsureCoreXYEnabledAndAnchored();
-    float prev_y_mm = kin->cur_y_mm;
-    kin->cur_y_mm  += turns * COREXY_BELT_MM_PER_REV;
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->y_homed_ok != 0U) && (kin->cur_y_mm > COREXY_MAX_Y_MM))
-    {
-        kin->cur_y_mm = COREXY_MAX_Y_MM;
-    }
-#endif
-    HAL_StatusTypeDef ret = CoreXYKin_MoveToAbsCurrentMM(MOTOR_DEFAULT_RPM, MOTOR_DEFAULT_ACC, 0U);
-    if (ret != HAL_OK)
-    {
-        kin->cur_y_mm = prev_y_mm;
-    }
-    return ret;
-}
-
-HAL_StatusTypeDef CoreXY_MoveFrontTurns(float turns)
-{
-    if (turns <= 0.0f) return HAL_OK;
-    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->y_homed_ok != 0U) && (kin->cur_y_mm <= 0.01f))
-    {
-        return HAL_ERROR;
-    }
-#endif
-    EnsureCoreXYEnabledAndAnchored();
-    float prev_y_mm = kin->cur_y_mm;
-    kin->cur_y_mm  -= turns * COREXY_BELT_MM_PER_REV;
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->y_homed_ok != 0U) && (kin->cur_y_mm < 0.0f))
-    {
-        kin->cur_y_mm = 0.0f;
-    }
-#endif
-    HAL_StatusTypeDef ret = CoreXYKin_MoveToAbsCurrentMM(MOTOR_DEFAULT_RPM, MOTOR_DEFAULT_ACC, 0U);
-    if (ret != HAL_OK)
-    {
-        kin->cur_y_mm = prev_y_mm;
-    }
-    return ret;
-}
-
-/* 兼容原语义：dx_mm > 0 向右 (+X)，dy_mm > 0 向前 (-Y，与工作台 Y 轴反向) */
-HAL_StatusTypeDef CoreXY_MoveDeltaXY_MM(float dx_mm, float dy_mm, uint16_t rpm, uint8_t acc)
-{
-    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
-
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if ((kin->x_homed_ok != 0U) && (dx_mm < -0.01f) && (kin->cur_x_mm <= 0.01f)) return HAL_ERROR;
-    if ((kin->y_homed_ok != 0U) && (dy_mm >  0.01f) && (kin->cur_y_mm <= 0.01f)) return HAL_ERROR;
-    if ((kin->x_homed_ok != 0U) && (dx_mm >  0.01f) && (kin->cur_x_mm >= COREXY_MAX_X_MM)) return HAL_ERROR;
-    if ((kin->y_homed_ok != 0U) && (dy_mm < -0.01f) && (kin->cur_y_mm >= COREXY_MAX_Y_MM)) return HAL_ERROR;
-#endif
-
-    EnsureCoreXYEnabledAndAnchored();
-    float prev_x_mm = kin->cur_x_mm;
-    float prev_y_mm = kin->cur_y_mm;
-    kin->cur_x_mm  += dx_mm;
-    kin->cur_y_mm  -= dy_mm;
-#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if (kin->x_homed_ok != 0U)
-    {
-        if (kin->cur_x_mm < 0.0f)            kin->cur_x_mm = 0.0f;
-        if (kin->cur_x_mm > COREXY_MAX_X_MM) kin->cur_x_mm = COREXY_MAX_X_MM;
-    }
-    if (kin->y_homed_ok != 0U)
-    {
-        if (kin->cur_y_mm < 0.0f)            kin->cur_y_mm = 0.0f;
-        if (kin->cur_y_mm > COREXY_MAX_Y_MM) kin->cur_y_mm = COREXY_MAX_Y_MM;
-    }
-#endif
-
-    HAL_StatusTypeDef ret = CoreXYKin_MoveToAbsCurrentMM(rpm, acc, 0U);
-    if (ret == HAL_OK)
-    {
-        return HAL_OK;
-    }
-
-    kin->cur_x_mm = prev_x_mm;
-    kin->cur_y_mm = prev_y_mm;
-    return HAL_ERROR;
-}
-
-HAL_StatusTypeDef CoreXY_StartGotoMM(float target_x_mm, float target_y_mm, uint16_t max_rpm)
-{
-    MotionCmd_t cmd = {0};
-    cmd.type = MOTION_CMD_GOTO_ABS;
-    cmd.x    = target_x_mm;
-    cmd.y    = target_y_mm;
-    cmd.rpm  = max_rpm;
-    return Motion_DispatchCmd(&cmd, HAL_GetTick());
-}
-
-void CoreXY_StopGoto(void)
-{
-    MotionTraj_GotoStop();
-}
-
-uint8_t CoreXY_IsGotoActive(void)
-{
-    return MotionTraj_IsGotoActive();
-}
-
-void CoreXY_DemoStart(DemoShape_t shape)
-{
-    MotionCmd_t cmd = {0};
-    cmd.type  = MOTION_CMD_DEMO_START;
-    cmd.shape = shape;
-    (void)Motion_DispatchCmd(&cmd, HAL_GetTick());
-}
-
-void CoreXY_DemoStop(void)
-{
-    MotionTraj_DemoStop();
-}
-
-void CoreXY_DemoToggle(DemoShape_t shape)
-{
-    if ((MotionTraj_IsDemoActive() != 0U) && (MotionTraj_GetDemoPhase() != DEMO_RAMP_OUT))
-    {
-        CoreXY_DemoStop();
-    }
-    else if (MotionTraj_IsDemoActive() == 0U)
-    {
-        CoreXY_DemoStart(shape);
-    }
-}
-
-uint8_t CoreXY_IsDemoActive(void)   { return MotionTraj_IsDemoActive(); }
-void CoreXY_CircleStart(void)       { CoreXY_DemoStart(DEMO_SHAPE_CIRCLE); }
-void CoreXY_CircleStop(void)        { CoreXY_DemoStop(); }
-void CoreXY_CircleToggle(void)      { CoreXY_DemoToggle(DEMO_SHAPE_CIRCLE); }
-uint8_t CoreXY_IsCircleActive(void) { return MotionTraj_IsDemoActive(); }
-
-void CoreXY_GetCurrentPositionMM(float *out_x_mm, float *out_y_mm)
-{
-    const CoreXYKinState_t *kin = CoreXYKin_GetState();
-    if (out_x_mm != NULL) *out_x_mm = kin->cur_x_mm;
-    if (out_y_mm != NULL) *out_y_mm = kin->cur_y_mm;
 }
