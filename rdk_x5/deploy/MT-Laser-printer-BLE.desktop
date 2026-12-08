@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=MT-Laser-printer BLE 控制台
+GenericName=Laser Printer BLE Control Console
+Comment=MT-Laser-printer RDK X5 蓝牙上位机与 STM32 远程 OTA
+Exec=/opt/mt-laser-rdkx5-ble/deploy/start_desktop.sh
+Path=/opt/mt-laser-rdkx5-ble
+Icon=bluetooth
+Terminal=false
+Categories=Utility;Development;Engineering;
+StartupNotify=true
+StartupWMClass=MTLaserBleControl

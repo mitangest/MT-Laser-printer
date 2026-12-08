@@ -1,0 +1,85 @@
+# ==============================================================================
+# MT-Laser-printer 整机仓库（STM32 + ESP32 + RDK X5）统一 .gitignore
+# ==============================================================================
+
+# 1. 通用构建目录与 CMake / Ninja 中间文件
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CMakeUserPresets.json
+compile_commands.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+Testing/
+
+# 2. ARM GCC / Clang / 嵌入式编译产物与固件镜像
+*.o
+*.obj
+*.d
+*.su
+*.cyclo
+*.i
+*.ii
+*.a
+*.lib
+*.elf
+*.bin
+*.hex
+*.srec
+*.s19
+*.map
+*.list
+*.lss
+*.dmp
+*.sym
+*.exe
+
+# 3. STM32CubeMX / 调试器 / clangd 临时文件
+mx.scratch
+*.ioc.bak
+.mxproject.bak
+.cache/
+.clangd-index/
+.cproject
+.project
+Debug/
+Release/
+JLinkLog.txt
+*.jlink
+ST-LINK_gdbserver*.log
+openocd*.log
+
+# 4. ESP-IDF 本地构建产物与个人环境配置
+esp32/sdkconfig
+esp32/sdkconfig.old
+esp32/dependencies.lock
+esp32/managed_components/
+esp32/.vscode/settings.json
+
+# 5. Python / RDK X5 缓存与运行期用户配置文件
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+rdk_x5/config.json
+rdk_x5/presets.json
+
+# 6. 编辑器索引与操作系统临时文件
+.vscode/ipch/
+.vscode/browse.vc.db*
+.vscode/*.log
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

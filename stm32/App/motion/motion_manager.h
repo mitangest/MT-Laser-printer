@@ -1,0 +1,56 @@
+/**
+  ******************************************************************************
+  * @file    motion_manager.h
+  * @brief   统一运动状态机仲裁器与单写者命令分发入口
+  ******************************************************************************
+  */
+
+#ifndef __MOTION_MANAGER_H
+#define __MOTION_MANAGER_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include "app_types.h"
+#include "main.h"
+
+typedef struct
+{
+    MotionEventCb_t       notify_event;
+    MotionUrgentTelemCb_t notify_urgent;
+} MotionHooks_t;
+
+/* 初始化运动状态机与全部下属子模块（CoreXY、Z轴、轨迹插补） */
+void Motion_Init(const MotionHooks_t *hooks);
+
+/* ======================== 单写者统一命令分发入口 ======================== */
+/* 未来迁移 FreeRTOS 时只需将本函数改为投递至 MotionCmdQueue 即可 */
+HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now);
+
+/* ======================== 调度器周期驱动接口 ======================== */
+/* 1 ms 高频守护：急停后编码器重锚定、软限位保护 */
+void Motion_SafetyTick(uint32_t now);
+
+/* 10 ms 运动控制周期：远程八向与摇杆插补、Z轴100Hz角度环、GOTO与多图形插补 */
+void Motion_ControlTick(uint32_t now);
+
+/* 500 ms 保活维护：首次操作前松轴守护、空闲时电机 0x42 真实细分自动重试 */
+void Motion_KeepAliveTick(uint32_t now);
+
+/* ======================== 状态与图形选择协同接口 ======================== */
+void        Motion_SetWaitRelease(void);
+void        Motion_MarkUserInteracted(void);
+DemoShape_t Motion_GetSelectedShape(void);
+void        Motion_SetSelectedShape(DemoShape_t shape);
+
+/* ======================== 只读状态查询与快照 ======================== */
+MotionMode_t Motion_GetMode(void);
+uint8_t      Motion_IsAllEnabled(void);
+void         Motion_GetSnapshot(MotionSnapshot_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __MOTION_MANAGER_H */

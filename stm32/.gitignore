@@ -1,0 +1,77 @@
+# ==============================================================================
+# MT-Laser-printer (STM32F407VGT6 Bootloader + App / CMake + Ninja) .gitignore
+# ==============================================================================
+
+# 1. CMake / Ninja 构建输出目录与用户本地预设
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CMakeUserPresets.json
+compile_commands.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+Testing/
+
+# 2. ARM GCC / Clang 编链中间文件与固件烧录产物（含 Bootloader / App / Full 镜像）
+*.o
+*.obj
+*.d
+*.su
+*.cyclo
+*.i
+*.ii
+*.a
+*.lib
+*.elf
+*.bin
+*.hex
+*.srec
+*.s19
+*.map
+*.list
+*.lss
+*.dmp
+*.sym
+
+# 3. STM32CubeMX / STM32CubeIDE / clangd / 调试器临时缓存与日志
+mx.scratch
+*.ioc.bak
+.mxproject.bak
+.cache/
+.clangd-index/
+.cproject
+.project
+Debug/
+Release/
+*.log
+*.tmp
+*.bak
+JLinkLog.txt
+*.jlink
+ST-LINK_gdbserver*.log
+openocd*.log
+
+# 4. VS Code 本地索引缓存（保留团队共享的 tasks/launch/settings/extensions/c_cpp_properties）
+.vscode/ipch/
+.vscode/browse.vc.db*
+.vscode/*.log
+
+# 5. 保留 STM32Cube for VS Code 工具链 bundle 与器件声明
+!.settings/
+!.settings/bundles.store.json
+!.settings/ide.store.json
+
+# 6. 辅助脚本与编辑器/操作系统临时文件
+__pycache__/
+*.py[cod]
+.venv/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

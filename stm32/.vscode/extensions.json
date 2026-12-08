@@ -1,0 +1,7 @@
+{
+    "recommendations": [
+        "marus25.cortex-debug",
+        "marus25.cortex-debug-dp-stm32f4",
+        "ms-vscode.cmake-tools"
+    ]
+}

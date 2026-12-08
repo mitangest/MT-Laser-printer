@@ -1,0 +1,2 @@
+## BLE 中继网关固件仅依赖 ESP-IDF 内置组件（bt/NimBLE、driver、esp_partition、nvs_flash），无外部组件依赖
+dependencies: {}

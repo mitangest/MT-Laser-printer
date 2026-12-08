@@ -1,0 +1,3 @@
+# 亚博 RDK X5 (Ubuntu 22.04 ARM64) BLE 上位机依赖
+# HTTP/WebSocket/gzip 与桌面终端均基于 Python 3 标准库，仅需 bleak 驱动 BlueZ BLE
+bleak>=0.21.1

@@ -1,0 +1,63 @@
+/**
+  ******************************************************************************
+  * @file    corexy_kinematics.h
+  * @brief   CoreXY 运动学正逆解、毫米↔脉冲换算、绝对锚点与双电机同步控制
+  ******************************************************************************
+  */
+
+#ifndef __COREXY_KINEMATICS_H
+#define __COREXY_KINEMATICS_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include "app_types.h"
+#include "main.h"
+
+typedef struct
+{
+    float    cur_x_mm;
+    float    cur_y_mm;
+    float    abs_anchor_x_mm;
+    float    abs_anchor_y_mm;
+    int32_t  last_cmd_abs_p[2];
+    int32_t  last_disp_x_mm10;
+    int32_t  last_disp_y_mm10;
+    uint32_t reanchor_after_estop_ms;
+    uint8_t  x_homed_ok;
+    uint8_t  y_homed_ok;
+    uint8_t  origin_valid;
+} CoreXYKinState_t;
+
+void CoreXYKin_Init(void);
+CoreXYKinState_t *CoreXYKin_GetStateMut(void);
+const CoreXYKinState_t *CoreXYKin_GetState(void);
+
+/* 数学与方向辅助 */
+int32_t CoreXYKin_RoundToInt32(float val);
+CoordHoldDir_t CoreXYKin_NearestOctant(float ux, float uy);
+void CoreXYKin_DirToUnitVec(CoordHoldDir_t dir, float rem_ux, float rem_uy,
+                            float *out_ux, float *out_uy);
+
+/* 编码器绝对零点同步与位置变动通知（返回 1 表示 0.1mm 显示值变化） */
+uint8_t CoreXYKin_CheckCoordDispChanged(void);
+void CoreXYKin_SyncCmdAbsPulsesToCurrent(void);
+void CoreXYKin_SyncZeroAnchorHere(void);
+void CoreXYKin_ScheduleReanchorAfterEstop(uint32_t now);
+void CoreXYKin_ClearPendingReanchor(void);
+void CoreXYKin_ProcessPendingReanchor(uint32_t now, uint8_t system_is_idle);
+
+/* 双电机绝对脉冲闭环直达当前 (cur_x_mm, cur_y_mm) */
+HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_t force_send);
+
+/* 双电机独立角度相对运动（用于回零释放微动开关等） */
+HAL_StatusTypeDef CoreXYKin_DualMoveAngleDeg(uint8_t dir1, float angle1_deg,
+                                             uint8_t dir2, float angle2_deg,
+                                             uint16_t rpm, uint8_t acc);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __COREXY_KINEMATICS_H */

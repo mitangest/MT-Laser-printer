@@ -1,0 +1,19 @@
+# 自动规范文本换行，避免跨平台混用
+* text=auto
+
+# Linux / RDK X5 脚本与 systemd 服务配置强制保持 LF 换行
+*.sh text eol=lf
+*.service text eol=lf
+*.desktop text eol=lf
+
+# 明确标记常见二进制文件
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.bin binary
+*.hex binary
+*.elf binary
+*.exe binary
