@@ -1,6 +1,6 @@
 # MT-Laser-printer 整机系统仓库（STM32 + ESP32 + RDK X5）
 
-本仓库统一管理 **MT-Laser-printer 激光打印运动控制平台** 的三端完整源码：**STM32F407VGT6 底层运动控制固件**、**ESP32 NimBLE 蓝牙中继网关固件** 与 **亚博 RDK X5 上位机（桌面端 + 局域网 Web 控制台）**。
+本仓库统一管理 **MT-Laser-printer 激光打印运动控制平台** 的三端完整源码：**STM32F407VET6 底层运动控制固件**、**ESP32 NimBLE 蓝牙中继网关固件** 与 **亚博 RDK X5 上位机（桌面端 + 局域网 Web 控制台）**。
 
 ---
 
@@ -12,7 +12,7 @@
 RDK X5 本地桌面控制台 ────────────┘                                   ↕  BLE GATT (CoreXY_ESP32_B)
                                                                ESP32 NimBLE 中继网关 (esp32/)
                                                                       ↕  UART2 (115200 / OTA 460800)
-                                                               STM32F407VGT6 运动控制器 (stm32/)
+                                                               STM32F407VET6 运动控制器 (stm32/)
                                                                       ↕  USART1 / USART3 / UART5 (DMA)
                                                                CoreXY A/B + Z 轴三台闭环步进电机
 ```
@@ -23,7 +23,7 @@ RDK X5 本地桌面控制台 ────────────┘            
 
 | 目录 | 平台 / 技术栈 | 职责说明 | 子工程文档 |
 | :--- | :--- | :--- | :--- |
-| **`stm32/`** | STM32F407VGT6（168 MHz，CMake + Ninja + ARM GCC） | 48 KB Bootloader + 960 KB App；CoreXY + Z 轴闭环运动控制、软件原点与 `[0..280]×[0..180] mm` 双向软限位、`USART2` 双模式通信与二进制 OTA | [stm32/README.md](stm32/README.md) |
+| **`stm32/`** | STM32F407VET6（168 MHz，CMake + Ninja + ARM GCC） | 48 KB Bootloader + 448 KB App；CoreXY + Z 轴闭环运动控制、软件原点与 `[0..280]×[0..180] mm` 双向软限位、`USART2` 双模式通信与二进制 OTA | [stm32/README.md](stm32/README.md) |
 | **`esp32/`** | ESP32（ESP-IDF v6.1.1 + NimBLE BLE-Only） | BLE ⇄ UART2 低延迟中继网关、BLE 断连自动停车安全守护、1 MB `stm32_ota` 本地暂存校验与 STM32 串口 OTA 烧录代理 | [esp32/README.md](esp32/README.md) |
 | **`rdk_x5/`** | 亚博 RDK X5（Ubuntu 22.04 ARM64 / BlueZ / Python `bleak`） | BLE 中央控制端、原生桌面控制窗口、增强型局域网 Web 控制台（2D 工作台、简易 G-Code 批处理、外框巡边、遥测波形、扫码直连、远程 OTA 与救砖） | [rdk_x5/README.md](rdk_x5/README.md) |
 

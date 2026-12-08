@@ -6,7 +6,7 @@
 
 ## 1. 项目概览与演进基线
 
-**MT Laser printer** 是一套运行在 **STM32F407VGT6 (168 MHz, LQFP100)** 上的 **CoreXY + Z 轴丝杆三电机闭环运动控制固件**（无屏、无实体按键、无限位开关、纯上位机控制架构，内置支持远程串口 OTA 的独立 Bootloader）。
+**MT Laser printer** 是一套运行在 **STM32F407VET6 (168 MHz, LQFP100)** 上的 **CoreXY + Z 轴丝杆三电机闭环运动控制固件**（无屏、无实体按键、无限位开关、纯上位机控制架构，内置支持远程串口 OTA 的独立 Bootloader）。
 
 系统通过三路独立全双工硬件串口驱动三台张大头 Emm42 / X42 闭环步进电机，配合 **ESP32 上位机通信链路**（`USART2`），实现软件原点标定、双向软限位运动控制、实时状态遥测与远程固件 OTA 升级。
 
@@ -15,8 +15,8 @@
 | 项目 | 当前基线配置 |
 | :--- | :--- |
 | **工程与仓库名** | `MT-Laser-printer`（CubeMX 工程名为 `MT_Laser_printer`，CMake 构建产物为 `MT-Laser-printer`、`MT-Laser-printer_boot` 与 `MT-Laser-printer_full`） |
-| **主控芯片** | `STM32F407VGT6`（Cortex-M4F @ 168 MHz，LQFP100，**1024 KB Flash** / 128 KB SRAM + 64 KB CCMRAM） |
-| **Flash 分区规划** | `Bootloader` `48 KB` (`0x08000000`, Sector 0–2) + `OTA Metadata` `16 KB` (`0x0800C000`, Sector 3) + `App` `960 KB` (`0x08010000`, Sector 4–11) + `64 B` NOINIT RAM Mailbox (`0x2001FFC0`) |
+| **主控芯片** | `STM32F407VET6`（Cortex-M4F @ 168 MHz，LQFP100，**512 KB Flash** / 128 KB SRAM + 64 KB CCMRAM） |
+| **Flash 分区规划** | `Bootloader` `48 KB` (`0x08000000`, Sector 0–2) + `OTA Metadata` `16 KB` (`0x0800C000`, Sector 3) + `App` `448 KB` (`0x08010000`, Sector 4–7) + `64 B` NOINIT RAM Mailbox (`0x2001FFC0`) |
 | **CubeMX / HAL 版本** | `STM32CubeMX 6.19.0` + `STM32Cube FW_F4 V1.28.3` |
 | **编译工具链** | `arm-none-eabi-gcc 15.3.1+st.1`（C11、硬件浮点 `fpv4-sp-d16` / `hard` ABI）+ `CMake 4.4.3+st.1` + `Ninja 1.13.2+st.1` |
 | **栈与堆配置** | App 主栈 `_Min_Stack_Size = 0x1000`（**4 KB**），堆 `_Min_Heap_Size = 0x200`（512 B），栈顶避让 64 B Mailbox 设在 `0x2001FFC0` |
@@ -240,9 +240,9 @@ flowchart LR
   - `Build & Flash Full (ST-Link)`：编译并烧录 `MT-Laser-printer_full.hex`（首次烧录或更新 Bootloader 时使用）。
   - `Build & Flash App Only (ST-Link)`：仅烧录 `MT-Laser-printer.hex` 至 `0x08010000`（不覆盖 Bootloader）。
   - 另有 `CMake: Build`、`Reset MCU (ST-Link)` 等任务。
-- **典型体积参考（ARM GCC 15.3.1）**：
-  - `Debug`：Bootloader `17,072 B` (34.73% of 48 KB) / App `66,600 B` (6.77% of 960 KB) / RAM：Boot `7,472 B`、App `10,872 B`。
-  - `Release`：Bootloader `9,832 B` (20.00% of 48 KB) / App `42,876 B` (4.36% of 960 KB)。
+- **VET6 本机编译体积（ARM GCC 14.3.1，2026-12-08）**：
+  - `Debug`：Bootloader `16,920 B` (34.42% of 48 KB) / App `58,980 B` (12.86% of 448 KB) / RAM：Boot `7,472 B`、App `10,728 B`。
+  - `Release`：Bootloader `9,664 B` (19.66% of 48 KB) / App `38,496 B` (8.39% of 448 KB)。
 
 ---
 
@@ -252,7 +252,7 @@ flowchart LR
 
 1. 生成前保证 Git 工作区干净，生成后立即执行 `git diff` 逐项审查。
 2. 确认 [STM32F407xx_FLASH.ld](STM32F407xx_FLASH.ld) 中的自定义分区未被覆盖：
-   - `FLASH (rx) : ORIGIN = 0x8010000, LENGTH = 960K`
+   - `FLASH (rx) : ORIGIN = 0x8010000, LENGTH = 448K`
    - `RAM (xrw) : ORIGIN = 0x20000000, LENGTH = 131008`（保留末尾 64 B `BOOT_MB @ 0x2001FFC0`）
    - `_estack = ORIGIN(RAM) + LENGTH(RAM);`、`_Min_Stack_Size = 0x1000`
 3. 确认 [Core/Src/main.c](Core/Src/main.c) `USER CODE BEGIN 1` 中的 `SCB->VTOR = APP_FLASH_BASE; __DSB(); __ISB(); __enable_irq();` 保持完整。

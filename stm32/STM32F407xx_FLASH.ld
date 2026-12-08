@@ -6,8 +6,8 @@
 **
 **  Author		: STM32CubeMX
 **
-**  Abstract    : Linker script for STM32F407VGTx series
-**                1024Kbytes FLASH and 192Kbytes RAM
+**  Abstract    : Linker script for STM32F407VETx series
+**                512Kbytes FLASH and 192Kbytes RAM
 **
 **                Set heap size, stack size and stack location according
 **                to application requirements.
@@ -52,13 +52,13 @@
 /* Entry Point */
 ENTRY(Reset_Handler)
 
-/* Specify the memory areas (App 槽: Sector 4..11 960KB; RAM 顶端预留 64B 跨复位信箱 0x2001FFC0) */
+/* Specify the memory areas (App 槽: Sector 4..7 448KB; RAM 顶端预留 64B 跨复位信箱 0x2001FFC0) */
 MEMORY
 {
 RAM (xrw)         : ORIGIN = 0x20000000, LENGTH = 131008
 BOOT_MB (xrw)     : ORIGIN = 0x2001FFC0, LENGTH = 64
 CCMRAM (xrw)      : ORIGIN = 0x10000000, LENGTH = 64K
-FLASH (rx)        : ORIGIN = 0x08010000, LENGTH = 960K
+FLASH (rx)        : ORIGIN = 0x08010000, LENGTH = 448K
 }
 
 /* Highest address of the user mode stack */

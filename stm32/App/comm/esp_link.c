@@ -253,7 +253,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[160];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VG,FW=%s,PROTO=%u,BL=1,LIM=0,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,BL=1,LIM=0,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
                    APP_FW_VERSION_STR,
                    (unsigned)ESP_TEXT_PROTO_VER,
                    (double)COREXY_MAX_X_MM,

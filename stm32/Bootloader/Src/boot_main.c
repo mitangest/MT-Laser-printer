@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    boot_main.c
-  * @brief   MT Laser printer Bootloader 主引导程序 (STM32F407VGT6 @ 0x08000000, 48KB)
+  * @brief   MT Laser printer Bootloader 主引导程序 (STM32F407VET6 @ 0x08000000, 48KB)
   *
   * 进入 Bootloader 条件：
   *   1. App 收到 OTA_ENTER 写入 RAM Mailbox (0x2001FFC0) 后软复位

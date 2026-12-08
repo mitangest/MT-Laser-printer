@@ -1,5 +1,5 @@
 # ==============================================================================
-# MT-Laser-printer (STM32F407VGT6 Bootloader + App / CMake + Ninja) .gitignore
+# MT-Laser-printer (STM32F407VET6 Bootloader + App / CMake + Ninja) .gitignore
 # ==============================================================================
 
 # 1. CMake / Ninja 构建输出目录与用户本地预设

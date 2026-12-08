@@ -1,6 +1,6 @@
 # ESP32 ↔ STM32 串口通信与远程 OTA 固件升级协议规范（v2.0）
 
-> 本文档面向 **ESP32 端固件开发工程师 / AI Agent**，完整定义 **MT-Laser-printer** 系统中 ESP32 与 STM32F407VGT6 之间通过 `USART2` 进行**日常控制/遥测（文本模式）**与**远程固件升级（Bootloader 二进制模式）**的全部物理层、帧格式、命令集、事件码、错误码、Flash 分区、状态机时序及参考代码。
+> 本文档面向 **ESP32 端固件开发工程师 / AI Agent**，完整定义 **MT-Laser-printer** 系统中 ESP32 与 STM32F407VET6 之间通过 `USART2` 进行**日常控制/遥测（文本模式）**与**远程固件升级（Bootloader 二进制模式）**的全部物理层、帧格式、命令集、事件码、错误码、Flash 分区、状态机时序及参考代码。
 >
 > 本文档与 STM32 端源码 [esp_link.c](../App/comm/esp_link.c)、[telemetry.c](../App/comm/telemetry.c)、[boot_shared.h](../Shared/boot_shared.h)、[ota_proto.h](../Shared/ota_proto.h)、[boot_ota.c](../Bootloader/Src/boot_ota.c) 保持 100% 字节级一致。
 
@@ -10,7 +10,7 @@
 
 ### 1.1 硬件串口连接
 
-| 信号 | STM32F407VGT6 引脚 | ESP32-B 引脚 | 说明 |
+| 信号 | STM32F407VET6 引脚 | ESP32-B 引脚 | 说明 |
 | :--- | :--- | :--- | :--- |
 | **STM32 TX → ESP32 RX** | `PD5` (`USART2_TX`) | `GPIO26` (`UART2_RX`) | 3.3 V TTL 逻辑电平 |
 | **STM32 RX ← ESP32 TX** | `PD6` (`USART2_RX`) | `GPIO27` (`UART2_TX`) | 3.3 V TTL 逻辑电平 |
@@ -32,15 +32,15 @@
 
 ---
 
-## 2. STM32F407VGT6 Flash 分区与升级文件说明
+## 2. STM32F407VET6 Flash 分区与升级文件说明
 
-STM32F407VGT6 拥有 1024 KB 内部 Flash（物理扇区 Sector 0..11），采用**单 App 槽直接升级 + 独立元数据校验**方案：
+STM32F407VET6 拥有 512 KB 内部 Flash（物理扇区 Sector 0..7），采用**单 App 槽直接升级 + 独立元数据校验**方案：
 
 | 分区名称 | 物理扇区 | 起始地址 | 大小 | 说明 |
 | :--- | :--- | :--- | ---: | :--- |
 | **Bootloader** | Sector 0 ~ 2 | `0x08000000` | 48 KB | 永不自擦除，负责校验、升级、跳转 |
 | **OTA Meta** | Sector 3 | `0x0800C000` | 16 KB | 存放 64 B `AppMeta_t`（状态、大小、CRC32、版本） |
-| **App 固件槽** | Sector 4 ~ 11 | `0x08010000` | 960 KB | 存放主控应用程序（最大允许升级镜像 `983,040 B`） |
+| **App 固件槽** | Sector 4 ~ 7 | `0x08010000` | 448 KB | 存放主控应用程序（最大允许升级镜像 `458,752 B`） |
 | **RAM 信箱** | SRAM 顶端 NOINIT | `0x2001FFC0` | 64 B | App 软复位进 Bootloader 用的跨复位内存信箱 |
 
 - **ESP32 远程 OTA 应推送哪个文件**：构建产物 **`MT-Laser-printer.bin`**（App 纯二进制，起始地址 `0x08010000`，大小通常 `40 KB ~ 100 KB`）。**严禁**推送 `*_full.bin` 或 `*_boot.bin`！
@@ -254,7 +254,7 @@ typedef enum {
     OTA_ERR_UNKNOWN_CMD  = 0x02, // 未知命令
     OTA_ERR_BAD_LEN      = 0x03, // 载荷长度非法
     OTA_ERR_BAD_STATE    = 0x04, // 会话状态不合法（如未 BEGIN 就发 DATA/VERIFY）
-    OTA_ERR_SIZE_RANGE   = 0x05, // total_size 不在 [512, 983040] 或 chunk_size 非法
+    OTA_ERR_SIZE_RANGE   = 0x05, // total_size 不在 [512, 458752] 或 chunk_size 非法
     OTA_ERR_BAD_OFFSET   = 0x06, // 偏移不连续/未4字节对齐/越界（detail=期望的 next_offset）
     OTA_ERR_FLASH_ERASE  = 0x07, // Flash 擦除失败
     OTA_ERR_FLASH_WRITE  = 0x08, // Flash 编程或回读校验失败
@@ -276,7 +276,7 @@ typedef enum {
 typedef struct __attribute__((packed)) {
     uint32_t bl_version;      // 0x00MMNNPP (如 v1.0.0 = 0x00010000)
     uint32_t app_base;        // 0x08010000
-    uint32_t app_max_size;    // 0x000F0000 (960 KB)
+    uint32_t app_max_size;    // 0x00070000 (448 KB)
     uint32_t cur_app_version; // 当前有效 App 的 fw_version（裸烧/无效时为 0）
     uint16_t max_chunk_size;  // 512
     uint8_t  enter_reason;    // boot_reason_t
@@ -285,7 +285,7 @@ typedef struct __attribute__((packed)) {
 } ota_info_payload_t;         // 24 B
 
 typedef struct __attribute__((packed)) {
-    uint32_t total_size;      // App .bin 总字节数 [512 .. 983040]
+    uint32_t total_size;      // App .bin 总字节数 [512 .. 458752]
     uint32_t image_crc32;     // 全镜像 IEEE CRC32
     uint32_t fw_version;      // 新版本号 0x00MMNNPP
     uint16_t chunk_size;      // 分片大小 (16..512，必须为 4 的倍数；推荐 512)
@@ -387,7 +387,7 @@ sequenceDiagram
 | 等待 `OTA_EVT_READY` | `3000 ms` | — | 发出 `OTA_ENTER` 收到 `ACK` 后，清空 RX 缓冲并开始监听 `0xAA 0x55`；也可在 `150 ms` 后主动每 `200 ms` 发 `OTA_CMD_HELLO` |
 | `OTA_CMD_HELLO` | `500 ms` | `5` | 核对 `app_max_size >= bin_size` 且 `chunk_size <= max_chunk_size` |
 | `OTA_CMD_SET_BAUD` | `500 ms` | `2` | 收到旧波特率 ACK 后延时 `20 ms` 再重配 ESP32 UART，立即发 `HELLO` 确认；失败则回退 `115200` 重试 |
-| `OTA_CMD_BEGIN` | **`15000 ms`** | `1` | **关键**：STM32F4 擦除单个 128 KB 扇区最长约 `1.0 ~ 2.0 s`，全擦 960 KB 最长可达 ~12 s（当前 ~68 KB 固件仅擦 Sector 4+5，约 `1.5 ~ 3.0 s`），**超时切勿设太短**！ |
+| `OTA_CMD_BEGIN` | **`15000 ms`** | `1` | **关键**：STM32F4 擦除单个 128 KB 扇区最长约 `1.0 ~ 2.0 s`，448 KB App 槽包含 1 个 64 KB 和 3 个 128 KB 扇区，另需擦除元数据扇区；保留 15 s 超时余量，**超时切勿设太短**！ |
 | `OTA_CMD_DATA` | `1000 ms` | `5` | 必须等待上一片 `ACK` 再发下一片（Stop-and-Wait）；若超时直接用同一 `offset` 和数据重发（BL 支持幂等）；若收到 `NACK(OTA_ERR_BAD_OFFSET)`，可直接将 `offset` 跳转为 `nack.detail` 继续！除最后一片外每片长度必须为 4 的倍数 |
 | `OTA_CMD_VERIFY` | `3000 ms` | `2` | 校验失败（`OTA_ERR_VERIFY_CRC` 或 `OTA_ERR_VERIFY_VEC`）时不要发 `REBOOT`，应提示失败并重新从 `BEGIN` 发起升级 |
 | `OTA_CMD_REBOOT` | `1000 ms` | `2` | 收到 `ACK` 后立刻将 ESP32 UART 恢复为 `115200` 文本模式，等待新 App 发出的 `$EVT,BOOT,APP_READY,VER=...`（超时约 `5000 ms`）确认升级闭环 |

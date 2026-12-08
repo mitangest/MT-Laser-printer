@@ -69,7 +69,7 @@ typedef enum
     OTA_ERR_UNKNOWN_CMD     = 0x02U, /* 不支持的命令码 */
     OTA_ERR_BAD_LEN         = 0x03U, /* 载荷长度与命令定义不符 */
     OTA_ERR_BAD_STATE       = 0x04U, /* 当前会话状态不允许该命令 */
-    OTA_ERR_SIZE_RANGE      = 0x05U, /* 固件大小超出 [512, 960KB] 或分片大小非法 */
+    OTA_ERR_SIZE_RANGE      = 0x05U, /* 固件大小超出 [512, 448KB] 或分片大小非法 */
     OTA_ERR_BAD_OFFSET      = 0x06U, /* 分片偏移不对齐、越界或不连续 */
     OTA_ERR_FLASH_ERASE     = 0x07U, /* Flash 扇区擦除失败 */
     OTA_ERR_FLASH_WRITE     = 0x08U, /* Flash 写入或回读比对失败 */
@@ -87,7 +87,7 @@ typedef struct __attribute__((packed))
 {
     uint32_t bl_version;        /* Bootloader 版本 0x00MMNNPP */
     uint32_t app_base;          /* App 起始地址 0x08010000 */
-    uint32_t app_max_size;      /* App 最大可用字节数 0x000F0000 (960 KB) */
+    uint32_t app_max_size;      /* App 最大可用字节数 0x00070000 (448 KB) */
     uint32_t cur_app_version;   /* 当前 Meta 中的 App 版本号（无效时为 0） */
     uint16_t max_chunk_size;    /* 最大支持单包分片长度 (512) */
     uint8_t  enter_reason;      /* BootReason_t */

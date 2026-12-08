@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    boot_shared.h
-  * @brief   STM32F407VGT6 (1MB Flash) Bootloader 与 App 共享分区、RAM 信箱与元数据定义
+  * @brief   STM32F407VET6 (512KB Flash) Bootloader 与 App 共享分区、RAM 信箱与元数据定义
   ******************************************************************************
   */
 
@@ -14,11 +14,11 @@ extern "C" {
 
 #include <stdint.h>
 
-/* ======================== 1. Flash 物理扇区分区表 (1024 KB) ========================
+/* ======================== 1. Flash 物理扇区分区表 (512 KB) ========================
  * Sector 0..2 (3 x 16KB = 48KB) : 0x0800_0000 .. 0x0800_BFFF -> Bootloader
  * Sector 3    (1 x 16KB = 16KB) : 0x0800_C000 .. 0x0800_FFFF -> OTA 元数据 (AppMeta_t)
  * Sector 4    (64KB)            : 0x0801_0000 .. 0x0801_FFFF -> App 主固件起始
- * Sector 5..11(7 x 128KB)       : 0x0802_0000 .. 0x080F_FFFF -> App 主固件延续 (总计 960KB)
+ * Sector 5..7 (3 x 128KB)       : 0x0802_0000 .. 0x0807_FFFF -> App 主固件延续 (总计 448KB)
  */
 #define BOOT_FLASH_BASE             0x08000000UL
 #define BOOT_FLASH_SIZE             0x0000C000UL    /* 48 KB */
@@ -27,11 +27,13 @@ extern "C" {
 #define META_FLASH_SIZE             0x00004000UL    /* 16 KB (Sector 3) */
 
 #define APP_FLASH_BASE              0x08010000UL
-#define APP_FLASH_SIZE              0x000F0000UL    /* 960 KB (Sector 4..11) */
+#define APP_FLASH_SIZE              0x00070000UL    /* 448 KB (Sector 4..7) */
 #define APP_FLASH_END               (APP_FLASH_BASE + APP_FLASH_SIZE)
 
 #define APP_MIN_IMAGE_SIZE          512UL
 #define APP_MAX_IMAGE_SIZE          APP_FLASH_SIZE
+
+_Static_assert(APP_FLASH_END == 0x08080000UL, "App must end at the STM32F407VE 512KB Flash boundary");
 
 /* ======================== 2. 跨软复位 RAM 信箱 (64 B NOINIT) ========================
  * 位于 128 KB SRAM 最顶端 (0x2001_FFC0 .. 0x2001_FFFF)；

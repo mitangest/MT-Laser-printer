@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    boot_flash.c
-  * @brief   STM32F407VGT6 Bootloader Flash 擦写、断电防砖 Meta 与全镜像校验实现
+  * @brief   STM32F407VET6 Bootloader Flash 擦写、断电防砖 Meta 与全镜像校验实现
   ******************************************************************************
   */
 
@@ -17,16 +17,12 @@ typedef struct
     uint32_t size;
 } FlashSectorInfo_t;
 
-/* App 槽对应的物理扇区表：Sector 4 (64KB) + Sector 5..11 (7 x 128KB) = 960KB */
+/* App 槽对应的物理扇区表：Sector 4 (64KB) + Sector 5..7 (3 x 128KB) = 448KB */
 static const FlashSectorInfo_t s_app_sectors[] = {
     { FLASH_SECTOR_4,  0x08010000UL,  64UL * 1024UL },
     { FLASH_SECTOR_5,  0x08020000UL, 128UL * 1024UL },
     { FLASH_SECTOR_6,  0x08040000UL, 128UL * 1024UL },
-    { FLASH_SECTOR_7,  0x08060000UL, 128UL * 1024UL },
-    { FLASH_SECTOR_8,  0x08080000UL, 128UL * 1024UL },
-    { FLASH_SECTOR_9,  0x080A0000UL, 128UL * 1024UL },
-    { FLASH_SECTOR_10, 0x080C0000UL, 128UL * 1024UL },
-    { FLASH_SECTOR_11, 0x080E0000UL, 128UL * 1024UL }
+    { FLASH_SECTOR_7,  0x08060000UL, 128UL * 1024UL }
 };
 
 static void FlashCache_Pause(void)
@@ -45,8 +41,8 @@ static void FlashCache_Resume(void)
 
 static uint8_t EraseSingleSector(uint32_t sector_id)
 {
-    /* 硬防线：严禁擦除 Sector 0..2 Bootloader 区域 */
-    if (sector_id < FLASH_SECTOR_3)
+    /* 仅允许元数据和 App 扇区；VET6 的最后一个物理扇区为 Sector 7。 */
+    if ((sector_id < FLASH_SECTOR_3) || (sector_id > FLASH_SECTOR_7))
     {
         return 0U;
     }

@@ -1,7 +1,7 @@
 /*
 ******************************************************************************
 **  File        : STM32F407xx_BOOT.ld
-**  Abstract    : Linker script for MT Laser printer Bootloader (STM32F407VGT6)
+**  Abstract    : Linker script for MT Laser printer Bootloader (STM32F407VET6)
 **                FLASH : Sector 0..2  (0x08000000, 48 KB)
 **                RAM   : 128 KB - 64 B (0x20000000 .. 0x2001FFBF)
 **                MAILBOX: 64 B NOINIT  (0x2001FFC0 .. 0x2001FFFF)

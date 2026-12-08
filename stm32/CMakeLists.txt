@@ -11,7 +11,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # 固定工程目标名为 MT-Laser-printer（位于 stm32/ 子目录时仍稳定输出 MT-Laser-printer.bin / _full.hex）
-set(CMAKE_PROJECT_NAME "MT-Laser-printer")
+set(CMAKE_PROJECT_NAME "stm32") #MT-Laser-printer
 
 # Enable compile command to ease indexing with e.g. clangd
 set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
@@ -24,7 +24,7 @@ message("Build type: " ${CMAKE_BUILD_TYPE})
 enable_language(C ASM)
 
 # ==============================================================================
-# 1. App 主固件目标 (Flash: 0x08010000, 960 KB — OTA 升级直接推送本目标生成的 .bin)
+# 1. App 主固件目标 (Flash: 0x08010000, 448 KB — OTA 升级直接推送本目标生成的 .bin)
 # ==============================================================================
 add_executable(${CMAKE_PROJECT_NAME})
 

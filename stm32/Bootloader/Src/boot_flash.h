@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    boot_flash.h
-  * @brief   STM32F407VGT6 Bootloader Flash 按需擦除、Word 编程与镜像校验接口
+  * @brief   STM32F407VET6 Bootloader Flash 按需擦除、Word 编程与镜像校验接口
   ******************************************************************************
   */
 
@@ -18,7 +18,7 @@ extern "C" {
 /* 擦除 Sector 3 元数据并写入指定 AppMeta_t（写入后自动回读校验） */
 uint8_t BootFlash_WriteMeta(const AppMeta_t *meta);
 
-/* 将 Sector 3 标记为 OTA 进行中，并按 total_size 仅擦除必需的 App 扇区 (Sector 4..11) */
+/* 将 Sector 3 标记为 OTA 进行中，并按 total_size 仅擦除必需的 App 扇区 (Sector 4..7) */
 uint8_t BootFlash_EraseAppForSize(uint32_t total_size, uint32_t *out_erased_bytes);
 
 /* 向 App 偏移 offset 写入 len 字节（支持幂等重试与回读校验，末片自动 0xFF 补齐字边界） */

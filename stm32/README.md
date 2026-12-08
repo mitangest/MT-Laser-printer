@@ -1,17 +1,19 @@
 # MT Laser printer
 
-基于 **STM32F407VGT6**（ARM Cortex-M4 @ 168 MHz，1024 KB Flash / 192 KB RAM）的 **CoreXY + Z 轴丝杆三电机闭环运动控制固件**，面向激光打印平台运动控制系统设计。
+基于 **STM32F407VET6**（ARM Cortex-M4 @ 168 MHz，512 KB Flash / 192 KB RAM）的 **CoreXY + Z 轴丝杆三电机闭环运动控制固件**，面向激光打印平台运动控制系统设计。
 
 系统通过 4 路全双工硬件串口 DMA 独立驱动三台张大头闭环步进电机（Emm42 / X42）并与 ESP32 通信（无屏幕、无实体按键、无限位开关纯上位机架构），通过软件原点标定与双向软件限位保护实现安全运动控制，并内置 **48 KB STM32 Bootloader** 支持通过 ESP32 串口进行远程 OTA 固件升级。
+
+> **VET6 移植说明（2026-12-08）**：四路串口接线与 8 MHz HSE 沿用现有配置；App 上限为 `458,752 B`，Flash 结束边界为 `0x08080000`（不包含）。已对照本机 CubeMX 芯片数据库更新 `.ioc` 的 VET6 目标，外设初始化沿用原代码。状态灯按用户要求保留原样：App/CubeMX 为 `PB2`，Bootloader 为 `PA15`，下文旧接线表的 `PA15` 需待硬件确认后统一。当前仅完成编译与镜像检查，尚未进行目标板串口、运动和 OTA 实测。首次迁移应通过 SWD 烧录完整 Bootloader + App 镜像；仅 OTA 更新 App 不会更新旧 Bootloader 的 Flash 边界。
 
 ---
 
 ## 核心特性
 
-- **主控与 Flash 分区（支持远程 OTA）**：`STM32F407VGT6`（LQFP100，168 MHz，硬件浮点 `fpv4-sp-d16`，`1024 KB Flash` / `128 KB SRAM` + `64 KB CCMRAM`，4 KB 主栈）。
+- **主控与 Flash 分区（支持远程 OTA）**：`STM32F407VET6`（LQFP100，168 MHz，硬件浮点 `fpv4-sp-d16`，`512 KB Flash` / `128 KB SRAM` + `64 KB CCMRAM`，4 KB 主栈）。
   - `0x08000000`（Sector 0~2, **48 KB**）：独立 Bootloader（支持二进制分片写片、按需扇区擦除、全镜像 CRC32 校验、断电防砖与上电 250 ms 串口截停救援）。
   - `0x0800C000`（Sector 3, **16 KB**）：OTA 元数据区（记录版本、长度、CRC32 与升级状态）。
-  - `0x08010000`（Sector 4~11, **960 KB**）：App 主固件槽，顶部 64 B SRAM (`0x2001FFC0`) 作为跨软复位信箱。
+  - `0x08010000`（Sector 4~7, **448 KB**）：App 主固件槽，顶部 64 B SRAM (`0x2001FFC0`) 作为跨软复位信箱。
 - **4 路全双工硬件串口 + 8 路 DMA 总线**：
   - `USART1`（M1 CoreXY A）、`USART3`（M2 CoreXY B）、`UART5`（M3 Z 轴丝杆）、`USART2`（ESP32-B 无线遥测、远控与 OTA）全部采用 **Circular RX DMA + IDLE 中断** 与 **软件环形队列链式 TX DMA**。
   - 支持急停命令高优先级插队（`BspUart_SendUrgent` 清空待发队列立即触发 DMA）、TX DMA 失败原样重试、以及串口 ORE/FE/NE 硬件错误后的主循环安全重装。
@@ -39,7 +41,7 @@ stm32/
 ├── Bootloader/                 # 48 KB 独立引导固件 (0x08000000)
 │   ├── STM32F407xx_BOOT.ld     # Bootloader 链接脚本 (48 KB Flash / 顶部 64B 信箱保留)
 │   └── Src/                    # boot_main / boot_it / boot_uart / boot_flash / boot_ota
-├── App/                        # App 主控应用层 (0x08010000, 960 KB)
+├── App/                        # App 主控应用层 (0x08010000, 448 KB)
 │   ├── app_config.h            # 机械标定、串口 DMA 缓冲、版本与定时参数集中配置中心
 │   ├── app_types.h             # 跨模块共享枚举、统一运动命令与只读状态快照
 │   ├── app_main.c / .h         # 应用顶层装配、依赖注入与 5 路周期任务注册
@@ -53,7 +55,7 @@ stm32/
 ├── cmake/                      # ARM GCC 工具链脚本、CubeMX 子模块与合并镜像脚本
 ├── docs/                       # 协议规范文档
 │   └── esp32_stm32_protocol.md # ESP32 <-> STM32 文本通信与二进制 OTA 完整协议规范
-├── STM32F407xx_FLASH.ld        # App 链接脚本 (0x08010000, 960 KB Flash / 4 KB Stack)
+├── STM32F407xx_FLASH.ld        # App 链接脚本 (0x08010000, 448 KB Flash / 4 KB Stack)
 ├── CMakeLists.txt              # 双目标构建脚本（一次生成 Boot + App + Full 合并镜像）
 └── 项目信号线引脚IO总表.txt      # 完整硬件引脚接线、电源规范与空闲备用 IO 清单
 ```
@@ -107,12 +109,12 @@ cube-cmake --build --preset Release
 - `MT-Laser-printer.elf` / `.hex` / `.list` / `.map`：App 调试符号与映像文件
 - `bootloader/MT-Laser-printer_boot.elf` / `.hex` / `.bin`：Bootloader 独立镜像 (`0x08000000`)
 
-当前资源占用参考（Release `-Os` / Debug `-O0`）：
+本机 ARM GCC 14.3.1 编译资源占用（Release `-Os` / Debug `-O0`）：
 
 | 目标镜像 | Flash 占用（Release / Debug） | 分区上限 | RAM 占用 |
 | :--- | :--- | ---: | ---: |
-| **Bootloader** (`0x08000000`) | **9,912 B (20.17%)** / 17,228 B (35.05%) | 48 KB | 7,472 B (5.70%) |
-| **App 主固件** (`0x08010000`) | **43,812 B (4.46%)** / 68,256 B (6.94%) | 960 KB | 10,984 B (8.38%) |
+| **Bootloader** (`0x08000000`) | **9,664 B (19.66%)** / 16,920 B (34.42%) | 48 KB | 7,472 B (5.70%) |
+| **App 主固件** (`0x08010000`) | **38,496 B (8.39%)** / 58,980 B (12.86%) | 448 KB | 10,728 B (8.19%) |
 
 ### 3. VS Code 一键烧录与单步调试
 
