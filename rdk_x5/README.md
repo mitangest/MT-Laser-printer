@@ -52,7 +52,7 @@ sudo usermod -aG dialout "$USER"
 .venv/bin/python run.py --preview --windowed    # 离线界面预览，不操作USB和Wi-Fi
 ```
 
-`launch_desktop.py`仍保留为新启动器的别名；旧`--ui`、`--device`、BLE地址、HTTP端口等参数不再适用。界面和USB CLI共享单实例锁；Linux串口额外使用exclusive模式，避免升级中发生多进程抢占。不同用户/其他第三方工具仍需自行避免同时打开串口。
+桌面统一使用`run.py`启动，或调用`deploy/start_desktop.sh`。旧启动器别名已移除；旧`--ui`、`--device`、BLE地址、HTTP端口等参数不再适用。界面和USB CLI共享单实例锁；Linux串口额外使用exclusive模式，避免升级中发生多进程抢占。不同用户/其他第三方工具仍需自行避免同时打开串口。
 
 ### USB命令行（不依赖Qt）
 
