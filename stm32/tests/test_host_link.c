@@ -35,8 +35,6 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now) {
 }
 void Motion_MarkUserInteracted(void) {}
 void Motion_GetSnapshot(MotionSnapshot_t *out) { memset(out,0,sizeof(*out)); }
-DemoShape_t Motion_GetSelectedShape(void) { return 0; }
-void Motion_SetSelectedShape(DemoShape_t s) { (void)s; }
 uint8_t Motion_IsAllEnabled(void) { return 0; }
 void Telemetry_SetEnabled(uint8_t value) { telemetry_enabled=value; }
 void Telemetry_ForceSendNow(void) {}
@@ -107,6 +105,14 @@ int main(void) {
     assert(moves==previous_moves);
     tick+=1000; HostLink_ProcessRx(tick);
     before=stops; send_command(12,"ESTOP"); assert(stops==before+1 && !s_session_ready);
+    /* Removed preset commands must never dispatch motion, even with valid args. */
+    send_command(13,"HELLO");
+    previous_moves=moves; before=stops;
+    clear_output(); send_command(14,"DEMO=START,0"); assert(strstr(output,"NAK,14,CMD,2,UNKNOWN"));
+    clear_output(); send_command(15,"DEMO=STOP"); assert(strstr(output,"NAK,15,CMD,2,UNKNOWN"));
+    clear_output(); send_command(16,"SHAPE=3"); assert(strstr(output,"NAK,16,CMD,2,UNKNOWN"));
+    clear_output(); send_command(17,"PRINT_BEGIN=1"); assert(strstr(output,"UNKNOWN"));
+    assert(moves==previous_moves && stops==before);
     puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments and disconnect passed");
     return 0;
 }

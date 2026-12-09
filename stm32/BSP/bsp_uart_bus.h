@@ -2,8 +2,8 @@
   ******************************************************************************
   * @file    bsp_uart_bus.h
   * @brief   3 路全双工硬件串口 DMA 总线抽象
-  *          - M1 (USART1, PB6/PB7):  RX=DMA2_S2_C4(Circ), TX=DMA2_S7_C4(Norm)
-  *          - M2 (USART3, PB10/PC11):RX=DMA1_S1_C4(Circ), TX=DMA1_S3_C4(Norm)
+  *          - M1 (USART6, PC6/PC7):  RX=DMA2_S2_C5(Circ), TX=DMA2_S7_C5(Norm)
+  *          - M2 (USART3, PC10/PC11):RX=DMA1_S1_C4(Circ), TX=DMA1_S3_C4(Norm)
   *          - M3 (UART5,  PC12/PD2): RX=DMA1_S0_C4(Circ), TX=DMA1_S7_C4(Norm)
   ******************************************************************************
   */
@@ -20,8 +20,8 @@ extern "C" {
 
 typedef enum
 {
-    BSP_UART_M1  = 0,   /* USART1: PB6(TX), PB7(RX)   */
-    BSP_UART_M2  = 1,   /* USART3: PB10(TX), PC11(RX) */
+    BSP_UART_M1  = 0,   /* USART6: PC6(TX), PC7(RX)   */
+    BSP_UART_M2  = 1,   /* USART3: PC10(TX), PC11(RX) */
     BSP_UART_M3  = 2,   /* UART5 : PC12(TX), PD2(RX)  */
     BSP_UART_COUNT = 3
 } BspUartCh_t;

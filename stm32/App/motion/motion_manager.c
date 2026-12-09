@@ -22,7 +22,6 @@ typedef struct
     MotionHooks_t  hooks;
     uint8_t        all_enabled;
     uint8_t        user_touched_enable;
-    DemoShape_t    selected_shape;
 
     /* 远程八向 / 摇杆 360° 向量长按状态 */
     CoordHoldDir_t hold_dir;
@@ -54,7 +53,6 @@ static MotionMgrCtx_t s_mgr;
 
 static void SetAllEnable(uint8_t enable);
 static void ToggleAllEnable(void);
-static void EmergencyStopAll(void);
 
 /* ======================== Hook 转发辅助 ======================== */
 
@@ -94,11 +92,7 @@ static void ResetHoldMotionState(uint8_t clear_remote)
 /* 急停/中止瞬间按当前已走时间比例反推真实停靠坐标，防丢步漂移 */
 static void LatchAllAbortPositions(uint32_t now)
 {
-    if (MotionTraj_IsDemoActive() != 0U)
-    {
-        MotionTraj_DemoLatchAbort(now);
-    }
-    else if (MotionTraj_IsGotoActive() != 0U)
+    if (MotionTraj_IsGotoActive() != 0U)
     {
         MotionTraj_GotoLatchAbort(now);
     }
@@ -148,11 +142,6 @@ static void EnsureCoreXYEnabledAndAnchored(void)
 
 /* ======================== 下属子模块回调桥接 ======================== */
 
-static void Bridge_EstopAll(void)
-{
-    EmergencyStopAll();
-}
-
 static void Bridge_UpdateRtRpm(uint16_t rpm)
 {
     s_mgr.rt_rpm = rpm;
@@ -175,7 +164,7 @@ static uint8_t CoordHold_StepOnce(uint32_t dt_ms)
     CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
     uint16_t base_rpm     = (s_mgr.rem_hold_dir != COORD_HOLD_NONE) ? s_mgr.rem_hold_rpm : COORD_HOLD_RPM;
     if (base_rpm < 8U) base_rpm = 8U;
-    if (base_rpm > CIRCLE_MAX_RPM) base_rpm = CIRCLE_MAX_RPM;
+    if (base_rpm > MOTION_MAX_RPM) base_rpm = MOTION_MAX_RPM;
     uint16_t cur_rpm = base_rpm;
 
 #if (COREXY_SOFT_LIMIT_ENABLE != 0U)
@@ -364,9 +353,8 @@ static void CoordHold_Update(uint32_t now)
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
     }
 
-    /* 未处于 GOTO/演示模式时响应远程八向或 360° 向量长按 */
-    if ((MotionTraj_IsGotoActive() != 0U) ||
-        (MotionTraj_IsDemoActive() != 0U))
+    /* 未处于 GOTO模式时响应远程八向或 360° 向量长按 */
+    if (MotionTraj_IsGotoActive() != 0U)
     {
         return;
     }
@@ -471,11 +459,6 @@ static void CoordHold_Update(uint32_t now)
 
 static const char *ComputeStateCode(void)
 {
-    DemoPhase_t dp = MotionTraj_GetDemoPhase();
-    if ((dp == DEMO_TO_CENTER) || (dp == DEMO_CENTER_SETTLE)) return "DEMO_CENTER";
-    if ((dp == DEMO_RAMP_IN)   || (dp == DEMO_CRUISE))        return "DEMO_RUN";
-    if (dp == DEMO_RAMP_OUT)                                  return "DEMO_STOP";
-
     if (MotionTraj_IsGotoActive() != 0U)                      return "GOTO";
 
     if (s_mgr.hold_dir != COORD_HOLD_NONE)
@@ -518,8 +501,6 @@ void Motion_Init(const MotionHooks_t *hooks)
 
     TrajHooks_t t_hooks = {
         .ensure_enabled_anchored = EnsureCoreXYEnabledAndAnchored,
-        .estop_all               = Bridge_EstopAll,
-        .notify_event            = HookNotifyEvent,
         .notify_urgent           = HookNotifyUrgent,
         .update_rt_rpm           = Bridge_UpdateRtRpm
     };
@@ -528,8 +509,7 @@ void Motion_Init(const MotionHooks_t *hooks)
 
 void Motion_SafetyTick(uint32_t now)
 {
-    uint8_t is_idle = ((MotionTraj_IsDemoActive() == 0U) &&
-                       (MotionTraj_IsGotoActive() == 0U) &&
+    uint8_t is_idle = ((MotionTraj_IsGotoActive() == 0U) &&
                        (s_mgr.hold_dir == COORD_HOLD_NONE)) ? 1U : 0U;
 
     /* 急停停稳后的编码器重锚定 */
@@ -541,7 +521,6 @@ void Motion_ControlTick(uint32_t now)
     CoordHold_Update(now);
     ZAxis_Update(now);
     MotionTraj_GotoUpdate(now);
-    MotionTraj_DemoUpdate(now);
 }
 
 void Motion_KeepAliveTick(uint32_t now)
@@ -564,8 +543,7 @@ void Motion_KeepAliveTick(uint32_t now)
             }
         }
     }
-    else if ((MotionTraj_IsDemoActive() == 0U) &&
-             (MotionTraj_IsGotoActive() == 0U) &&
+    else if ((MotionTraj_IsGotoActive() == 0U) &&
              (s_mgr.hold_dir == COORD_HOLD_NONE) &&
              (ZAxis_IsActive() == 0U) &&
              ((now - s_mgr.last_cfg_retry_tick) >= CFG_RETRY_INTERVAL_MS))
@@ -604,7 +582,6 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
 
         LatchAllAbortPositions(now);
-        MotionTraj_DemoForceIdle();
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
         ZAxis_AbortAll(now, 0U);
@@ -632,11 +609,6 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
         ZAxis_StopRemote();
         MotionTraj_GotoStop();
-        if ((MotionTraj_GetDemoPhase() != DEMO_IDLE) &&
-            (MotionTraj_GetDemoPhase() != DEMO_RAMP_OUT))
-        {
-            MotionTraj_DemoStop();
-        }
         return HAL_OK;
 
     case MOTION_CMD_ENABLE_SET:
@@ -649,7 +621,6 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_ENABLE_TOGGLE:
         LatchAllAbortPositions(now);
-        MotionTraj_DemoForceIdle();
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
         ZAxis_AbortAll(now, 0U);
@@ -661,7 +632,6 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
     case MOTION_CMD_SET_ZERO:
     {
         if ((MotionTraj_IsGotoActive() != 0U) ||
-            (MotionTraj_IsDemoActive() != 0U) ||
             (s_mgr.hold_dir != COORD_HOLD_NONE))
         {
             return HAL_BUSY;
@@ -715,10 +685,6 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_GOTO_ABS:
     {
-        if (MotionTraj_IsDemoActive() != 0U)
-        {
-            return HAL_BUSY;
-        }
         HAL_StatusTypeDef ret = MotionTraj_GotoStart(cmd->x, cmd->y, cmd->rpm);
         if (ret == HAL_OK)
         {
@@ -729,10 +695,6 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_GOTO_REL:
     {
-        if (MotionTraj_IsDemoActive() != 0U)
-        {
-            return HAL_BUSY;
-        }
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
         HAL_StatusTypeDef ret = MotionTraj_GotoStart(kin->cur_x_mm + cmd->x, kin->cur_y_mm + cmd->y, cmd->rpm);
         if (ret == HAL_OK)
@@ -747,31 +709,12 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
         s_mgr.coord_wait_release = 1U;
         return HAL_OK;
 
-    case MOTION_CMD_DEMO_START:
-        if (MotionTraj_IsDemoActive() != 0U)
-        {
-            return HAL_BUSY;
-        }
-        if (MotionTraj_DemoStart(cmd->shape) == 0U)
-        {
-            return HAL_ERROR;
-        }
-        s_mgr.selected_shape = cmd->shape;
-        MotionTraj_GotoForceIdle();
-        ResetHoldMotionState(1U);
-        return HAL_OK;
-
-    case MOTION_CMD_DEMO_STOP:
-        MotionTraj_DemoStop();
-        return HAL_OK;
-
     case MOTION_CMD_REM_HOLD_SET:
-        if ((MotionTraj_IsDemoActive() != 0U) ||
-            (MotionTraj_IsGotoActive() != 0U))
+        if (MotionTraj_IsGotoActive() != 0U)
         {
             return HAL_BUSY;
         }
-        if ((cmd->rpm >= 8U) && (cmd->rpm <= CIRCLE_MAX_RPM))
+        if ((cmd->rpm >= 8U) && (cmd->rpm <= MOTION_MAX_RPM))
         {
             s_mgr.rem_hold_rpm = cmd->rpm;
         }
@@ -828,22 +771,8 @@ void Motion_MarkUserInteracted(void)
     s_mgr.user_touched_enable = 1U;
 }
 
-DemoShape_t Motion_GetSelectedShape(void)
-{
-    return s_mgr.selected_shape;
-}
-
-void Motion_SetSelectedShape(DemoShape_t shape)
-{
-    if (shape < DEMO_SHAPE_COUNT)
-    {
-        s_mgr.selected_shape = shape;
-    }
-}
-
 MotionMode_t Motion_GetMode(void)
 {
-    if (MotionTraj_IsDemoActive() != 0U) return MOTION_MODE_DEMO;
     if (MotionTraj_IsGotoActive() != 0U) return MOTION_MODE_GOTO;
     if (s_mgr.hold_dir != COORD_HOLD_NONE) return MOTION_MODE_JOG;
     return MOTION_MODE_IDLE;
@@ -864,8 +793,6 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
     const CoreXYKinState_t *kin = CoreXYKin_GetState();
 
     out->mode         = Motion_GetMode();
-    out->demo_phase   = MotionTraj_GetDemoPhase();
-    out->demo_shape   = (MotionTraj_IsDemoActive() != 0U) ? MotionTraj_GetDemoShape() : s_mgr.selected_shape;
     out->goto_active  = MotionTraj_IsGotoActive();
     out->hold_dir     = s_mgr.hold_dir;
     out->hold_ux      = s_mgr.hold_ux;
@@ -915,7 +842,6 @@ static void SetAllEnable(uint8_t enable)
     {
         uint32_t now = HAL_GetTick();
         LatchAllAbortPositions(now);
-        MotionTraj_DemoForceIdle();
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
         ZAxis_AbortAll(now, 0U);
@@ -949,23 +875,5 @@ static void ToggleAllEnable(void)
     else
     {
         SetAllEnable(1U);
-    }
-}
-
-static void EmergencyStopAll(void)
-{
-    uint32_t now = HAL_GetTick();
-    const MotorState_t *m3 = Emm42Motor_GetState(MOTOR_3);
-    uint8_t stop_m3 = ((ZAxis_IsActive() != 0U) || ((m3 != NULL) && (m3->running != 0U))) ? 1U : 0U;
-
-    LatchAllAbortPositions(now);
-    MotionTraj_DemoForceIdle();
-    MotionTraj_GotoForceIdle();
-    s_mgr.rt_rpm = 0U;
-    (void)Emm42Motor_EmergencyStop(MOTOR_1);
-    (void)Emm42Motor_EmergencyStop(MOTOR_2);
-    if (stop_m3 != 0U)
-    {
-        ZAxis_AbortAll(now, 1U);
     }
 }

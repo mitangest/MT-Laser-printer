@@ -70,15 +70,10 @@ extern "C" {
 #define Z_HOLD_DEFAULT_RPM          60U     /* 电机3 默认转速 */
 #define Z_HOLD_MAX_RPM              300U    /* 电机3 转速上限 */
 
-/* ======================== 4. 图形演示与轨迹插补参数 ======================== */
+/* ======================== 4. 基础定位插补参数 ======================== */
 
-#define CIRCLE_DIAMETER_TURNS       1.95f   /* 圆形直径 (< 2.0 圈) */
-#define CIRCLE_PERIOD_MS            5000U   /* 圆形单圈周期 */
-#define CIRCLE_STEP_DT_MS           20U     /* 轨迹插补周期 20 ms (50 Hz) */
-#define CIRCLE_RAMP_IN_MS           900U    /* 启动平滑旋出时长 */
-#define CIRCLE_RAMP_OUT_MS          800U    /* 停止平滑回中时长 */
-#define CIRCLE_MAX_RPM              220U    /* 插补单步转速上限 */
-#define DEMO_SAFE_MARGIN_MM         3.0f    /* 图形包络与边界安全余量 */
+#define GOTO_STEP_DT_MS           20U     /* 轨迹插补周期 20 ms (50 Hz) */
+#define MOTION_MAX_RPM              220U    /* 插补单步转速上限 */
 
 /* ======================== 5. 版本与通信定时参数 ======================== */
 
@@ -104,7 +99,6 @@ extern "C" {
 
 #define SCHED_MAX_TASKS             10U
 #define MATH_PI_F                   3.14159265f
-#define MATH_TWO_PI_F               6.28318531f
 
 #ifdef __cplusplus
 }

@@ -8,6 +8,7 @@
 #include "app_main.h"
 #include "app_config.h"
 #include "bsp_led.h"
+#include "bsp_reserved_io.h"
 #include "bsp_uart_bus.h"
 #include "emm42_motor.h"
 #include "host_link.h"
@@ -30,7 +31,7 @@ static void Task_MotionSafety(uint32_t now)
     Motion_SafetyTick(now);
 }
 
-/* 任务 3 (10ms 运动控制)：远程八向与360°摇杆、Z轴100Hz角度环、GOTO与图形插补 */
+/* 任务 3 (10ms 运动控制)：远程八向与360°摇杆、Z轴100Hz角度环、GOTO定位插补 */
 static void Task_MotionControl(uint32_t now)
 {
     Motion_ControlTick(now);
@@ -53,6 +54,7 @@ static void Task_Telemetry(uint32_t now)
 void App_Init(void)
 {
     /* 1. 板级硬件与串口 DMA 总线初始化 */
+    if (BspReservedIO_Init() != HAL_OK) Error_Handler();
     BspLed_Init();
     BspUart_Init();
     Emm42Motor_InitAll();

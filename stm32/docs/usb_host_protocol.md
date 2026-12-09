@@ -1,6 +1,6 @@
 # USB 主机协议 v3 与固件升级
 
-本规范对应 STM32F407VET6、App v3.0.0。USB 是唯一上位机接口；USART2、PD5/PD6 及 DMA1 Stream5/6 已停用。三路电机串口、运动算法、软件原点与软限位沿用原实现。本次不修改 `rdk_x5/` 或 `esp32/`，旧上位机须适配本规范后才能连接。
+本规范对应 STM32F407VET6、App v3.0.0。USB 是唯一上位机接口；USART2、PD5/PD6 及 DMA1 Stream5/6 已停用。三路电机串口当前为 USART6（PC6/PC7）、USART3（PC10/PC11）、UART5（PC12/PD2）；运动算法、软件原点与软限位沿用原实现。预留限位及两路 10 kHz PWM 见 [接口交接](reserved_io_handover.md)，尚无对应 USB 控制命令。本次不修改 `rdk_x5/` 或 `esp32/`，旧上位机须适配本规范后才能连接。
 
 ## 1. 硬件与设备发现
 
@@ -44,7 +44,7 @@ USB IN/OUT 都是字节流，USB 的 64 字节包边界与协议帧边界无关�
 3. 未收到响应时，用**相同序号、相同命令、相同字节**重发。固件缓存最近请求的 ACK/NAK；重复帧只返回缓存，不再次执行 `STEP`、`EN=TOGGLE` 等操作。
 4. 同序号不同命令返回 `SEQ_CONFLICT`；小于最近序号返回 `STALE_SEQ`。序号不回绕，耗尽前关闭并重新打开端口建立新会话。
 5. 在 DTR 断开、USB reset/deconfigure 或连接状态失效后，停止运动并清除会话；重连重新 HELLO。会话内 1000 ms 没有新的有效序号请求则急停，并要求新序号 HELLO。**重复包不续期心跳，也不续期点动**。
-6. 建议空闲时每 250 ms 发一个新序号 `PING`。运动期间仍需心跳；GOTO/DEMO 也受链路超时约束。XY/Z 长按另有 450 ms 看门狗，必须每 100~200 ms 用新序号重发 `HOLD`/`Z_HOLD`，单独 PING 不能维持长按。
+6. 建议空闲时每 250 ms 发一个新序号 `PING`。运动期间仍需心跳；GOTO 也受链路超时约束。XY/Z 长按另有 450 ms 看门狗，必须每 100~200 ms 用新序号重发 `HOLD`/`Z_HOLD`，单独 PING 不能维持长按。
 7. 超时后保留序号记录：不能用旧序号重新执行已完成的移动。发更大的序号 HELLO，或关闭并重开端口。跨会话/复位不保证“恰好一次”；响应结果不明时先查询状态，不能自动把旧移动换成新序号重发。
 8. `ESTOP` 在未握手、超时或序号过期时仍会停机；其回复仍遵守序号规则。RX 环形队列溢出会停机、清理输入并要求重新握手。
 
@@ -53,6 +53,8 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 独立供电且没有 VBUS 检测时，拔线识别依赖 USB suspend/状态变化及心跳兜底；不能承诺拔线瞬间硬件急停。正常调度下，1000 ms 心跳守护会终止失联运动，实际延迟需上板验证。
 
 ## 3. 命令
+
+2026-12-09：预设图形已移除，`DEMO`/`SHAPE` 返回 UNKNOWN，遥测不再包含 `SHAPE`。USB v3 帧格式保持不变。切片打印尚未实现，预留接口与开发约定见 [打印流程交接](print_pipeline_handover.md)；当前没有任何 PRINT 命令。
 
 | 命令 | 参数与语义 |
 | --- | --- |
@@ -75,15 +77,13 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 | `STEP=dx,dy[,rpm]` | XY 相对位移，单位 mm |
 | `GOTO_ZERO` / `GOTO_CENTER` / `GOTO_MAX` | 去原点、中心、最大坐标 |
 | `GOTO_XMAX` / `GOTO_YMAX` | 单轴最大坐标 |
-| `DEMO=START[,shape]` / `DEMO=STOP` | 图形演示；shape 为 `0..6` |
-| `SHAPE=0..6` | 选择演示图形，演示运行中返回 BUSY |
 | `OTA_ENTER` / `BOOT` | 急停三轴、发送应答、关闭 USB、重启进入 Bootloader；不接受波特率参数 |
 
-XY 转速范围以 `App/app_config.h` 的 `CIRCLE_MAX_RPM` 为上限，最小 8 rpm。数字不支持指数、NaN、Inf；尾随垃圾与整数溢出均拒绝。运动的原点/软限位检查仍由 `motion_manager` 执行；台面范围为 `[0..280] × [0..180] mm`。
+XY 转速范围以 `App/app_config.h` 的 `MOTION_MAX_RPM` 为上限，最小 8 rpm。数字不支持指数、NaN、Inf；尾随垃圾与整数溢出均拒绝。运动的原点/软限位检查仍由 `motion_manager` 执行；台面范围为 `[0..280] × [0..180] mm`。
 
 错误码：`0 OK`、`1 BAD_FRAME/CRC`、`2 UNKNOWN_CMD`、`3 BAD_ARG/SEQ`、`4 BUSY`、`5 REJECTED/HELLO_REQUIRED`。同时检查 reason 字段，不应只匹配自然语言。
 
-遥测字段沿用原运动快照（如 `X,Y,VX,VY,SPD,RPM,EN,ORG,XH,YH,STATE,SHAPE,ZT,ZS`），外层帧改为 v3 CRC16。主机按键名解析并允许未来新增字段。无硬件限位，`XH/YH` 不代表实际硬限位开关。
+遥测字段沿用原运动快照（如 `X,Y,VX,VY,SPD,RPM,EN,ORG,XH,YH,STATE,ZT,ZS`），外层帧改为 v3 CRC16。主机按键名解析并允许未来新增字段。无硬件限位，`XH/YH` 不代表实际硬限位开关。
 
 ## 4. USB Bootloader 升级
 
@@ -138,7 +138,7 @@ python stm32/tools/usb_host.py flash stm32/build/Release/stm32.bin --boot
 
 也可 `uv run --with pyserial python stm32/tools/usb_host.py ...`。不指定端口时按 VID/PID 自动发现；多设备使用 `--serial-number` 或 `--port`，升级可指定 `--boot-port`。`--port`、`--serial-number` 放在子命令前。
 
-`command` 执行后会关闭端口，关闭即触发停机；需要等待 GOTO/DEMO 执行时用 `--watch` 保持连接及心跳。它不会自动重复 HOLD，连续点动应由调用方周期发新序号命令。所有运动命令都会真实驱动硬件。工具只做文件预检、串口收发和升级，不会自动执行设零/使能/移动。
+`command` 执行后会关闭端口，关闭即触发停机；需要等待 GOTO 执行时用 `--watch` 保持连接及心跳。它不会自动重复 HOLD，连续点动应由调用方周期发新序号命令。所有运动命令都会真实驱动硬件。工具只做文件预检、串口收发和升级，不会自动执行设零/使能/移动。
 
 首次使用 USB 版必须通过 SWD 烧录新版 Bootloader + App 完整镜像 `stm32_full.hex`。仅升级 App 无法把旧串口 Bootloader 改为 USB。当前 CMake 目标名为 `stm32`，文件名随目标名变化。
 

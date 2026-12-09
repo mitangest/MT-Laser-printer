@@ -5,6 +5,9 @@
 
 > **USB 迁移状态**：`stm32/` 已改用 USB CDC 控制和升级（App v3.0.0），USART2 上位机链路停用。`esp32/` 和 `rdk_x5/` 本次未改造，下文 BLE 架构是旧版链路。当前可用配套工具为 `stm32/tools/usb_host.py`，接口以 [USB v3 协议](stm32/docs/usb_host_protocol.md) 为准。
 
+
+> **打印开发边界**：STM32预设图形已删除；后续由上层切片、底层执行运动段。本次只预留 [控制接口](stm32/App/print/print_control.h) 与 [接手文档](stm32/docs/print_pipeline_handover.md)，尚未实现打印数据上传和执行器。
+
 ---
 
 ## 系统架构
@@ -16,7 +19,7 @@ RDK X5 本地桌面控制台 ────────────┘            
                                                                ESP32 NimBLE 中继网关 (esp32/)
                                                                       ↕  UART2 (115200 / OTA 460800)
                                                                STM32F407VET6 运动控制器 (stm32/)
-                                                                      ↕  USART1 / USART3 / UART5 (DMA)
+                                                                      ↕  USART6 / USART3 / UART5 (DMA)
                                                                CoreXY A/B + Z 轴三台闭环步进电机
 ```
 
@@ -50,7 +53,7 @@ RDK X5 本地桌面控制台 ────────────┘            
 | **STM32 ↔ ESP32** | STM32 `PD5 (TX)` → ESP32 `GPIO26 (RX)`；STM32 `PD6 (RX)` ← ESP32 `GPIO27 (TX)`；共地 `GND` | 3.3 V TTL，`115200 8N1`（OTA 时可提速至 `460800`） |
 | **ESP32 ↔ RDK X5** | BLE 广播名 `CoreXY_ESP32_B`；NUS 服务 `6E400001-...`；STM32 OTA 服务 `6E400101-...` | 推荐 MTU `247~512 B`，连接间隔 `7.5~15 ms`，断连自动向 STM32 发急停 |
 | **STM32 状态灯** | `PB2`（`LED_G`） | 已于 `v2.1.0` 后续修正至 `PB2`；ESP32 状态灯默认 `GPIO2` |
-| **三电机串口** | `USART1 (PB6/PB7)`、`USART3 (PB10/PC11)`、`UART5 (PC12/PD2)` | 张大头闭环步进电机 `Emm_V5` / `X42_V2`，6 路电机 DMA |
+| **三电机串口** | `USART6 (PC6/PC7)`、`USART3 (PC10/PC11)`、`UART5 (PC12/PD2)` | 张大头闭环步进电机 `Emm_V5` / `X42_V2`，6 路电机 DMA |
 
 ---
 

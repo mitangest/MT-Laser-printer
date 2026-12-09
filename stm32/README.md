@@ -4,17 +4,21 @@ STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY
 
 当前 App 版本 **3.0.0**，通信采用 **v3 CRC16 文本协议**。USART2 上位机通道已停用；`rdk_x5/`、`esp32/` 保留原代码，本次未适配新协议。完整接入规范、命令表和升级时序见 [USB 主机协议](docs/usb_host_protocol.md)。
 
+## 打印开发状态
+
+固件不再内置预设打印图形。打印文件由上位机切片并生成有序运动段；底层打印队列和执行器留待接手者开发。本次只保留 [打印控制接口声明](App/print/print_control.h) 和 [开发交接文档](docs/print_pipeline_handover.md)，没有空实现、USB打印命令或切片处理代码。现有 GOTO/STEP 用于基础定位，不能直接当作连续打印接口。
+
 ## 接线与分区
 
 | 用途 | 引脚 / 配置 |
 | --- | --- |
 | USB 上位机 | PA11 D−、PA12 D+；独立供电、无 PA9 VBUS 检测；CDC Device Only |
-| 电机 M1 / CoreXY A | USART1，PB6 TX / PB7 RX，115200 8N1，DMA RX/TX |
-| 电机 M2 / CoreXY B | USART3，PB10 TX / PC11 RX，115200 8N1，DMA RX/TX |
+| 电机 M1 / CoreXY A | USART6，PC6 TX / PC7 RX，115200 8N1，DMA RX/TX |
+| 电机 M2 / CoreXY B | USART3，PC10 TX / PC11 RX，115200 8N1，DMA RX/TX |
 | 电机 M3 / Z | UART5，PC12 TX / PD2 RX，115200 8N1，DMA RX/TX |
 | 时钟 | 外部 8 MHz HSE，PLLM=4、PLLN=168、PLLP=2、PLLQ=7，USB 48 MHz |
 | 调试 | PA13 SWDIO、PA14 SWCLK |
-| 状态灯 | 按用户要求保留现状：App/CubeMX 为 PB2，Bootloader 为 PA15，待按目标板统一 |
+| 状态灯 | App/CubeMX 为 PB2；Bootloader 状态灯停用，PA15 已用于风扇 PWM |
 
 | 分区 | 起始地址 | 大小 |
 | --- | --- | ---: |
@@ -22,6 +26,12 @@ STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY
 | OTA 元数据 | `0x0800C000` | 16 KB，Sector 3 |
 | App | `0x08010000` | 448 KB，Sector 4..7 |
 | 跨复位信箱 | `0x2001FFC0` | 64 B，链接脚本预留 |
+
+## 预留硬件接口
+
+X 限位 PB1、Y 限位 PB0 为无上下拉输入，仅提供原始电平读取；PA3/TIM2_CH4 为激光 PWM，PA15/TIM2_CH1 为排烟风扇 PWM，两路均为 10 kHz、高有效、默认 0%。底层接口位于 `BSP/bsp_reserved_io.h`，尚未接入硬限位联锁和 USB 功率控制。详见 [IO 总表](项目信号线引脚IO总表.txt) 与 [预留接口交接](docs/reserved_io_handover.md)。
+
+首次更新请烧录完整 Bootloader + App 镜像，避免旧 Bootloader 继续在 PA15 输出状态灯闪烁。
 
 ## 构建与固件
 
@@ -56,7 +66,7 @@ python stm32/tools/usb_host.py flash stm32/build/Release/stm32.bin
 
 工具自动 HELLO 握手，按序号重试，监视期间发送心跳，升级时校验文件、分片应答和全镜像 CRC32，并按 USB 序列号等待 App 重枚举。多板连接用 `--serial-number` 区分。详细参数见 `--help`。
 
-命令单次执行完会关闭端口并停机；需要维持 GOTO/DEMO 执行时添加 `--watch 10`。连续 HOLD/Z_HOLD 需要主机周期发新序号命令。App 默认关闭遥测，`TEL=ON` 开启。1000 ms 无新请求触发链路急停，长按另有 450 ms 看门狗。
+命令单次执行完会关闭端口并停机；需要维持 GOTO 执行时添加 `--watch 10`。连续 HOLD/Z_HOLD 需要主机周期发新序号命令。App 默认关闭遥测，`TEL=ON` 开启。1000 ms 无新请求触发链路急停，长按另有 450 ms 看门狗。
 
 ## 代码组织
 

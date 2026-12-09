@@ -15,14 +15,10 @@
 #include "boot_ota.h"
 #include "boot_shared.h"
 #include "boot_usb.h"
-#include "stm32f4xx_hal.h"
+#include "main.h"
 
 #define BOOT_HANDSHAKE_WINDOW_MS    2500UL
 #define BOOT_READY_BEACON_MS        1000UL
-
-/* Bootloader 自身仅使用状态灯 LED_G (PA15) */
-#define BOOT_LED_PORT               GPIOA
-#define BOOT_LED_PIN                GPIO_PIN_15
 
 void Error_Handler(void)
 {
@@ -61,17 +57,18 @@ static void BootClock_Config(void)
     if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_5) != HAL_OK) Error_Handler();
 }
 
-static void BootGpio_Init(void)
+/* PA3/PA15 are reserved load controls, not status LEDs. Hold them inactive
+ * throughout boot/upgrade; leave them low until App selects TIM2 alternate function. */
+static void BootReservedOutputs_Init(void)
 {
     __HAL_RCC_GPIOA_CLK_ENABLE();
-
+    HAL_GPIO_WritePin(GPIOA, LASER_PWM_Pin | FAN_PWM_Pin, GPIO_PIN_RESET);
     GPIO_InitTypeDef gpio = {0};
-    gpio.Pin   = BOOT_LED_PIN;
-    gpio.Mode  = GPIO_MODE_OUTPUT_PP;
-    gpio.Pull  = GPIO_NOPULL;
+    gpio.Pin = LASER_PWM_Pin | FAN_PWM_Pin;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(BOOT_LED_PORT, &gpio);
-    HAL_GPIO_WritePin(BOOT_LED_PORT, BOOT_LED_PIN, GPIO_PIN_RESET);
+    HAL_GPIO_Init(GPIOA, &gpio);
 }
 
 __attribute__((naked, noreturn)) static void Boot_EnterApp(uint32_t msp, uint32_t entry)
@@ -92,7 +89,6 @@ static void Boot_JumpToApp(void)
     __disable_irq();
 
     /* 1. 关闭并反初始化 Bootloader 使用的全部外设与 SysTick */
-    HAL_GPIO_DeInit(BOOT_LED_PORT, BOOT_LED_PIN);
 
     SysTick->CTRL = 0UL;
     SysTick->LOAD = 0UL;
@@ -122,8 +118,8 @@ int main(void)
     __ISB();
 
     HAL_Init();
+    BootReservedOutputs_Init();
     BootClock_Config();
-    BootGpio_Init();
 
     uint32_t mb_reason = (uint32_t)BOOT_REASON_NONE;
     uint8_t  has_mb    = BootMailbox_ConsumeRequest(&mb_reason, NULL);
@@ -177,7 +173,6 @@ int main(void)
 
     /* 停留在 Bootloader 等待并执行 USB CDC 二进制 OTA 升级 */
     uint32_t last_beacon_ms = HAL_GetTick();
-    uint32_t last_led_ms    = last_beacon_ms;
 
     for (;;)
     {
@@ -198,12 +193,5 @@ int main(void)
             BootOta_SendReadyEvent();
         }
 
-        /* LED_G 状态指示：待机 5 Hz 闪烁，接收写片时 12.5 Hz 快闪 */
-        uint32_t led_period = (BootOta_IsReceiving() != 0U) ? 40UL : 100UL;
-        if ((now - last_led_ms) >= led_period)
-        {
-            last_led_ms = now;
-            HAL_GPIO_TogglePin(BOOT_LED_PORT, BOOT_LED_PIN);
-        }
     }
 }

@@ -376,7 +376,7 @@ static void Cmd_Hold(uint32_t seq, const char *arg, uint32_t now)
     {
         int32_t rpm_in = 0;
         if ((ParseIntStrict(rpm_sep + 1, &rpm_in, NULL) == 0U) ||
-            (rpm_in < 8) || (rpm_in > (int32_t)CIRCLE_MAX_RPM))
+            (rpm_in < 8) || (rpm_in > (int32_t)MOTION_MAX_RPM))
         {
             HostLink_SendNak(seq, "HOLD", HOST_ERR_BAD_ARG, "BAD_RPM");
             return;
@@ -512,7 +512,7 @@ static void Cmd_MoveXY(uint32_t seq, const char *arg, uint32_t now, uint8_t rela
     }
     if (*next == ',') {
         int32_t rpm;
-        if (!ParseIntStrict(next + 1, &rpm, NULL) || rpm < 8 || rpm > (int32_t)CIRCLE_MAX_RPM) {
+        if (!ParseIntStrict(next + 1, &rpm, NULL) || rpm < 8 || rpm > (int32_t)MOTION_MAX_RPM) {
             HostLink_SendNak(seq, name, HOST_ERR_BAD_ARG, "BAD_RPM");
             return;
         }
@@ -585,67 +585,6 @@ static void Cmd_SetZero(uint32_t seq, const char *arg, uint32_t now)
     }
 }
 
-static void Cmd_Demo(uint32_t seq, const char *arg, uint32_t now)
-{
-    MotionCmd_t cmd = {0};
-    if (strcmp(arg, "STOP") == 0)
-    {
-        cmd.type = MOTION_CMD_DEMO_STOP;
-        HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
-        ReplyMotionStatus(seq, "DEMO", st);
-        return;
-    }
-
-    if ((strcmp(arg, "START") == 0) || (strncmp(arg, "START,", 6) == 0))
-    {
-        DemoShape_t shape = Motion_GetSelectedShape();
-        const char *comma = strchr(arg, ',');
-        if (comma != NULL)
-        {
-            int32_t idx = 0;
-            if ((ParseIntStrict(comma + 1, &idx, NULL) == 0U) ||
-                (idx < 0) || (idx >= (int32_t)DEMO_SHAPE_COUNT))
-            {
-                HostLink_SendNak(seq, "DEMO", HOST_ERR_BAD_ARG, "BAD_SHAPE");
-                return;
-            }
-            shape = (DemoShape_t)idx;
-            Motion_SetSelectedShape(shape);
-        }
-        cmd.type  = MOTION_CMD_DEMO_START;
-        cmd.shape = shape;
-        HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
-        ReplyMotionStatus(seq, "DEMO", st);
-        return;
-    }
-
-    HostLink_SendNak(seq, "DEMO", HOST_ERR_BAD_ARG, "EXPECT_START_STOP");
-}
-
-static void Cmd_Shape(uint32_t seq, const char *arg, uint32_t now)
-{
-    (void)now;
-    MotionSnapshot_t snap;
-    Motion_GetSnapshot(&snap);
-    if (snap.demo_phase != DEMO_IDLE)
-    {
-        HostLink_SendNak(seq, "SHAPE", HOST_ERR_BUSY, "DEMO_RUNNING");
-        return;
-    }
-
-    int32_t idx = 0;
-    if ((ParseIntStrict(arg, &idx, NULL) == 0U) || (idx < 0) || (idx >= (int32_t)DEMO_SHAPE_COUNT))
-    {
-        HostLink_SendNak(seq, "SHAPE", HOST_ERR_BAD_ARG, "RANGE_0_6");
-        return;
-    }
-
-    Motion_SetSelectedShape((DemoShape_t)idx);
-    char extra[16];
-    (void)snprintf(extra, sizeof(extra), "SHAPE=%ld", (long)idx);
-    HostLink_SendAck(seq, "SHAPE", extra);
-}
-
 /* ======================== 命令路由表 ======================== */
 
 static const HostCmdRoute_t s_cmd_routes[] = {
@@ -668,7 +607,7 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "Z_HOLD=",     0U, Cmd_ZHold         },
     { "Z_ZERO",      1U, Cmd_ZZero         },
 
-    /* 定点、软件设零与图形演示 */
+    /* 定点与软件设零 */
     { "XY_ZERO",     1U, Cmd_XyZero        },
     { "SET_ZERO=",   0U, Cmd_SetZero       },
     { "GOTO_ZERO",   1U, Cmd_GotoZero      },
@@ -678,8 +617,6 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "GOTO_MAX",    1U, Cmd_GotoMax       },
     { "GOTO=",       0U, Cmd_GotoAbs       },
     { "STEP=",       0U, Cmd_StepRel       },
-    { "DEMO=",       0U, Cmd_Demo          },
-    { "SHAPE=",      0U, Cmd_Shape         }
 };
 
 /* Protocol v3: one outstanding command, strictly increasing sequence numbers.

@@ -64,10 +64,6 @@ static void UpdateVelocityEstimate(const MotionSnapshot_t *snap, uint32_t now)
     {
         s_rt_rpm_est = snap->rt_rpm;
     }
-    else if (snap->demo_phase != DEMO_IDLE)
-    {
-        s_rt_rpm_est = (uint16_t)((s_rt_spd_mms * 60.0f) / COREXY_BELT_MM_PER_REV + 0.5f);
-    }
     else
     {
         s_rt_rpm_est = 0U;
@@ -96,7 +92,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,SHAPE=%u,ZT=%s,ZS=%s",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,ZT=%s,ZS=%s",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
@@ -104,7 +100,6 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         (unsigned)snap->x_homed_ok,
         (unsigned)snap->y_homed_ok,
         (snap->state_code != NULL) ? snap->state_code : "IDLE",
-        (unsigned)snap->demo_shape,
         szt,
         zs_str
     );
@@ -169,8 +164,7 @@ void Telemetry_Tick(uint32_t now)
 
     uint8_t motion_busy = ((snap.hold_dir != COORD_HOLD_NONE) ||
                            (snap.z_hold_dir != Z_HOLD_NONE) ||
-                           (snap.goto_active != 0U) ||
-                           (snap.demo_phase != DEMO_IDLE)) ? 1U : 0U;
+                           (snap.goto_active != 0U)) ? 1U : 0U;
 
     uint32_t base_int = (motion_busy != 0U) ? HOST_TELEM_MOTION_MS : HOST_TELEM_INTERVAL_MS;
     uint32_t interval = (s_urgent != 0U) ? HOST_TELEM_URGENT_MIN_MS : base_int;

@@ -1,110 +1,75 @@
-【USB 迁移更新】上位机现使用 PA11(D−)/PA12(D+)，独立供电、无 PA9 VBUS 检测，USB_OTG_FS CDC，PLLQ=7。PD5/PD6 和 USART2 已释放；下文 USART2/ESP32 接线为历史参考。App 状态灯 PB2、Bootloader PA15 按用户要求暂保留，待按硬件统一。当前配置以 MT_Laser_printer.ioc 与 docs/usb_host_protocol.md 为准。
+MT Laser printer — 项目信号线引脚 IO 总表
+更新：2026-12-09
+主控：STM32F407VET6 / LQFP100 / 168MHz / 512KB Flash
+来源：MT_Laser_printer.ioc + 本机 STM32CubeMX 6.19.0 LQFP100 芯片数据库
+说明：下列“脚号”是芯片封装脚号，不是开发板排针编号。TX/RX方向以STM32为基准。
 
-========================================================================================
-           MT Laser printer（CoreXY + Z轴丝杆三电机控制系统）—— 信号线引脚 IO 总表
-========================================================================================
-工程名称 : MT Laser printer (CMake/CubeMX 目标名: MT_Laser_printer)
-主控芯片 : STM32F407VET6 (LQFP100, 168MHz, 512KB Flash / 192KB RAM)
-无线桥接 : ESP32-B (hello_Emm42B, BLE 广播名: CoreXY_ESP32_B)
-触控上位机: RDK X5 (1024x600 触摸屏)
-========================================================================================
+一、当前引脚分配
 
+功能 | MCU引脚 | LQFP100脚号 | 代码标签 | 外设/模式 | 说明
+--- | --- | --- | --- | --- | ---
+M1 TX | PC6 | 63 | M1_UART_TX | USART6_TX / AF8 | 输出，接电机1 RX
+M1 RX | PC7 | 64 | M1_UART_RX | USART6_RX / AF8 | 输入，接电机1 TX
+M2 TX | PC10 | 78 | M2_UART_TX | USART3_TX / AF7 | 输出，接电机2 RX
+M2 RX | PC11 | 79 | M2_UART_RX | USART3_RX / AF7 | 输入，接电机2 TX
+Z TX | PC12 | 80 | M3_TX | UART5_TX / AF8 | 输出，接Z电机 RX
+Z RX | PD2 | 83 | M3_RX | UART5_RX / AF8 | 输入，接Z电机 TX
+X限位（预留） | PB1 | 36 | X_LIMIT | GPIO Input / NOPULL | 原始电平，无极性定义/消抖/运动联锁
+Y限位（预留） | PB0 | 35 | Y_LIMIT | GPIO Input / NOPULL | 原始电平，无极性定义/消抖/运动联锁
+激光PWM（预留） | PA3 | 26 | LASER_PWM | TIM2_CH4 / AF1 | 高电平有效，10kHz，默认0%
+排烟风扇PWM（预留） | PA15 | 77 | FAN_PWM | TIM2_CH1 / AF1 | 高电平有效，10kHz，默认0%
+App状态灯 | PB2 | 37 | LED_G | GPIO Output Push-Pull | 沿用现有App电平逻辑；Bootloader不使用状态灯
+USB D- | PA11 | 70 | USB_DM | USB_OTG_FS / AF10 | USB CDC，全速12Mbps
+USB D+ | PA12 | 71 | USB_DP | USB_OTG_FS / AF10 | USB CDC，App/Boot共用
+SWD数据 | PA13 | 72 | SWDIO | SYS_JTMS-SWDIO | 调试器连接
+SWD时钟 | PA14 | 76 | SWCLK | SYS_JTCK-SWCLK | 调试器连接
+HSE输入 | PH0-OSC_IN | 12 | HSE_IN | RCC_OSC_IN | 外部8MHz晶振
+HSE输出 | PH1-OSC_OUT | 13 | HSE_OUT | RCC_OSC_OUT | 外部8MHz晶振
 
-一、STM32F407VET6 按功能模块分类引脚表（端口定义与原 F407VET6 完全一致）
-----------------------------------------------------------------------------------------
+二、串口与DMA（全部115200、8N1、无硬件流控）
 
-1. 三路闭环步进电机串口（115200, 8N1, 地址 ID=1, 校验 0x6B, En=Hold, 64细分, 全双工 DMA）
-+----------+--------------+-------------------+------------+--------------------------------------------+
-| MCU 引脚 | 代码宏名称   | 外设 / DMA 映射   | 信号方向   | 对端设备接线说明                           |
-+----------+--------------+-------------------+------------+--------------------------------------------+
-| PB6      | M1_UART_TX   | USART1_TX (AF7)   | STM32 发出 | 接 电机1(CoreXY A电机 1.3) 信号口 R/A/RX   |
-| PB7      | M1_UART_RX   | USART1_RX (AF7)   | STM32 接收 | 接 电机1(CoreXY A电机 1.3) 信号口 T/B/TX   |
-|          |              | RX:DMA2_S2_C4     | TX:DMA2_S7_C4 | 128B RX Circular / 128B TX 队列         |
-| PB10     | M2_UART_TX   | USART3_TX (AF7)   | STM32 发出 | 接 电机2(CoreXY B电机 1.3) 信号口 R/A/RX   |
-| PC11     | M2_UART_RX   | USART3_RX (AF7)   | STM32 接收 | 接 电机2(CoreXY B电机 1.3) 信号口 T/B/TX   |
-|          |              | RX:DMA1_S1_C4     | TX:DMA1_S3_C4 | 128B RX Circular / 128B TX 队列         |
-| PC12     | M3_TX        | UART5_TX  (AF8)   | STM32 发出 | 接 电机3(Z轴丝杆电机 2.0B) 信号口 RX       |
-| PD2      | M3_RX        | UART5_RX  (AF8)   | STM32 接收 | 接 电机3(Z轴丝杆电机 2.0B) 信号口 TX       |
-|          |              | RX:DMA1_S0_C4     | TX:DMA1_S7_C4 | 128B RX Circular / 128B TX 队列         |
-+----------+--------------+-------------------+------------+--------------------------------------------+
-  * 电机 4P 信号口其余两线：
-    - 电机 ViO / 3V3  ---> 接 STM32 主板 3.3V（逻辑电平参考，严禁误接 24V！）
-    - 电机 GND / G    ---> 接 STM32 主板 GND（三台电机均须与主板共地）
-    - 注意：2.0B 与 1.3 驱动板背面 4P 插座丝印排列可能不同，务必按背面丝印字母对号接线。
-  * 电机 2P 动力电源口：
-    - 电机 V+ / GND   ---> 接 12V ~ 24V 直流动力电源正负极。
+M1 / USART6 / huart6：RX DMA2 Stream2 Channel5（Circular），TX DMA2 Stream7 Channel5（Normal）。
+M2 / USART3 / huart3：RX DMA1 Stream1 Channel4（Circular），TX DMA1 Stream3 Channel4（Normal）。
+Z  / UART5  / huart5：RX DMA1 Stream0 Channel4（Circular），TX DMA1 Stream7 Channel4（Normal）。
+串口与DMA中断抢占优先级均为4；USB_OTG_FS为3。无串口外设/Stream冲突。
+USART1与USART2未启用；PB6、PB7、PB10、PD5、PD6不再配置为串口。
 
+三、TIM2双通道PWM
 
-2. ESP32-B 蓝牙无线桥接串口（USART2, 115200, 8N1, 全双工 DMA）
-+----------+--------------+-------------------+------------+--------------------------------------------+
-| MCU 引脚 | 代码宏名称   | 外设 / DMA 映射   | 信号方向   | 对端设备接线说明                           |
-+----------+--------------+-------------------+------------+--------------------------------------------+
-| PD5      | ESP_UART_TX  | USART2_TX (AF7)   | STM32 发出 | 接 ESP32-B 的 G26 (GPIO26 / UART2_RX)      |
-| PD6      | ESP_UART_RX  | USART2_RX (AF7)   | STM32 接收 | 接 ESP32-B 的 G27 (GPIO27 / UART2_TX)      |
-|          |              | RX:DMA1_S5_C4     | TX:DMA1_S6_C4 | 512B RX Circular / 512B TX 队列         |
-+----------+--------------+-------------------+------------+--------------------------------------------+
-  * 共地与供电：STM32 GND <---> ESP32-B GND 必须共地；ESP32-B 通过 5V/VIN（推荐）或 3V3 供电。
+PA3=TIM2_CH4（激光），PA15=TIM2_CH1（风扇），两通道共享频率、独立占空比。
+TIM2时钟84MHz，PSC=0，ARR=8399，PWM1、高有效，CCR1/CCR4初值0。
+频率=84000000/(0+1)/(8399+1)=10000Hz。
+App初始化以0%启动PWM，无USB或运动任务设置非零占空比。
+Bootloader停用状态灯，将PA3/PA15保持低电平直到App接管；PB2只供App状态灯使用。
+设置接口按千分比0..1000传参：0=0%，500=50%，1000=100%。100%对应CCR=8400。
+PA15不再可用于JTAG JTDI或Boot状态灯；调试使用PA13/PA14的SWD。
 
+四、预留接口与接手边界
 
-3. 0.96 寸 OLED 显示屏（已移除，PB8 / PB9 释放为备用 IO）
-----------------------------------------------------------------------------------------
-  * 原硬件 I2C1 OLED 驱动与三级菜单已移除，PB8 / PB9 释放至第四节空闲备用 IO 清单。
+头文件：BSP/bsp_reserved_io.h；实现：BSP/bsp_reserved_io.c。
+BspReservedIO_Init()：已由App_Init调用，须在MX_GPIO_Init和MX_TIM2_Init之后。
+BspReservedIO_ReadXLimitLevel()：读取PB1原始GPIO_PinState。
+BspReservedIO_ReadYLimitLevel()：读取PB0原始GPIO_PinState。
+BspReservedIO_SetLaserDuty(permille)：PA3，TIM2_CH4。
+BspReservedIO_SetFanDuty(permille)：PA15，TIM2_CH1。
+BspReservedIO_AllOff()：两通道置0，最迟下一PWM周期生效。
+限位为无上下拉输入，接手者负责外部偏置、常开/常闭、触发极性、消抖、硬限位与归零逻辑。
+激光/风扇仅有底层接口，尚未加入USB命令、激光联锁或风扇延时策略。
+详细接入步骤、调用约束和验证方法：docs/reserved_io_handover.md。
 
+五、电源、复位与上电注意事项
 
-4. X / Y 机械限位开关（已全部移除，PC4 / PE2 与 TIM6 释放）
-----------------------------------------------------------------------------------------
-  * 本项目不使用硬件限位开关，已移除 PC4 (LIMIT_X)、PE2 (LIMIT_Y) 与 TIM6 定时器，改为由上位机通过
-    XY_ZERO / SET_ZERO=XY 标定软件原点并启用 [0..280] x [0..180] mm 双向软件限位保护。
+USB使用独立供电，未启用PA9 VBUS检测；各控制设备须共地。
+PWM为3.3V控制信号，接驱动级/控制输入，不是激光器或风扇的供电输出。
+PB0/PB1无内部偏置，不连接时电平不保证；外部电路需提供稳定电平。
+MCU复位到软件初始化之间由硬件复位态决定，负载侧需默认关闭偏置/使能联锁。
+NRST：封装脚号14；BOOT0：94，正常运行按目标板设计保持从Flash启动。
+VBAT：6；VDDA：22；VSSA：20。其余VDD/VSS/VCAP去耦与供电遵循目标板原理图及ST数据手册。
 
+六、本次变更
 
-5. 实体按键（已全部移除，PA5/PA6/PA7/PB0/PB1/PC5 释放为备用 IO）
-----------------------------------------------------------------------------------------
-  * 本板无实体按键，所有运动控制与启停均通过 USART2 (ESP32) 上位机下发指令完成。
-
-
-6. 状态指示灯、SWD 下载调试口与系统晶振
-+----------+--------------+-------------------+------------+--------------------------------------------+
-| MCU 引脚 | 代码宏名称   | 外设 / 工作模式   | 信号方向   | 功能与接线说明                             |
-+----------+--------------+-------------------+------------+--------------------------------------------+
-| PA15（待定）     | LED_G        | 推挽输出 + 上拉   | STM32 输出 | 板载状态绿灯（App上电双闪 / BL快闪指示）   |
-| PA13     | SWDIO        | SYS_JTMS-SWDIO    | 双向调试   | 接 CMSIS-DAP / ST-Link 的 SWDIO            |
-| PA14     | SWCLK        | SYS_JTCK-SWCLK    | 调试时钟   | 接 CMSIS-DAP / ST-Link 的 SWCLK            |
-| PH0      | OSC_IN       | RCC_OSC_IN        | 晶振输入   | 板载 8MHz 外部高速晶振输入                 |
-| PH1      | OSC_OUT      | RCC_OSC_OUT       | 晶振输出   | 板载 8MHz 外部高速晶振输出                 |
-+----------+--------------+-------------------+------------+--------------------------------------------+
-
-
-二、STM32F407VET6 按端口号（PA ~ PH）排序速查表
-----------------------------------------------------------------------------------------
-  PA13  -> SWDIO         （SWD 下载调试数据线）
-  PA14  -> SWCLK         （SWD 下载调试时钟线）
-  PA15  -> LED_G         （板载绿色状态指示灯）
-
-  PB6   -> M1_UART_TX    （USART1_TX -> 电机1 RX）
-  PB7   -> M1_UART_RX    （USART1_RX <- 电机1 TX）
-  PB10  -> M2_UART_TX    （USART3_TX -> 电机2 RX）
-
-  PC11  -> M2_UART_RX    （USART3_RX <- 电机2 TX）
-  PC12  -> M3_TX         （UART5_TX  -> 电机3 丝杆 RX）
-
-  PD2   -> M3_RX         （UART5_RX  <- 电机3 丝杆 TX）
-  PD5   -> ESP_UART_TX   （USART2_TX -> ESP32-B GPIO26 RX2）
-  PD6   -> ESP_UART_RX   （USART2_RX <- ESP32-B GPIO27 TX2）
-
-  PH0   -> OSC_IN        （8MHz HSE 晶振）
-  PH1   -> OSC_OUT       （8MHz HSE 晶振）
-
-
-三、RDK引脚 IO 表
-----------------------------------------------------------------------------------------
-PA11,PA12,无PA9检测
-
-
-四、主板已释放/空闲备用 IO（共 22 根，可用于后续扩展激光 PWM 调功、安全门锁等）
-----------------------------------------------------------------------------------------
-  GPIOA 空闲引出脚 : PA5, PA6, PA7
-  GPIOB 空闲引出脚 : PB0, PB1, PB3, PB4, PB5, PB8, PB9, PB11, PB12, PB13
-  GPIOC 空闲引出脚 : PC4, PC5, PC6, PC7
-  GPIOD 空闲引出脚 : PD0, PD1, PD3, PD4
-  GPIOE 空闲引出脚 : PE2
-========================================================================================
+M1：PB6/PB7 USART1 -> PC6/PC7 USART6，DMA Channel4 -> Channel5。
+M2：PB10/PC11 USART3 -> PC10/PC11 USART3；Z轴不变。
+新增X限位PB1、Y限位PB0、激光PA3、风扇PA15，Bootloader状态灯停用。
+必须首次烧录包含新版Bootloader的完整镜像 build/Release/stm32_full.hex，避免旧Bootloader仍在PA15闪灯。
+软件构建与接口测试通过；实际串口、PWM波形及外部接线尚待上板验证。

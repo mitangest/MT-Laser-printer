@@ -204,8 +204,8 @@ void BspUart_Init(void)
 {
     memset(s_uarts, 0, sizeof(s_uarts));
 
-    /* M1 (CoreXY A): USART1 */
-    s_uarts[BSP_UART_M1].huart        = &huart1;
+    /* M1 (CoreXY A): USART6 */
+    s_uarts[BSP_UART_M1].huart        = &huart6;
     s_uarts[BSP_UART_M1].rx_dma_buf   = s_m1_rx_dma;
     s_uarts[BSP_UART_M1].rx_dma_size  = (uint16_t)sizeof(s_m1_rx_dma);
     s_uarts[BSP_UART_M1].tx_ring_buf  = s_m1_tx_ring;
@@ -213,7 +213,7 @@ void BspUart_Init(void)
     s_uarts[BSP_UART_M1].tx_dma_buf   = s_m1_tx_dma;
     s_uarts[BSP_UART_M1].tx_dma_size  = (uint16_t)sizeof(s_m1_tx_dma);
 
-    /* M2 (CoreXY B): USART3 (PB10=TX, PC11=RX) */
+    /* M2 (CoreXY B): USART3 (PC10=TX, PC11=RX) */
     s_uarts[BSP_UART_M2].huart        = &huart3;
     s_uarts[BSP_UART_M2].rx_dma_buf   = s_m2_rx_dma;
     s_uarts[BSP_UART_M2].rx_dma_size  = (uint16_t)sizeof(s_m2_rx_dma);
@@ -230,8 +230,6 @@ void BspUart_Init(void)
     s_uarts[BSP_UART_M3].tx_ring_size = (uint16_t)sizeof(s_m3_tx_ring);
     s_uarts[BSP_UART_M3].tx_dma_buf   = s_m3_tx_dma;
     s_uarts[BSP_UART_M3].tx_dma_size  = (uint16_t)sizeof(s_m3_tx_dma);
-
-    /* ESP32-B 无线双向: USART2 */
 
     for (uint8_t i = 0U; i < (uint8_t)BSP_UART_COUNT; i++)
     {

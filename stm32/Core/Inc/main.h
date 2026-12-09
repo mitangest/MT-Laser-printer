@@ -57,23 +57,31 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define LASER_PWM_Pin GPIO_PIN_3
+#define LASER_PWM_GPIO_Port GPIOA
+#define Y_LIMIT_Pin GPIO_PIN_0
+#define Y_LIMIT_GPIO_Port GPIOB
+#define X_LIMIT_Pin GPIO_PIN_1
+#define X_LIMIT_GPIO_Port GPIOB
 #define LED_G_Pin GPIO_PIN_2
 #define LED_G_GPIO_Port GPIOB
+#define M1_UART_TX_Pin GPIO_PIN_6
+#define M1_UART_TX_GPIO_Port GPIOC
+#define M1_UART_RX_Pin GPIO_PIN_7
+#define M1_UART_RX_GPIO_Port GPIOC
+#define FAN_PWM_Pin GPIO_PIN_15
+#define FAN_PWM_GPIO_Port GPIOA
 #define M2_UART_TX_Pin GPIO_PIN_10
-#define M2_UART_TX_GPIO_Port GPIOB
+#define M2_UART_TX_GPIO_Port GPIOC
 #define M2_UART_RX_Pin GPIO_PIN_11
 #define M2_UART_RX_GPIO_Port GPIOC
 #define M3_TX_Pin GPIO_PIN_12
 #define M3_TX_GPIO_Port GPIOC
 #define M3_RX_Pin GPIO_PIN_2
 #define M3_RX_GPIO_Port GPIOD
-#define M1_UART_TX_Pin GPIO_PIN_6
-#define M1_UART_TX_GPIO_Port GPIOB
-#define M1_UART_RX_Pin GPIO_PIN_7
-#define M1_UART_RX_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
-/* M2: USART3 (PB10=TX, PC11=RX, AF7); M3: UART5 (PC12=TX, PD2=RX, AF8); 原 PB11/PC6/PC7 已释放 */
+/* M2: USART3 (PC10=TX, PC11=RX, AF7); M3: UART5 (PC12=TX, PD2=RX, AF8); M1: USART6 (PC6=TX, PC7=RX, AF8) */
 /* USER CODE END Private defines */
 
 #ifdef __cplusplus

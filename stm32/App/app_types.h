@@ -19,8 +19,8 @@ extern "C" {
 
 typedef enum
 {
-    MOTOR_1 = 0,        /* 电机 1（CoreXY A）：USART1 (PB6=TX, PB7=RX)  */
-    MOTOR_2 = 1,        /* 电机 2（CoreXY B）：USART3 (PB10=TX, PC11=RX) */
+    MOTOR_1 = 0,        /* 电机 1（CoreXY A）：USART6 (PC6=TX, PC7=RX)  */
+    MOTOR_2 = 1,        /* 电机 2（CoreXY B）：USART3 (PC10=TX, PC11=RX) */
     MOTOR_3 = 2,        /* 电机 3（Z轴丝杆）：UART5  (PC12=TX, PD2=RX)   */
     MOTOR_COUNT = 3
 } MotorId_t;
@@ -51,20 +51,6 @@ typedef struct
     uint32_t         rx_frames;
 } MotorState_t;
 
-/* ======================== 演示图形类型 ======================== */
-
-typedef enum
-{
-    DEMO_SHAPE_CIRCLE    = 0, /* 1. 圆形 (1.95圈) */
-    DEMO_SHAPE_TRIANGLE  = 1, /* 2. 正三角形 */
-    DEMO_SHAPE_TRAPEZOID = 2, /* 3. 等腰梯形 */
-    DEMO_SHAPE_SQUARE    = 3, /* 4. 正方形 */
-    DEMO_SHAPE_DIAMOND   = 4, /* 5. 菱形 */
-    DEMO_SHAPE_FIGURE8   = 5, /* 6. 横八字形 */
-    DEMO_SHAPE_STAR      = 6, /* 7. 五角星 */
-    DEMO_SHAPE_COUNT     = 7
-} DemoShape_t;
-
 /* ======================== 统一运动状态机枚举 ======================== */
 
 typedef enum
@@ -72,7 +58,6 @@ typedef enum
     MOTION_MODE_IDLE   = 0, /* 空闲待机 */
     MOTION_MODE_JOG    = 1, /* 上位机八向/摇杆360°连续移动 */
     MOTION_MODE_GOTO   = 2, /* S曲线绝对/相对定点移动 */
-    MOTION_MODE_DEMO   = 3  /* 多图形轨迹演示 */
 } MotionMode_t;
 
 typedef enum
@@ -83,16 +68,6 @@ typedef enum
     ZERO_MODE_ALL   = 3,    /* 同时清零 XY 软件原点与 Z 轴圈数 */
     ZERO_MODE_CLEAR = 4     /* 清除软件原点标定标志，解除双向软限位以便自由调整 */
 } ZeroMode_t;
-
-typedef enum
-{
-    DEMO_IDLE = 0,
-    DEMO_TO_CENTER,         /* 范围不足时先平滑移至工作区正中间 */
-    DEMO_CENTER_SETTLE,     /* 抵达正中后停稳 120 ms 再开画 */
-    DEMO_RAMP_IN,           /* 启动余弦旋出 */
-    DEMO_CRUISE,            /* 稳态循环绘制 */
-    DEMO_RAMP_OUT           /* 停止平滑复位回起点 */
-} DemoPhase_t;
 
 typedef enum
 {
@@ -121,16 +96,14 @@ typedef enum
 {
     MOTION_CMD_NONE = 0,
     MOTION_CMD_ESTOP,          /* 急停所有电机并锁存坐标 */
-    MOTION_CMD_STOP_ALL,       /* 常规停止当前运动/定位/演示 */
+    MOTION_CMD_STOP_ALL,       /* 常规停止当前运动/定位 */
     MOTION_CMD_ENABLE_SET,     /* param_u8: 1=锁轴, 0=松轴 */
     MOTION_CMD_ENABLE_TOGGLE,  /* 全局锁轴/松轴翻转 */
     MOTION_CMD_SET_ZERO,       /* param_u8: ZeroMode_t（软件设零/清零原点） */
     MOTION_CMD_GOTO_ABS,       /* x, y, rpm */
     MOTION_CMD_GOTO_REL,       /* x=dx, y=dy, rpm */
     MOTION_CMD_GOTO_STOP,      /* 停止 GOTO */
-    MOTION_CMD_DEMO_START,     /* shape */
-    MOTION_CMD_DEMO_STOP,      /* 平滑停止演示 */
-    MOTION_CMD_REM_HOLD_SET,   /* hold_dir, ux, uy, rpm (含 450ms 看门狗) */
+    MOTION_CMD_REM_HOLD_SET = 11,   /* hold_dir, ux, uy, rpm (含 450ms 看门狗) */
     MOTION_CMD_REM_HOLD_STOP,  /* 停止远程 XY 长按 */
     MOTION_CMD_Z_HOLD_SET,     /* z_dir, rpm (含 450ms 看门狗) */
     MOTION_CMD_Z_HOLD_STOP,    /* 停止远程 Z 长按 */
@@ -146,15 +119,12 @@ typedef struct
     float           y;
     CoordHoldDir_t  hold_dir;
     ZHoldDir_t      z_dir;
-    DemoShape_t     shape;
-    uint8_t         from_remote; /* 1=来自 ESP32-B 远程命令, 0=本地按键/API */
+    uint8_t         from_remote; /* 1=来自 USB 主机命令, 0=本地 API */
 } MotionCmd_t;
 
 typedef struct
 {
     MotionMode_t    mode;
-    DemoPhase_t     demo_phase;
-    DemoShape_t     demo_shape;
     uint8_t         goto_active;
     CoordHoldDir_t  hold_dir;
     float           hold_ux;

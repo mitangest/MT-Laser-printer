@@ -2,9 +2,9 @@
 /**
   ******************************************************************************
   * @file    dma.c
-  * @brief   DMA1 / DMA2 控制器时钟使能与 8 路串口全双工 DMA 中断优先级初始化
+  * @brief   DMA1 / DMA2 控制器时钟使能与 6 路串口全双工 DMA 中断优先级初始化
   *          DMA1: UART5_RX(S0C4), USART3_RX(S1C4), USART3_TX(S3C4), UART5_TX(S7C4)
-  *          DMA2: USART1_RX(S2C4), USART1_TX(S7C4)
+  *          DMA2: USART6_RX(S2C5), USART6_TX(S7C5)
   ******************************************************************************
   */
 /* USER CODE END Header */

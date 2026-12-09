@@ -1,3 +1,7 @@
+> **打印功能更新（2026-12-09）**：预设图形及DEMO/SHAPE已删除，下文相关内容仅为历史记录。后续采用上位机切片、STM32执行运动段，具体接口与待开发事项见 [打印流程交接](docs/print_pipeline_handover.md)。
+
+> **2026-12-09 引脚更新**：M1=USART6 PC6/PC7，M2=USART3 PC10/PC11，Z=UART5 PC12/PD2；新增PB1/PB0限位原始输入和PA3/PA15 TIM2 10 kHz PWM。Bootloader状态灯停用。当前硬件以 [IO总表](项目信号线引脚IO总表.txt) 和 [预留接口交接](docs/reserved_io_handover.md) 为准，下文历史引脚不再适用。
+
 > **历史参考（USB 迁移前）**：当前固件已改为 USB CDC、App 协议 v3，USART2 上位机接口停用。下文串口通信、固件命名与旧模块路径不再代表当前实现；请以 [USB 主机协议](docs/usb_host_protocol.md) 和 [当前 README](README.md) 为准。
 
 # MT Laser printer 项目接手与开发维护指南
