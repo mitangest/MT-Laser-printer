@@ -1,0 +1,3 @@
+# Both App and Bootloader; no static ttyACM number assumption.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", GROUP="dialout", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5741", GROUP="dialout", MODE="0660", TAG+="uaccess"

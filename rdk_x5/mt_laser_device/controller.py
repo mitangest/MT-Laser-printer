@@ -1,0 +1,368 @@
+"""Device controller; one worker owns USB, independent of Qt and networking."""
+from __future__ import annotations
+
+import copy
+import math
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from .protocol import APP_PID, BOOT_PID, validate_image
+from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkError, Rejected, Interrupted
+
+
+class DeviceController:
+    UI_LEASE = 0.5
+    HOLD_LEASE = 0.25
+    TELEMETRY_LEASE = 0.8
+
+    def __init__(self, serial_number=None, port=None, finder=discover, opener=open_device,
+                 clock=time.monotonic):
+        self.serial_number, self.port_name = serial_number, port
+        self.finder, self.opener, self.clock = finder, opener, clock
+        self.lock = threading.RLock()
+        self.quit = threading.Event()
+        self.thread = None
+        self.link = None
+        self.ui_seen = -math.inf
+        self.hold = None
+        self.hold_seen = -math.inf
+        self.hold_sent = -math.inf
+        self.pending = None
+        self.urgent = None
+        self.epoch = 0
+        self.last_request = 0.0
+        self.connected_at = -math.inf
+        self.next_connect = 0.0
+        self.upgrade = None
+        self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
+                          serial="", info={}, telemetry={}, telemetry_at=-math.inf,
+                          inhibited=False, busy=False, progress=0, upgrade_done=False)
+        self.log = deque(maxlen=300)
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, name="usb-device", daemon=True)
+            self.thread.start()
+
+    def pulse(self):
+        with self.lock:
+            self.ui_seen = self.clock()
+
+    def snapshot(self):
+        with self.lock:
+            result = copy.deepcopy(self.state)
+            result["fresh"] = bool(result["telemetry"]) and self.clock() - result["telemetry_at"] < self.TELEMETRY_LEASE
+            result["logs"] = list(self.log)
+            return result
+
+    def _update(self, **values):
+        with self.lock:
+            self.state.update(values)
+
+    def _message(self, text):
+        with self.lock:
+            self.state["message"] = text
+            self.log.append(time.strftime("%H:%M:%S ") + text)
+
+    def _frame(self, frame):
+        if not frame:
+            return
+        if frame[0] == "TEL":
+            values = fields(frame[1:])
+            try:
+                if not all(math.isfinite(float(values[k])) for k in ("X", "Y", "ZT")):
+                    return
+            except (KeyError, ValueError):
+                return
+            self._update(telemetry=values, telemetry_at=self.clock())
+        elif frame[0] == "EVT":
+            self._message("设备事件：" + ",".join(frame[1:]))
+            if len(frame) > 1 and frame[1] in ("LINK_TIMEOUT", "RX_OVERFLOW"):
+                self.stop_motion(emergency=True)
+
+    def _can_control(self):
+        return (self.state["connection"] == "ready" and not self.state["inhibited"]
+                and not self.state["busy"] and self.pending is None
+                and self.clock() - self.state["telemetry_at"] < self.TELEMETRY_LEASE)
+
+    def unlock_controls(self):
+        with self.lock:
+            if self.state["connection"] != "ready" or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE:
+                return False
+            if self.state["busy"] or self.urgent or self.hold:
+                return False
+            self.state["inhibited"] = False
+            self._message("本地操作锁已解除；没有恢复旧运动")
+            return True
+
+    def _submit(self, command):
+        with self.lock:
+            if not self._can_control() or self.hold or self.urgent:
+                self._message("当前不可操作，或上一条指令尚未完成")
+                return False
+            if self.state["telemetry"].get("STATE") != "IDLE" or self.state["telemetry"].get("ZS") != "IDLE":
+                self._message("请先停止当前运动")
+                return False
+            self.pending = (command, self.clock())
+            return True
+
+    def step(self, dx, dy, rpm):
+        if not all(math.isfinite(v) for v in (dx, dy)) or not 8 <= rpm <= 220:
+            return False
+        # No unbounded burst queue: only one command can wait/execute.
+        return self._submit(f"STEP={dx:.3f},{dy:.3f},{int(rpm)}")
+
+    def goto(self, x, y, rpm):
+        with self.lock:
+            if self.state["telemetry"].get("ORG") != "1":
+                self._message("请先设置 XY 工作原点")
+                return False
+        if not all(math.isfinite(v) for v in (x, y)) or not (0 <= x <= 280 and 0 <= y <= 180 and 8 <= rpm <= 220):
+            self._message("目标超出工作范围")
+            return False
+        return self._submit(f"GOTO={x:.3f},{y:.3f},{int(rpm)}")
+
+    def set_origin(self, mode):
+        if mode not in ("XY", "X", "Y", "Z", "CLEAR"):
+            return False
+        with self.lock:
+            if self.state["telemetry"].get("STATE") != "IDLE" or self.state["telemetry"].get("ZS") != "IDLE":
+                self._message("请先停止运动，再设置工作原点")
+                return False
+        return self._submit("Z_ZERO" if mode == "Z" else f"SET_ZERO={mode}")
+
+    def enable(self, value):
+        return self._submit("EN=1" if value else "EN=0")
+
+    def begin_hold(self, axis, direction, rpm):
+        if (axis == "XY" and direction not in ("U", "D", "L", "R")) or (axis == "Z" and direction not in ("U", "D")):
+            return False
+        if axis not in ("XY", "Z") or not 8 <= rpm <= (220 if axis == "XY" else 300):
+            return False
+        with self.lock:
+            if not self._can_control() or self.urgent or self.hold:
+                return False
+            if self.state["telemetry"].get("STATE") != "IDLE" or self.state["telemetry"].get("ZS") != "IDLE":
+                return False
+            self.hold = f"{'HOLD' if axis == 'XY' else 'Z_HOLD'}={direction},{int(rpm)}"
+            self.hold_seen = self.clock()
+            self.hold_sent = -math.inf
+            return True
+
+    def renew_hold(self):
+        with self.lock:
+            if self.hold:
+                self.hold_seen = self.clock()
+
+    def release_hold(self):
+        with self.lock:
+            if self.hold:
+                self.stop_motion()
+
+    def stop_motion(self, emergency=False):
+        with self.lock:
+            self.pending = None
+            self.hold = None
+            if self.upgrade is not None:
+                self.upgrade = None
+                self.state["busy"] = False
+            self.epoch += 1
+            self.urgent = "ESTOP" if emergency or self.urgent == "ESTOP" else "STOP"
+            if emergency:
+                self.state["inhibited"] = True
+
+    def _cancelled(self, epoch):
+        with self.lock:
+            return (self.quit.is_set() or epoch != self.epoch
+                    or self.urgent is not None
+                    or self.clock() - self.ui_seen > self.UI_LEASE
+                    or (self.hold is not None and self.clock() - self.hold_seen > self.HOLD_LEASE))
+
+    def _request(self, command):
+        with self.lock:
+            epoch = self.epoch
+        result = self.link.request(command, cancel=lambda: self._cancelled(epoch))
+        self.last_request = self.clock()
+        return result
+
+    def _disconnect(self, message):
+        if self.link:
+            try:
+                self.link.close()
+            except Exception:
+                pass
+            self.link = None
+        with self.lock:
+            self.pending = self.hold = self.urgent = None
+            self.epoch += 1
+            self.state.update(connection="disconnected", busy=False, inhibited=True,
+                              telemetry_at=-math.inf)
+        self.next_connect = self.clock() + 1
+        self._message(message)
+
+    def _emergency_then_disconnect(self, message):
+        if self.link:
+            try:
+                self.link.request("ESTOP", timeout=0.12, retries=0)
+            except Exception:
+                message += "；未收到停机确认，USB 已断开"
+        self._disconnect(message)
+
+    def request_upgrade(self, path):
+        # Read before queueing; content cannot change between check and upload.
+        image = Path(path).read_bytes()
+        validate_image(image)
+        with self.lock:
+            if self.state["connection"] not in ("ready", "bootloader") or self.state["busy"] or self.pending or self.hold or self.urgent:
+                return False
+            if self.state["connection"] == "ready" and (
+                self.state["telemetry"].get("STATE") != "IDLE" or self.state["telemetry"].get("ZS") != "IDLE"
+                or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE):
+                self._message("设备必须空闲且状态有效才能升级")
+                return False
+            self.pending = self.hold = None
+            self.upgrade = image
+            self.state.update(busy=True, inhibited=True, upgrade_done=False)
+            return True
+
+    def _wait_device(self, pid, timeout=15):
+        deadline = self.clock() + timeout
+        while self.clock() < deadline:
+            if self.quit.is_set() or self.urgent or self.clock() - self.ui_seen > self.UI_LEASE:
+                raise Interrupted("界面已失活，升级中止")
+            try:
+                return self.finder(pid=pid, serial_number=self.serial_number)
+            except FileNotFoundError:
+                self.quit.wait(0.1)
+        raise LinkError("USB 设备未重新枚举，请检查连接")
+
+    def _flash(self, image):
+        if not self.serial_number:
+            raise LinkError("设备没有 USB 序列号，无法安全识别升级后的同一块板")
+        if self.link:
+            self._request("OTA_ENTER")
+            self.link.close()
+            self.link = None
+        self._update(connection="upgrading", telemetry_at=-math.inf, progress=0)
+        device = self._wait_device(BOOT_PID)
+        port = self.opener(device)
+        try:
+            boot = BootLink(port, cancel=lambda: self.quit.is_set() or bool(self.urgent) or self.clock() - self.ui_seen > self.UI_LEASE)
+            boot.flash(image, lambda p, msg: self._update(progress=p, message=msg))
+        finally:
+            port.close()
+        device = self._wait_device(APP_PID)
+        self.link = UsbLink(self.opener(device), self._frame)
+        info = self.link.handshake(lambda: self.quit.is_set() or self.clock() - self.ui_seen > self.UI_LEASE)
+        self._update(connection="ready", info=info, port=device.port, busy=False,
+                     progress=100, upgrade_done=True)
+        self.connected_at = self.clock()
+        self._message("固件升级完成，已重新握手；请检查状态后解除操作锁")
+
+    def _connect(self):
+        try:
+            device = self.finder(serial_number=self.serial_number, port=self.port_name)
+        except FileNotFoundError:
+            try:
+                boot = self.finder(pid=BOOT_PID, serial_number=self.serial_number)
+            except FileNotFoundError:
+                self._update(connection="disconnected", message="等待 STM32 USB 设备")
+            else:
+                self.serial_number = boot.serial or self.serial_number
+                self._update(connection="bootloader", serial=boot.serial, port=boot.port,
+                             message="设备处于引导模式；正常启动稍后连接，或进入维护升级")
+            self.next_connect = self.clock() + 1
+            return
+        self.serial_number = device.serial or self.serial_number
+        self._update(connection="connecting", port=device.port, serial=device.serial)
+        self.link = UsbLink(self.opener(device), self._frame)
+        info = self.link.handshake(lambda: self.quit.is_set() or self.clock() - self.ui_seen > self.UI_LEASE)
+        self.last_request = self.clock()
+        self.connected_at = self.clock()
+        self._update(connection="ready", info=info)
+        if self.serial_number:
+            self.port_name = None  # Reconnect by identity even if ttyACM/COM changes.
+        self._message("USB 已连接，基础控制就绪")
+
+    def _cycle(self):
+        now = self.clock()
+        ui_expired = False
+        with self.lock:
+            if now - self.ui_seen > self.UI_LEASE:
+                ui_expired = True
+                image = None
+            else:
+                image = self.upgrade
+                self.upgrade = None
+        # Never hold the state lock across serial IO: UI refresh/stop must stay responsive.
+        if ui_expired:
+            if self.link:
+                self._emergency_then_disconnect("界面失活，已撤销运动")
+            return
+        if image is not None:
+            try:
+                self._flash(image)
+            except Exception as exc:
+                self._disconnect("升级未完成：" + str(exc))
+            return
+        if self.link is None:
+            if now >= self.next_connect:
+                self._connect()
+            return
+        with self.lock:
+            if self.hold and now - self.hold_seen > self.HOLD_LEASE:
+                self.stop_motion()
+            urgent = self.urgent
+            self.urgent = None
+        if urgent:
+            # No waiting for the ordinary request queue. An interrupted request
+            # uses ESTOP and reconnect to discard its unknown result/session.
+            self.link.request(urgent, timeout=0.12, retries=0)
+            self.last_request = self.clock()
+            self._message("急停已应答" if urgent == "ESTOP" else "停止指令已应答")
+            return
+        if now - max(self.state["telemetry_at"], self.connected_at) >= self.TELEMETRY_LEASE:
+            raise LinkError("设备遥测已失效")
+        with self.lock:
+            pending = self.pending
+            self.pending = None
+            hold = self.hold
+            if pending:
+                self.state["busy"] = True
+        if pending:
+            try:
+                if now - pending[1] > 0.5:
+                    self._message("操作已过期，未发送")
+                else:
+                    self._request(pending[0])
+                    self._message("操作已应答")
+            finally:
+                self._update(busy=False)
+        elif hold and now - self.hold_sent >= 0.13:
+            self._request(hold)
+            self.hold_sent = self.clock()
+        elif now - self.last_request >= 0.25:
+            self._request("PING")
+        else:
+            self.link.poll()
+
+    def _run(self):
+        try:
+            while not self.quit.is_set():
+                try:
+                    self._cycle()
+                except Rejected as exc:
+                    self.release_hold()
+                    self._update(busy=False)
+                    self._message("设备拒绝操作：" + str(exc))
+                except Exception as exc:
+                    self._emergency_then_disconnect(str(exc))
+                self.quit.wait(0.01)
+        finally:
+            self._emergency_then_disconnect("设备面板已退出")
+
+    def close(self):
+        self.quit.set()
+        if self.thread:
+            self.thread.join(timeout=2)

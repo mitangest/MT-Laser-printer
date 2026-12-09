@@ -1,104 +1,99 @@
-# MT-Laser-printer 亚博 RDK X5 蓝牙（BLE）上位机与局域网 Web 控制台
+# RDK X5 本地设备控制面板
 
-本目录为 **MT-Laser-printer** 的 **RDK X5（Ubuntu 22.04 ARM64 / BlueZ）BLE 中央控制上位机**，通过 BLE 直连 ESP32 NimBLE 中继网关（默认广播名 `CoreXY_ESP32_B`），同时对外提供：
+面向 **1024×600 横屏触控、Ubuntu 22.04 ARM64** 的原生设备端。RDK X5 通过 USB CDC 直接连接 STM32F407VET6，使用 Python + Qt Widgets（PySide6 Essentials）和 pyserial。
 
-1. **RDK 本地桌面控制窗口**（`launch_desktop.py` / `tk_console.py`，保持原样不变）；
-2. **增强版局域网 Web 控制台**（`0.0.0.0:8080`，纯离线零外部依赖，手机/平板/电脑同局域网打开浏览器或扫码即可直连，与 RDK 桌面端共享同一条 BLE 链路）。
+界面包含 **控制 / 设备 / Wi-Fi / 维护** 四页。不启动 HTTP/WebSocket 服务，不监听8080端口，不依赖BLE、ESP32或浏览器。服务器网页管理端及打印任务上传以后独立开发；当前没有打印、激光功率、风扇控制按钮。
 
-```text
-局域网电脑 / 手机浏览器 ──┐
-                          ├─ HTTP / WebSocket (:8080) ─▶ RDK X5 后端 (rdk_x5)
-RDK X5 本地桌面控制台 ────┘                                   ↕  BLE GATT (CoreXY_ESP32_B)
-                                                       ESP32 NimBLE 中继网关
-                                                              ↕  UART2 (115200 / OTA 460800)
-                                                       STM32F407VGT6 (v2.1.0 固件)
-```
+## 功能
 
----
+- **控制**：XY位置（mm）、Z位置（圈）；XY单步1/5/10 mm或按住移动；Z按住升降；低/中/高速；停止和急停始终固定在底部。未标定XY原点时手动调整固定使用低速。
+- **设备**：设置XY工作原点、Z清零、清除XY标定、电机使能/松轴、XY指定位置移动。设原点不等于自动找限位；绝对移动需已标定，范围X 0..280 / Y 0..180 mm。
+- **Wi-Fi**：NetworkManager网卡发现、接入点扫描、信号/认证方式/IP显示、连接和断开；屏幕键盘输入密码。操作在独立线程执行。新连接为本次会话连接，密码不保存，重启后需重新连接；系统原有连接配置不变。
+- **维护**：USB端口和序列号、固件版本、近期事件与日志导出、STM32 App升级。使用同一MCU序列号关联App/Bootloader切换，完成CRC32校验与App重新握手后才显示升级成功。
 
-## 1. 局域网 Web 控制台核心功能
+界面展示方案、模块分工和上板验收见 [设备端交接](docs/device_panel.md)。
 
-在保留原有全部基础功能与安全看门狗（300 ms 点动续帧超时停机、WS 断连停机、`ESTOP` 永久放行）之上，局域网 Web 控制台新增了以下功能：
+## 安装与运行
 
-- **增强型 2D 交互工作台（280×180 mm，左上原点）**：支持「🎯 点击定位 / 📍 打点规划 / 👁 仅查看」三模式切换，实时叠加激光头速度矢量、运动尾迹、已保存书签标注、规划路径与外框包围盒，网格支持 10/20/50 mm 切换。
-- **路径规划与简易 G-Code 批处理**：
-  - 支持 `G0/G1 X.. Y.. F..`（进给速率 `F` 自动换算 CoreXY 转速）、`G90/G91`、`G4 P/S`、`G28`、`M0`、`M17/M18`、`WAIT`、`XY_ZERO`、`Z_ZERO`、`DEMO`；
-  - 支持在 2D 画布上直接点选航点编辑并一键转 G-Code、加载 4 套内置测试模板（矩形对框、九宫格标定、中心十字靶、回字扫掠）、导入/导出 `.gcode` 文件；
-  - **一键外框巡边（Framing）**：沿当前任务包围盒顺时针绕行一圈，激光对位前快速核对工件边界；
-  - 执行前强制校验 `[0..280]×[0..180] mm` 软限位，执行过程支持实时进度、暂停/继续/中止，触发 `ESTOP` 或 BLE 断连自动秒停。
-- **常用坐标书签（Presets）**：一键采集当前 `(X,Y)` 存为命名书签，支持直达定位、一键加入航点、备注、JSON 备份导入导出，持久化于 `presets.json` 并在局域网所有终端间实时同步。
-- **实时遥测波形监视器**：纯 Canvas 双通道 30 秒滚动波形（`X/Y` 位置曲线 + `SPD/RPM` 速度曲线），支持暂停采样与一键导出 CSV。
-- **多端控制权管理与手机扫码直连**：
-  - 支持「开放共享 / 本端独占控制锁 / 只读观察」切换，防止多人同时误操作；**`ESTOP` 急停对所有终端永久无条件放行**；
-  - 内置纯 Python 离线 QR Code SVG 生成器（`/api/lan/qr.svg`），网页内直接展示本机全部局域网地址与手机扫码二维码；
-  - 链路健康诊断面板实时展示实测 RTT、MTU、TX/RX/ACK/NAK/TEL/EVT 帧统计、RDK X5 温度与内存，日志支持分类过滤、历史指令 `↑/↓` 回溯与 `.txt` 导出。
-- **STM32 BLE 远程 OTA 与 250 ms 救砖**：本地向量表 + CRC32 预检（自动拦截 `*_boot.bin`），双阶段 6 步可视化进度条。
-
----
-
-## 2. 局域网一键部署与运行
-
-### 方式 A：在 RDK X5 上一键部署局域网 Web 服务（推荐）
-
-不会修改您现有的 RDK 本地桌面控制台启动方式，自动配置 Avahi mDNS 广播、放行 ufw 8080 端口并重启后台服务：
+在RDK桌面用户会话中操作，建议桌面缩放为100%。先安装系统依赖（已有的无需重复）：
 
 ```bash
+sudo apt update
+sudo apt install python3-venv python3-pip network-manager fonts-noto-cjk \
+  libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+  libxcb-keysyms1 libxcb-image0 libxcb-render-util0
 cd rdk_x5
-sudo bash deploy/setup_lan_web.sh
-
-# 可选：自定义端口或将 RDK 主机名同步设为 mt-laser（启用 http://mt-laser.local:8080）
-sudo bash deploy/setup_lan_web.sh --port 8080 --set-hostname
+bash deploy/install_device.sh --autostart
+bash deploy/start_desktop.sh
 ```
 
-部署完成后，局域网内任何电脑、平板或手机浏览器打开脚本输出的 `http://<RDK_X5_IP>:8080` 或 `http://<主机名>.local:8080` 即可使用（打开网页后点击右上角 **「📱 扫码」** 可分享给其他移动设备）。
+安装脚本以当前桌面用户创建本目录`.venv`，写入应用快捷方式；`--autostart`可选，启用桌面登录后自动全屏启动。不创建系统级Web服务，也不需要以root运行界面。部署后请保持仓库路径不变，或重新执行安装更新快捷方式。
 
-### 方式 B：调试直接运行
+依赖固定为`PySide6-Essentials==6.7.3`、`pyserial==3.5`。已核对6.7.3 ARM64发行包为manylinux_2_31，适配Ubuntu22.04的glibc2.35；部分更新版ARM64包要求glibc2.39，升级前须验证。未安装WebEngine。
+
+USB权限：
 
 ```bash
-cd rdk_x5
-sudo systemctl enable --now bluetooth
-python3 -c "import bleak" || pip3 install bleak
-
-# 1) 仅启动局域网 Web + BLE 后端（默认监听 0.0.0.0:8080）
-python3 run.py
-
-# 2) 同时启动后端并弹出 RDK X5 原生桌面控制窗口
-python3 run.py --ui
-
-# 3) 若 ESP32 侧限定了 BLE_RDK_HOST_NAME，启动时指定本机蓝牙别名：
-python3 run.py --rdk-bt-name "你的RDK蓝牙名称"
+sudo install -m 0644 deploy/70-mt-laser-usb.rules /etc/udev/rules.d/70-mt-laser-usb.rules
+sudo udevadm control --reload-rules
+sudo usermod -aG dialout "$USER"
+# 重新登录并重新插拔STM32 USB，使组与规则生效。
 ```
 
-### 方式 C：完整生产安装（含桌面快捷方式与开机自启）
+支持App `0483:5740`与Bootloader `0483:5741`。三电机仍直接连接STM32；本机网络变化不会切断USB链路。
+
+### 启动选项
 
 ```bash
-cd rdk_x5
-sudo bash deploy/install_rdkx5_ble.sh
-# 可选触控屏全屏自启：
-sudo bash deploy/install_rdkx5_ble.sh --autostart-ui --kiosk --rdk-bt-name "你的RDK蓝牙名称"
+.venv/bin/python run.py                         # 正常全屏模式
+.venv/bin/python run.py --windowed              # 1024×600开发窗口
+.venv/bin/python run.py --serial-number MCU序列号 # 多设备时指定目标
+.venv/bin/python run.py --port /dev/ttyACM0      # 首次连接端口；之后按序列号重连
+.venv/bin/python run.py --preview --windowed    # 离线界面预览，不操作USB和Wi-Fi
 ```
 
----
+`launch_desktop.py`仍保留为新启动器的别名；旧`--ui`、`--device`、BLE地址、HTTP端口等参数不再适用。界面和USB CLI共享单实例锁；Linux串口额外使用exclusive模式，避免升级中发生多进程抢占。不同用户/其他第三方工具仍需自行避免同时打开串口。
 
-## 3. 蓝牙配置与命令行 OTA 刷机
-
-- **目标 ESP32 广播名**：默认 `CoreXY_ESP32_B`（可在 [mt_laser_ble/config.py](mt_laser_ble/config.py) 或网页右上角 **「📡 BLE」** 弹窗扫描并切换保存至 `config.json`）。
-- **命令行工具 `flash_stm32_ble.py`**：
-  ```bash
-  # 因 ESP32 为单连接独占，命令行刷机前需先暂停后台服务
-  sudo systemctl stop mt-laser-rdkx5-ble
-
-  python3 flash_stm32_ble.py MT-Laser-printer.bin
-  # 变砖时先触发 250ms 截停窗口救砖再自动刷写：
-  python3 flash_stm32_ble.py MT-Laser-printer.bin --rescue
-
-  sudo systemctl start mt-laser-rdkx5-ble
-  ```
-
----
-
-## 4. 运行自动化单元测试
+### USB命令行（不依赖Qt）
 
 ```bash
-python3 -m unittest discover -s tests -v
+.venv/bin/python usb_cli.py list
+.venv/bin/python usb_cli.py --port /dev/ttyACM0 command INFO
+.venv/bin/python usb_cli.py monitor --seconds 60
+.venv/bin/python usb_cli.py command 'GOTO=100,50,60' --watch 10
+.venv/bin/python usb_cli.py flash ../stm32/build/Release/stm32.bin
+.venv/bin/python usb_cli.py flash ../stm32/build/Release/stm32.bin --boot
 ```
+
+运行CLI前关闭设备面板。`command`默认完成应答后即关闭端口并请求急停，移动需要用`--watch`维持会话；它只续心跳，不续HOLD。升级只能使用App `.bin`，不能使用`_full.bin`、`_boot.bin`或HEX。Bootloader为旧串口版时，先通过SWD更新完整镜像。
+
+App镜像没有独立版本清单，因此USB上传元数据版本填0（未知）；升级后的真实固件版本以App的INFO应答为准，不推测版本。
+
+## Wi-Fi的范围与权限
+
+要求系统已由NetworkManager管理无线网卡、`nmcli`可执行。支持开放网络、WPA/WPA2个人网络，以及系统支持时的WPA3个人认证；企业802.1X、WEP、隐藏SSID手工录入、静态IP和热点管理首版不提供。
+
+连接时创建`save no`、不自动连接的临时配置；密码通过继承管道作为`passwd-file`输入给nmcli，不进入命令行参数、应用配置或日志。临时配置可能保留到NetworkManager重启，密码不落盘；连接失败只清理由本次操作创建的配置。常驻自动重连需要先用RDK系统网络设置建立持久连接，页面也能显示该连接。后续若需要应用内“记住网络”，应单独接入系统密钥存储。
+
+操作授权由系统polkit决定。程序不会执行sudo、修改polkit规则或擅自替换网络服务。无网卡、无nmcli或权限不足时Wi-Fi页显示原因，USB控制仍可运行。Wi-Fi操作最长可能等待约25秒，期间UI与USB线程保持运行。
+
+## 旧版迁移
+
+源码中的旧BLE包、局域网网页、BLE升级器和旧部署脚本已移除，Windows工作区文件删除通过回收站完成。目标RDK上已经安装的旧服务不会因更新仓库自动停止，部署时检查并关闭：
+
+```bash
+sudo systemctl disable --now mt-laser-rdkx5-ble.service
+```
+
+若系统提示单元不存在则跳过；同时在桌面“会话与启动”中停用旧BLE快捷方式/自启动项。不要同时运行旧网关与新面板。旧config.json/presets.json不会导入；新设备面板没有图形模板、G-code解析或坐标书签。
+
+## 测试与预览
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python run.py --preview --screenshots build/ui-preview
+```
+
+测试包括USB分包/CRC/重试、升级与同序列号重新枚举模拟、界面失活与点动续期失效、触摸取消/页面切换、Wi-Fi字段转义与密码不进入argv，以及1024×600四页布局。缺少PySide6时UI测试会明确跳过，不应将其当作UI验证完成。
+
+当前已在Windows宿主机使用同版本Qt离线渲染并运行模拟测试；尚未连接RDK X5/STM32硬件，未验证RDK实际USB枚举、触摸驱动、真实Flash写入、Wi-Fi网卡与polkit权限。首次上板先保持激光断开，逐项执行交接文档验收。

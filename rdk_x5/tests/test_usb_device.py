@@ -1,0 +1,291 @@
+import importlib.util
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from mt_laser_device import protocol as p
+from mt_laser_device.usb_link import UsbLink, BootLink, Rejected, Interrupted, LinkError, Device
+from mt_laser_device.controller import DeviceController
+
+
+def frame(body):
+    data = ("3," + body).encode()
+    return b"@" + data + f"*{p.crc16(data):04X}\r\n".encode()
+
+
+class Clock:
+    def __init__(self):
+        self.now = 10.0
+
+    def __call__(self):
+        return self.now
+
+
+class Port:
+    def __init__(self, clock=None):
+        self.data = bytearray()
+        self.writes = []
+        self.clock = clock or Clock()
+        self.closed = False
+        self.dtr = True
+        self.drop = 0
+        self.reject = False
+        self.fragment = 13
+
+    @property
+    def in_waiting(self):
+        return len(self.data)
+
+    def read(self, count):
+        self.clock.now += 0.001
+        size = min(count, self.fragment)
+        out = bytes(self.data[:size])
+        del self.data[:size]
+        return out
+
+    def write(self, wire):
+        self.writes.append(wire)
+        decoded = p.decode_text(wire)
+        seq, command = decoded[1], ",".join(decoded[2:])
+        if self.drop:
+            self.drop -= 1
+            return len(wire)
+        if self.reject:
+            self.data += frame(f"NAK,{seq},CMD,3,BAD_ARG")
+            return len(wire)
+        extra = ""
+        if command == "HELLO":
+            extra = ",PROTO=3,WINDOW=1"
+        elif command == "INFO":
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0"
+        op = command.split("=", 1)[0]
+        self.data += frame(f"ACK,{seq},{op}{extra}")
+        self.data += frame("TEL,X=10,Y=20,ZT=0,EN=1,ORG=1,STATE=IDLE,ZS=IDLE")
+        return len(wire)
+
+    def close(self):
+        self.closed = True
+
+
+class UsbTests(unittest.TestCase):
+    def test_reference_codec_conformance(self):
+        path = Path(__file__).parents[2] / "stm32/tools/usb_host.py"
+        spec = importlib.util.spec_from_file_location("reference", path)
+        ref = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ref)
+        for seq, command in [(1, "HELLO"), (4294967295, "STEP=-1.25,5,60"), (8, "ESTOP")]:
+            self.assertEqual(p.encode_command(seq, command), ref.encode_command(seq, command))
+        for command in range(1, 8):
+            self.assertEqual(p.encode_ota(command, 1024, bytes(range(255))), ref.encode_ota(command, 1024, bytes(range(255))))
+
+    def test_retry_and_fragmented_telemetry(self):
+        clock = Clock()
+        port = Port(clock)
+        port.drop = 1
+        events = []
+        link = UsbLink(port, events.append, clock)
+        self.assertEqual(link.request("STEP=1,2", timeout=0.01)[0], "ACK")
+        self.assertEqual(port.writes[0], port.writes[1])
+        while port.in_waiting:
+            link.poll()
+        self.assertTrue(any(f[0] == "TEL" for f in events))
+
+    def test_crc_overflow_and_timeout_discard(self):
+        clock = Clock()
+        port = Port(clock)
+        port.fragment = 1024
+        events = []
+        link = UsbLink(port, events.append, clock)
+        port.data += frame("ACK,1,PING")[:-5] + b"0000\n"
+        link.poll()
+        self.assertFalse(events)
+        port.data += b"@3,TEL,X="
+        link.poll()
+        clock.now += 0.3
+        port.data += b"1*0000\n" + frame("TEL,X=2")
+        link.poll()
+        self.assertEqual(events, [["TEL", "X=2"]])
+        port.data += b"X" * 350 + frame("TEL,X=3")
+        link.poll()
+        self.assertEqual(len(events), 1)
+
+    def test_rejection_and_unknown_result(self):
+        port = Port()
+        link = UsbLink(port, clock=port.clock)
+        port.reject = True
+        with self.assertRaises(Rejected):
+            link.request("STEP=1,2")
+        self.assertFalse(link.failed)
+        port.reject = False
+        port.drop = 10
+        with self.assertRaises(LinkError):
+            link.request("STEP=1,2", timeout=0.005, retries=0)
+        with self.assertRaises(LinkError):
+            link.request("PING")
+        port.drop = 0
+        self.assertEqual(link.request("ESTOP")[2], "ESTOP")
+
+    def test_cancel_before_write(self):
+        port = Port()
+        with self.assertRaises(Interrupted):
+            UsbLink(port).request("STEP=1,2", cancel=lambda: True)
+        self.assertEqual(port.writes, [])
+
+    def test_multiple_frames_not_lost_after_ack(self):
+        port = Port()
+        port.fragment = 1024
+        events = []
+        link = UsbLink(port, events.append)
+        link.request("PING")
+        self.assertEqual([f[0] for f in events], ["ACK", "TEL"])
+
+    def test_upgrade_crc_and_ack_offsets(self):
+        image = struct.pack("<II", 0x2001FFC0, 0x08010101) + bytes(1016)
+        class BootPort(Port):
+            def write(self, wire):
+                self.writes.append(wire)
+                cmd, seq, body = p.OtaDecoder().feed(wire)[0]
+                if cmd == 1:
+                    extra = struct.pack("<IIIIHBBI", 0, p.APP_BASE, p.APP_MAX, 0, 512, 0, 0, 0)
+                elif cmd == 2:
+                    extra = struct.pack("<IHH", 65536, 512, 0)
+                elif cmd == 3:
+                    extra = struct.pack("<I", struct.unpack_from("<I", body)[0] + len(body) - 4)
+                elif cmd == 4:
+                    extra = struct.pack("<II", p.binascii.crc32(image), len(image))
+                else:
+                    extra = b""
+                self.data += p.encode_ota(0x81, seq, bytes([cmd, 0]) + extra)
+                return len(wire)
+        port = BootPort()
+        progress = []
+        BootLink(port, clock=port.clock).flash(image, lambda n, m: progress.append(n))
+        self.assertIn(96, progress)
+        self.assertEqual(len(port.writes), 6)
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.port = Port(self.clock)
+        self.port.fragment = 1024
+        self.controller = DeviceController(clock=self.clock)
+        self.controller.link = UsbLink(self.port, self.controller._frame, self.clock)
+        self.controller.connected_at = self.clock()
+        self.controller._update(connection="ready", telemetry={"ORG": "1", "STATE": "IDLE", "ZS": "IDLE"}, telemetry_at=self.clock())
+        self.controller.pulse()
+
+    def test_command_queue_does_not_accumulate(self):
+        self.assertTrue(self.controller.step(1, 0, 60))
+        self.assertFalse(self.controller.step(1, 0, 60))
+        self.controller.stop_motion(True)
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "ESTOP")
+        self.assertIsNone(self.controller.pending)
+        self.assertTrue(self.controller.snapshot()["inhibited"])
+
+    def test_ui_freeze_stops_hold_and_closes(self):
+        self.controller.begin_hold("XY", "R", 60)
+        self.clock.now += 0.6
+        self.controller._cycle()
+        self.assertTrue(self.port.closed)
+        self.assertIsNone(self.controller.hold)
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "ESTOP")
+
+    def test_hold_lease_expires_with_ui_still_alive(self):
+        self.controller.begin_hold("Z", "U", 60)
+        self.clock.now += 0.3
+        self.controller.pulse()
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "STOP")
+        self.assertIsNone(self.controller.hold)
+
+    def test_goto_requires_origin_and_bounds(self):
+        self.controller.state["telemetry"]["ORG"] = "0"
+        self.assertFalse(self.controller.goto(5, 5, 60))
+        self.controller.state["telemetry"]["ORG"] = "1"
+        self.assertFalse(self.controller.goto(281, 5, 60))
+        self.assertFalse(self.controller.goto(float("nan"), 5, 60))
+        self.assertTrue(self.controller.goto(5, 5, 60))
+
+    def test_stale_telemetry_closes_motion(self):
+        self.controller.state["telemetry_at"] = 1
+        self.controller.connected_at = 1
+        self.assertFalse(self.controller.step(1, 0, 60))
+        with self.assertRaises(LinkError):
+            self.controller._cycle()
+
+    def test_reconnect_discards_old_queue(self):
+        self.controller.step(1, 0, 60)
+        self.controller._disconnect("拔线")
+        self.assertIsNone(self.controller.pending)
+        self.assertTrue(self.controller.snapshot()["inhibited"])
+
+    def test_upgrade_waits_for_same_serial_and_app_handshake(self):
+        # Target identity is mandatory across boot/app PID transitions.
+        image = struct.pack("<II", 0x2001FFC0, 0x08010101) + bytes(504)
+        with self.assertRaises(LinkError):
+            self.controller._flash(image)
+        self.assertFalse(any("OTA_ENTER" in str(w) for w in self.port.writes))
+
+    def test_full_upgrade_reenumerates_same_board(self):
+        image = struct.pack("<II", 0x2001FFC0, 0x08010101) + bytes(504)
+        class BootPort(Port):
+            def write(self, wire):
+                self.writes.append(wire)
+                cmd, seq, body = p.OtaDecoder().feed(wire)[0]
+                if cmd == 1:
+                    extra = struct.pack("<IIIIHBBI", 0, p.APP_BASE, p.APP_MAX, 0, 512, 0, 0, 0)
+                elif cmd == 2:
+                    extra = struct.pack("<IHH", 65536, 512, 0)
+                elif cmd == 3:
+                    extra = struct.pack("<I", struct.unpack_from("<I", body)[0] + len(body) - 4)
+                elif cmd == 4:
+                    extra = struct.pack("<II", p.binascii.crc32(image), len(image))
+                else:
+                    extra = b""
+                self.data += p.encode_ota(0x81, seq, bytes([cmd, 0]) + extra)
+                return len(wire)
+        boot = BootPort(self.clock)
+        app = Port(self.clock)
+        identities = []
+        def find(pid, serial_number):
+            identities.append((pid, serial_number))
+            return Device("COM8" if pid == p.BOOT_PID else "COM9", serial_number, pid)
+        self.controller.serial_number = "MCU-123"
+        self.controller.finder = find
+        self.controller.opener = lambda device: boot if device.pid == p.BOOT_PID else app
+        self.controller._flash(image)
+        self.assertEqual(identities, [(p.BOOT_PID, "MCU-123"), (p.APP_PID, "MCU-123")])
+        self.assertTrue(boot.closed)
+        self.assertTrue(self.port.closed)
+        state = self.controller.snapshot()
+        self.assertEqual(state["port"], "COM9")
+        self.assertTrue(state["upgrade_done"])
+        self.assertEqual(state["progress"], 100)
+
+    def test_release_cancels_inflight_hold(self):
+        self.assertTrue(self.controller.begin_hold("XY", "R", 60))
+        epoch = self.controller.epoch
+        self.controller.release_hold()
+        self.assertTrue(self.controller._cancelled(epoch))
+        self.assertIsNone(self.controller.hold)
+
+    def test_stop_between_dequeue_and_write_prevents_old_command(self):
+        self.controller.stop_motion()
+        # Simulate _request starting after the stop changed epoch but before
+        # the worker consumed the urgent stop. The old motion must not be sent.
+        with self.assertRaises(Interrupted):
+            self.controller._request("STEP=1,0,60")
+        self.assertEqual(self.port.writes, [])
+
+    def test_moving_state_rejects_new_motion(self):
+        self.controller.state["telemetry"]["STATE"] = "GOTO"
+        self.assertFalse(self.controller.step(1, 0, 60))
+        self.assertFalse(self.controller.begin_hold("Z", "U", 60))
+
+
+if __name__ == "__main__":
+    unittest.main()
