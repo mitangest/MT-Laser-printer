@@ -6,10 +6,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
     from PySide6.QtCore import Qt, QEvent
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QPushButton
     from PySide6.QtTest import QTest
     from mt_laser_device.ui import MainWindow, HoldButton, Keyboard
-    from mt_laser_device.preview import PreviewController, PreviewNetworkManager
+    from mt_laser_device.preview import PreviewController, PreviewNetworkManager, PreviewCamera
     HAS_QT = True
 except ImportError:
     HAS_QT = False
@@ -23,7 +23,9 @@ class UiTests(unittest.TestCase):
 
     def setUp(self):
         self.controller = PreviewController()
-        self.window = MainWindow(self.controller, PreviewNetworkManager(), True, True)
+        self.camera = PreviewCamera()
+        self.window = MainWindow(self.controller, PreviewNetworkManager(), True, True,
+                                 camera=self.camera, sleep_minutes=5)
         self.window.show()
         self.app.processEvents()
 
@@ -32,15 +34,73 @@ class UiTests(unittest.TestCase):
         self.window.deleteLater()
         self.app.processEvents()
 
-    def test_four_pages_and_screen_size(self):
-        self.assertEqual(self.window.pages.count(), 4)
+    def test_three_pages_and_screen_size(self):
+        self.assertEqual(self.window.pages.count(), 3)
         self.assertEqual((self.window.width(), self.window.height()), (1024, 600))
-        for index in range(4):
+        for index in range(3):
             self.window.change_page(index)
             self.app.processEvents()
             self.assertEqual(self.window.pages.currentIndex(), index)
         for b in self.window.findChildren(HoldButton):
             self.assertGreaterEqual(b.height(), 50)
+
+    def test_settings_page_has_three_tabs(self):
+        self.window.change_page(2)
+        self.app.processEvents()
+        self.assertEqual(self.window.tabs.count(), 3)
+        self.assertEqual([self.window.tabs.tabText(i) for i in range(3)],
+                         ["无线网络", "设备与维护", "显示与电源"])
+
+    def test_device_page_camera_cell_and_buttons(self):
+        self.window.change_page(1)
+        self.app.processEvents()
+        view = self.window.camera_view
+        self.assertEqual(view.width(), 410)
+        self.assertEqual(view.height(), 231)
+        for button in (view.tier_button, view.capture_button, view.timelapse_button):
+            self.assertGreaterEqual(button.minimumHeight(), 52)
+        self.assertTrue(view.bar.isVisible())
+
+    def test_sleep_covers_screen_and_wakes_on_touch(self):
+        self.window.enter_sleep()
+        self.app.processEvents()
+        self.assertTrue(self.window.overlay.isVisible())
+        self.assertTrue(self.controller.snapshot()["sleeping"])
+        # The heartbeat keeps running while asleep, so the machine is not stopped.
+        self.assertTrue(self.controller.snapshot()["telemetry_at"] > 0)
+        self.window.note_activity()
+        self.app.processEvents()
+        self.assertFalse(self.window.overlay.isVisible())
+        self.assertFalse(self.controller.snapshot()["sleeping"])
+        # Motion stays locked until the operator confirms.
+        self.assertTrue(self.controller.snapshot()["inhibited"])
+
+    def test_sleep_minutes_are_applied_and_persisted(self):
+        self.window.set_sleep_minutes(10)
+        self.assertEqual(self.window.sleep_minutes, 10)
+        self.assertTrue(self.window.sleep_buttons[10].isChecked())
+
+    def test_timelapse_choices_are_text_value_pairs(self):
+        from mt_laser_device.ui import ChoiceDialog, TIMELAPSE_CHOICES
+        for text, value in TIMELAPSE_CHOICES:
+            self.assertIsInstance(text, str)
+            self.assertIsInstance(value, int)
+        dialog = ChoiceDialog("延时摄影间隔", TIMELAPSE_CHOICES, self.window)
+        try:
+            for child in dialog.findChildren(type(dialog.findChild(QPushButton))):
+                self.assertIsInstance(child.text(), str)
+        finally:
+            dialog.deleteLater()
+
+    def test_timelapse_button_opens_dialog_without_crashing(self):
+        self.window.change_page(1)
+        self.app.processEvents()
+        # The interval picker must build without raising (regression: the
+        # option tuples were in the wrong order and crashed QPushButton).
+        from mt_laser_device.ui import ChoiceDialog, TIMELAPSE_CHOICES
+        dialog = ChoiceDialog("延时摄影间隔", TIMELAPSE_CHOICES, self.window)
+        self.assertIsNone(dialog.value)
+        dialog.deleteLater()
 
     def test_hold_release_page_change_and_touch_cancel(self):
         self.window.set_mode("hold")
@@ -76,6 +136,26 @@ class UiTests(unittest.TestCase):
         keyboard.toggle_symbols()
         self.assertEqual(keyboard.keys[0][0].text(), "!")
         keyboard.deleteLater()
+
+    def test_remote_shutdown_closes_modal_and_stops_controller(self):
+        from unittest.mock import Mock
+        from PySide6.QtWidgets import QDialog
+        from mt_laser_device.shutdown import SignalShutdown
+        dialog = QDialog(self.window)
+        dialog.show()
+        self.controller.close = Mock()
+        shutdown = SignalShutdown(self.app, self.window)
+        try:
+            shutdown.request()
+            self.assertTrue(self.window.isVisible())  # handler only sets a flag
+            shutdown.poll()
+            self.assertFalse(dialog.isVisible())
+            self.assertFalse(self.window.isVisible())
+            self.controller.close.assert_called_once()
+            shutdown.poll()
+            self.controller.close.assert_called_once()
+        finally:
+            shutdown.restore()
 
 
 if __name__ == "__main__":

@@ -11,9 +11,12 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QMainWindow, QFrame, QLabel, QPushButton, QVBoxLayout,
     QHBoxLayout, QGridLayout, QStackedWidget, QButtonGroup, QListWidget,
     QListWidgetItem, QLineEdit, QDialog, QDialogButtonBox, QFileDialog,
-    QMessageBox, QProgressBar, QPlainTextEdit, QSizePolicy,
+    QMessageBox, QProgressBar, QPlainTextEdit, QSizePolicy, QTabWidget,
 )
+from .camera_view import CameraView
+from .timelapse import TimelapseController
 from .wifi import NetworkManager
+from . import settings as device_settings
 
 
 STYLE = """
@@ -53,7 +56,27 @@ QPlainTextEdit { background: #f6f9f9; border: 1px solid #dce5e7; border-radius: 
 QProgressBar { border: none; background: #e6eeed; border-radius: 6px; height: 15px; text-align: center; font-size: 12px; }
 QProgressBar::chunk { background: #3b9e84; border-radius: 6px; }
 QDialog { background: #edf2f3; }
+#camera { background: #10181c; border-radius: 12px; border: 1px solid #dce5e7; }
+#cameraImage { background: #10181c; color: #7d8f96; font-size: 13px; }
+#cameraBar { background: rgba(12, 22, 26, 205); border-top: 1px solid #2c4149; }
+#cameraStatus { color: #e6f2ee; font-size: 13px; }
+QPushButton#cameraButton { background: rgba(240, 245, 246, 235); min-width: 56px; }
+QTabWidget::pane { border: 1px solid #dce5e7; border-radius: 12px; background: white; top: -1px; }
+QTabBar::tab { background: #f0f5f6; border: 1px solid #d4e1e3; border-bottom-left-radius: 9px;
+               border-bottom-right-radius: 9px; min-width: 110px; min-height: 46px;
+               padding: 6px 18px; font-size: 16px; color: #75868c; }
+QTabBar::tab:selected { background: white; color: #136954; font-weight: 700; border: 1px solid #67ad99; }
+#sleepOverlay { background: #000000; }
 """
+
+PAGE_TITLES = ("基础控制", "设备设置", "系统设置")
+PAGE_SUBTITLES = ("手动调整位置，设置工作原点", "标定、电机与机内监控", "网络、维护与电源")
+CELL_CAMERA = (410, 231)
+CELL_TOP = (414, 231)
+CELL_BOTTOM = (410, 176)
+CELL_BOTTOM_RIGHT = (414, 176)
+SLEEP_CHOICES = (1, 5, 10, 30, 0)
+TIMELAPSE_CHOICES = (("5 秒", 5), ("15 秒", 15), ("30 秒", 30), ("1 分钟", 60), ("5 分钟", 300))
 
 
 def label(text, name=None, wrap=False):
@@ -160,6 +183,31 @@ class Keyboard(QDialog):
             key.setText(symbols[i % len(symbols)] if self.symbols else char.upper() if self.upper else char)
 
 
+class ChoiceDialog(QDialog):
+    """Touch friendly option picker."""
+
+    def __init__(self, title, options, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setFixedSize(560, 320)
+        self.value = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(14)
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        for index, (text, value) in enumerate(options):
+            item = button(text, lambda checked=False, v=value: self.choose(v))
+            item.setMinimumHeight(56)
+            grid.addWidget(item, index // 2, index % 2)
+        layout.addLayout(grid)
+        layout.addWidget(button("取消", self.reject))
+
+    def choose(self, value):
+        self.value = value
+        self.accept()
+
+
 class HoldButton(QPushButton):
     begun = Signal()
     ended = Signal()
@@ -200,11 +248,18 @@ class HoldButton(QPushButton):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, controller, wifi=None, preview=False, windowed=False):
+    def __init__(self, controller, wifi=None, preview=False, windowed=False,
+                 camera=None, sleep_minutes=5):
         super().__init__()
         self.controller = controller
         self.wifi = wifi or NetworkManager()
         self.preview = preview
+        self.camera = camera
+        self.timelapse = TimelapseController(camera) if camera is not None else None
+        self.sleep_minutes = sleep_minutes
+        self.camera_tier = "T1"
+        self.settings_path = None
+        self.last_frame_stamp = None
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wifi")
         self.wifi_future = None
         self.wifi_action = ""
@@ -238,7 +293,7 @@ class MainWindow(QMainWindow):
         nav.addSpacing(30)
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
-        for i, title in enumerate(("控制", "设备", "Wi-Fi", "维护")):
+        for i, title in enumerate(PAGE_TITLES):
             b = button(title, lambda checked=False, page=i: self.change_page(page))
             b.setCheckable(True)
             self.nav_group.addButton(b, i)
@@ -257,8 +312,8 @@ class MainWindow(QMainWindow):
         h.setContentsMargins(22, 10, 22, 10)
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        self.title = label("基础控制", "title")
-        self.subtitle = label("手动调整位置，设置工作原点", "subtitle")
+        self.title = label(PAGE_TITLES[0], "title")
+        self.subtitle = label(PAGE_SUBTITLES[0], "subtitle")
         titles.addWidget(self.title)
         titles.addWidget(self.subtitle)
         h.addLayout(titles)
@@ -270,8 +325,9 @@ class MainWindow(QMainWindow):
         content.addWidget(self.pages, 1)
         self.pages.addWidget(self.control_page())
         self.pages.addWidget(self.device_page())
-        self.pages.addWidget(self.wifi_page())
-        self.pages.addWidget(self.maintenance_page())
+        self.pages.addWidget(self.settings_page())
+        if self.camera is not None:
+            self.camera_tier = self.camera.snapshot().get("tier", "T1")
         footer = QFrame()
         footer.setObjectName("footer")
         footer.setFixedHeight(77)
@@ -290,12 +346,23 @@ class MainWindow(QMainWindow):
         estop.setMinimumHeight(43)
         f.addWidget(estop)
         content.addWidget(footer)
+
+        self.overlay = QWidget(self)
+        self.overlay.setObjectName("sleepOverlay")
+        self.overlay.hide()
+
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(100)
+        self.idle = QTimer(self)
+        self.idle.setSingleShot(True)
+        self.idle.timeout.connect(self.enter_sleep)
+        self.reset_idle()
         QApplication.instance().installEventFilter(self)
         self.controller.pulse()
         self.controller.start()
+        self.set_camera_tier(self.camera_tier, persist=False)
+        self.set_sleep_minutes(self.sleep_minutes, persist=False)
         self.refresh()
         if not windowed:
             self.showFullScreen()
@@ -307,6 +374,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
         return w, layout
 
+    # ------------------------------------------------------------------ pages
     def control_page(self):
         page, layout = self.page()
         coords = QHBoxLayout()
@@ -342,8 +410,8 @@ class MainWindow(QMainWindow):
             b = HoldButton(text)
             b.begun.connect(lambda d=direction, btn=b: self.jog_press(btn, "Z", d))
             b.ended.connect(self.release_hold)
-            z_layout.addWidget(b)
             self.motion_buttons.append(b)
+            z_layout.addWidget(b)
         z_layout.addWidget(label("松手即停止 · 当前以圈计量", "muted"))
         body.addWidget(z, 2)
         layout.addLayout(body, 1)
@@ -366,50 +434,91 @@ class MainWindow(QMainWindow):
 
     def device_page(self):
         page, layout = self.page()
-        row = QHBoxLayout()
+        grid = QGridLayout()
+        grid.setSpacing(12)
+
+        self.camera_view = CameraView()
+        self.camera_view.setFixedSize(*CELL_CAMERA)
+        self.camera_view.tierRequested.connect(self.toggle_camera_tier)
+        self.camera_view.captureRequested.connect(self.camera_capture)
+        self.camera_view.timelapseRequested.connect(self.camera_timelapse)
+        grid.addWidget(self.camera_view, 0, 0)
+
         origin, items = card()
+        origin.setFixedSize(*CELL_TOP)
         items.addWidget(label("工作原点", "cardTitle"))
         items.addWidget(label("将当前位置设为零点，不会执行自动回零。", "muted", True))
+        origin_buttons = QHBoxLayout()
         for text, mode in [("设置 XY 原点", "XY"), ("设置 Z 零点", "Z"), ("清除 XY 标定", "CLEAR")]:
             b = button(text, lambda checked=False, m=mode: self.set_origin(m))
             self.motion_buttons.append(b)
-            items.addWidget(b)
-        row.addWidget(origin)
+            origin_buttons.addWidget(b)
+        items.addLayout(origin_buttons)
+        self.origin_state = label("XY 原点：未设置", "muted")
+        items.addWidget(self.origin_state)
+        items.addWidget(label("未设置 XY 原点前不能执行绝对定位。", "muted"))
+        grid.addWidget(origin, 0, 1)
+
         motor, items = card()
+        motor.setFixedSize(*CELL_BOTTOM)
         items.addWidget(label("电机状态", "cardTitle"))
         self.motor_status = label("等待设备状态", "value")
         items.addWidget(self.motor_status)
+        motor_buttons = QHBoxLayout()
         for text, value in [("使能电机", True), ("松开电机", False)]:
             b = button(text, lambda checked=False, v=value: self.set_enabled(v))
-            items.addWidget(b)
             self.motion_buttons.append(b)
-        row.addWidget(motor)
-        layout.addLayout(row)
+            motor_buttons.addWidget(b)
+        items.addLayout(motor_buttons)
+        grid.addWidget(motor, 1, 0)
+
         target, items = card()
+        target.setFixedSize(*CELL_BOTTOM_RIGHT)
         items.addWidget(label("XY 指定位置", "cardTitle"))
         inputs = QHBoxLayout()
         self.x_input, self.y_input = TouchInput("0"), TouchInput("0")
         for axis, field in [("X / mm", self.x_input), ("Y / mm", self.y_input)]:
             inputs.addWidget(label(axis, "muted"))
             inputs.addWidget(field)
-        self.goto_button = button("移动至目标", self.goto, "primary")
-        inputs.addWidget(self.goto_button)
+            field.setFixedWidth(90)
+        inputs.addStretch()
         items.addLayout(inputs)
-        items.addWidget(label("范围 X 0–280 / Y 0–180 mm · 须先设置 XY 原点", "muted"))
-        layout.addWidget(target)
-        layout.addStretch()
+        move = QHBoxLayout()
+        self.goto_button = button("移动至目标", self.goto, "primary")
+        self.goto_button.setFixedWidth(120)
+        move.addWidget(self.goto_button)
+        move.addWidget(label("范围 X 0–280 / Y 0–180 mm", "muted"))
+        items.addLayout(move)
+        grid.addWidget(target, 1, 1)
+
+        layout.addLayout(grid)
         return page
 
-    def wifi_page(self):
+    def settings_page(self):
         page, layout = self.page()
-        top = QHBoxLayout()
-        self.wifi_summary = label("正在读取无线网络状态", "cardTitle", True)
-        top.addWidget(self.wifi_summary, 1)
-        self.scan_button = button("刷新网络", lambda: self.wifi_scan(True))
-        top.addWidget(self.scan_button)
-        layout.addLayout(top)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.addTab(self.wifi_panel(), "无线网络")
+        self.tabs.addTab(self.maintenance_panel(), "设备与维护")
+        self.tabs.addTab(self.power_panel(), "显示与电源")
+        self.tabs.currentChanged.connect(self.tab_changed)
+        layout.addWidget(self.tabs)
+        return page
+
+    def wifi_panel(self):
+        panel = QWidget()
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(10)
         body = QHBoxLayout()
+        body.setSpacing(12)
         networks, items = card()
+        head = QHBoxLayout()
+        self.wifi_summary = label("正在读取无线网络状态", "cardTitle", True)
+        head.addWidget(self.wifi_summary, 1)
+        self.scan_button = button("刷新网络", lambda: self.wifi_scan(True))
+        head.addWidget(self.scan_button)
+        items.addLayout(head)
         self.network_list = QListWidget()
         self.network_list.currentRowChanged.connect(self.network_selected)
         items.addWidget(self.network_list)
@@ -426,18 +535,22 @@ class MainWindow(QMainWindow):
         items.addWidget(self.disconnect_button)
         items.addWidget(label("新连接仅本次生效，不保存密码。\n不会更改设备的 USB 控制连接。", "muted", True))
         body.addWidget(details, 2)
-        layout.addLayout(body, 1)
+        outer.addLayout(body, 1)
         self.wifi_message = label("支持开放网络与 WPA 个人网络", "muted", True)
-        layout.addWidget(self.wifi_message)
-        return page
+        outer.addWidget(self.wifi_message)
+        return panel
 
-    def maintenance_page(self):
-        page, layout = self.page()
+    def maintenance_panel(self):
+        panel = QWidget()
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(12)
         info, items = card()
         self.device_info = label("等待 USB 设备连接", "cardTitle", True)
         items.addWidget(self.device_info)
-        layout.addWidget(info)
+        outer.addWidget(info)
         row = QHBoxLayout()
+        row.setSpacing(12)
         upgrade, items = card()
         items.addWidget(label("STM32 固件升级", "cardTitle"))
         self.firmware_label = label("选择 App .bin 固件文件", "muted", True)
@@ -455,18 +568,68 @@ class MainWindow(QMainWindow):
         self.logs = QPlainTextEdit()
         self.logs.setReadOnly(True)
         items.addWidget(self.logs)
-        items.addWidget(button("导出日志", self.export_logs))
+        actions = QHBoxLayout()
+        actions.addWidget(button("导出日志", self.export_logs))
+        actions.addWidget(button("查看图库", self.open_gallery))
+        items.addLayout(actions)
         row.addWidget(logs, 3)
-        layout.addLayout(row, 1)
-        return page
+        outer.addLayout(row, 1)
+        return panel
 
+    def power_panel(self):
+        panel = QWidget()
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(12)
+        sleep_card, items = card()
+        items.addWidget(label("无操作休眠时长", "cardTitle"))
+        items.addWidget(label("休眠时关闭摄像头并以纯黑遮罩覆盖全屏，点击触屏唤醒；机器保持运行，"
+                              "运动操作在唤醒后需重新允许。", "muted", True))
+        self.sleep_group = QButtonGroup(self)
+        sleep_row = QHBoxLayout()
+        self.sleep_buttons = {}
+        for minutes in SLEEP_CHOICES:
+            text = "不自动休眠" if minutes == 0 else f"{minutes} 分钟"
+            b = button(text, lambda checked=False, m=minutes: self.set_sleep_minutes(m))
+            b.setCheckable(True)
+            b.setMinimumHeight(52)
+            self.sleep_group.addButton(b)
+            self.sleep_buttons[minutes] = b
+            sleep_row.addWidget(b)
+        items.addLayout(sleep_row)
+        outer.addWidget(sleep_card)
+        camera_card, items = card()
+        items.addWidget(label("摄像头默认档位", "cardTitle"))
+        items.addWidget(label("采集分辨率越高越清晰，CPU 开销也越大；面板预览固定 10fps。"
+                              "切换会重启采集进程。", "muted", True))
+        self.tier_group = QButtonGroup(self)
+        tier_row = QHBoxLayout()
+        self.tier_buttons = {}
+        for tier, text in (("T1", "T1 标准"), ("T2", "T2 流畅"), ("T3", "T3 高清")):
+            b = button(text, lambda checked=False, t=tier: self.set_camera_tier(t))
+            b.setCheckable(True)
+            b.setMinimumHeight(52)
+            self.tier_group.addButton(b)
+            self.tier_buttons[tier] = b
+            tier_row.addWidget(b)
+        tier_row.addStretch()
+        items.addLayout(tier_row)
+        outer.addWidget(camera_card)
+        outer.addStretch()
+        return panel
+
+    # ---------------------------------------------------------------- actions
     def change_page(self, index):
         self.release_hold()
         self.pages.setCurrentIndex(index)
         self.nav_group.button(index).setChecked(True)
-        self.title.setText(("基础控制", "设备设置", "无线网络", "维护与诊断")[index])
-        self.subtitle.setText(("手动调整位置，设置工作原点", "标定与电机控制", "管理设备的 Wi-Fi 连接", "设备信息、固件与运行记录")[index])
-        if index == 2:
+        self.title.setText(PAGE_TITLES[index])
+        self.subtitle.setText(PAGE_SUBTITLES[index])
+        if index == 2 and self.tabs.currentIndex() == 0:
+            self.wifi_scan()
+
+    def tab_changed(self, index):
+        if index == 0:
             self.wifi_scan()
 
     def set_mode(self, mode):
@@ -563,6 +726,111 @@ class MainWindow(QMainWindow):
             except OSError as exc:
                 self.notify("导出失败", str(exc))
 
+    def open_gallery(self):
+        self.notify("图库", "图像库目录：~/Pictures/mt-laser-camera")
+
+    # ----------------------------------------------------------------- camera
+    def toggle_camera_tier(self):
+        order = ("T1", "T2", "T3")
+        if self.camera_tier not in order:
+            self.set_camera_tier("T1")
+            return
+        index = (order.index(self.camera_tier) + 1) % len(order)
+        self.set_camera_tier(order[index])
+
+    def set_camera_tier(self, tier, persist=True):
+        self.camera_tier = tier
+        for name, b in self.tier_buttons.items():
+            b.setChecked(name == tier)
+        if self.camera is not None:
+            current = self.camera.snapshot().get("tier")
+            if current != tier:
+                self.camera.set_tier(tier)
+        if persist:
+            self.write_settings()
+
+    def write_settings(self):
+        device_settings.save({"sleep_minutes": self.sleep_minutes,
+                              "camera_tier": self.camera_tier}, self.settings_path)
+
+    def camera_capture(self):
+        if self.camera is None:
+            self.notify("摄像头未启用", "当前没有可用的摄像头设备。")
+            return
+        path = self.camera.capture("manual")
+        if path is None:
+            self.notify("无法抓拍", self.camera.snapshot().get("message", ""))
+
+    def camera_timelapse(self):
+        if self.timelapse is None:
+            self.notify("摄像头未启用", "当前没有可用的摄像头设备。")
+            return
+        if self.timelapse.snapshot()["active"]:
+            self.timelapse.stop()
+            return
+        dialog = ChoiceDialog("延时摄影间隔", TIMELAPSE_CHOICES, self)
+        if dialog.exec() == QDialog.Accepted and dialog.value:
+            self.timelapse.start(dialog.value)
+
+    def _camera_poll(self):
+        if self.camera is None:
+            self.camera_view.set_message("摄像头未启用")
+            self.camera_view.show_bar(False)
+            return
+        state = self.camera.snapshot()
+        frame = self.camera.latest_preview()
+        if frame and frame[3] != self.last_frame_stamp:
+            self.last_frame_stamp = frame[3]
+            self.camera_view.set_frame(frame[0], frame[1], frame[2])
+        if state.get("status") == "running":
+            text = f"{state['width']}×{state['height']} · {state.get('preview_fps', 10)}fps"
+        else:
+            text = state.get("message", "—")
+        if self.timelapse:
+            active = self.timelapse.snapshot()
+            if active["active"]:
+                text = f"延时 {active['frames']} 帧 · 每 {active['interval']} 秒"
+                self.camera_view.timelapse_button.setText("停止延时")
+            else:
+                self.camera_view.timelapse_button.setText("延时摄影")
+        self.camera_view.set_status(text)
+        self.camera_view.set_tier_label(f"档位 {state.get('tier', self.camera_tier)}")
+
+    # ------------------------------------------------------------------ sleep
+    def reset_idle(self):
+        if self.sleep_minutes > 0:
+            self.idle.start(self.sleep_minutes * 60 * 1000)
+
+    def set_sleep_minutes(self, minutes, persist=True):
+        self.sleep_minutes = minutes
+        for value, b in self.sleep_buttons.items():
+            b.setChecked(value == minutes)
+        self.reset_idle()
+        if persist:
+            self.write_settings()
+
+    def enter_sleep(self):
+        if self.sleep_minutes <= 0:
+            return
+        if self.timelapse and self.timelapse.snapshot()["active"]:
+            return
+        self.controller.enter_sleep()
+        if self.camera is not None:
+            self.camera.set_tier("T0")
+        self.overlay.setGeometry(self.rect())
+        self.overlay.show()
+        self.overlay.raise_()
+
+    def wake(self):
+        if not self.controller.snapshot().get("sleeping"):
+            return
+        self.overlay.hide()
+        self.controller.wake()
+        if self.camera is not None:
+            self.camera.set_tier(self.camera_tier)
+        self.reset_idle()
+
+    # ------------------------------------------------------------------- wifi
     def wifi_scan(self, rescan=False):
         if self.wifi_future:
             return
@@ -648,10 +916,12 @@ class MainWindow(QMainWindow):
         self.scan_button.setEnabled(self.wifi_future is None)
         self.connect_button.setEnabled(self.wifi_future is None and network is not None and not network.active)
         self.disconnect_button.setEnabled(self.wifi_future is None and network is not None and network.active)
-        if self.pages.currentIndex() == 2 and time.monotonic() >= self.next_wifi_refresh:
+        visible = self.pages.currentIndex() == 2 and self.tabs.currentIndex() == 0
+        if visible and time.monotonic() >= self.next_wifi_refresh:
             self.next_wifi_refresh = time.monotonic() + 15
             self.wifi_scan()
 
+    # ---------------------------------------------------------------- refresh
     def refresh(self):
         self.controller.pulse()
         if self.held:
@@ -677,6 +947,7 @@ class MainWindow(QMainWindow):
                 widget.setText("—")
             widget.setStyleSheet("" if ready else "color: #a9b1b4;")
         self.origin_status.setText("原点已设置" if tel.get("ORG") == "1" and ready else "原点未设置" if ready else "状态已失效")
+        self.origin_state.setText("XY 原点：已设置" if tel.get("ORG") == "1" else "XY 原点：未设置")
         self.motor_status.setText("电机已使能" if ready and tel.get("EN") == "1" else "电机已松开" if ready else "状态未知")
         idle = tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE"
         for b in self.motion_buttons:
@@ -694,15 +965,31 @@ class MainWindow(QMainWindow):
         self.choose_button.setEnabled(not state["busy"])
         self.upgrade_button.setEnabled(bool(self.file_path) and not state["busy"] and state["connection"] in ("ready", "bootloader"))
         self._wifi_poll()
+        self._camera_poll()
+
+    def note_activity(self):
+        self.reset_idle()
+        if self.overlay.isVisible():
+            self.wake()
 
     def eventFilter(self, obj, event):
-        if event.type() in (QEvent.ApplicationDeactivate, QEvent.WindowDeactivate) and obj in (self, QApplication.instance()):
+        kind = event.type()
+        if kind in (QEvent.ApplicationDeactivate, QEvent.WindowDeactivate) and obj in (self, QApplication.instance()):
             self.release_hold()
+        if kind in (QEvent.TouchBegin, QEvent.MouseButtonPress, QEvent.KeyPress):
+            self.note_activity()
         return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.overlay.setGeometry(self.rect())
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.idle.stop()
         self.release_hold()
         self.controller.close()
+        if self.timelapse:
+            self.timelapse.stop()
         self.worker.shutdown(wait=False, cancel_futures=True)
         event.accept()

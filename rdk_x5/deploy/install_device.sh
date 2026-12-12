@@ -16,6 +16,9 @@ python3 -m venv "$APP_DIR/.venv"
 if ! command -v nmcli >/dev/null; then
     echo "未检测到 nmcli，Wi-Fi 页将显示不可用；请安装并启用 NetworkManager。"
 fi
+if ! command -v ffmpeg >/dev/null; then
+    echo "未检测到 ffmpeg，摄像头预览、延时摄影与抓拍不可用。请安装: sudo apt install ffmpeg"
+fi
 export MT_LASER_INSTALL_PATH="$APP_DIR"
 export MT_LASER_AUTOSTART="$AUTOSTART"
 "$APP_DIR/.venv/bin/python" - <<'PY'
@@ -28,7 +31,7 @@ def quote(value):
 desktop = '\n'.join([
     '[Desktop Entry]', 'Type=Application', 'Name=MT Laser 设备控制',
     'Comment=USB 触控设备面板',
-    'Exec=' + quote(root/'.venv/bin/python') + ' ' + quote(root/'run.py'),
+    'Exec=' + quote(root/'.venv/bin/python') + ' ' + quote(root/'device.py') + ' start',
     'Icon=applications-engineering', 'Terminal=false', 'Categories=Utility;',
     'StartupNotify=true', 'X-GNOME-Autostart-enabled=true', '',
 ])

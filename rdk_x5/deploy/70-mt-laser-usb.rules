@@ -1,3 +1,6 @@
 # Both App and Bootloader; no static ttyACM number assumption.
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", GROUP="dialout", MODE="0660", TAG+="uaccess"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5741", GROUP="dialout", MODE="0660", TAG+="uaccess"
+# H200S camera: video node only. Its microphone interface is deliberately left
+# without permissions; the device panel never captures audio.
+SUBSYSTEM=="video4linux", ATTRS{idVendor}=="10bb", ATTRS{idProduct}=="2b08", GROUP="video", MODE="0660", TAG+="uaccess"

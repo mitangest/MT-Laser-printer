@@ -12,7 +12,11 @@ def main(argv=None):
     parser.add_argument("--serial-number", help="bind to this MCU USB serial number")
     parser.add_argument("--windowed", action="store_true", help="1024x600 development window")
     parser.add_argument("--preview", action="store_true", help="offline UI fixture; no hardware operations")
-    parser.add_argument("--screenshots", type=Path, help="with --preview: export all four pages, then exit")
+    parser.add_argument("--screenshots", type=Path, help="with --preview: export all pages, then exit")
+    parser.add_argument("--camera", help="camera device node, e.g. /dev/video0")
+    parser.add_argument("--no-camera", action="store_true", help="do not use the camera")
+    parser.add_argument("--camera-tier", choices=("T1", "T2"), help="camera capture tier")
+    parser.add_argument("--sleep-minutes", type=int, help="idle minutes before the panel sleeps (0 disables)")
     args = parser.parse_args(argv)
     if args.screenshots and not args.preview:
         parser.error("--screenshots requires --preview")
@@ -22,7 +26,9 @@ def main(argv=None):
     from mt_laser_device.ui import MainWindow
     from mt_laser_device.controller import DeviceController
     from mt_laser_device.instance import InstanceLock
-    from mt_laser_device.preview import PreviewController, PreviewNetworkManager
+    from mt_laser_device.shutdown import SignalShutdown
+    from mt_laser_device.preview import PreviewController, PreviewCamera, PreviewNetworkManager
+    from mt_laser_device import settings as device_settings
     app = QApplication(sys.argv[:1])
     available_fonts = QFontDatabase.families()
     families = ("Microsoft YaHei UI", "Noto Sans CJK SC", "Noto Sans SC") if os.name == "nt" else ("Noto Sans CJK SC", "Noto Sans SC")
@@ -31,17 +37,33 @@ def main(argv=None):
             app.setFont(QFont(family, 10))
             break
     app.setApplicationName("MT Laser Device")
+    values = device_settings.load()
+    if args.sleep_minutes is not None:
+        values["sleep_minutes"] = args.sleep_minutes
+    if args.camera_tier:
+        values["camera_tier"] = args.camera_tier
+    camera = None
+    if args.preview:
+        camera = PreviewCamera()
+    elif not args.no_camera:
+        from mt_laser_device.camera import CameraController
+        from mt_laser_device.gallery import Gallery
+        camera = CameraController(device=args.camera, tier=values["camera_tier"],
+                                  gallery=Gallery())
+        camera.start()
     lock = None
     if not args.preview:
         lock = InstanceLock()
         lock.__enter__()
     controller = PreviewController() if args.preview else DeviceController(args.serial_number, args.port)
     window = MainWindow(controller, PreviewNetworkManager() if args.preview else None,
-                        preview=args.preview, windowed=args.windowed or bool(args.screenshots))
+                        preview=args.preview, windowed=args.windowed or bool(args.screenshots),
+                        camera=camera, sleep_minutes=values["sleep_minutes"])
     window.show()
+    shutdown = SignalShutdown(app, window)
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
-        names = ["control", "device", "wifi", "maintenance"]
+        names = ["control", "device", "settings"]
         def capture(index=0):
             window.change_page(index)
             def save():
@@ -56,7 +78,10 @@ def main(argv=None):
     try:
         return app.exec()
     finally:
+        shutdown.restore()
         controller.close()
+        if camera is not None:
+            camera.close()
         if lock:
             lock.__exit__()
 

@@ -37,7 +37,8 @@ class DeviceController:
         self.upgrade = None
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
-                          inhibited=False, busy=False, progress=0, upgrade_done=False)
+                          inhibited=False, busy=False, progress=0, upgrade_done=False,
+                          sleeping=False)
         self.log = deque(maxlen=300)
 
     def start(self):
@@ -83,8 +84,34 @@ class DeviceController:
 
     def _can_control(self):
         return (self.state["connection"] == "ready" and not self.state["inhibited"]
-                and not self.state["busy"] and self.pending is None
+                and not self.state["busy"] and not self.state["sleeping"]
+                and self.pending is None
                 and self.clock() - self.state["telemetry_at"] < self.TELEMETRY_LEASE)
+
+    def enter_sleep(self):
+        """Idle screen: keep the heartbeat and telemetry alive, lock motion.
+
+        The lease is still renewed by the UI timer, so the machine keeps
+        running; only new manual motion is refused until someone wakes the
+        panel and confirms the operation lock.
+        """
+        with self.lock:
+            if self.state["sleeping"]:
+                return False
+            self.state["sleeping"] = True
+            self.state["inhibited"] = True
+            self.pending = self.hold = None
+            self.epoch += 1
+            self._message("面板进入休眠，运动操作已锁定")
+            return True
+
+    def wake(self):
+        with self.lock:
+            if not self.state["sleeping"]:
+                return False
+            self.state["sleeping"] = False
+            self._message("面板已唤醒；请确认设备后解除操作锁")
+            return True
 
     def unlock_controls(self):
         with self.lock:

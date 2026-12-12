@@ -1,7 +1,61 @@
 """Explicit offline UI fixture. Never opens USB or changes Wi-Fi."""
+import threading
 import time
 from .controller import DeviceController
 from .wifi import Network
+
+
+class PreviewCamera:
+    """Offline stand-in for the camera controller."""
+
+    def __init__(self, width=320, height=180):
+        self.lock = threading.Lock()
+        self.width = width
+        self.height = height
+        self.tier = "T1"
+        self.shots = 0
+        self.frame = self._gradient()
+        self.state = dict(status="running", tier="T1", device="/dev/video0（预览）",
+                          width=width, height=height, fps=5,
+                          message="预览模式 · 摄像头为离线数据", shots=0)
+
+    def _gradient(self):
+        data = bytearray(self.width * self.height * 3)
+        for y in range(self.height):
+            row = y * self.width * 3
+            for x in range(self.width):
+                offset = row + x * 3
+                data[offset] = (x * 255) // max(1, self.width - 1)
+                data[offset + 1] = (y * 255) // max(1, self.height - 1)
+                data[offset + 2] = 90
+        return bytes(data)
+
+    def start(self):
+        pass
+
+    def close(self):
+        pass
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.state)
+
+    def latest_preview(self):
+        return (self.frame, self.width, self.height, time.monotonic())
+
+    def latest_full(self):
+        return None
+
+    def set_tier(self, tier):
+        with self.lock:
+            self.tier = tier
+            self.state["tier"] = tier
+        return True
+
+    def capture(self, tag="manual", directory=None):
+        with self.lock:
+            self.state["message"] = "预览模式不保存图片"
+        return None
 
 
 class PreviewController(DeviceController):
