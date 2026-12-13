@@ -7,6 +7,7 @@
 
 #include "host_link.h"
 #include "app_config.h"
+#include "app_os.h"
 #include "app_types.h"
 #include "boot_shared.h"
 #include "bsp_usb_cdc.h"
@@ -120,17 +121,23 @@ static uint8_t ParseIntStrict(const char *s, int32_t *out_val, const char **end_
 
 uint8_t HostLink_SendFrame(const char *payload)
 {
+    AppOs_LockHostTx();
     size_t len = HostProto_Encode(s_frame_tx_buf, sizeof(s_frame_tx_buf), payload);
-    if (!len) return 0U;
-    if (s_handling && (!strncmp(payload, "ACK,", 4) || !strncmp(payload, "NAK,", 4))) {
-        memcpy(s_cached_response, s_frame_tx_buf, len);
-        s_cached_length = len;
+    uint8_t ok = 0U;
+    if (len != 0U) {
+        if (s_handling && (!strncmp(payload, "ACK,", 4) || !strncmp(payload, "NAK,", 4))) {
+            memcpy(s_cached_response, s_frame_tx_buf, len);
+            s_cached_length = len;
+        }
+        ok = BspUsbCdc_SendAsync((const uint8_t *)s_frame_tx_buf, (uint16_t)len);
     }
-    return BspUsbCdc_SendAsync((const uint8_t *)s_frame_tx_buf, (uint16_t)len);
+    AppOs_UnlockHostTx();
+    return ok;
 }
 
 void HostLink_SendAck(uint32_t seq, const char *cmd_name, const char *extra_kv)
 {
+    AppOs_LockHostTx();
     const char *cname = (cmd_name != NULL) ? cmd_name : "CMD";
     if ((extra_kv != NULL) && (extra_kv[0] != '\0'))
     {
@@ -143,19 +150,23 @@ void HostLink_SendAck(uint32_t seq, const char *cmd_name, const char *extra_kv)
                        (unsigned long)seq, cname);
     }
     (void)HostLink_SendFrame(s_resp_body_buf);
+    AppOs_UnlockHostTx();
 }
 
 void HostLink_SendNak(uint32_t seq, const char *cmd_name, HostErrCode_t err, const char *reason)
 {
+    AppOs_LockHostTx();
     const char *cname = (cmd_name != NULL) ? cmd_name : "CMD";
     const char *rstr  = (reason != NULL) ? reason : "ERR";
     (void)snprintf(s_resp_body_buf, sizeof(s_resp_body_buf), "NAK,%lu,%s,%u,%s",
                    (unsigned long)seq, cname, (unsigned)err, rstr);
     (void)HostLink_SendFrame(s_resp_body_buf);
+    AppOs_UnlockHostTx();
 }
 
 void HostLink_SendEvent(const char *event_code, const char *detail)
 {
+    AppOs_LockHostTx();
     const char *ec = (event_code != NULL) ? event_code : "INFO";
     if ((detail != NULL) && (detail[0] != '\0'))
     {
@@ -166,6 +177,7 @@ void HostLink_SendEvent(const char *event_code, const char *detail)
         (void)snprintf(s_resp_body_buf, sizeof(s_resp_body_buf), "EVT,%s", ec);
     }
     (void)HostLink_SendFrame(s_resp_body_buf);
+    AppOs_UnlockHostTx();
 }
 
 static HAL_StatusTypeDef DispatchMotion(const MotionCmd_t *cmd, uint32_t now)
@@ -261,8 +273,9 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
     (void)BspUart_FlushTx(BSP_UART_M3, 20U);
     HAL_Delay(20U);
 
-    /* 2. 关闭周期遥测，避免重启前夹杂异步遥测帧干扰 USB 主机切换二进制模式 */
+    /* 2. 关闭周期遥测，冻结其余任务并关闭预留输出，避免重启前夹杂异步遥测帧 */
     Telemetry_SetEnabled(0U);
+    AppOs_EnterOtaResetLockdown();
 
     HostLink_SendAck(seq, "OTA_ENTER", "TRANSPORT=USB,PID=5741");
     HostLink_SendEvent("OTA_REBOOT", "ENTERING_BL");
@@ -629,11 +642,13 @@ static void StopHostMotion(void)
 
 static void ResetSession(void)
 {
+    AppOs_LockHostTx();
     memset(&s_rx, 0, sizeof(s_rx));
     memset(&s_sequence, 0, sizeof(s_sequence));
     s_cached_length = 0U;
     s_session_ready = 0U;
     s_handling = 0U;
+    AppOs_UnlockHostTx();
     Telemetry_SetEnabled(0U);
 }
 
@@ -653,15 +668,19 @@ static void HandleLine(char *line, uint32_t now)
     HostSequenceResult_t order = HostProto_Sequence(&s_sequence, seq, command);
     if (order != HOST_SEQ_NEW && !strcmp(command, "ESTOP")) StopHostMotion();
     if (order == HOST_SEQ_DUPLICATE) {
+        AppOs_LockHostTx();
         if (s_cached_length) (void)BspUsbCdc_SendAsync((const uint8_t *)s_cached_response, (uint16_t)s_cached_length);
+        AppOs_UnlockHostTx();
         return;
     }
     if (order != HOST_SEQ_NEW) {
         HostLink_SendNak(seq, "SEQ", HOST_ERR_BAD_ARG, order == HOST_SEQ_STALE ? "STALE_SEQ" : "SEQ_CONFLICT");
         return;
     }
+    AppOs_LockHostTx();
     s_cached_length = 0U;
     s_handling = 1U;
+    AppOs_UnlockHostTx();
     s_last_command_ms = now;
     if (!strcmp(command, "HELLO")) {
         s_session_ready = 1U;
@@ -681,7 +700,9 @@ static void HandleLine(char *line, uint32_t now)
         if (i == sizeof(s_cmd_routes) / sizeof(s_cmd_routes[0]))
             HostLink_SendNak(seq, "CMD", HOST_ERR_UNKNOWN_CMD, "UNKNOWN");
     }
+    AppOs_LockHostTx();
     s_handling = 0U;
+    AppOs_UnlockHostTx();
 }
 
 void HostLink_Init(void)

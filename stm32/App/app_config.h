@@ -95,6 +95,9 @@ extern "C" {
 #define HOST_TELEM_URGENT_MIN_MS     25U
 #define REM_HOLD_WATCHDOG_MS        450U
 
+/* 运行状态指示灯（PB10 高电平亮）：App 运行时 0.5 Hz（亮 1000 ms / 灭 1000 ms） */
+#define APP_LED_HALF_PERIOD_MS      1000U
+
 /* ======================== 6. 调度器与数学常量 ======================== */
 
 #define SCHED_MAX_TASKS             10U
