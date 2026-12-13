@@ -30,7 +30,6 @@
 #include "app_main.h"
 #include "boot_shared.h"
 #include "bsp_usb_cdc.h"
-#include "usb_phy_util.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -74,6 +73,12 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
+  /* 防御性关闭 SysTick 并清除挂起位，防止旧版 Bootloader 遗留节拍在 osKernelStart() 前误触发 xPortSysTickHandler */
+  SysTick->CTRL = 0UL;
+  SysTick->LOAD = 0UL;
+  SysTick->VAL  = 0UL;
+  SCB->ICSR     = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk;
+
   /* App 固件位于 0x08010000，显式重定位中断向量表并确保全局中断开启（兼容 Bootloader 跳转与 SWD 直调） */
   SCB->VTOR = APP_FLASH_BASE;
   __DSB();
@@ -95,7 +100,6 @@ int main(void)
 
   /* USER CODE BEGIN SysInit */
   BspUsbCdc_Init();
-  UsbPhy_ForceDisconnectPulse(40U);
 
   /* USER CODE END SysInit */
 

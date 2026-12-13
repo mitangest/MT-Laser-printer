@@ -111,24 +111,24 @@ static void Boot_JumpToApp(void)
     uint32_t app_entry = *(const volatile uint32_t *)(APP_FLASH_BASE + 4UL);
 
     HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_RESET);
-    BootUsb_DeInit(); /* Requires SysTick for the disconnect pulse. */
+    BootUsb_DeInit(); /* 软断连脉冲依赖 SysTick 延时 */
+
+    /* 1. 先在开中断状态下将时钟退回 HSI，保证 HAL_RCC_DeInit() 内部超时检测依赖的 HAL_GetTick() 正常 */
+    (void)HAL_RCC_DeInit();
+
+    /* 2. 关闭全局中断后彻底关闭 SysTick 并清除 SysTick/PendSV 挂起位（HAL_RCC_DeInit() 会重新开启 SysTick） */
     __disable_irq();
-
-    /* 1. 关闭并反初始化 Bootloader 使用的全部外设与 SysTick */
-
     SysTick->CTRL = 0UL;
     SysTick->LOAD = 0UL;
     SysTick->VAL  = 0UL;
+    SCB->ICSR     = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk;
 
-    /* 2. 清除全部 NVIC 使能位与挂起标志 */
+    /* 3. 清除全部 NVIC 使能位与挂起标志 */
     for (uint32_t i = 0U; i < 8U; i++)
     {
         NVIC->ICER[i] = 0xFFFFFFFFUL;
         NVIC->ICPR[i] = 0xFFFFFFFFUL;
     }
-
-    /* 3. 时钟退回 HSI，避免 App 的 SystemClock_Config() 在已切 PLL 状态下报 HAL_ERROR */
-    (void)HAL_RCC_DeInit();
 
     /* 4. 重定位向量表、重置主栈指针并跳转 App Reset_Handler */
     SCB->VTOR = APP_FLASH_BASE;
