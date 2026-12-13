@@ -12,6 +12,7 @@
 #include "app_rgb.h"
 #include "bsp_led.h"
 #include "bsp_reserved_io.h"
+#include "bsp_sht4x.h"
 #include "bsp_uart_bus.h"
 #include "bsp_ws2812.h"
 #include "emm42_motor.h"
@@ -31,6 +32,7 @@ void App_Init(void)
     BspLed_Init();
     if (BspWs2812_Init() != HAL_OK) Error_Handler();
     AppRgb_Init();
+    BspSht4x_Init();
     BspUart_Init();
     Emm42Motor_InitAll();
 
@@ -156,6 +158,7 @@ void App_TaskLed(void)
                                  (snap.goto_active != 0U)) ? 1U : 0U;
 
         AppRgb_Tick(now, HostLink_IsSessionReady(), motion_active, BspReservedIO_GetLaserDuty());
+        BspSht4x_Poll(now);
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(25U));
     }

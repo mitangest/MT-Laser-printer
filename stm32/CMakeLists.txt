@@ -40,6 +40,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # 板级驱动层 (BSP)
     BSP/bsp_led.c
     BSP/bsp_reserved_io.c
+    BSP/bsp_sht4x.c
     BSP/bsp_uart_bus.c
     BSP/bsp_usb_cdc.c
     BSP/bsp_ws2812.c

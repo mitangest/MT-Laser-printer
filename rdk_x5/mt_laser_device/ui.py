@@ -78,8 +78,10 @@ QPushButton#laserApply { background: #c75b1a; color: white; border: none; font-w
 QPushButton#laserApply:disabled { background: #d6c3b6; color: #f6f2ef; }
 QPushButton#fanToggle:checked { color: white; background: #247c69; border: none; font-weight: 600; }
 QLineEdit#compactInput { padding: 4px 6px; font-size: 17px; }
+#tempBadge { background: #f4f8f9; color: #223640; border: 1px solid #c9d9dc;
+             border-radius: 12px; padding: 0px 11px; font-size: 13px; font-weight: 600; }
 QPushButton#rgbPill { background: #f4f8f9; color: #223640; border: 1px solid #c9d9dc;
-                      border-radius: 12px; padding: 0px 12px; min-height: 0px; max-height: 34px; font-size: 13px; font-weight: 600; }
+                      border-radius: 12px; padding: 0px 12px; min-height: 32px; max-height: 32px; font-size: 13px; font-weight: 600; }
 QPushButton#rgbPill:hover { background: #e5f0f2; }
 QPushButton#rgbPill:disabled { color: #8c9ca1; background: #f2f4f4; border-color: #e3e9ea; }
 QSlider#rgbSliderBri::sub-page:horizontal { background: #247c69; border-radius: 6px; }
@@ -714,6 +716,11 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.subtitle)
         h.addLayout(titles)
         h.addStretch()
+        self.temp_badge = label("--.-°C", "tempBadge")
+        self.temp_badge.setFixedHeight(34)
+        self.temp_badge.setAlignment(Qt.AlignCenter)
+        h.addWidget(self.temp_badge, 0, Qt.AlignVCenter)
+        h.addSpacing(8)
         self.rgb_pill = button("灯光 · 未连接", self.open_rgb_dialog, "rgbPill")
         self.rgb_pill.setIcon(color_dot_icon("#B7C4C7", 14))
         self.rgb_pill.setFixedHeight(34)
@@ -1469,6 +1476,32 @@ class MainWindow(QMainWindow):
         has_laser = state["info"].get("LASER") == "1"
         has_fan = state["info"].get("FAN") == "1"
         has_rgb = state["info"].get("RGB") == "1"
+        raw_temp = tel.get("TEMP", "")
+        temp_val = None
+        if ready and raw_temp and raw_temp != "NA":
+            try:
+                parsed = float(raw_temp)
+                if parsed == parsed and -100.0 <= parsed <= 200.0:
+                    temp_val = parsed
+            except ValueError:
+                temp_val = None
+        if temp_val is not None:
+            self.temp_badge.setText(f"{temp_val:.1f}°C")
+            if temp_val >= 65.0:
+                self.temp_badge.setStyleSheet(
+                    "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
+                )
+            elif temp_val >= 50.0:
+                self.temp_badge.setStyleSheet(
+                    "background: #fff1db; color: #86521e; border: 1px solid #edd0a0; font-weight: 700;"
+                )
+            else:
+                self.temp_badge.setStyleSheet("")
+        else:
+            self.temp_badge.setText("--.-°C")
+            self.temp_badge.setStyleSheet(
+                "background: #f2f4f4; color: #8c9ca1; border: 1px solid #e3e9ea;"
+            )
         rgb_state = parse_rgb_telemetry(tel.get("RGB", ""))
         if ready and has_rgb:
             ovr = rgb_state["override"]

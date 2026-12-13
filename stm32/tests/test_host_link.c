@@ -138,9 +138,9 @@ int main(void) {
     clear_output(); send_command(16,"SHAPE=3"); assert(strstr(output,"NAK,16,CMD,2,UNKNOWN"));
     clear_output(); send_command(17,"PRINT_BEGIN=1"); assert(strstr(output,"UNKNOWN"));
     assert(moves==previous_moves && stops==before);
-    /* Fan GPIO level switch, laser PWM & 64-LED WS2812B RGB commands + safety interlocks. */
+    /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB & SHT4x TEMP capability. */
     AppRgb_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1"));
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1"));
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));

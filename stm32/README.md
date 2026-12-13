@@ -20,6 +20,7 @@ STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY
 | 调试 | PA13 SWDIO、PA14 SWCLK |
 | 状态灯 | PB10（高电平亮）：Bootloader 5 Hz 快闪（100 ms 翻转），App 0.5 Hz 闪烁（1000 ms 翻转） |
 | WS2812B | PB4（TIM3_CH1 / AF2 + DMA1_Stream4 Ch5，800 kHz PWM+DMA，64 颗灯珠，急停全红/出光警示橙强制覆盖） |
+| SHT4x 温度 | PB8（SCL）、PB9（SDA），开漏软件 I2C（支持 `0x44`/`0x45`，CRC-8 校验，1 Hz 非阻塞采样，连续 3 次失败保护） |
 | RTOS / 时基 | App 启用 FreeRTOS（CMSIS_V1，32 KB 堆，TIM6 作为 HAL 1 ms 时基）；Bootloader 仍为裸机 |
 
 | 分区 | 起始地址 | 大小 |
@@ -75,6 +76,7 @@ python stm32/tools/usb_host.py flash stm32/build/Release/stm32.bin
 - `Core/`、`USB_DEVICE/`、`Middlewares/`：CubeMX 6.19.0 + FW_F4 1.28.3 生成的三串口、六 DMA、USB CDC/PCD、TIM6 HAL 时基与 FreeRTOS（CMSIS_V1）。
 - `App/app_os.*`、`App/app_rgb.*`、`App/app_main.*`：FreeRTOS 四任务装配（`defaultTask`/通信、`motionTask`/安全与运动、`telemTask`/遥测、`ledTask`/0.5 Hz 状态灯 + 25 ms 64 颗 WS2812B 灯效与安全覆盖）及 `Telemetry -> Motion -> HostTx` 递归互斥保护。
 - `BSP/bsp_ws2812.*`：PB4 (`TIM3_CH1` + `DMA1_Stream4 Ch5`) 800 kHz 非阻塞 PWM+DMA 驱动（支持 WS2812B-V5 >280 µs 复位锁存）。
+- `BSP/bsp_sht4x.*`：PB8/PB9 开漏软件 I2C 驱动与 1 Hz 非阻塞 SHT4x 采样（CRC-8 校验、9 时钟总线恢复、连续 3 次失败保护）。
 - `BSP/bsp_usb_cdc.*`：USB RX/TX 环形缓冲、DTR、断连事件、溢出和发送维护。
 - `Shared/host_protocol.*`：CRC16 文本帧、限长、超时与序号规则。
 - `App/comm/host_link.*`：USB 会话、命令路由、ACK/NAK、心跳守护、OTA 入口。

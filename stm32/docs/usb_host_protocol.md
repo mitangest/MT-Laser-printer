@@ -60,7 +60,7 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 | --- | --- |
 | `HELLO` | 建立/恢复会话；返回 `PROTO=3,CRC=CCITT_FALSE,WINDOW=1,HB_MS=1000,MAX_CMD=191,APP_MAX=458752` |
 | `PING` | 心跳，回复 `UPTIME` 毫秒 |
-| `VER` / `INFO` | 固件/协议版本；硬件型号、USB、App 容量、能力标志（`LIM=0,LASER=1,FAN=1,RGB=1`）、行程和起始地址 |
+| `VER` / `INFO` | 固件/协议版本；硬件型号、USB、App 容量、能力标志（`LIM=0,LASER=1,FAN=1,RGB=1,TEMP=1`）、行程和起始地址 |
 | `TEL=ON` / `TEL=OFF` / `TEL=NOW` | 开/关周期遥测或获取一次快照；也接受 `1` / `0` |
 | `ESTOP` | 三轴急停；立即将激光归零并锁存 64 颗 WS2812B 全红警示覆盖，重置轨迹和长按状态（保留手动风扇） |
 | `STOP` / `GOTO_STOP` | 停止当前运动并立即将激光归零（保留手动风扇以便继续排烟，不锁存急停红灯） |
@@ -88,7 +88,7 @@ XY 转速范围以 `App/app_config.h` 的 `MOTION_MAX_RPM` 为上限，最小 8 
 
 错误码：`0 OK`、`1 BAD_FRAME/CRC`、`2 UNKNOWN_CMD`、`3 BAD_ARG/SEQ`、`4 BUSY`、`5 REJECTED/HELLO_REQUIRED`。同时检查 reason 字段，不应只匹配自然语言。
 
-遥测字段沿用原运动快照并新增激光、风扇与灯光实时状态（`X,Y,VX,VY,SPD,RPM,EN,ORG,XH,YH,STATE,ZT,ZS,LASER,FAN,RGB`，其中 `LASER` 为 `0..1000` 千分比、`FAN` 为 `0|1`、`RGB` 为 `<MODE>-<RRGGBB>-<BRI>-<OVR>`），外层帧为 v3 CRC16。主机按键名解析并允许未来新增字段。无硬件限位，`XH/YH` 不代表实际硬限位开关。
+遥测字段沿用原运动快照并新增激光、风扇、灯光与温度实时状态（`X,Y,VX,VY,SPD,RPM,EN,ORG,XH,YH,STATE,ZT,ZS,LASER,FAN,RGB,TEMP`，其中 `LASER` 为 `0..1000` 千分比、`FAN` 为 `0|1`、`RGB` 为 `<MODE>-<RRGGBB>-<BRI>-<OVR>`、`TEMP` 为 SHT4x 温度 `±XX.X` ℃ 或 `NA`），外层帧为 v3 CRC16。主机按键名解析并允许未来新增字段。无硬件限位，`XH/YH` 不代表实际硬限位开关。
 
 ## 4. USB Bootloader 升级
 

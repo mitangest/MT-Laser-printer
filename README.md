@@ -26,6 +26,7 @@ STM32F407VET6三轴底层固件与RDK X5设备触控面板。当前采用 **RDK 
 | 激光 PWM | PA3 / TIM2_CH4（10 kHz PWM，高电平有效，默认 0%） |
 | 排烟风扇 | PA15（GPIO 推挽，高电平启动，默认低电平关闭） |
 | WS2812B 灯光 | PB4 / TIM3_CH1 + DMA1_Stream4 Ch5（64 颗，800 kHz PWM+DMA，急停全红/出光警示橙优先覆盖） |
+| SHT4x 温度 | PB8（SCL）、PB9（SDA），开漏软件 I2C 100 kHz，1 Hz 非阻塞采样，顶栏实时显示 |
 | 运行状态灯 | PB10（高电平亮）：Bootloader 5 Hz 快闪，App 0.5 Hz 闪烁 |
 
 完整 [IO总表](stm32/项目信号线引脚IO总表.txt)、[预留接口交接](stm32/docs/reserved_io_handover.md)、[USB协议](stm32/docs/usb_host_protocol.md)、[设备端结构与验收](rdk_x5/docs/device_panel.md)。

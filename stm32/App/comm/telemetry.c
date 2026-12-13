@@ -10,6 +10,7 @@
 #include "app_os.h"
 #include "app_rgb.h"
 #include "bsp_reserved_io.h"
+#include "bsp_sht4x.h"
 #include "bsp_usb_cdc.h"
 #include "corexy_kinematics.h"
 #include "host_link.h"
@@ -97,9 +98,30 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
     AppRgbSnapshot_t rgb;
     AppRgb_GetSnapshot(&rgb);
 
+    BspSht4xReading_t sht;
+    BspSht4x_GetReading(&sht);
+    char stemp[16];
+    if (sht.valid != 0U)
+    {
+        if (sht.temp_deci_c < 0)
+        {
+            int32_t a = -(int32_t)sht.temp_deci_c;
+            (void)snprintf(stemp, sizeof(stemp), "-%ld.%ld", (long)(a / 10), (long)(a % 10));
+        }
+        else
+        {
+            (void)snprintf(stemp, sizeof(stemp), "%ld.%ld",
+                           (long)(sht.temp_deci_c / 10), (long)(sht.temp_deci_c % 10));
+        }
+    }
+    else
+    {
+        (void)snprintf(stemp, sizeof(stemp), "NA");
+    }
+
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,ZT=%s,ZS=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,ZT=%s,ZS=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
@@ -116,7 +138,8 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         (unsigned)rgb.eff_g,
         (unsigned)rgb.eff_b,
         (unsigned)rgb.brightness,
-        AppRgb_OverrideName(rgb.override_state)
+        AppRgb_OverrideName(rgb.override_state),
+        stemp
     );
 
     uint8_t sent = 0U;

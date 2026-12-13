@@ -113,6 +113,26 @@ class UiTests(unittest.TestCase):
         finally:
             dialog.deleteLater()
 
+    def test_header_temp_badge_left_of_rgb_pill(self):
+        self.window.change_page(1)
+        self.app.processEvents()
+        self.window.refresh()
+        self.assertEqual(self.window.temp_badge.text(), "24.6°C")
+        self.assertEqual(self.window.temp_badge.height(), 34)
+        self.assertEqual(self.window.rgb_pill.height(), 34)
+        self.assertEqual(self.window.badge.height(), 34)
+        self.assertLess(self.window.temp_badge.geometry().right(), self.window.rgb_pill.geometry().left())
+        # 负温、高温与传感器未接入回退
+        self.controller.state["telemetry"]["TEMP"] = "-5.2"
+        self.window.refresh()
+        self.assertEqual(self.window.temp_badge.text(), "-5.2°C")
+        self.controller.state["telemetry"]["TEMP"] = "68.5"
+        self.window.refresh()
+        self.assertEqual(self.window.temp_badge.text(), "68.5°C")
+        self.controller.state["telemetry"]["TEMP"] = "NA"
+        self.window.refresh()
+        self.assertEqual(self.window.temp_badge.text(), "--.-°C")
+
     def test_sleep_covers_screen_and_wakes_on_touch(self):
         self.window.enter_sleep()
         self.app.processEvents()

@@ -67,10 +67,11 @@ class PreviewController(DeviceController):
         self._rgb_estop = False
         self._update(connection="ready", port="/dev/ttyACM0", serial="MT24001236",
                      info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
-                           "LASER": "1", "FAN": "1", "RGB": "1"},
+                           "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.00", "ORG": "1",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
-                                "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE"},
+                                "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE",
+                                "TEMP": "24.6"},
                      telemetry_at=time.monotonic(), message="预览模式 · 不连接硬件")
 
     def _sync_preview_rgb(self):
