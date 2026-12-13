@@ -58,8 +58,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Shared/host_protocol.c
     App/comm/telemetry.c
 
-    # 调度器与应用装配层 (App)
-    App/scheduler.c
+    # RTOS 同步抽象层与应用装配层 (App)
+    App/app_os.c
     App/app_main.c
 )
 
@@ -74,6 +74,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     HSE_STARTUP_TIMEOUT=2000U
+    APP_USE_FREERTOS=1
 )
 
 target_link_options(${CMAKE_PROJECT_NAME} PRIVATE

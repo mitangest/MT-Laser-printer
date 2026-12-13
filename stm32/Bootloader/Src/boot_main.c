@@ -19,6 +19,9 @@
 
 #define BOOT_HANDSHAKE_WINDOW_MS    2500UL
 #define BOOT_READY_BEACON_MS        1000UL
+#define BOOT_LED_BLINK_MS           100UL   /* Bootloader 状态灯快闪：每 100ms 翻转（5 Hz） */
+
+static uint32_t s_last_led_ms = 0UL;
 
 void Error_Handler(void)
 {
@@ -57,18 +60,40 @@ static void BootClock_Config(void)
     if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_5) != HAL_OK) Error_Handler();
 }
 
-/* PA3/PA15 are reserved load controls, not status LEDs. Hold them inactive
- * throughout boot/upgrade; leave them low until App selects TIM2 alternate function. */
+/* PA3 (激光 PWM) 与 PA15 (排烟风扇高电平启动) 在 Bootloader 期间持续保持低电平关闭。 */
 static void BootReservedOutputs_Init(void)
 {
     __HAL_RCC_GPIOA_CLK_ENABLE();
-    HAL_GPIO_WritePin(GPIOA, LASER_PWM_Pin | FAN_PWM_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOA, LASER_PWM_Pin | FAN_Pin, GPIO_PIN_RESET);
     GPIO_InitTypeDef gpio = {0};
-    gpio.Pin = LASER_PWM_Pin | FAN_PWM_Pin;
+    gpio.Pin = LASER_PWM_Pin | FAN_Pin;
     gpio.Mode = GPIO_MODE_OUTPUT_PP;
     gpio.Pull = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOA, &gpio);
+}
+
+/* 运行状态指示灯 LED_G (PB10，高电平亮)：Bootloader 模式下以 5 Hz 快闪提示。 */
+static void BootLed_Init(void)
+{
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_SET);
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin = LED_G_Pin;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(LED_G_GPIO_Port, &gpio);
+    s_last_led_ms = HAL_GetTick();
+}
+
+static void BootLed_Poll(uint32_t now)
+{
+    if ((uint32_t)(now - s_last_led_ms) >= BOOT_LED_BLINK_MS)
+    {
+        s_last_led_ms = now;
+        HAL_GPIO_TogglePin(LED_G_GPIO_Port, LED_G_Pin);
+    }
 }
 
 __attribute__((naked, noreturn)) static void Boot_EnterApp(uint32_t msp, uint32_t entry)
@@ -85,6 +110,7 @@ static void Boot_JumpToApp(void)
     uint32_t app_msp   = *(const volatile uint32_t *)APP_FLASH_BASE;
     uint32_t app_entry = *(const volatile uint32_t *)(APP_FLASH_BASE + 4UL);
 
+    HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_RESET);
     BootUsb_DeInit(); /* Requires SysTick for the disconnect pulse. */
     __disable_irq();
 
@@ -119,6 +145,7 @@ int main(void)
 
     HAL_Init();
     BootReservedOutputs_Init();
+    BootLed_Init();
     BootClock_Config();
 
     uint32_t mb_reason = (uint32_t)BOOT_REASON_NONE;
@@ -151,7 +178,9 @@ int main(void)
         uint32_t win_start = HAL_GetTick();
         while ((HAL_GetTick() - win_start) < BOOT_HANDSHAKE_WINDOW_MS)
         {
-            BootOta_Poll(HAL_GetTick());
+            uint32_t now = HAL_GetTick();
+            BootLed_Poll(now);
+            BootOta_Poll(now);
             if (BootOta_IsHostConnected() != 0U)
             {
                 stay_in_boot = 1U;
@@ -177,10 +206,12 @@ int main(void)
     for (;;)
     {
         uint32_t now = HAL_GetTick();
+        BootLed_Poll(now);
         BootOta_Poll(now);
 
         if (BootOta_IsRebootRequested() != 0U)
         {
+            HAL_GPIO_WritePin(LED_G_GPIO_Port, LED_G_Pin, GPIO_PIN_RESET);
             HAL_Delay(30U);
             BootUsb_DeInit();
             NVIC_SystemReset();

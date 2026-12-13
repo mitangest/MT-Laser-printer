@@ -7,6 +7,7 @@
 
 #include "telemetry.h"
 #include "app_config.h"
+#include "app_os.h"
 #include "bsp_usb_cdc.h"
 #include "corexy_kinematics.h"
 #include "host_link.h"
@@ -16,7 +17,7 @@
 #include <string.h>
 
 static volatile uint8_t s_urgent       = 0U;
-static uint8_t          s_enabled      = 0U;
+static volatile uint8_t s_enabled      = 0U;
 static uint32_t         s_last_tx_tick = 0U;
 static uint32_t         s_vel_tick     = 0U;
 static float            s_vel_prev_x   = 0.0f;
@@ -76,6 +77,7 @@ static void UpdateVelocityEstimate(const MotionSnapshot_t *snap, uint32_t now)
 
 static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 {
+    AppOs_LockTelemetry();
     UpdateVelocityEstimate(snap, now);
     uint16_t out_rpm = (snap->rt_rpm != 0U) ? snap->rt_rpm : s_rt_rpm_est;
 
@@ -104,16 +106,18 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         zs_str
     );
 
+    uint8_t sent = 0U;
     if ((blen > 0) && ((size_t)blen < sizeof(s_body_buf)))
     {
         if (HostLink_SendFrame(s_body_buf) != 0U)
         {
             s_last_tx_tick = now;
             s_urgent       = 0U;
-            return 1U;
+            sent           = 1U;
         }
     }
-    return 0U;
+    AppOs_UnlockTelemetry();
+    return sent;
 }
 
 void Telemetry_Init(void)

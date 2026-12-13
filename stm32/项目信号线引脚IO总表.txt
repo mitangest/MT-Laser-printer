@@ -1,5 +1,5 @@
 MT Laser printer — 项目信号线引脚 IO 总表
-更新：2026-12-09
+更新：2026-12-13
 主控：STM32F407VET6 / LQFP100 / 168MHz / 512KB Flash
 来源：MT_Laser_printer.ioc + 本机 STM32CubeMX 6.19.0 LQFP100 芯片数据库
 说明：下列“脚号”是芯片封装脚号，不是开发板排针编号。TX/RX方向以STM32为基准。
@@ -17,8 +17,8 @@ Z RX | PD2 | 83 | M3_RX | UART5_RX / AF8 | 输入，接Z电机 TX
 X限位（预留） | PB1 | 36 | X_LIMIT | GPIO Input / NOPULL | 原始电平，无极性定义/消抖/运动联锁
 Y限位（预留） | PB0 | 35 | Y_LIMIT | GPIO Input / NOPULL | 原始电平，无极性定义/消抖/运动联锁
 激光PWM（预留） | PA3 | 26 | LASER_PWM | TIM2_CH4 / AF1 | 高电平有效，10kHz，默认0%
-排烟风扇PWM（预留） | PA15 | 77 | FAN_PWM | TIM2_CH1 / AF1 | 高电平有效，10kHz，默认0%
-App状态灯 | PB2 | 37 | LED_G | GPIO Output Push-Pull | 沿用现有App电平逻辑；Bootloader不使用状态灯
+排烟风扇（预留） | PA15 | 77 | FAN | GPIO Output Push-Pull | 高电平启动风扇，默认低电平关闭
+运行状态灯 | PB10 | 47 | LED_G | GPIO Output Push-Pull | 高电平亮：Bootloader 5 Hz 快闪，App 0.5 Hz 闪烁
 USB D- | PA11 | 70 | USB_DM | USB_OTG_FS / AF10 | USB CDC，全速12Mbps
 USB D+ | PA12 | 71 | USB_DP | USB_OTG_FS / AF10 | USB CDC，App/Boot共用
 SWD数据 | PA13 | 72 | SWDIO | SYS_JTMS-SWDIO | 调试器连接
@@ -31,18 +31,16 @@ HSE输出 | PH1-OSC_OUT | 13 | HSE_OUT | RCC_OSC_OUT | 外部8MHz晶振
 M1 / USART6 / huart6：RX DMA2 Stream2 Channel5（Circular），TX DMA2 Stream7 Channel5（Normal）。
 M2 / USART3 / huart3：RX DMA1 Stream1 Channel4（Circular），TX DMA1 Stream3 Channel4（Normal）。
 Z  / UART5  / huart5：RX DMA1 Stream0 Channel4（Circular），TX DMA1 Stream7 Channel4（Normal）。
-串口与DMA中断抢占优先级均为4；USB_OTG_FS为3。无串口外设/Stream冲突。
-USART1与USART2未启用；PB6、PB7、PB10、PD5、PD6不再配置为串口。
+串口与DMA中断抢占优先级均为6；USB_OTG_FS为5；TIM6（FreeRTOS HAL时基）为1；SysTick/PendSV为15。无串口外设/Stream冲突。
+USART1与USART2未启用；PB2、PB6、PB7、PD5、PD6空闲；PB10用于运行状态灯LED_G。
 
-三、TIM2双通道PWM
+三、TIM2单通道激光PWM、PA15风扇电平与FreeRTOS时基
 
-PA3=TIM2_CH4（激光），PA15=TIM2_CH1（风扇），两通道共享频率、独立占空比。
-TIM2时钟84MHz，PSC=0，ARR=8399，PWM1、高有效，CCR1/CCR4初值0。
-频率=84000000/(0+1)/(8399+1)=10000Hz。
-App初始化以0%启动PWM，无USB或运动任务设置非零占空比。
-Bootloader停用状态灯，将PA3/PA15保持低电平直到App接管；PB2只供App状态灯使用。
-设置接口按千分比0..1000传参：0=0%，500=50%，1000=100%。100%对应CCR=8400。
-PA15不再可用于JTAG JTDI或Boot状态灯；调试使用PA13/PA14的SWD。
+PA3=TIM2_CH4（激光），TIM2时钟84MHz，PSC=0，ARR=8399，PWM1、高有效，CCR4初值0，频率10000Hz。
+PA15=FAN（排烟风扇），GPIO推挽输出，高电平启动风扇，默认低电平关闭（不再使用TIM2_CH1 PWM）。
+PB10=LED_G（运行状态灯），GPIO推挽输出，高电平亮：Bootloader期间5Hz快闪（100ms翻转），App运行期间0.5Hz闪烁（1000ms翻转）。
+TIM6用作FreeRTOS下HAL 1ms独立时基（优先级1），SysTick/PendSV专供FreeRTOS（优先级15）。
+Bootloader将PA3/PA15保持低电平直到App接管；PA15不再可用于JTAG JTDI，调试使用PA13/PA14的SWD。
 
 四、预留接口与接手边界
 
@@ -50,9 +48,10 @@ PA15不再可用于JTAG JTDI或Boot状态灯；调试使用PA13/PA14的SWD。
 BspReservedIO_Init()：已由App_Init调用，须在MX_GPIO_Init和MX_TIM2_Init之后。
 BspReservedIO_ReadXLimitLevel()：读取PB1原始GPIO_PinState。
 BspReservedIO_ReadYLimitLevel()：读取PB0原始GPIO_PinState。
-BspReservedIO_SetLaserDuty(permille)：PA3，TIM2_CH4。
-BspReservedIO_SetFanDuty(permille)：PA15，TIM2_CH1。
-BspReservedIO_AllOff()：两通道置0，最迟下一PWM周期生效。
+BspReservedIO_SetLaserDuty(permille)：PA3，TIM2_CH4（0..1000千分比，100%对应CCR4=8400）。
+BspReservedIO_SetFanEnable(enable)：PA15，GPIO电平控制（非0高电平启动，0低电平关闭）。
+BspReservedIO_GetFanEnable()：读取当前风扇开关状态。
+BspReservedIO_AllOff()：激光CCR4清0且PA15立即拉低关闭风扇。
 限位为无上下拉输入，接手者负责外部偏置、常开/常闭、触发极性、消抖、硬限位与归零逻辑。
 激光/风扇仅有底层接口，尚未加入USB命令、激光联锁或风扇延时策略。
 详细接入步骤、调用约束和验证方法：docs/reserved_io_handover.md。

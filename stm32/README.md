@@ -18,7 +18,8 @@ STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY
 | 电机 M3 / Z | UART5，PC12 TX / PD2 RX，115200 8N1，DMA RX/TX |
 | 时钟 | 外部 8 MHz HSE，PLLM=4、PLLN=168、PLLP=2、PLLQ=7，USB 48 MHz |
 | 调试 | PA13 SWDIO、PA14 SWCLK |
-| 状态灯 | App/CubeMX 为 PB2；Bootloader 状态灯停用，PA15 已用于风扇 PWM |
+| 状态灯 | PB10（高电平亮）：Bootloader 5 Hz 快闪（100 ms 翻转），App 0.5 Hz 闪烁（1000 ms 翻转） |
+| RTOS / 时基 | App 启用 FreeRTOS（CMSIS_V1，32 KB 堆，TIM6 作为 HAL 1 ms 时基）；Bootloader 仍为裸机 |
 
 | 分区 | 起始地址 | 大小 |
 | --- | --- | ---: |
@@ -29,9 +30,9 @@ STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY
 
 ## 预留硬件接口
 
-X 限位 PB1、Y 限位 PB0 为无上下拉输入，仅提供原始电平读取；PA3/TIM2_CH4 为激光 PWM，PA15/TIM2_CH1 为排烟风扇 PWM，两路均为 10 kHz、高有效、默认 0%。底层接口位于 `BSP/bsp_reserved_io.h`，尚未接入硬限位联锁和 USB 功率控制。详见 [IO 总表](项目信号线引脚IO总表.txt) 与 [预留接口交接](docs/reserved_io_handover.md)。
+X 限位 PB1、Y 限位 PB0 为无上下拉输入，仅提供原始电平读取；PA3/TIM2_CH4 为激光 10 kHz PWM（高电平有效、默认 0%）；PA15 为排烟风扇电平输出（`FAN`，高电平启动、默认低电平关闭）。底层接口位于 `BSP/bsp_reserved_io.h`，尚未接入硬限位联锁和 USB 控制。详见 [IO 总表](项目信号线引脚IO总表.txt) 与 [预留接口交接](docs/reserved_io_handover.md)。
 
-首次更新请烧录完整 Bootloader + App 镜像，避免旧 Bootloader 继续在 PA15 输出状态灯闪烁。
+首次更新请烧录完整 Bootloader + App 镜像，确保新版 Bootloader 将 PA3/PA15 保持低电平并在 PB10 上执行快闪状态指示。
 
 ## 构建与固件
 
@@ -70,7 +71,8 @@ python stm32/tools/usb_host.py flash stm32/build/Release/stm32.bin
 
 ## 代码组织
 
-- `Core/`、`USB_DEVICE/`、`Middlewares/`：CubeMX 6.19.0 + FW_F4 1.28.3 生成的三串口、六 DMA、USB CDC/PCD。
+- `Core/`、`USB_DEVICE/`、`Middlewares/`：CubeMX 6.19.0 + FW_F4 1.28.3 生成的三串口、六 DMA、USB CDC/PCD、TIM6 HAL 时基与 FreeRTOS（CMSIS_V1）。
+- `App/app_os.*`、`App/app_main.*`：FreeRTOS 四任务装配（`defaultTask`/通信、`motionTask`/安全与运动、`telemTask`/遥测、`ledTask`/0.5 Hz 状态灯）及 `Telemetry -> Motion -> HostTx` 递归互斥保护。
 - `BSP/bsp_usb_cdc.*`：USB RX/TX 环形缓冲、DTR、断连事件、溢出和发送维护。
 - `Shared/host_protocol.*`：CRC16 文本帧、限长、超时与序号规则。
 - `App/comm/host_link.*`：USB 会话、命令路由、ACK/NAK、心跳守护、OTA 入口。

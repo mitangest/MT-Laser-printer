@@ -7,6 +7,7 @@
 
 #include "motion_manager.h"
 #include "app_config.h"
+#include "app_os.h"
 #include "bsp_uart_bus.h"
 #include "corexy_kinematics.h"
 #include "emm42_motor.h"
@@ -509,22 +510,27 @@ void Motion_Init(const MotionHooks_t *hooks)
 
 void Motion_SafetyTick(uint32_t now)
 {
+    AppOs_LockMotion();
     uint8_t is_idle = ((MotionTraj_IsGotoActive() == 0U) &&
                        (s_mgr.hold_dir == COORD_HOLD_NONE)) ? 1U : 0U;
 
     /* 急停停稳后的编码器重锚定 */
     CoreXYKin_ProcessPendingReanchor(now, is_idle);
+    AppOs_UnlockMotion();
 }
 
 void Motion_ControlTick(uint32_t now)
 {
+    AppOs_LockMotion();
     CoordHold_Update(now);
     ZAxis_Update(now);
     MotionTraj_GotoUpdate(now);
+    AppOs_UnlockMotion();
 }
 
 void Motion_KeepAliveTick(uint32_t now)
 {
+    AppOs_LockMotion();
     if ((s_mgr.user_touched_enable == 0U) && (s_mgr.all_enabled == 0U))
     {
         if ((now - s_mgr.last_guard_tick) >= BOOT_DISABLE_GUARD_MS)
@@ -558,11 +564,12 @@ void Motion_KeepAliveTick(uint32_t now)
             }
         }
     }
+    AppOs_UnlockMotion();
 }
 
 /* ======================== 单写者命令分发实现 ======================== */
 
-HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
+static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 {
     if (cmd == NULL)
     {
@@ -759,28 +766,46 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
     }
 }
 
+HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
+{
+    AppOs_LockMotion();
+    HAL_StatusTypeDef ret = DispatchCmdLocked(cmd, now);
+    AppOs_UnlockMotion();
+    return ret;
+}
+
 /* ======================== 状态协同与只读查询实现 ======================== */
 
 void Motion_SetWaitRelease(void)
 {
+    AppOs_LockMotion();
     s_mgr.coord_wait_release = 1U;
+    AppOs_UnlockMotion();
 }
 
 void Motion_MarkUserInteracted(void)
 {
+    AppOs_LockMotion();
     s_mgr.user_touched_enable = 1U;
+    AppOs_UnlockMotion();
 }
 
 MotionMode_t Motion_GetMode(void)
 {
-    if (MotionTraj_IsGotoActive() != 0U) return MOTION_MODE_GOTO;
-    if (s_mgr.hold_dir != COORD_HOLD_NONE) return MOTION_MODE_JOG;
-    return MOTION_MODE_IDLE;
+    AppOs_LockMotion();
+    MotionMode_t mode = MOTION_MODE_IDLE;
+    if (MotionTraj_IsGotoActive() != 0U) mode = MOTION_MODE_GOTO;
+    else if (s_mgr.hold_dir != COORD_HOLD_NONE) mode = MOTION_MODE_JOG;
+    AppOs_UnlockMotion();
+    return mode;
 }
 
 uint8_t Motion_IsAllEnabled(void)
 {
-    return s_mgr.all_enabled;
+    AppOs_LockMotion();
+    uint8_t enabled = s_mgr.all_enabled;
+    AppOs_UnlockMotion();
+    return enabled;
 }
 
 void Motion_GetSnapshot(MotionSnapshot_t *out)
@@ -790,6 +815,7 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
         return;
     }
 
+    AppOs_LockMotion();
     const CoreXYKinState_t *kin = CoreXYKin_GetState();
 
     out->mode         = Motion_GetMode();
@@ -807,6 +833,7 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
     out->x_homed_ok   = kin->x_homed_ok;
     out->y_homed_ok   = kin->y_homed_ok;
     out->state_code   = ComputeStateCode();
+    AppOs_UnlockMotion();
 }
 
 /* ======================== 内部电机使能与急停 ======================== */

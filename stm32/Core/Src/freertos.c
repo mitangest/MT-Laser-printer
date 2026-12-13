@@ -25,7 +25,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "app_main.h"
+#include "bsp_reserved_io.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -48,6 +49,9 @@
 
 /* USER CODE END Variables */
 osThreadId defaultTaskHandle;
+osThreadId motionTaskHandle;
+osThreadId telemTaskHandle;
+osThreadId ledTaskHandle;
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
@@ -55,12 +59,39 @@ osThreadId defaultTaskHandle;
 /* USER CODE END FunctionPrototypes */
 
 void StartDefaultTask(void const * argument);
+void StartMotionTask(void const * argument);
+void StartTelemTask(void const * argument);
+void StartLedTask(void const * argument);
 
 extern void MX_USB_DEVICE_Init(void);
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
 /* GetIdleTaskMemory prototype (linked to static allocation support) */
 void vApplicationGetIdleTaskMemory( StaticTask_t **ppxIdleTaskTCBBuffer, StackType_t **ppxIdleTaskStackBuffer, uint32_t *pulIdleTaskStackSize );
+
+/* Hook prototypes */
+void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName);
+void vApplicationMallocFailedHook(void);
+
+/* USER CODE BEGIN 4 */
+__weak void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
+{
+   /* 检测到任意任务栈溢出时立即关停预留负载输出并进入故障复位 */
+   (void)xTask;
+   (void)pcTaskName;
+   BspReservedIO_AllOff();
+   Error_Handler();
+}
+/* USER CODE END 4 */
+
+/* USER CODE BEGIN 5 */
+__weak void vApplicationMallocFailedHook(void)
+{
+   /* 检测到 FreeRTOS 堆分配失败时立即关停预留负载输出并进入故障复位 */
+   BspReservedIO_AllOff();
+   Error_Handler();
+}
+/* USER CODE END 5 */
 
 /* USER CODE BEGIN GET_IDLE_TASK_MEMORY */
 static StaticTask_t xIdleTaskTCBBuffer;
@@ -82,7 +113,7 @@ void vApplicationGetIdleTaskMemory( StaticTask_t **ppxIdleTaskTCBBuffer, StackTy
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-
+  App_RtosInit();
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -103,8 +134,20 @@ void MX_FREERTOS_Init(void) {
 
   /* Create the thread(s) */
   /* definition and creation of defaultTask */
-  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 128);
+  osThreadDef(defaultTask, StartDefaultTask, osPriorityHigh, 0, 768);
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
+
+  /* definition and creation of motionTask */
+  osThreadDef(motionTask, StartMotionTask, osPriorityAboveNormal, 0, 768);
+  motionTaskHandle = osThreadCreate(osThread(motionTask), NULL);
+
+  /* definition and creation of telemTask */
+  osThreadDef(telemTask, StartTelemTask, osPriorityNormal, 0, 512);
+  telemTaskHandle = osThreadCreate(osThread(telemTask), NULL);
+
+  /* definition and creation of ledTask */
+  osThreadDef(ledTask, StartLedTask, osPriorityLow, 0, 256);
+  ledTaskHandle = osThreadCreate(osThread(ledTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -124,12 +167,54 @@ void StartDefaultTask(void const * argument)
   /* init code for USB_DEVICE */
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN StartDefaultTask */
-  /* Infinite loop */
-  for(;;)
-  {
-    osDelay(1);
-  }
+  (void)argument;
+  App_TaskComm();
   /* USER CODE END StartDefaultTask */
+}
+
+/* USER CODE BEGIN Header_StartMotionTask */
+/**
+* @brief Function implementing the motionTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartMotionTask */
+void StartMotionTask(void const * argument)
+{
+  /* USER CODE BEGIN StartMotionTask */
+  (void)argument;
+  App_TaskMotion();
+  /* USER CODE END StartMotionTask */
+}
+
+/* USER CODE BEGIN Header_StartTelemTask */
+/**
+* @brief Function implementing the telemTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartTelemTask */
+void StartTelemTask(void const * argument)
+{
+  /* USER CODE BEGIN StartTelemTask */
+  (void)argument;
+  App_TaskTelemetry();
+  /* USER CODE END StartTelemTask */
+}
+
+/* USER CODE BEGIN Header_StartLedTask */
+/**
+* @brief Function implementing the ledTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartLedTask */
+void StartLedTask(void const * argument)
+{
+  /* USER CODE BEGIN StartLedTask */
+  (void)argument;
+  App_TaskLed();
+  /* USER CODE END StartLedTask */
 }
 
 /* Private application code --------------------------------------------------*/
