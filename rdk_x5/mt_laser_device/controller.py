@@ -11,6 +11,29 @@ from .protocol import APP_PID, BOOT_PID, validate_image
 from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkError, Rejected, Interrupted
 
 
+def parse_rgb_telemetry(raw):
+    """解析 STM32 遥测中的 RGB=<MODE>-<RRGGBB>-<BRI>-<OVR> 字段。"""
+    default = {"mode": "AUTO", "hex": "1E9E6E", "r": 30, "g": 158, "b": 110, "bri": 90, "override": "NONE"}
+    if not raw or not isinstance(raw, str):
+        return default
+    parts = raw.split("-")
+    if len(parts) != 4:
+        return default
+    mode, hex_str, bri_str, ovr = parts
+    if mode not in ("OFF", "AUTO", "SOLID", "BREATH") or len(hex_str) != 6:
+        return default
+    try:
+        r = int(hex_str[0:2], 16)
+        g = int(hex_str[2:4], 16)
+        b = int(hex_str[4:6], 16)
+        bri = max(0, min(255, int(bri_str)))
+    except ValueError:
+        return default
+    if ovr not in ("NONE", "LASER", "ESTOP"):
+        ovr = "NONE"
+    return {"mode": mode, "hex": hex_str.upper(), "r": r, "g": g, "b": b, "bri": bri, "override": ovr}
+
+
 class DeviceController:
     UI_LEASE = 0.5
     HOLD_LEASE = 0.25
@@ -88,7 +111,7 @@ class DeviceController:
                 and self.pending is None
                 and self.clock() - self.state["telemetry_at"] < self.TELEMETRY_LEASE)
 
-    def enter_sleep(self):
+    def enter_sleep(self, rgb_off=False):
         """Idle screen: keep the heartbeat and telemetry alive, lock motion.
 
         The lease is still renewed by the UI timer, so the machine keeps
@@ -103,11 +126,23 @@ class DeviceController:
             self.state["inhibited"] = True
             self.pending = self.hold = None
             self.epoch += 1
-            if (self.state["connection"] == "ready"
-                    and self.state["info"].get("LASER") == "1"
-                    and self.state["telemetry"].get("LASER", "0") != "0"
-                    and self.urgent not in ("ESTOP", "STOP")):
+            laser_active = (
+                self.state["connection"] == "ready"
+                and self.state["info"].get("LASER") == "1"
+                and self.state["telemetry"].get("LASER", "0") != "0"
+            )
+            want_rgb_off = (
+                bool(rgb_off)
+                and self.state["connection"] == "ready"
+                and self.state["info"].get("RGB") == "1"
+                and parse_rgb_telemetry(self.state["telemetry"].get("RGB", "")).get("mode") != "OFF"
+            )
+            if laser_active and self.urgent not in ("ESTOP", "STOP"):
                 self.urgent = "LASER=0"
+                if want_rgb_off:
+                    self.pending = ("RGB=OFF", self.clock())
+            elif want_rgb_off and self.urgent not in ("ESTOP", "STOP", "LASER=0"):
+                self.urgent = "RGB=OFF"
             self._message("面板进入休眠，激光已关且运动操作已锁定")
             return True
 
@@ -126,6 +161,10 @@ class DeviceController:
             if self.state["busy"] or self.urgent or self.hold:
                 return False
             self.state["inhibited"] = False
+            if (self.state["info"].get("RGB") == "1"
+                    and self.pending is None
+                    and parse_rgb_telemetry(self.state["telemetry"].get("RGB", "")).get("override") == "ESTOP"):
+                self.pending = ("RGB=RESUME", self.clock())
             self._message("本地操作锁已解除；没有恢复旧运动")
             return True
 
@@ -215,6 +254,49 @@ class DeviceController:
                 self._message("请先停止运动，再开启或调节激光强度")
                 return False
             self.pending = (f"LASER={permille}", self.clock())
+            return True
+
+    def set_rgb(self, mode, r=0, g=0, b=0, brightness=None):
+        mode_up = str(mode).upper()
+        if mode_up not in ("OFF", "AUTO", "SOLID", "BREATH", "BRI", "RESUME"):
+            self._message("无效的灯光模式")
+            return False
+        for ch in (r, g, b):
+            if isinstance(ch, bool) or not isinstance(ch, int) or not 0 <= ch <= 255:
+                self._message("RGB 通道值必须为 0..255 的整数")
+                return False
+        if brightness is not None:
+            if isinstance(brightness, bool) or not isinstance(brightness, int) or not 0 <= brightness <= 255:
+                self._message("灯光亮度必须为 0..255 的整数")
+                return False
+        if mode_up == "BRI" and brightness is None:
+            self._message("缺少亮度数值")
+            return False
+        with self.lock:
+            if self.state["connection"] != "ready" or self.state["busy"] or (self.state["sleeping"] and mode_up != "OFF"):
+                self._message("当前不可控制 WS2812B 灯光")
+                return False
+            if self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE:
+                self._message("设备遥测已失效，无法控制灯光")
+                return False
+            if self.state["info"].get("RGB") != "1":
+                self._message("当前 STM32 固件不支持 WS2812B 灯光控制，请先升级固件")
+                return False
+            if mode_up not in ("OFF", "RESUME") and self.state["inhibited"]:
+                self._message("当前处于操作锁状态，请先解除操作锁")
+                return False
+            if self.pending is not None or self.urgent is not None:
+                self._message("上一条指令尚未完成")
+                return False
+            if mode_up in ("OFF", "RESUME"):
+                cmd = f"RGB={mode_up}"
+            elif mode_up == "AUTO":
+                cmd = "RGB=AUTO" if brightness is None else f"RGB=AUTO,{brightness}"
+            elif mode_up == "BRI":
+                cmd = f"RGB=BRI,{brightness}"
+            else:
+                cmd = f"RGB={mode_up},{r},{g},{b}" if brightness is None else f"RGB={mode_up},{r},{g},{b},{brightness}"
+            self.pending = (cmd, self.clock())
             return True
 
     def begin_hold(self, axis, direction, rpm):
@@ -406,6 +488,8 @@ class DeviceController:
                 self._message("急停已应答")
             elif urgent == "LASER=0":
                 self._message("激光已关闭")
+            elif urgent == "RGB=OFF":
+                self._message("灯光已关闭")
             else:
                 self._message("停止指令已应答")
             return

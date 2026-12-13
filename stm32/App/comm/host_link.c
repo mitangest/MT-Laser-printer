@@ -8,6 +8,7 @@
 #include "host_link.h"
 #include "app_config.h"
 #include "app_os.h"
+#include "app_rgb.h"
 #include "app_types.h"
 #include "boot_shared.h"
 #include "bsp_reserved_io.h"
@@ -183,6 +184,12 @@ void HostLink_SendEvent(const char *event_code, const char *detail)
 
 static HAL_StatusTypeDef DispatchMotion(const MotionCmd_t *cmd, uint32_t now)
 {
+    if ((cmd->type != MOTION_CMD_ESTOP) &&
+        (cmd->type != MOTION_CMD_STOP_ALL) &&
+        (cmd->type != MOTION_CMD_GOTO_STOP))
+    {
+        AppRgb_ClearEstop();
+    }
     MotionCmd_t copy = *cmd;
     copy.from_remote = 1U;
     return Motion_DispatchCmd(&copy, now);
@@ -230,7 +237,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[240];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=0,LASER=1,FAN=1,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=0,LASER=1,FAN=1,RGB=1,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)COREXY_MAX_X_MM,
@@ -295,8 +302,9 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
 static void Cmd_Estop(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
-    /* 急停最高安全优先级：先强制关光再停三轴电机 */
+    /* 急停最高安全优先级：先强制关光、锁存 WS2812B 全红警示，再停三轴电机 */
     (void)BspReservedIO_SetLaserDuty(0U);
+    AppRgb_SetEstopActive(1U);
     MotionCmd_t cmd = { .type = MOTION_CMD_ESTOP };
     HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
     Telemetry_RequestUrgent();
@@ -367,11 +375,117 @@ static void Cmd_Laser(uint32_t seq, const char *arg, uint32_t now)
         HostLink_SendNak(seq, "LASER", HOST_ERR_REJECTED, "IO_NOT_READY");
         return;
     }
+    if (permille > 0)
+    {
+        AppRgb_ClearEstop();
+    }
 
     char extra[24];
     (void)snprintf(extra, sizeof(extra), "PWR=%ld", (long)permille);
     Telemetry_RequestUrgent();
     HostLink_SendAck(seq, "LASER", extra);
+}
+
+static uint8_t ParseByteStrict(const char *s, uint8_t *out_val, const char **end_out)
+{
+    int32_t v = 0;
+    if ((ParseIntStrict(s, &v, end_out) == 0U) || (v < 0) || (v > 255))
+    {
+        return 0U;
+    }
+    *out_val = (uint8_t)v;
+    return 1U;
+}
+
+static void Cmd_Rgb(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    if (strcmp(arg, "OFF") == 0)
+    {
+        AppRgb_SetOff();
+    }
+    else if (strcmp(arg, "RESUME") == 0)
+    {
+        AppRgb_ClearEstop();
+    }
+    else if (strcmp(arg, "AUTO") == 0)
+    {
+        AppRgb_SetAuto(0U, 0U);
+    }
+    else if (strncmp(arg, "AUTO,", 5U) == 0)
+    {
+        uint8_t bri = 0U;
+        if (ParseByteStrict(arg + 5U, &bri, NULL) == 0U)
+        {
+            HostLink_SendNak(seq, "RGB", HOST_ERR_BAD_ARG, "BAD_RGB_ARG");
+            return;
+        }
+        AppRgb_SetAuto(1U, bri);
+    }
+    else if (strncmp(arg, "BRI,", 4U) == 0)
+    {
+        uint8_t bri = 0U;
+        if (ParseByteStrict(arg + 4U, &bri, NULL) == 0U)
+        {
+            HostLink_SendNak(seq, "RGB", HOST_ERR_BAD_ARG, "BAD_RGB_ARG");
+            return;
+        }
+        AppRgb_SetBrightness(bri);
+    }
+    else if ((strncmp(arg, "SOLID,", 6U) == 0) || (strncmp(arg, "BREATH,", 7U) == 0))
+    {
+        AppRgbMode_t mode = (arg[0] == 'B') ? APP_RGB_MODE_BREATH : APP_RGB_MODE_SOLID;
+        const char  *p    = (arg[0] == 'B') ? (arg + 7U) : (arg + 6U);
+        const char  *next = NULL;
+        uint8_t r = 0U, g = 0U, b = 0U, bri = 0U, has_bri = 0U;
+
+        if ((ParseByteStrict(p, &r, &next) == 0U) || (next == NULL) || (*next != ','))
+        {
+            HostLink_SendNak(seq, "RGB", HOST_ERR_BAD_ARG, "BAD_RGB_ARG");
+            return;
+        }
+        if ((ParseByteStrict(next + 1U, &g, &next) == 0U) || (next == NULL) || (*next != ','))
+        {
+            HostLink_SendNak(seq, "RGB", HOST_ERR_BAD_ARG, "BAD_RGB_ARG");
+            return;
+        }
+        if (ParseByteStrict(next + 1U, &b, &next) == 0U)
+        {
+            HostLink_SendNak(seq, "RGB", HOST_ERR_BAD_ARG, "BAD_RGB_ARG");
+            return;
+        }
+        if (*next == ',')
+        {
+            if (ParseByteStrict(next + 1U, &bri, NULL) == 0U)
+            {
+                HostLink_SendNak(seq, "RGB", HOST_ERR_BAD_ARG, "BAD_RGB_ARG");
+                return;
+            }
+            has_bri = 1U;
+        }
+        else if (*next != '\0')
+        {
+            HostLink_SendNak(seq, "RGB", HOST_ERR_BAD_ARG, "BAD_RGB_ARG");
+            return;
+        }
+        AppRgb_SetManual(mode, r, g, b, has_bri, bri);
+    }
+    else
+    {
+        HostLink_SendNak(seq, "RGB", HOST_ERR_BAD_ARG, "BAD_RGB_ARG");
+        return;
+    }
+
+    AppRgbSnapshot_t rs;
+    AppRgb_GetSnapshot(&rs);
+    char extra[72];
+    (void)snprintf(extra, sizeof(extra), "MODE=%s,HEX=%02X%02X%02X,BRI=%u,OVR=%s",
+                   AppRgb_ModeName(rs.mode),
+                   (unsigned)rs.eff_r, (unsigned)rs.eff_g, (unsigned)rs.eff_b,
+                   (unsigned)rs.brightness,
+                   AppRgb_OverrideName(rs.override_state));
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "RGB", extra);
 }
 
 static void Cmd_Enable(uint32_t seq, const char *arg, uint32_t now)
@@ -676,13 +790,14 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "OTA_ENTER",   1U, Cmd_OtaEnter      },
     { "BOOT",        1U, Cmd_OtaEnter      },
 
-    /* 急停、常规停、锁轴使能与风扇/激光控制 */
+    /* 急停、常规停、锁轴使能与风扇/激光/氛围灯控制 */
     { "ESTOP",       1U, Cmd_Estop         },
     { "STOP",        1U, Cmd_Stop          },
     { "GOTO_STOP",   1U, Cmd_Stop          },
     { "EN=",         0U, Cmd_Enable        },
     { "FAN=",        0U, Cmd_Fan           },
     { "LASER=",      0U, Cmd_Laser         },
+    { "RGB=",        0U, Cmd_Rgb           },
 
     /* XY 连续/摇杆移动与 Z 轴丝杆 */
     { "HOLD=",       0U, Cmd_Hold          },
@@ -706,8 +821,14 @@ static const HostCmdRoute_t s_cmd_routes[] = {
 static void StopHostMotion(void)
 {
     (void)BspReservedIO_SetLaserDuty(0U);
+    AppRgb_SetEstopActive(1U);
     MotionCmd_t cmd = { .type = MOTION_CMD_ESTOP, .from_remote = 1U };
     (void)Motion_DispatchCmd(&cmd, HAL_GetTick());
+}
+
+uint8_t HostLink_IsSessionReady(void)
+{
+    return s_session_ready;
 }
 
 static void ResetSession(void)

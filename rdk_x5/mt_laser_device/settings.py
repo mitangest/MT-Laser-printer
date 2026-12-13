@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-DEFAULTS = {"sleep_minutes": 5, "camera_tier": "T2"}
+DEFAULTS = {"sleep_minutes": 5, "camera_tier": "T2", "rgb_sleep_off": True}
 SLEEP_CHOICES = (0, 1, 5, 10, 30)
 PATH = Path.home() / ".config" / "mt-laser-device" / "settings.json"
 
@@ -21,7 +21,10 @@ def load(path=None):
         return values
     for key, default in DEFAULTS.items():
         value = data.get(key, default)
-        if isinstance(value, bool) or not isinstance(value, type(default)):
+        if isinstance(default, bool):
+            if not isinstance(value, bool):
+                continue
+        elif isinstance(value, bool) or not isinstance(value, type(default)):
             continue
         values[key] = value
     if values["sleep_minutes"] not in SLEEP_CHOICES:

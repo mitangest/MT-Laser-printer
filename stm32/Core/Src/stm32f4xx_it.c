@@ -12,6 +12,7 @@
 #include "stm32f4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "bsp_ws2812.h"
 #include "usart.h"
 /* USER CODE END Includes */
 
@@ -315,5 +316,11 @@ void USART6_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
-
+/**
+  * @brief This function handles DMA1 stream4 global interrupt (TIM3_CH1 / PB4 WS2812B).
+  */
+void DMA1_Stream4_IRQHandler(void)
+{
+  BspWs2812_DmaIrqHandler();
+}
 /* USER CODE END 1 */

@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QEvent, Signal
-from PySide6.QtGui import QFont, QCursor
+from PySide6.QtGui import QFont, QCursor, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QWidget, QMainWindow, QFrame, QLabel, QPushButton, QVBoxLayout,
     QHBoxLayout, QGridLayout, QStackedWidget, QButtonGroup, QListWidget,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QPlainTextEdit, QSizePolicy, QTabWidget, QSlider,
 )
 from .camera_view import CameraView
+from .controller import parse_rgb_telemetry
 from .timelapse import TimelapseController
 from .wifi import NetworkManager
 from . import settings as device_settings
@@ -47,7 +48,7 @@ QPushButton#stop { background: #fff1db; color: #83551c; border: 1px solid #edd0a
 QPushButton#estop { background: #b33d42; color: white; border: none; font-weight: 700; }
 QPushButton#jog { font-size: 23px; font-weight: 600; min-height: 45px; }
 #footer { background: white; border-top: 1px solid #dce5e7; }
-#badge { color: #28755f; background: #e2f3eb; border-radius: 12px; padding: 5px 12px; font-size: 13px; }
+#badge { color: #28755f; background: #e2f3eb; border-radius: 12px; padding: 0px 12px; font-size: 13px; }
 QLineEdit { border: 1px solid #c7d7da; background: white; border-radius: 8px; padding: 10px; font-size: 19px; }
 QListWidget { background: white; border: none; outline: none; }
 QListWidget::item { border-bottom: 1px solid #e7eeee; padding: 12px 8px; min-height: 36px; }
@@ -77,6 +78,22 @@ QPushButton#laserApply { background: #c75b1a; color: white; border: none; font-w
 QPushButton#laserApply:disabled { background: #d6c3b6; color: #f6f2ef; }
 QPushButton#fanToggle:checked { color: white; background: #247c69; border: none; font-weight: 600; }
 QLineEdit#compactInput { padding: 4px 6px; font-size: 17px; }
+QPushButton#rgbPill { background: #f4f8f9; color: #223640; border: 1px solid #c9d9dc;
+                      border-radius: 12px; padding: 0px 12px; min-height: 0px; max-height: 34px; font-size: 13px; font-weight: 600; }
+QPushButton#rgbPill:hover { background: #e5f0f2; }
+QPushButton#rgbPill:disabled { color: #8c9ca1; background: #f2f4f4; border-color: #e3e9ea; }
+QSlider#rgbSliderBri::sub-page:horizontal { background: #247c69; border-radius: 6px; }
+QSlider#rgbSliderBri::handle:horizontal { border-color: #247c69; }
+QSlider#rgbSliderR::sub-page:horizontal { background: #dc2626; border-radius: 6px; }
+QSlider#rgbSliderR::handle:horizontal { border-color: #dc2626; width: 22px; height: 22px; margin: -6px 0; border-radius: 12px; }
+QSlider#rgbSliderG::sub-page:horizontal { background: #16a34a; border-radius: 6px; }
+QSlider#rgbSliderG::handle:horizontal { border-color: #16a34a; width: 22px; height: 22px; margin: -6px 0; border-radius: 12px; }
+QSlider#rgbSliderB::sub-page:horizontal { background: #2563eb; border-radius: 6px; }
+QSlider#rgbSliderB::handle:horizontal { border-color: #2563eb; width: 22px; height: 22px; margin: -6px 0; border-radius: 12px; }
+QSlider::sub-page:horizontal:disabled { background: #c5d1d4; }
+#rgbPreviewBox { background: #101c21; border: 1px solid #2b4249; border-radius: 16px; }
+#rgbLegendItem { background: #f4f8f9; border: 1px solid #dce5e7; border-radius: 9px; }
+#rgbHardwareTag { color: #4b6770; background: #e8f1f3; border-radius: 8px; padding: 4px 8px; font-size: 12px; }
 """
 
 PAGE_TITLES = ("基础控制", "设备设置", "系统设置")
@@ -87,6 +104,35 @@ CELL_BOTTOM = (410, 176)
 CELL_BOTTOM_RIGHT = (414, 176)
 SLEEP_CHOICES = (1, 5, 10, 30, 0)
 TIMELAPSE_CHOICES = (("5 秒", 5), ("15 秒", 15), ("30 秒", 30), ("1 分钟", 60), ("5 分钟", 300))
+RGB_PRESETS = (
+    ("冷白", 240, 248, 255),
+    ("暖白", 255, 200, 120),
+    ("翠绿", 30, 158, 110),
+    ("冰蓝", 37, 130, 246),
+    ("警示橙", 234, 88, 12),
+    ("赤红", 220, 38, 38),
+    ("青碧", 20, 184, 166),
+    ("紫罗兰", 147, 51, 234),
+)
+_DOT_ICON_CACHE = {}
+
+
+def color_dot_icon(hex_color, size=14):
+    key = (hex_color.upper(), size)
+    cached = _DOT_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setBrush(QColor(hex_color))
+    painter.setPen(QColor(0, 0, 0, 48))
+    painter.drawEllipse(1, 1, size - 2, size - 2)
+    painter.end()
+    icon = QIcon(pixmap)
+    _DOT_ICON_CACHE[key] = icon
+    return icon
 
 
 def label(text, name=None, wrap=False):
@@ -222,6 +268,341 @@ class ChoiceDialog(QDialog):
         self.accept()
 
 
+class RgbControlDialog(QDialog):
+    """方案 A 专用：64 颗 PB4 WS2812B 触控调色与安全联动控制弹窗。"""
+
+    def __init__(self, controller, initial_rgb, sleep_off, on_sleep_off_changed, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self.on_sleep_off_changed = on_sleep_off_changed
+        self.sleep_off = bool(sleep_off)
+        self.mode = initial_rgb.get("mode", "AUTO")
+        self.override_state = initial_rgb.get("override", "NONE")
+        self.r = initial_rgb.get("r", 30)
+        self.g = initial_rgb.get("g", 158)
+        self.b = initial_rgb.get("b", 110)
+        if self.mode in ("OFF", "AUTO") and (self.r, self.g, self.b) == (0, 0, 0):
+            self.r, self.g, self.b = 30, 158, 110
+        self.brightness = int(round(initial_rgb.get("bri", 90) * 100 / 255))
+        self.setWindowTitle("WS2812B 灯光控制（64 颗 · PB4）")
+        self.setFixedSize(740, 464)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+
+        # 左栏：虚拟灯珠光晕预览 + 4 模式切换 + 硬件规格标注
+        left_card, left = card()
+        left_card.setFixedWidth(232)
+        left.setSpacing(10)
+        left.addSpacing(4)
+
+        preview_wrap = QHBoxLayout()
+        preview_wrap.addStretch()
+        preview_box = QFrame()
+        preview_box.setObjectName("rgbPreviewBox")
+        preview_box.setFixedSize(92, 92)
+        pb_layout = QVBoxLayout(preview_box)
+        pb_layout.setContentsMargins(0, 0, 0, 0)
+        pb_layout.setAlignment(Qt.AlignCenter)
+        self.preview_orb = QFrame()
+        self.preview_orb.setFixedSize(52, 52)
+        pb_layout.addWidget(self.preview_orb)
+        preview_wrap.addWidget(preview_box)
+        preview_wrap.addStretch()
+        left.addLayout(preview_wrap)
+
+        self.status_label = label("状态联动", "cardTitle")
+        self.status_label.setAlignment(Qt.AlignCenter)
+        left.addWidget(self.status_label)
+        self.hex_label = label("#1E9E6E · 亮度 35%", "muted")
+        self.hex_label.setAlignment(Qt.AlignCenter)
+        left.addWidget(self.hex_label)
+
+        left.addSpacing(4)
+        left.addWidget(label("工作模式", "muted"))
+        mode_grid = QGridLayout()
+        mode_grid.setSpacing(8)
+        self.mode_buttons = {}
+        for idx, (text, code) in enumerate((("状态联动", "AUTO"), ("手动常亮", "SOLID"),
+                                            ("柔和呼吸", "BREATH"), ("关闭灯光", "OFF"))):
+            btn = button(text, lambda checked=False, c=code: self.select_mode(c))
+            btn.setCheckable(True)
+            btn.setMinimumHeight(46)
+            self.mode_buttons[code] = btn
+            mode_grid.addWidget(btn, idx // 2, idx % 2)
+        left.addLayout(mode_grid)
+        left.addStretch()
+        hw_tag = label("64 颗 WS2812B · PB4 DMA", "rgbHardwareTag")
+        hw_tag.setAlignment(Qt.AlignCenter)
+        left.addWidget(hw_tag)
+        body.addWidget(left_card)
+
+        # 右栏：模式专属区（手动：预设色块 + 独立行 RGB 滑块；自动：2×2 状态联动表）+ 全局亮度 + 操作按钮
+        right_card, right = card()
+        right.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self.right_title = label("预设色块（点击即选中）", "cardTitle")
+        head.addWidget(self.right_title)
+        head.addStretch()
+        self.sleep_off_btn = button("", self.toggle_sleep_off)
+        self.sleep_off_btn.setCheckable(True)
+        self.sleep_off_btn.setMinimumHeight(34)
+        head.addWidget(self.sleep_off_btn)
+        right.addLayout(head)
+
+        self.mode_stack = QStackedWidget()
+        # Page 0: 手动调色（8 色预设 + 3 独立全宽 RGB 滑块行）
+        manual_page = QWidget()
+        manual_layout = QVBoxLayout(manual_page)
+        manual_layout.setContentsMargins(0, 0, 0, 0)
+        manual_layout.setSpacing(10)
+
+        swatch_grid = QGridLayout()
+        swatch_grid.setContentsMargins(0, 0, 0, 0)
+        swatch_grid.setSpacing(8)
+        self.swatch_buttons = []
+        for idx, (name, pr, pg, pb) in enumerate(RGB_PRESETS):
+            btn = button(name, lambda checked=False, rgb=(pr, pg, pb): self.pick_preset(*rgb))
+            btn.setCheckable(True)
+            btn.setIcon(color_dot_icon(f"#{pr:02X}{pg:02X}{pb:02X}", 15))
+            btn.setMinimumHeight(40)
+            swatch_grid.addWidget(btn, idx // 4, idx % 4)
+            self.swatch_buttons.append((btn, (pr, pg, pb)))
+        manual_layout.addLayout(swatch_grid)
+
+        # 独立三行全宽 R / G / B 滑块，触控调节行程宽裕
+        self.rgb_sliders = {}
+        self.rgb_labels = {}
+        rgb_box = QVBoxLayout()
+        rgb_box.setSpacing(6)
+        for key, name_text, obj, color_css in (("r", "R 红", "rgbSliderR", "#dc2626"),
+                                               ("g", "G 绿", "rgbSliderG", "#16a34a"),
+                                               ("b", "B 蓝", "rgbSliderB", "#2563eb")):
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            tag = label(name_text)
+            tag.setFixedWidth(40)
+            tag.setStyleSheet(f"color: {color_css}; font-weight: 700; font-size: 14px;")
+            slider = QSlider(Qt.Horizontal)
+            slider.setObjectName(obj)
+            slider.setRange(0, 255)
+            slider.setMinimumHeight(26)
+            slider.valueChanged.connect(lambda val, ch=key: self._on_rgb_changed(ch, val))
+            val_lbl = label("0", "muted")
+            val_lbl.setFixedWidth(44)
+            val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            row.addWidget(tag)
+            row.addWidget(slider, 1)
+            row.addWidget(val_lbl)
+            rgb_box.addLayout(row)
+            self.rgb_sliders[key] = slider
+            self.rgb_labels[key] = val_lbl
+        manual_layout.addLayout(rgb_box)
+        self.mode_stack.addWidget(manual_page)
+
+        # Page 1: 状态联动说明表（自动模式隐藏 RGB 滑块，消除误导并给双行说明留足空间）
+        legend_page = QWidget()
+        legend_outer = QVBoxLayout(legend_page)
+        legend_outer.setContentsMargins(0, 2, 0, 2)
+        legend_outer.setSpacing(10)
+        legend_grid = QGridLayout()
+        legend_grid.setContentsMargins(0, 0, 0, 0)
+        legend_grid.setSpacing(10)
+        for idx, (dot_hex, title, desc) in enumerate((
+            ("#1E9E6E", "空闲就绪", "翠绿常亮"),
+            ("#2563EB", "三轴运动", "科技蓝指示"),
+            ("#FF4800", "激光出光", "警示橙强制覆盖"),
+            ("#FF0000", "急停 / 失联", "64 颗全红覆盖"),
+        )):
+            item = QFrame()
+            item.setObjectName("rgbLegendItem")
+            item.setMinimumHeight(64)
+            row = QHBoxLayout(item)
+            row.setContentsMargins(12, 8, 12, 8)
+            row.setSpacing(10)
+            dot = QLabel()
+            dot.setPixmap(color_dot_icon(dot_hex, 16).pixmap(16, 16))
+            dot.setFixedSize(18, 18)
+            row.addWidget(dot)
+            text_col = QVBoxLayout()
+            text_col.setSpacing(2)
+            t_lbl = label(title)
+            t_lbl.setStyleSheet("font-weight: 700; font-size: 14px; color: #223640;")
+            d_lbl = label(desc, "muted", True)
+            text_col.addWidget(t_lbl)
+            text_col.addWidget(d_lbl)
+            row.addLayout(text_col, 1)
+            legend_grid.addWidget(item, idx // 2, idx % 2)
+        legend_outer.addLayout(legend_grid)
+        legend_outer.addWidget(label("自动模式下由 STM32 按设备状态实时切色，仅需调节下方全局亮度。", "muted", True))
+        legend_outer.addStretch()
+        self.mode_stack.addWidget(legend_page)
+        right.addWidget(self.mode_stack, 1)
+
+        # 全局亮度滑块（所有非 OFF 模式通用）
+        bri_row = QHBoxLayout()
+        bri_row.setSpacing(8)
+        bri_tag = label("亮度", "cardTitle")
+        bri_tag.setFixedWidth(40)
+        bri_row.addWidget(bri_tag)
+        self.bri_slider = QSlider(Qt.Horizontal)
+        self.bri_slider.setObjectName("rgbSliderBri")
+        self.bri_slider.setRange(0, 100)
+        self.bri_slider.setMinimumHeight(30)
+        self.bri_slider.valueChanged.connect(self._on_bri_changed)
+        bri_row.addWidget(self.bri_slider, 1)
+        self.bri_label = label("35%", "muted")
+        self.bri_label.setFixedWidth(44)
+        self.bri_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bri_row.addWidget(self.bri_label)
+        right.addLayout(bri_row)
+
+        right.addWidget(label("高亮请确认 5V 供电裕量 · 急停全红与出光橙色始终优先", "muted", True))
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.off_btn = button("一键关灯", self.turn_off, "laserOff")
+        self.off_btn.setMinimumHeight(44)
+        self.apply_btn = button("立即应用", self.apply_rgb, "primary")
+        self.apply_btn.setMinimumHeight(44)
+        self.apply_btn.setMinimumWidth(118)
+        close_btn = button("完成", self.accept)
+        close_btn.setMinimumHeight(44)
+        actions.addWidget(self.off_btn)
+        actions.addStretch()
+        actions.addWidget(self.apply_btn)
+        actions.addWidget(close_btn)
+        right.addLayout(actions)
+
+        body.addWidget(right_card, 1)
+        root.addLayout(body, 1)
+        self._sync_ui()
+
+    def select_mode(self, mode):
+        self.mode = mode
+        if mode != "OFF" and self.brightness == 0:
+            self.brightness = 35
+        self._sync_ui()
+
+    def pick_preset(self, r, g, b):
+        self.r, self.g, self.b = r, g, b
+        if self.mode in ("AUTO", "OFF"):
+            self.mode = "SOLID"
+        if self.brightness == 0:
+            self.brightness = 35
+        self._sync_ui()
+
+    def _on_bri_changed(self, value):
+        self.brightness = int(value)
+        self._sync_ui()
+
+    def _on_rgb_changed(self, channel, value):
+        setattr(self, channel, int(value))
+        if self.mode in ("AUTO", "OFF"):
+            self.mode = "SOLID"
+        self._sync_ui()
+
+    def toggle_sleep_off(self):
+        self.sleep_off = not self.sleep_off
+        if self.on_sleep_off_changed:
+            self.on_sleep_off_changed(self.sleep_off)
+        self._sync_ui()
+
+    def turn_off(self):
+        self.mode = "OFF"
+        self.override_state = "NONE"
+        self.controller.set_rgb("OFF")
+        self._sync_ui()
+
+    def apply_rgb(self):
+        bri255 = int(round(self.brightness * 255 / 100))
+        if self.mode == "OFF":
+            ok = self.controller.set_rgb("OFF")
+        elif self.mode == "AUTO":
+            ok = self.controller.set_rgb("AUTO", brightness=bri255)
+        else:
+            ok = self.controller.set_rgb(self.mode, self.r, self.g, self.b, brightness=bri255)
+        if ok:
+            self.override_state = "NONE"
+            self._sync_ui()
+        return ok
+
+    def _sync_ui(self):
+        for code, btn in self.mode_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(code == self.mode)
+            btn.blockSignals(False)
+        self.sleep_off_btn.blockSignals(True)
+        self.sleep_off_btn.setChecked(self.sleep_off)
+        self.sleep_off_btn.setText("休眠熄灯：开" if self.sleep_off else "休眠熄灯：关")
+        self.sleep_off_btn.blockSignals(False)
+
+        is_auto = self.mode == "AUTO"
+        is_off = self.mode == "OFF"
+        self.mode_stack.setCurrentIndex(1 if is_auto else 0)
+        self.right_title.setText("状态联动配色表" if is_auto else "预设色块（点击即选中）")
+
+        self.bri_slider.blockSignals(True)
+        self.bri_slider.setValue(self.brightness)
+        self.bri_slider.setEnabled(not is_off)
+        self.bri_slider.blockSignals(False)
+        self.bri_label.setText(f"{self.brightness}%")
+
+        rgb_enabled = self.mode in ("SOLID", "BREATH")
+        for btn, rgb in self.swatch_buttons:
+            btn.blockSignals(True)
+            btn.setChecked(rgb_enabled and (self.r, self.g, self.b) == rgb)
+            btn.blockSignals(False)
+        for ch in ("r", "g", "b"):
+            val = getattr(self, ch)
+            slider = self.rgb_sliders[ch]
+            slider.blockSignals(True)
+            slider.setValue(val)
+            slider.setEnabled(rgb_enabled)
+            slider.blockSignals(False)
+            self.rgb_labels[ch].setText(str(val))
+
+        if self.override_state == "ESTOP":
+            disp_r, disp_g, disp_b, disp_bri = 255, 0, 0, max(self.brightness, 65)
+            status_text = "急停全红强制覆盖"
+            status_css = "color: #b33d42; font-weight: 700;"
+        elif self.override_state == "LASER":
+            disp_r, disp_g, disp_b, disp_bri = 255, 72, 0, max(self.brightness, 55)
+            status_text = "激光出光警示橙覆盖"
+            status_css = "color: #c75b1a; font-weight: 700;"
+        elif is_off or self.brightness == 0:
+            disp_r, disp_g, disp_b, disp_bri = 0, 0, 0, 0
+            status_text = "已关闭"
+            status_css = "color: #75868c; font-weight: 600;"
+        elif is_auto:
+            disp_r, disp_g, disp_b, disp_bri = 30, 158, 110, self.brightness
+            status_text = "状态联动 · 自动"
+            status_css = "color: #136954; font-weight: 700;"
+        else:
+            disp_r, disp_g, disp_b, disp_bri = self.r, self.g, self.b, self.brightness
+            status_text = "柔和呼吸" if self.mode == "BREATH" else "手动常亮"
+            status_css = "color: #136954; font-weight: 700;"
+
+        self.status_label.setText(status_text)
+        self.status_label.setStyleSheet(status_css)
+        if disp_bri == 0:
+            self.hex_label.setText("OFF · 亮度 0%")
+            self.preview_orb.setStyleSheet("background: #26343a; border-radius: 26px; border: 2px solid #35474f;")
+        else:
+            hex_str = f"#{disp_r:02X}{disp_g:02X}{disp_b:02X}"
+            self.hex_label.setText(f"{hex_str} · 亮度 {disp_bri}%")
+            self.preview_orb.setStyleSheet(
+                f"background: qradialgradient(cx:0.4, cy:0.35, radius:0.75, stop:0 #ffffff, stop:0.35 {hex_str}, stop:1 #16242a);"
+                f"border-radius: 26px; border: 2px solid {hex_str};"
+            )
+
+
 class HoldButton(QPushButton):
     begun = Signal()
     ended = Signal()
@@ -263,7 +644,7 @@ class HoldButton(QPushButton):
 
 class MainWindow(QMainWindow):
     def __init__(self, controller, wifi=None, preview=False, windowed=False,
-                 camera=None, sleep_minutes=5):
+                 camera=None, sleep_minutes=5, rgb_sleep_off=True):
         super().__init__()
         self.controller = controller
         self.wifi = wifi or NetworkManager()
@@ -271,6 +652,7 @@ class MainWindow(QMainWindow):
         self.camera = camera
         self.timelapse = TimelapseController(camera) if camera is not None else None
         self.sleep_minutes = sleep_minutes
+        self.rgb_sleep_off = bool(rgb_sleep_off)
         self.camera_tier = "T1"
         self.settings_path = None
         self.last_frame_stamp = None
@@ -332,8 +714,15 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.subtitle)
         h.addLayout(titles)
         h.addStretch()
+        self.rgb_pill = button("灯光 · 未连接", self.open_rgb_dialog, "rgbPill")
+        self.rgb_pill.setIcon(color_dot_icon("#B7C4C7", 14))
+        self.rgb_pill.setFixedHeight(34)
+        h.addWidget(self.rgb_pill, 0, Qt.AlignVCenter)
+        h.addSpacing(8)
         self.badge = label("等待连接", "badge")
-        h.addWidget(self.badge)
+        self.badge.setFixedHeight(34)
+        self.badge.setAlignment(Qt.AlignCenter)
+        h.addWidget(self.badge, 0, Qt.AlignVCenter)
         content.addWidget(header)
         self.pages = QStackedWidget()
         content.addWidget(self.pages, 1)
@@ -800,6 +1189,29 @@ class MainWindow(QMainWindow):
         currently_on = tel.get("FAN") == "1"
         self.controller.set_fan(not currently_on)
 
+    def set_rgb_sleep_off(self, enabled, persist=True):
+        self.rgb_sleep_off = bool(enabled)
+        if persist:
+            self.write_settings()
+
+    def open_rgb_dialog(self):
+        self.release_hold()
+        state = self.controller.snapshot()
+        if state["connection"] != "ready" or state["info"].get("RGB") != "1":
+            self.notify("灯光不可用", "当前未连接设备，或 STM32 固件不支持 WS2812B 灯光控制。")
+            return
+        initial_rgb = parse_rgb_telemetry(state["telemetry"].get("RGB", ""))
+        dialog = RgbControlDialog(
+            self.controller,
+            initial_rgb,
+            self.rgb_sleep_off,
+            self.set_rgb_sleep_off,
+            self,
+        )
+        dialog.exec()
+        dialog.deleteLater()
+        self.refresh()
+
     def goto(self):
         try:
             x, y = float(self.x_input.text()), float(self.y_input.text())
@@ -863,7 +1275,8 @@ class MainWindow(QMainWindow):
 
     def write_settings(self):
         device_settings.save({"sleep_minutes": self.sleep_minutes,
-                              "camera_tier": self.camera_tier}, self.settings_path)
+                              "camera_tier": self.camera_tier,
+                              "rgb_sleep_off": self.rgb_sleep_off}, self.settings_path)
 
     def camera_capture(self):
         if self.camera is None:
@@ -926,7 +1339,7 @@ class MainWindow(QMainWindow):
             return
         if self.timelapse and self.timelapse.snapshot()["active"]:
             return
-        self.controller.enter_sleep()
+        self.controller.enter_sleep(rgb_off=self.rgb_sleep_off)
         if self.camera is not None:
             self.camera.set_tier("T0")
         self.overlay.setGeometry(self.rect())
@@ -1055,6 +1468,47 @@ class MainWindow(QMainWindow):
         fan_on = tel.get("FAN") == "1"
         has_laser = state["info"].get("LASER") == "1"
         has_fan = state["info"].get("FAN") == "1"
+        has_rgb = state["info"].get("RGB") == "1"
+        rgb_state = parse_rgb_telemetry(tel.get("RGB", ""))
+        if ready and has_rgb:
+            ovr = rgb_state["override"]
+            if ovr == "ESTOP":
+                self.rgb_pill.setIcon(color_dot_icon("#FF0000", 14))
+                self.rgb_pill.setText("灯光 · 急停全红")
+                self.rgb_pill.setStyleSheet(
+                    "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
+                )
+            elif ovr == "LASER":
+                self.rgb_pill.setIcon(color_dot_icon("#FF4800", 14))
+                self.rgb_pill.setText("灯光 · 出光警示")
+                self.rgb_pill.setStyleSheet(
+                    "background: #fff1db; color: #b54708; border: 1px solid #edd0a0; font-weight: 700;"
+                )
+            elif rgb_state["mode"] == "OFF":
+                self.rgb_pill.setIcon(color_dot_icon("#9AAEB4", 14))
+                self.rgb_pill.setText("灯光 · 已关")
+                self.rgb_pill.setStyleSheet("")
+            elif rgb_state["mode"] == "AUTO":
+                self.rgb_pill.setIcon(color_dot_icon("#" + rgb_state["hex"], 14))
+                self.rgb_pill.setText("灯光 · 状态联动")
+                self.rgb_pill.setStyleSheet("")
+            else:
+                pct = int(round(rgb_state["bri"] * 100 / 255))
+                tag = "呼吸" if rgb_state["mode"] == "BREATH" else "常亮"
+                self.rgb_pill.setIcon(color_dot_icon("#" + rgb_state["hex"], 14))
+                self.rgb_pill.setText(f"灯光 · {tag} {pct}%")
+                self.rgb_pill.setStyleSheet("")
+            self.rgb_pill.setEnabled(not state["busy"])
+        elif ready:
+            self.rgb_pill.setIcon(color_dot_icon("#B7C4C7", 14))
+            self.rgb_pill.setText("灯光 · 请升级")
+            self.rgb_pill.setStyleSheet("")
+            self.rgb_pill.setEnabled(False)
+        else:
+            self.rgb_pill.setIcon(color_dot_icon("#B7C4C7", 14))
+            self.rgb_pill.setText("灯光 · 未连接")
+            self.rgb_pill.setStyleSheet("")
+            self.rgb_pill.setEnabled(False)
         laser_tag = f" · 激光 {laser_permille / 10:.1f}%" if ready and laser_permille > 0 else ""
         self.badge.setText(("预览 · " if self.preview else "") + connection + (" · " + motion if ready else "") + laser_tag)
         if ready and laser_permille > 0:

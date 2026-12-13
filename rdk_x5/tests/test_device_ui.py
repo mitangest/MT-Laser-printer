@@ -83,6 +83,36 @@ class UiTests(unittest.TestCase):
         self.assertIn("激光 0.0%", self.window.laser_fan_status.text())
         self.assertNotIn("激光", self.window.badge.text())
 
+    def test_header_rgb_pill_dialog_and_estop_red_override(self):
+        from mt_laser_device.ui import RgbControlDialog
+        from mt_laser_device.controller import parse_rgb_telemetry
+        self.window.refresh()
+        self.assertTrue(self.window.rgb_pill.isEnabled())
+        self.assertIn("状态联动", self.window.rgb_pill.text())
+        # 打开方案 A 弹窗，切换手动常亮配色并应用
+        initial = parse_rgb_telemetry(self.controller.snapshot()["telemetry"]["RGB"])
+        dialog = RgbControlDialog(self.controller, initial, True, self.window.set_rgb_sleep_off, self.window)
+        try:
+            dialog.pick_preset(255, 200, 120)
+            dialog.bri_slider.setValue(60)
+            self.assertTrue(dialog.apply_rgb())
+            self.window.refresh()
+            self.assertIn("常亮 60%", self.window.rgb_pill.text())
+            # 触发急停 -> 全红强制覆盖
+            self.window.emergency()
+            self.window.refresh()
+            self.assertIn("急停全红", self.window.rgb_pill.text())
+            # 解锁操作锁 -> 自动恢复原手动常亮
+            self.controller.unlock_controls()
+            self.window.refresh()
+            self.assertIn("常亮 60%", self.window.rgb_pill.text())
+            # 一键关灯
+            dialog.turn_off()
+            self.window.refresh()
+            self.assertIn("已关", self.window.rgb_pill.text())
+        finally:
+            dialog.deleteLater()
+
     def test_sleep_covers_screen_and_wakes_on_touch(self):
         self.window.enter_sleep()
         self.app.processEvents()

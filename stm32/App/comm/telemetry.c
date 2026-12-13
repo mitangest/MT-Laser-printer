@@ -8,6 +8,7 @@
 #include "telemetry.h"
 #include "app_config.h"
 #include "app_os.h"
+#include "app_rgb.h"
 #include "bsp_reserved_io.h"
 #include "bsp_usb_cdc.h"
 #include "corexy_kinematics.h"
@@ -28,7 +29,7 @@ static float            s_rt_vy_mms    = 0.0f;
 static float            s_rt_spd_mms   = 0.0f;
 static uint16_t         s_rt_rpm_est   = 0U;
 
-static char s_body_buf[224];
+static char s_body_buf[256];
 
 static void FormatFixed1(char *buf, size_t sz, float val)
 {
@@ -93,9 +94,12 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
     const char *zs_str = (snap->z_hold_dir == Z_HOLD_UP) ? "UP" :
                          ((snap->z_hold_dir == Z_HOLD_DOWN) ? "DN" : "IDLE");
 
+    AppRgbSnapshot_t rgb;
+    AppRgb_GetSnapshot(&rgb);
+
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,ZT=%s,ZS=%s,LASER=%u,FAN=%u",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,ZT=%s,ZS=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
@@ -106,7 +110,13 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         szt,
         zs_str,
         (unsigned)BspReservedIO_GetLaserDuty(),
-        (unsigned)BspReservedIO_GetFanEnable()
+        (unsigned)BspReservedIO_GetFanEnable(),
+        AppRgb_ModeName(rgb.mode),
+        (unsigned)rgb.eff_r,
+        (unsigned)rgb.eff_g,
+        (unsigned)rgb.eff_b,
+        (unsigned)rgb.brightness,
+        AppRgb_OverrideName(rgb.override_state)
     );
 
     uint8_t sent = 0U;

@@ -59,10 +59,10 @@ class Port:
         if command == "HELLO":
             extra = ",PROTO=3,WINDOW=1"
         elif command == "INFO":
-            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LASER=1,FAN=1"
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LASER=1,FAN=1,RGB=1"
         op = command.split("=", 1)[0]
         self.data += frame(f"ACK,{seq},{op}{extra}")
-        self.data += frame("TEL,X=10,Y=20,ZT=0,EN=1,ORG=1,STATE=IDLE,ZS=IDLE,LASER=0,FAN=0")
+        self.data += frame("TEL,X=10,Y=20,ZT=0,EN=1,ORG=1,STATE=IDLE,ZS=IDLE,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE")
         return len(wire)
 
     def close(self):
@@ -174,9 +174,9 @@ class ControllerTests(unittest.TestCase):
         self.controller = DeviceController(clock=self.clock)
         self.controller.link = UsbLink(self.port, self.controller._frame, self.clock)
         self.controller.connected_at = self.clock()
-        self.controller._update(connection="ready", info={"LASER": "1", "FAN": "1"},
+        self.controller._update(connection="ready", info={"LASER": "1", "FAN": "1", "RGB": "1"},
                                 telemetry={"ORG": "1", "STATE": "IDLE", "ZS": "IDLE",
-                                           "LASER": "0", "FAN": "0"},
+                                           "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE"},
                                 telemetry_at=self.clock())
         self.controller.pulse()
 
@@ -320,6 +320,33 @@ class ControllerTests(unittest.TestCase):
         self.controller._update(info={"HW": "STM32F407VE", "USB": "1"})
         self.assertFalse(self.controller.set_fan(True))
         self.assertFalse(self.controller.set_laser(100))
+        self.assertFalse(self.controller.set_rgb("OFF"))
+
+    def test_rgb_commands_estop_resume_and_sleep(self):
+        last_cmd = lambda: ",".join(p.decode_text(self.port.writes[-1])[2:])
+        self.assertTrue(self.controller.set_rgb("SOLID", 255, 200, 120, 180))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "RGB=SOLID,255,200,120,180")
+        self.assertTrue(self.controller.set_rgb("BREATH", 30, 158, 110, 120))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "RGB=BREATH,30,158,110,120")
+        self.assertTrue(self.controller.set_rgb("AUTO", brightness=90))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "RGB=AUTO,90")
+        self.assertFalse(self.controller.set_rgb("SOLID", 256, 0, 0, 100))
+        self.assertFalse(self.controller.set_rgb("BAD"))
+        # 急停全红锁止后解除操作锁应自动发送 RGB=RESUME
+        self.controller.state["inhibited"] = True
+        self.controller.state["telemetry"]["RGB"] = "SOLID-FF0000-160-ESTOP"
+        self.assertFalse(self.controller.set_rgb("SOLID", 10, 20, 30, 100))
+        self.assertTrue(self.controller.unlock_controls())
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "RGB=RESUME")
+        # 休眠开启自动熄灯时下发 RGB=OFF
+        self.controller.state["telemetry"]["RGB"] = "AUTO-1E9E6E-90-NONE"
+        self.assertTrue(self.controller.enter_sleep(rgb_off=True))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "RGB=OFF")
 
 
 if __name__ == "__main__":

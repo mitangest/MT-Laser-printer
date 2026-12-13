@@ -2,7 +2,7 @@
 #define TEST_RESERVED_TIM_H
 #include "main.h"
 typedef struct { uint32_t ARR, CCR4; } TIM_TypeDef;
-typedef struct { TIM_TypeDef *Instance; } TIM_HandleTypeDef;
+typedef struct TIM_HandleTypeDef { TIM_TypeDef *Instance; } TIM_HandleTypeDef;
 extern TIM_TypeDef test_tim2;
 extern TIM_HandleTypeDef htim2;
 #define TIM2 (&test_tim2)

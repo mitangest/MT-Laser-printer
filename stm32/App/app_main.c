@@ -9,9 +9,11 @@
 #include "FreeRTOS.h"
 #include "app_config.h"
 #include "app_os.h"
+#include "app_rgb.h"
 #include "bsp_led.h"
 #include "bsp_reserved_io.h"
 #include "bsp_uart_bus.h"
+#include "bsp_ws2812.h"
 #include "emm42_motor.h"
 #include "host_link.h"
 #include "motion_manager.h"
@@ -24,9 +26,11 @@ static volatile uint8_t s_usb_ready = 0U;
 
 void App_Init(void)
 {
-    /* 1. 板级硬件与串口 DMA 总线初始化（安全默认：激光 0%、风扇低电平关、LED 灭） */
+    /* 1. 板级硬件与串口 DMA 总线初始化（安全默认：激光 0%、风扇低电平关、LED 灭、WS2812B 灭） */
     if (BspReservedIO_Init() != HAL_OK) Error_Handler();
     BspLed_Init();
+    if (BspWs2812_Init() != HAL_OK) Error_Handler();
+    AppRgb_Init();
     BspUart_Init();
     Emm42Motor_InitAll();
 
@@ -132,13 +136,28 @@ void App_TaskTelemetry(void)
 
 void App_TaskLed(void)
 {
-    /* App 运行状态指示灯：PB10 高电平亮，0.5 Hz 稳定闪烁（亮 1000 ms / 灭 1000 ms） */
+    /* PB10 运行状态灯保持 0.5 Hz（1000 ms 翻转），PB4 64 颗 WS2812B 按 25 ms 刷新灯效与安全覆盖 */
     BspLed_Set(1U);
-    TickType_t last_wake = xTaskGetTickCount();
+    uint32_t   last_led_ms = HAL_GetTick();
+    TickType_t last_wake   = xTaskGetTickCount();
     for (;;)
     {
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(APP_LED_HALF_PERIOD_MS));
-        BspLed_Toggle();
+        uint32_t now = HAL_GetTick();
+        if ((uint32_t)(now - last_led_ms) >= APP_LED_HALF_PERIOD_MS)
+        {
+            last_led_ms = now;
+            BspLed_Toggle();
+        }
+
+        MotionSnapshot_t snap;
+        Motion_GetSnapshot(&snap);
+        uint8_t motion_active = ((snap.hold_dir != COORD_HOLD_NONE) ||
+                                 (snap.z_hold_dir != Z_HOLD_NONE) ||
+                                 (snap.goto_active != 0U)) ? 1U : 0U;
+
+        AppRgb_Tick(now, HostLink_IsSessionReady(), motion_active, BspReservedIO_GetLaserDuty());
+
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(25U));
     }
 }
 

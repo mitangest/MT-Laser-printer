@@ -25,6 +25,9 @@ void HostLink_Init(void);
 /* 主循环接收解析、断连与 1000ms 心跳超时守护。 */
 void HostLink_ProcessRx(uint32_t now);
 
+/* 查询当前 USB 主机会话是否已握手就绪（供状态灯自动联动使用）。 */
+uint8_t HostLink_IsSessionReady(void);
+
 /* 添加协议版本与 CRC16，整帧非阻塞入队 USB IN。 */
 uint8_t HostLink_SendFrame(const char *payload);
 

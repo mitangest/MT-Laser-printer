@@ -11,6 +11,7 @@
 
 #include "FreeRTOS.h"
 #include "bsp_reserved_io.h"
+#include "bsp_ws2812.h"
 #include "main.h"
 #include "semphr.h"
 #include "task.h"
@@ -94,6 +95,20 @@ void AppOs_EnterOtaResetLockdown(void)
     LockRecursive(s_host_tx_mtx);
 
     BspReservedIO_AllOff();
+
+    /* 进 Bootloader 前关闭 64 颗 WS2812B 并等待该帧 DMA (2.2 ms) 发完，避免复位时灯带定格 */
+    if (BspWs2812_IsReady() != 0U)
+    {
+        (void)BspWs2812_SetAll(0U, 0U, 0U);
+        BspWs2812_SetBrightness(0U);
+        if (BspWs2812_ShowBlocking(5U) == HAL_OK)
+        {
+            uint32_t wait_start = HAL_GetTick();
+            while ((BspWs2812_IsBusy() != 0U) && ((uint32_t)(HAL_GetTick() - wait_start) < 5U))
+            {
+            }
+        }
+    }
 
     if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING)
     {

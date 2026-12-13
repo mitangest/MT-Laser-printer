@@ -3,7 +3,15 @@
 #include <stdio.h>
 #include <string.h>
 #include "crc_util.h"
+#include "bsp_ws2812.h"
+#include "app_rgb.h"
 #include "../App/comm/host_link.c"
+
+uint8_t BspWs2812_IsReady(void) { return 1U; }
+uint8_t BspWs2812_IsBusy(void) { return 0U; }
+HAL_StatusTypeDef BspWs2812_SetAll(uint8_t r, uint8_t g, uint8_t b) { (void)r; (void)g; (void)b; return HAL_OK; }
+void BspWs2812_SetBrightness(uint8_t brightness) { (void)brightness; }
+HAL_StatusTypeDef BspWs2812_Show(void) { return HAL_OK; }
 
 static uint32_t tick;
 static unsigned moves, stops;
@@ -130,8 +138,9 @@ int main(void) {
     clear_output(); send_command(16,"SHAPE=3"); assert(strstr(output,"NAK,16,CMD,2,UNKNOWN"));
     clear_output(); send_command(17,"PRINT_BEGIN=1"); assert(strstr(output,"UNKNOWN"));
     assert(moves==previous_moves && stops==before);
-    /* Fan GPIO level switch & laser PWM power commands + safety interlocks. */
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LASER=1") && strstr(output,"FAN=1"));
+    /* Fan GPIO level switch, laser PWM & 64-LED WS2812B RGB commands + safety interlocks. */
+    AppRgb_Init();
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1"));
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -145,11 +154,29 @@ int main(void) {
     clear_output(); send_command(29,"LASER=OFF"); assert(laser_duty==0 && strstr(output,"ACK,29,LASER,PWR=0"));
     clear_output(); send_command(30,"LASER=400"); assert(laser_duty==400);
     clear_output(); send_command(31,"ESTOP"); assert(laser_duty==0 && strstr(output,"ACK,31,ESTOP"));
-    clear_output(); send_command(32,"LASER=300"); assert(laser_duty==300 && fan_state==1);
+    {
+        AppRgbSnapshot_t rs;
+        AppRgb_GetSnapshot(&rs);
+        assert(rs.estop_latched==1U && rs.override_state==APP_RGB_OVR_ESTOP && rs.eff_r==255U && rs.eff_g==0U && rs.eff_b==0U);
+    }
+    clear_output(); send_command(32,"RGB=RESUME"); assert(strstr(output,"ACK,32,RGB,") && strstr(output,"OVR=NONE"));
+    clear_output(); send_command(33,"RGB=SOLID,255,200,120,180"); assert(strstr(output,"ACK,33,RGB,MODE=SOLID,HEX=FFC878,BRI=180,OVR=NONE"));
+    clear_output(); send_command(34,"RGB=BREATH,147,51,234"); assert(strstr(output,"ACK,34,RGB,MODE=BREATH,HEX=9333EA,BRI=180,OVR=NONE"));
+    clear_output(); send_command(35,"RGB=BRI,100"); assert(strstr(output,"ACK,35,RGB,MODE=BREATH,HEX=9333EA,BRI=100,OVR=NONE"));
+    clear_output(); send_command(36,"RGB=AUTO,90"); assert(strstr(output,"ACK,36,RGB,MODE=AUTO,") && strstr(output,"BRI=90"));
+    clear_output(); send_command(37,"RGB=OFF"); assert(strstr(output,"ACK,37,RGB,MODE=OFF,HEX=000000"));
+    clear_output(); send_command(38,"RGB=SOLID,256,0,0"); assert(strstr(output,"NAK,38,RGB,3,BAD_RGB_ARG"));
+    clear_output(); send_command(39,"RGB=BAD"); assert(strstr(output,"NAK,39,RGB,3,BAD_RGB_ARG"));
+    clear_output(); send_command(40,"LASER=300"); assert(laser_duty==300 && fan_state==1);
     tick+=1000; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
-    send_command(33,"HELLO"); send_command(34,"FAN=1"); send_command(35,"LASER=150");
+    {
+        AppRgbSnapshot_t rs;
+        AppRgb_GetSnapshot(&rs);
+        assert(rs.estop_latched==1U);
+    }
+    send_command(41,"HELLO"); send_command(42,"FAN=1"); send_command(43,"LASER=150");
     assert(laser_duty==150 && fan_state==1);
     disconnect_event=1; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan interlocks and disconnect passed");
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan/rgb interlocks and disconnect passed");
     return 0;
 }

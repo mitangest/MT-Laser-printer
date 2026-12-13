@@ -2,7 +2,7 @@
 
 STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY + Z 三轴闭环运动。上位机通过 **USB_OTG_FS CDC** 控制、查询遥测及升级固件，三个电机继续使用独立串口 DMA。
 
-当前 App 版本 **3.0.0**，通信采用 **v3 CRC16 文本协议**（已支持三轴运动、`FAN=` 排烟风扇、`LASER=` 激光强度与安全联锁）。USART2 上位机通道已停用；`rdk_x5/` 设备端已适配本协议。完整接入规范、命令表和升级时序见 [USB 主机协议](docs/usb_host_protocol.md)。
+当前 App 版本 **3.0.0**，通信采用 **v3 CRC16 文本协议**（已支持三轴运动、`FAN=` 排烟风扇、`LASER=` 激光强度、`RGB=` 64 颗 WS2812B 灯光与安全联锁）。USART2 上位机通道已停用；`rdk_x5/` 设备端已适配本协议。完整接入规范、命令表和升级时序见 [USB 主机协议](docs/usb_host_protocol.md)。
 
 ## 打印开发状态
 
@@ -19,6 +19,7 @@ STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY
 | 时钟 | 外部 8 MHz HSE，PLLM=4、PLLN=168、PLLP=2、PLLQ=7，USB 48 MHz |
 | 调试 | PA13 SWDIO、PA14 SWCLK |
 | 状态灯 | PB10（高电平亮）：Bootloader 5 Hz 快闪（100 ms 翻转），App 0.5 Hz 闪烁（1000 ms 翻转） |
+| WS2812B | PB4（TIM3_CH1 / AF2 + DMA1_Stream4 Ch5，800 kHz PWM+DMA，64 颗灯珠，急停全红/出光警示橙强制覆盖） |
 | RTOS / 时基 | App 启用 FreeRTOS（CMSIS_V1，32 KB 堆，TIM6 作为 HAL 1 ms 时基）；Bootloader 仍为裸机 |
 
 | 分区 | 起始地址 | 大小 |
@@ -72,7 +73,8 @@ python stm32/tools/usb_host.py flash stm32/build/Release/stm32.bin
 ## 代码组织
 
 - `Core/`、`USB_DEVICE/`、`Middlewares/`：CubeMX 6.19.0 + FW_F4 1.28.3 生成的三串口、六 DMA、USB CDC/PCD、TIM6 HAL 时基与 FreeRTOS（CMSIS_V1）。
-- `App/app_os.*`、`App/app_main.*`：FreeRTOS 四任务装配（`defaultTask`/通信、`motionTask`/安全与运动、`telemTask`/遥测、`ledTask`/0.5 Hz 状态灯）及 `Telemetry -> Motion -> HostTx` 递归互斥保护。
+- `App/app_os.*`、`App/app_rgb.*`、`App/app_main.*`：FreeRTOS 四任务装配（`defaultTask`/通信、`motionTask`/安全与运动、`telemTask`/遥测、`ledTask`/0.5 Hz 状态灯 + 25 ms 64 颗 WS2812B 灯效与安全覆盖）及 `Telemetry -> Motion -> HostTx` 递归互斥保护。
+- `BSP/bsp_ws2812.*`：PB4 (`TIM3_CH1` + `DMA1_Stream4 Ch5`) 800 kHz 非阻塞 PWM+DMA 驱动（支持 WS2812B-V5 >280 µs 复位锁存）。
 - `BSP/bsp_usb_cdc.*`：USB RX/TX 环形缓冲、DTR、断连事件、溢出和发送维护。
 - `Shared/host_protocol.*`：CRC16 文本帧、限长、超时与序号规则。
 - `App/comm/host_link.*`：USB 会话、命令路由、ACK/NAK、心跳守护、OTA 入口。

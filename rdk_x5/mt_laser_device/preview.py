@@ -61,13 +61,32 @@ class PreviewCamera:
 class PreviewController(DeviceController):
     def __init__(self):
         super().__init__()
+        self._rgb_mode = "AUTO"
+        self._rgb_user = (30, 158, 110)
+        self._rgb_bri = 90
+        self._rgb_estop = False
         self._update(connection="ready", port="/dev/ttyACM0", serial="MT24001236",
                      info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
-                           "LASER": "1", "FAN": "1"},
+                           "LASER": "1", "FAN": "1", "RGB": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.00", "ORG": "1",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
-                                "LASER": "0", "FAN": "0"},
+                                "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE"},
                      telemetry_at=time.monotonic(), message="预览模式 · 不连接硬件")
+
+    def _sync_preview_rgb(self):
+        laser_on = int(self.state["telemetry"].get("LASER", "0") or 0) > 0
+        if self._rgb_estop:
+            eff, ovr = (255, 0, 0), "ESTOP"
+        elif laser_on:
+            eff, ovr = (255, 72, 0), "LASER"
+        elif self._rgb_mode == "OFF":
+            eff, ovr = (0, 0, 0), "NONE"
+        elif self._rgb_mode == "AUTO":
+            eff, ovr = (30, 158, 110), "NONE"
+        else:
+            eff, ovr = self._rgb_user, "NONE"
+        hex_str = f"{eff[0]:02X}{eff[1]:02X}{eff[2]:02X}"
+        self.state["telemetry"]["RGB"] = f"{self._rgb_mode}-{hex_str}-{self._rgb_bri}-{ovr}"
 
     def start(self):
         pass
@@ -92,15 +111,57 @@ class PreviewController(DeviceController):
             return False
         with self.lock:
             self.state["telemetry"]["LASER"] = str(permille)
+            if permille > 0:
+                self._rgb_estop = False
+            self._sync_preview_rgb()
         self._message(f"预览操作：激光强度 {permille / 10:.1f}%")
         return True
+
+    def set_rgb(self, mode, r=0, g=0, b=0, brightness=None):
+        mode_up = str(mode).upper()
+        if mode_up not in ("OFF", "AUTO", "SOLID", "BREATH", "BRI", "RESUME"):
+            return False
+        with self.lock:
+            if mode_up == "RESUME":
+                self._rgb_estop = False
+            elif mode_up == "OFF":
+                self._rgb_estop = False
+                self._rgb_mode = "OFF"
+            elif mode_up == "AUTO":
+                self._rgb_estop = False
+                self._rgb_mode = "AUTO"
+                if brightness is not None:
+                    self._rgb_bri = int(brightness)
+            elif mode_up == "BRI":
+                if brightness is not None:
+                    self._rgb_bri = int(brightness)
+            else:
+                self._rgb_estop = False
+                self._rgb_mode = mode_up
+                self._rgb_user = (int(r), int(g), int(b))
+                if brightness is not None:
+                    self._rgb_bri = int(brightness)
+            self._sync_preview_rgb()
+        self._message(f"预览操作：WS2812B 灯光 {mode_up}")
+        return True
+
+    def unlock_controls(self):
+        ok = super().unlock_controls()
+        if ok:
+            with self.lock:
+                self._rgb_estop = False
+                self._sync_preview_rgb()
+        return ok
 
     def stop_motion(self, emergency=False):
         self.hold = None
         with self.lock:
             self.state["telemetry"]["LASER"] = "0"
+            if emergency:
+                self._rgb_estop = True
+            self._sync_preview_rgb()
         self._update(inhibited=emergency)
-        self._message("预览模式：已停止并关光" if not emergency else "预览模式：急停已关光，操作已锁定")
+        self._message("预览模式：已停止并关光" if not emergency else "预览模式：急停已关光，全红警示已激活")
 
     def request_upgrade(self, path):
         self._message("预览模式不执行升级")

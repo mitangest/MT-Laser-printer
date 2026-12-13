@@ -42,6 +42,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     BSP/bsp_reserved_io.c
     BSP/bsp_uart_bus.c
     BSP/bsp_usb_cdc.c
+    BSP/bsp_ws2812.c
 
     # 器件驱动层 (Components)
     Components/emm42_proto.c
@@ -60,6 +61,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 
     # RTOS 同步抽象层与应用装配层 (App)
     App/app_os.c
+    App/app_rgb.c
     App/app_main.c
 )
 

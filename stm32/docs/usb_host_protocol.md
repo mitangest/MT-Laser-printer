@@ -60,13 +60,14 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 | --- | --- |
 | `HELLO` | 建立/恢复会话；返回 `PROTO=3,CRC=CCITT_FALSE,WINDOW=1,HB_MS=1000,MAX_CMD=191,APP_MAX=458752` |
 | `PING` | 心跳，回复 `UPTIME` 毫秒 |
-| `VER` / `INFO` | 固件/协议版本；硬件型号、USB、App 容量、能力标志（`LIM=0,LASER=1,FAN=1`）、行程和起始地址 |
+| `VER` / `INFO` | 固件/协议版本；硬件型号、USB、App 容量、能力标志（`LIM=0,LASER=1,FAN=1,RGB=1`）、行程和起始地址 |
 | `TEL=ON` / `TEL=OFF` / `TEL=NOW` | 开/关周期遥测或获取一次快照；也接受 `1` / `0` |
-| `ESTOP` | 三轴急停；立即将激光归零，重置轨迹和长按状态（保留手动风扇） |
-| `STOP` / `GOTO_STOP` | 停止当前运动并立即将激光归零（保留手动风扇以便继续排烟） |
+| `ESTOP` | 三轴急停；立即将激光归零并锁存 64 颗 WS2812B 全红警示覆盖，重置轨迹和长按状态（保留手动风扇） |
+| `STOP` / `GOTO_STOP` | 停止当前运动并立即将激光归零（保留手动风扇以便继续排烟，不锁存急停红灯） |
 | `EN=1` / `EN=0` / `EN=TOGGLE` | 电机使能控制 |
 | `FAN=1` / `FAN=0` / `FAN=ON` / `FAN=OFF` / `FAN=TOGGLE` | 排烟风扇开关（PA15 高电平启动）；回复 `EN=0\|1` 并触发紧急遥测 |
 | `LASER=<0..1000>` / `LASER=OFF` | 激光 PWM 占空比千分比（PA3，10 kHz，`0` 为关闭，`1000` 为 100.0%）；回复 `PWR=<0..1000>` 并触发紧急遥测 |
+| `RGB=OFF` / `RGB=AUTO[,bri]` / `RGB=SOLID\|BREATH,r,g,b[,bri]` / `RGB=BRI,bri` / `RGB=RESUME` | PB4 64 颗 WS2812B 灯控（`r,g,b,bri` 为 `0..255`，`RESUME` 解除急停全红锁存）；回复 `MODE,HEX,BRI,OVR` 并触发紧急遥测 |
 | `HOLD=U[,rpm]` 等 | XY 八方向：`U,D,L,R,UL,UR,DL,DR`；也接受 `LU,RU,LD,RD` |
 | `HOLD=V,ux,uy[,rpm]` | XY 向量长按，方向向量会归一化，长度须大于 0.1 |
 | `HOLD=STOP` / `HOLD=0` | 停止 XY 长按 |
@@ -81,13 +82,13 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 | `GOTO_XMAX` / `GOTO_YMAX` | 单轴最大坐标 |
 | `OTA_ENTER` / `BOOT` | 急停三轴、关闭激光与风扇（`BspReservedIO_AllOff`）、发送应答、关闭 USB、重启进入 Bootloader；不接受波特率参数 |
 
-安全联锁：`STOP`/`GOTO_STOP`/`ESTOP`（含未握手或序号异常触发的 `ESTOP`）会立即将激光占空比归零，同时保留排烟风扇状态；USB 断开、RX 溢出（`RX_OVERFLOW`）、心跳超时（`LINK_TIMEOUT`）及 `OTA_ENTER` 会调用 `BspReservedIO_AllOff()` 同时关闭激光与风扇。
+安全联锁：`STOP`/`GOTO_STOP`/`ESTOP`（含未握手或序号异常触发的 `ESTOP`）会立即将激光占空比归零，同时保留排烟风扇状态；`ESTOP`、USB 断开、`RX_OVERFLOW`、`LINK_TIMEOUT` 会锁存 64 颗 WS2812B **全红高亮警示覆盖**（激光 `> 0` 时为**警示橙覆盖**），经 `RGB=RESUME`、显式 `RGB=` 模式设置或恢复运动后自动解除。USB 断开、`RX_OVERFLOW`、`LINK_TIMEOUT`（1000 ms）及 `OTA_ENTER` 会调用 `BspReservedIO_AllOff()` 同时关闭激光与风扇（`OTA_ENTER` 亦会熄灭 64 颗 WS2812B 后再重启进入 Bootloader）。
 
 XY 转速范围以 `App/app_config.h` 的 `MOTION_MAX_RPM` 为上限，最小 8 rpm。数字不支持指数、NaN、Inf；尾随垃圾与整数溢出均拒绝。运动的原点/软限位检查仍由 `motion_manager` 执行；台面范围为 `[0..280] × [0..180] mm`。
 
 错误码：`0 OK`、`1 BAD_FRAME/CRC`、`2 UNKNOWN_CMD`、`3 BAD_ARG/SEQ`、`4 BUSY`、`5 REJECTED/HELLO_REQUIRED`。同时检查 reason 字段，不应只匹配自然语言。
 
-遥测字段沿用原运动快照并新增激光与风扇实时状态（`X,Y,VX,VY,SPD,RPM,EN,ORG,XH,YH,STATE,ZT,ZS,LASER,FAN`，其中 `LASER` 为 `0..1000` 千分比、`FAN` 为 `0|1`），外层帧为 v3 CRC16。主机按键名解析并允许未来新增字段。无硬件限位，`XH/YH` 不代表实际硬限位开关。
+遥测字段沿用原运动快照并新增激光、风扇与灯光实时状态（`X,Y,VX,VY,SPD,RPM,EN,ORG,XH,YH,STATE,ZT,ZS,LASER,FAN,RGB`，其中 `LASER` 为 `0..1000` 千分比、`FAN` 为 `0|1`、`RGB` 为 `<MODE>-<RRGGBB>-<BRI>-<OVR>`），外层帧为 v3 CRC16。主机按键名解析并允许未来新增字段。无硬件限位，`XH/YH` 不代表实际硬限位开关。
 
 ## 4. USB Bootloader 升级
 
