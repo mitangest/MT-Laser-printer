@@ -10,6 +10,7 @@
 #include "app_os.h"
 #include "app_types.h"
 #include "boot_shared.h"
+#include "bsp_reserved_io.h"
 #include "bsp_usb_cdc.h"
 #include "host_protocol.h"
 #include <errno.h>
@@ -229,7 +230,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[240];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=0,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=0,LASER=1,FAN=1,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)COREXY_MAX_X_MM,
@@ -294,17 +295,83 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
 static void Cmd_Estop(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
+    /* 急停最高安全优先级：先强制关光再停三轴电机 */
+    (void)BspReservedIO_SetLaserDuty(0U);
     MotionCmd_t cmd = { .type = MOTION_CMD_ESTOP };
     HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
+    Telemetry_RequestUrgent();
     ReplyMotionStatus(seq, "ESTOP", st);
 }
 
 static void Cmd_Stop(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
+    /* 常规停止同样立即关光，保留排烟风扇状态以便停机后继续排烟 */
+    (void)BspReservedIO_SetLaserDuty(0U);
     MotionCmd_t cmd = { .type = MOTION_CMD_STOP_ALL };
     HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
+    Telemetry_RequestUrgent();
     ReplyMotionStatus(seq, "STOP", st);
+}
+
+static void Cmd_Fan(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    uint8_t next_en = 0U;
+    if ((strcmp(arg, "1") == 0) || (strcmp(arg, "ON") == 0))
+    {
+        next_en = 1U;
+    }
+    else if ((strcmp(arg, "0") == 0) || (strcmp(arg, "OFF") == 0))
+    {
+        next_en = 0U;
+    }
+    else if (strcmp(arg, "TOGGLE") == 0)
+    {
+        next_en = (BspReservedIO_GetFanEnable() != 0U) ? 0U : 1U;
+    }
+    else
+    {
+        HostLink_SendNak(seq, "FAN", HOST_ERR_BAD_ARG, "EXPECT_1_0_TOGGLE");
+        return;
+    }
+
+    if (BspReservedIO_SetFanEnable(next_en) != HAL_OK)
+    {
+        HostLink_SendNak(seq, "FAN", HOST_ERR_REJECTED, "IO_NOT_READY");
+        return;
+    }
+
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "FAN", (next_en != 0U) ? "EN=1" : "EN=0");
+}
+
+static void Cmd_Laser(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    int32_t permille = 0;
+    if (strcmp(arg, "OFF") == 0)
+    {
+        permille = 0;
+    }
+    else if ((ParseIntStrict(arg, &permille, NULL) == 0U) ||
+             (permille < 0) ||
+             (permille > (int32_t)BSP_RESERVED_DUTY_MAX))
+    {
+        HostLink_SendNak(seq, "LASER", HOST_ERR_BAD_ARG, "EXPECT_0_1000");
+        return;
+    }
+
+    if (BspReservedIO_SetLaserDuty((uint16_t)permille) != HAL_OK)
+    {
+        HostLink_SendNak(seq, "LASER", HOST_ERR_REJECTED, "IO_NOT_READY");
+        return;
+    }
+
+    char extra[24];
+    (void)snprintf(extra, sizeof(extra), "PWR=%ld", (long)permille);
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "LASER", extra);
 }
 
 static void Cmd_Enable(uint32_t seq, const char *arg, uint32_t now)
@@ -609,11 +676,13 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "OTA_ENTER",   1U, Cmd_OtaEnter      },
     { "BOOT",        1U, Cmd_OtaEnter      },
 
-    /* 急停、常规停与锁轴使能 */
+    /* 急停、常规停、锁轴使能与风扇/激光控制 */
     { "ESTOP",       1U, Cmd_Estop         },
     { "STOP",        1U, Cmd_Stop          },
     { "GOTO_STOP",   1U, Cmd_Stop          },
     { "EN=",         0U, Cmd_Enable        },
+    { "FAN=",        0U, Cmd_Fan           },
+    { "LASER=",      0U, Cmd_Laser         },
 
     /* XY 连续/摇杆移动与 Z 轴丝杆 */
     { "HOLD=",       0U, Cmd_Hold          },
@@ -636,6 +705,7 @@ static const HostCmdRoute_t s_cmd_routes[] = {
  * Only the most recent response is replayed; older commands never run again. */
 static void StopHostMotion(void)
 {
+    (void)BspReservedIO_SetLaserDuty(0U);
     MotionCmd_t cmd = { .type = MOTION_CMD_ESTOP, .from_remote = 1U };
     (void)Motion_DispatchCmd(&cmd, HAL_GetTick());
 }
@@ -715,6 +785,7 @@ void HostLink_ProcessRx(uint32_t now)
 {
     BspUsbCdc_Poll(now);
     if (BspUsbCdc_ConsumeDisconnectEvent()) {
+        BspReservedIO_AllOff();
         StopHostMotion();
         ResetSession();
     }
@@ -723,6 +794,7 @@ void HostLink_ProcessRx(uint32_t now)
         HostLink_SendEvent("CONNECTED", "PROTO=3,HELLO_REQUIRED");
     }
     if (BspUsbCdc_ConsumeRxFault()) {
+        BspReservedIO_AllOff();
         StopHostMotion();
         s_rx.length = 0U;
         s_rx.discard = 1U;
@@ -731,6 +803,7 @@ void HostLink_ProcessRx(uint32_t now)
         HostLink_SendEvent("RX_OVERFLOW", "HELLO_REQUIRED");
     }
     if (s_session_ready && (uint32_t)(now - s_last_command_ms) >= HOST_HEARTBEAT_TIMEOUT_MS) {
+        BspReservedIO_AllOff();
         StopHostMotion();
         s_session_ready = 0U;
         Telemetry_SetEnabled(0U);

@@ -59,10 +59,10 @@ class Port:
         if command == "HELLO":
             extra = ",PROTO=3,WINDOW=1"
         elif command == "INFO":
-            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0"
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LASER=1,FAN=1"
         op = command.split("=", 1)[0]
         self.data += frame(f"ACK,{seq},{op}{extra}")
-        self.data += frame("TEL,X=10,Y=20,ZT=0,EN=1,ORG=1,STATE=IDLE,ZS=IDLE")
+        self.data += frame("TEL,X=10,Y=20,ZT=0,EN=1,ORG=1,STATE=IDLE,ZS=IDLE,LASER=0,FAN=0")
         return len(wire)
 
     def close(self):
@@ -174,7 +174,10 @@ class ControllerTests(unittest.TestCase):
         self.controller = DeviceController(clock=self.clock)
         self.controller.link = UsbLink(self.port, self.controller._frame, self.clock)
         self.controller.connected_at = self.clock()
-        self.controller._update(connection="ready", telemetry={"ORG": "1", "STATE": "IDLE", "ZS": "IDLE"}, telemetry_at=self.clock())
+        self.controller._update(connection="ready", info={"LASER": "1", "FAN": "1"},
+                                telemetry={"ORG": "1", "STATE": "IDLE", "ZS": "IDLE",
+                                           "LASER": "0", "FAN": "0"},
+                                telemetry_at=self.clock())
         self.controller.pulse()
 
     def test_command_queue_does_not_accumulate(self):
@@ -285,6 +288,38 @@ class ControllerTests(unittest.TestCase):
         self.controller.state["telemetry"]["STATE"] = "GOTO"
         self.assertFalse(self.controller.step(1, 0, 60))
         self.assertFalse(self.controller.begin_hold("Z", "U", 60))
+
+    def test_fan_and_laser_commands_and_safety(self):
+        self.assertTrue(self.controller.set_fan(True))
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "FAN=1")
+        self.assertTrue(self.controller.set_laser(250))
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "LASER=250")
+        self.assertFalse(self.controller.set_laser(1001))
+        self.assertFalse(self.controller.set_laser(-1))
+        self.assertFalse(self.controller.set_laser(True))
+        # 非空闲禁止调高激光，但关光 (0) 与开关风扇允许
+        self.controller.state["telemetry"]["STATE"] = "GOTO"
+        self.assertFalse(self.controller.set_laser(300))
+        self.assertTrue(self.controller.set_laser(0))
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "LASER=0")
+        self.assertTrue(self.controller.set_fan(False))
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "FAN=0")
+        # 休眠自动关闭开启中的激光
+        self.controller.state["telemetry"]["STATE"] = "IDLE"
+        self.controller.state["telemetry"]["LASER"] = "400"
+        self.assertTrue(self.controller.enter_sleep())
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "LASER=0")
+        # 旧固件未声明能力时明确拒绝
+        self.controller.wake()
+        self.controller.unlock_controls()
+        self.controller._update(info={"HW": "STM32F407VE", "USB": "1"})
+        self.assertFalse(self.controller.set_fan(True))
+        self.assertFalse(self.controller.set_laser(100))
 
 
 if __name__ == "__main__":

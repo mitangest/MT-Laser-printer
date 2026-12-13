@@ -3,6 +3,7 @@
 
 static uint8_t s_ready;
 static uint8_t s_fan_enabled;
+static uint16_t s_laser_permille;
 
 void BspReservedIO_AllOff(void)
 {
@@ -10,6 +11,7 @@ void BspReservedIO_AllOff(void)
         __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 0U);
     }
     HAL_GPIO_WritePin(FAN_GPIO_Port, FAN_Pin, GPIO_PIN_RESET);
+    s_laser_permille = 0U;
     s_fan_enabled = 0U;
 }
 
@@ -43,7 +45,13 @@ HAL_StatusTypeDef BspReservedIO_SetLaserDuty(uint16_t permille)
     uint64_t period = (uint64_t)__HAL_TIM_GET_AUTORELOAD(&htim2) + 1U;
     uint32_t compare = (uint32_t)((period * permille) / BSP_RESERVED_DUTY_MAX);
     __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, compare);
+    s_laser_permille = permille;
     return HAL_OK;
+}
+
+uint16_t BspReservedIO_GetLaserDuty(void)
+{
+    return s_laser_permille;
 }
 
 HAL_StatusTypeDef BspReservedIO_SetFanEnable(uint8_t enable)

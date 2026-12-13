@@ -1,7 +1,6 @@
 #ifndef TEST_RESERVED_MAIN_H
 #define TEST_RESERVED_MAIN_H
 #include "../stubs/main.h"
-typedef enum { GPIO_PIN_RESET, GPIO_PIN_SET } GPIO_PinState;
 typedef struct { uint16_t input; uint16_t output; } GPIO_TypeDef;
 extern GPIO_TypeDef test_gpioa;
 extern GPIO_TypeDef test_gpiob;

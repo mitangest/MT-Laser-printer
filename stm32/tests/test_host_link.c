@@ -9,6 +9,9 @@ static uint32_t tick;
 static unsigned moves, stops;
 static MotionCmd_t last_motion;
 static uint8_t connect_event, disconnect_event, overflow_event, telemetry_enabled;
+static uint8_t fan_state, reserved_io_ready = 1;
+static uint16_t laser_duty;
+static unsigned all_off_calls, urgent_telem_calls;
 static char input[4096], output[8192];
 static size_t input_len, input_pos, output_len;
 
@@ -17,6 +20,19 @@ void HAL_Delay(uint32_t ms) { tick += ms; }
 void NVIC_SystemReset(void) { assert(!"unexpected reset"); }
 void BootMailbox_WriteRequest(BootReason_t reason, uint32_t baud) { (void)reason; (void)baud; }
 HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t ms) { (void)ch; (void)ms; return HAL_OK; }
+HAL_StatusTypeDef BspReservedIO_SetLaserDuty(uint16_t permille) {
+    if (!reserved_io_ready || permille > BSP_RESERVED_DUTY_MAX) return HAL_ERROR;
+    laser_duty = permille;
+    return HAL_OK;
+}
+uint16_t BspReservedIO_GetLaserDuty(void) { return laser_duty; }
+HAL_StatusTypeDef BspReservedIO_SetFanEnable(uint8_t enable) {
+    if (!reserved_io_ready) return HAL_ERROR;
+    fan_state = (enable != 0U) ? 1U : 0U;
+    return HAL_OK;
+}
+uint8_t BspReservedIO_GetFanEnable(void) { return fan_state; }
+void BspReservedIO_AllOff(void) { laser_duty = 0U; fan_state = 0U; all_off_calls++; }
 void BspUsbCdc_Poll(uint32_t now) { (void)now; }
 uint8_t BspUsbCdc_ConsumeConnectEvent(void) { uint8_t v=connect_event; connect_event=0; return v; }
 uint8_t BspUsbCdc_ConsumeDisconnectEvent(void) { uint8_t v=disconnect_event; disconnect_event=0; return v; }
@@ -37,6 +53,7 @@ void Motion_MarkUserInteracted(void) {}
 void Motion_GetSnapshot(MotionSnapshot_t *out) { memset(out,0,sizeof(*out)); }
 uint8_t Motion_IsAllEnabled(void) { return 0; }
 void Telemetry_SetEnabled(uint8_t value) { telemetry_enabled=value; }
+void Telemetry_RequestUrgent(void) { urgent_telem_calls++; }
 void Telemetry_ForceSendNow(void) {}
 
 static void feed(const char *data, size_t n) {
@@ -113,6 +130,26 @@ int main(void) {
     clear_output(); send_command(16,"SHAPE=3"); assert(strstr(output,"NAK,16,CMD,2,UNKNOWN"));
     clear_output(); send_command(17,"PRINT_BEGIN=1"); assert(strstr(output,"UNKNOWN"));
     assert(moves==previous_moves && stops==before);
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments and disconnect passed");
+    /* Fan GPIO level switch & laser PWM power commands + safety interlocks. */
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LASER=1") && strstr(output,"FAN=1"));
+    clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
+    clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
+    clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
+    clear_output(); send_command(22,"FAN=BAD"); assert(fan_state==1 && strstr(output,"NAK,22,FAN,3,EXPECT_1_0_TOGGLE"));
+    clear_output(); send_command(23,"LASER=250"); assert(laser_duty==250 && strstr(output,"ACK,23,LASER,PWR=250"));
+    clear_output(); send_command(24,"LASER=1001"); assert(laser_duty==250 && strstr(output,"NAK,24,LASER,3,EXPECT_0_1000"));
+    clear_output(); send_command(25,"LASER=-1"); assert(laser_duty==250 && strstr(output,"NAK,25,LASER,3,EXPECT_0_1000"));
+    clear_output(); send_command(26,"LASER=50JUNK"); assert(laser_duty==250 && strstr(output,"NAK,26,LASER,3,EXPECT_0_1000"));
+    clear_output(); send_command(27,"STOP"); assert(laser_duty==0 && fan_state==1 && strstr(output,"ACK,27,STOP"));
+    clear_output(); send_command(28,"LASER=500"); assert(laser_duty==500);
+    clear_output(); send_command(29,"LASER=OFF"); assert(laser_duty==0 && strstr(output,"ACK,29,LASER,PWR=0"));
+    clear_output(); send_command(30,"LASER=400"); assert(laser_duty==400);
+    clear_output(); send_command(31,"ESTOP"); assert(laser_duty==0 && strstr(output,"ACK,31,ESTOP"));
+    clear_output(); send_command(32,"LASER=300"); assert(laser_duty==300 && fan_state==1);
+    tick+=1000; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
+    send_command(33,"HELLO"); send_command(34,"FAN=1"); send_command(35,"LASER=150");
+    assert(laser_duty==150 && fan_state==1);
+    disconnect_event=1; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan interlocks and disconnect passed");
     return 0;
 }

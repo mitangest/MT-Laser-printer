@@ -77,19 +77,19 @@ int main(void)
     assert(BspReservedIO_Init() == HAL_OK && s_ready);
     assert(enabled == (1U << TIM_CHANNEL_4));
     assert(test_tim2.CCR4 == 0 && (test_gpioa.output & FAN_Pin) == 0 && BspReservedIO_GetFanEnable() == 0);
-    assert(BspReservedIO_SetLaserDuty(500) == HAL_OK && test_tim2.CCR4 == 4200);
+    assert(BspReservedIO_SetLaserDuty(500) == HAL_OK && test_tim2.CCR4 == 4200 && BspReservedIO_GetLaserDuty() == 500);
     assert((test_gpioa.output & FAN_Pin) == 0);
     assert(BspReservedIO_SetFanEnable(1) == HAL_OK && (test_gpioa.output & FAN_Pin) == FAN_Pin && BspReservedIO_GetFanEnable() == 1);
-    assert(test_tim2.CCR4 == 4200); /* Channel independence. */
+    assert(test_tim2.CCR4 == 4200 && BspReservedIO_GetLaserDuty() == 500); /* Channel independence. */
     assert(BspReservedIO_SetFanEnable(0) == HAL_OK && (test_gpioa.output & FAN_Pin) == 0 && BspReservedIO_GetFanEnable() == 0);
     assert(BspReservedIO_SetFanEnable(2) == HAL_OK && (test_gpioa.output & FAN_Pin) == FAN_Pin && BspReservedIO_GetFanEnable() == 1);
-    assert(BspReservedIO_SetLaserDuty(1000) == HAL_OK && test_tim2.CCR4 == 8400);
-    assert(BspReservedIO_SetLaserDuty(1001) == HAL_ERROR && test_tim2.CCR4 == 8400);
-    assert(BspReservedIO_SetLaserDuty(65535) == HAL_ERROR && test_tim2.CCR4 == 8400);
+    assert(BspReservedIO_SetLaserDuty(1000) == HAL_OK && test_tim2.CCR4 == 8400 && BspReservedIO_GetLaserDuty() == 1000);
+    assert(BspReservedIO_SetLaserDuty(1001) == HAL_ERROR && test_tim2.CCR4 == 8400 && BspReservedIO_GetLaserDuty() == 1000);
+    assert(BspReservedIO_SetLaserDuty(65535) == HAL_ERROR && test_tim2.CCR4 == 8400 && BspReservedIO_GetLaserDuty() == 1000);
     assert(BspReservedIO_Init() == HAL_OK && starts == 1 && test_tim2.CCR4 == 8400 && BspReservedIO_GetFanEnable() == 1);
-    assert(BspReservedIO_SetLaserDuty(1) == HAL_OK && test_tim2.CCR4 == 8);
+    assert(BspReservedIO_SetLaserDuty(1) == HAL_OK && test_tim2.CCR4 == 8 && BspReservedIO_GetLaserDuty() == 1);
     BspReservedIO_AllOff();
-    assert(test_tim2.CCR4 == 0 && (test_gpioa.output & FAN_Pin) == 0 && BspReservedIO_GetFanEnable() == 0);
+    assert(test_tim2.CCR4 == 0 && BspReservedIO_GetLaserDuty() == 0 && (test_gpioa.output & FAN_Pin) == 0 && BspReservedIO_GetFanEnable() == 0);
     test_gpiob.input = X_LIMIT_Pin;
     assert(BspReservedIO_ReadXLimitLevel() == GPIO_PIN_SET);
     assert(BspReservedIO_ReadYLimitLevel() == GPIO_PIN_RESET);

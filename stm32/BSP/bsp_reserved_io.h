@@ -28,6 +28,7 @@ GPIO_PinState BspReservedIO_ReadYLimitLevel(void);
  * Rejects >1000 or calls before successful Init; invalid requests leave the
  * previous duty unchanged. */
 HAL_StatusTypeDef BspReservedIO_SetLaserDuty(uint16_t permille);
+uint16_t BspReservedIO_GetLaserDuty(void);
 
 /* Active-high GPIO fan switch: PA15=FAN (HIGH=on, LOW=off).
  * Rejects calls before successful Init. */

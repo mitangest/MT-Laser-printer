@@ -8,6 +8,7 @@
 #include "telemetry.h"
 #include "app_config.h"
 #include "app_os.h"
+#include "bsp_reserved_io.h"
 #include "bsp_usb_cdc.h"
 #include "corexy_kinematics.h"
 #include "host_link.h"
@@ -94,7 +95,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,ZT=%s,ZS=%s",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,ZT=%s,ZS=%s,LASER=%u,FAN=%u",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
@@ -103,7 +104,9 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         (unsigned)snap->y_homed_ok,
         (snap->state_code != NULL) ? snap->state_code : "IDLE",
         szt,
-        zs_str
+        zs_str,
+        (unsigned)BspReservedIO_GetLaserDuty(),
+        (unsigned)BspReservedIO_GetFanEnable()
     );
 
     uint8_t sent = 0U;

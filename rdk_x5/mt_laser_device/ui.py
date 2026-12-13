@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QApplication, QWidget, QMainWindow, QFrame, QLabel, QPushButton, QVBoxLayout,
     QHBoxLayout, QGridLayout, QStackedWidget, QButtonGroup, QListWidget,
     QListWidgetItem, QLineEdit, QDialog, QDialogButtonBox, QFileDialog,
-    QMessageBox, QProgressBar, QPlainTextEdit, QSizePolicy, QTabWidget,
+    QMessageBox, QProgressBar, QPlainTextEdit, QSizePolicy, QTabWidget, QSlider,
 )
 from .camera_view import CameraView
 from .timelapse import TimelapseController
@@ -67,10 +67,20 @@ QTabBar::tab { background: #f0f5f6; border: 1px solid #d4e1e3; border-bottom-lef
                padding: 6px 18px; font-size: 16px; color: #75868c; }
 QTabBar::tab:selected { background: white; color: #136954; font-weight: 700; border: 1px solid #67ad99; }
 #sleepOverlay { background: #000000; }
+QSlider::groove:horizontal { height: 12px; background: #dce5e7; border-radius: 6px; }
+QSlider::sub-page:horizontal { background: #d46b27; border-radius: 6px; }
+QSlider::handle:horizontal { background: #ffffff; border: 2px solid #c25a19;
+                             width: 26px; height: 26px; margin: -8px 0; border-radius: 14px; }
+QSlider::handle:horizontal:disabled { border-color: #b7c4c7; background: #eef2f3; }
+QPushButton#laserOff { background: #fff1db; color: #83551c; border: 1px solid #edd0a0; font-weight: 600; }
+QPushButton#laserApply { background: #c75b1a; color: white; border: none; font-weight: 600; }
+QPushButton#laserApply:disabled { background: #d6c3b6; color: #f6f2ef; }
+QPushButton#fanToggle:checked { color: white; background: #247c69; border: none; font-weight: 600; }
+QLineEdit#compactInput { padding: 4px 6px; font-size: 17px; }
 """
 
 PAGE_TITLES = ("基础控制", "设备设置", "系统设置")
-PAGE_SUBTITLES = ("手动调整位置，设置工作原点", "标定、电机与机内监控", "网络、维护与电源")
+PAGE_SUBTITLES = ("手动调整位置，设置工作原点", "监控、原点、电机与激光风扇", "网络、维护与电源")
 CELL_CAMERA = (410, 231)
 CELL_TOP = (414, 231)
 CELL_BOTTOM = (410, 176)
@@ -107,6 +117,8 @@ def card():
 
 
 class TouchInput(QLineEdit):
+    changed = Signal(str)
+
     def __init__(self, value="", parent=None, numeric=True, secret=False):
         super().__init__(value, parent)
         self.numeric, self.secret = numeric, secret
@@ -116,12 +128,14 @@ class TouchInput(QLineEdit):
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
-        self.open_keyboard()
+        if self.isEnabled():
+            self.open_keyboard()
 
     def open_keyboard(self):
         dialog = Keyboard(self.text(), self.numeric, self.secret, self.window())
         if dialog.exec() == QDialog.Accepted:
             self.setText(dialog.edit.text())
+            self.changed.emit(self.text())
         dialog.edit.clear()
         dialog.deleteLater()
 
@@ -446,31 +460,72 @@ class MainWindow(QMainWindow):
 
         origin, items = card()
         origin.setFixedSize(*CELL_TOP)
-        items.addWidget(label("工作原点", "cardTitle"))
-        items.addWidget(label("将当前位置设为零点，不会执行自动回零。", "muted", True))
+        items.setSpacing(8)
+        origin_head = QHBoxLayout()
+        origin_head.addWidget(label("工作原点与电机", "cardTitle"))
+        origin_head.addStretch()
+        self.motor_status = label("等待设备状态", "muted")
+        origin_head.addWidget(self.motor_status)
+        items.addLayout(origin_head)
         origin_buttons = QHBoxLayout()
-        for text, mode in [("设置 XY 原点", "XY"), ("设置 Z 零点", "Z"), ("清除 XY 标定", "CLEAR")]:
+        origin_buttons.setSpacing(8)
+        for text, mode in [("设 XY 原点", "XY"), ("设 Z 零点", "Z"), ("清除标定", "CLEAR")]:
             b = button(text, lambda checked=False, m=mode: self.set_origin(m))
             self.motion_buttons.append(b)
             origin_buttons.addWidget(b)
         items.addLayout(origin_buttons)
-        self.origin_state = label("XY 原点：未设置", "muted")
-        items.addWidget(self.origin_state)
-        items.addWidget(label("未设置 XY 原点前不能执行绝对定位。", "muted"))
-        grid.addWidget(origin, 0, 1)
-
-        motor, items = card()
-        motor.setFixedSize(*CELL_BOTTOM)
-        items.addWidget(label("电机状态", "cardTitle"))
-        self.motor_status = label("等待设备状态", "value")
-        items.addWidget(self.motor_status)
         motor_buttons = QHBoxLayout()
+        motor_buttons.setSpacing(8)
         for text, value in [("使能电机", True), ("松开电机", False)]:
             b = button(text, lambda checked=False, v=value: self.set_enabled(v))
             self.motion_buttons.append(b)
             motor_buttons.addWidget(b)
         items.addLayout(motor_buttons)
-        grid.addWidget(motor, 1, 0)
+        self.origin_state = label("XY 原点：未设置 · 设原点不自动回零", "muted")
+        items.addWidget(self.origin_state)
+        grid.addWidget(origin, 0, 1)
+
+        aux, items = card()
+        aux.setFixedSize(*CELL_BOTTOM)
+        items.setSpacing(8)
+        aux_head = QHBoxLayout()
+        aux_head.addWidget(label("激光与排烟风扇", "cardTitle"))
+        aux_head.addStretch()
+        self.laser_fan_status = label("等待设备状态", "muted")
+        aux_head.addWidget(self.laser_fan_status)
+        items.addLayout(aux_head)
+        slider_row = QHBoxLayout()
+        slider_row.setSpacing(8)
+        self.laser_slider = QSlider(Qt.Horizontal)
+        self.laser_slider.setRange(0, 1000)
+        self.laser_slider.setSingleStep(10)
+        self.laser_slider.setPageStep(50)
+        self.laser_slider.setValue(0)
+        self.laser_slider.setMinimumHeight(34)
+        self.laser_slider.valueChanged.connect(self._laser_slider_changed)
+        slider_row.addWidget(self.laser_slider, 1)
+        self.laser_input = TouchInput("0.0")
+        self.laser_input.setObjectName("compactInput")
+        self.laser_input.setFixedWidth(82)
+        self.laser_input.setAlignment(Qt.AlignCenter)
+        self.laser_input.changed.connect(self._laser_input_changed)
+        slider_row.addWidget(self.laser_input)
+        slider_row.addWidget(label("%", "muted"))
+        items.addLayout(slider_row)
+        aux_buttons = QHBoxLayout()
+        aux_buttons.setSpacing(8)
+        self.laser_off_button = button("关闭激光", self.turn_off_laser, "laserOff")
+        self.laser_off_button.setMinimumHeight(44)
+        self.laser_apply_button = button("应用强度", self.apply_laser, "laserApply")
+        self.laser_apply_button.setMinimumHeight(44)
+        self.fan_button = button("风扇：关", self.toggle_fan, "fanToggle")
+        self.fan_button.setCheckable(True)
+        self.fan_button.setMinimumHeight(44)
+        aux_buttons.addWidget(self.laser_off_button)
+        aux_buttons.addWidget(self.laser_apply_button)
+        aux_buttons.addWidget(self.fan_button)
+        items.addLayout(aux_buttons)
+        grid.addWidget(aux, 1, 0)
 
         target, items = card()
         target.setFixedSize(*CELL_BOTTOM_RIGHT)
@@ -687,6 +742,63 @@ class MainWindow(QMainWindow):
     def set_enabled(self, enabled):
         if enabled or self.confirm("松开电机", "确认松轴？请先支撑可能因失去保持力而移动的机构。"):
             self.controller.enable(enabled)
+
+    def _laser_slider_changed(self, value):
+        self.laser_input.setText(f"{value / 10:.1f}")
+
+    def _laser_input_changed(self, text):
+        try:
+            pct = float(text)
+        except ValueError:
+            self.laser_input.setText(f"{self.laser_slider.value() / 10:.1f}")
+            self.notify("数值无效", "请输入 0 到 100 之间的激光强度百分比。")
+            return
+        if not 0.0 <= pct <= 100.0:
+            self.laser_input.setText(f"{self.laser_slider.value() / 10:.1f}")
+            self.notify("超出范围", "激光强度范围必须为 0%–100%。")
+            return
+        permille = int(round(pct * 10))
+        self.laser_slider.blockSignals(True)
+        self.laser_slider.setValue(permille)
+        self.laser_slider.blockSignals(False)
+        self.laser_input.setText(f"{permille / 10:.1f}")
+
+    def turn_off_laser(self):
+        self.release_hold()
+        self.laser_slider.blockSignals(True)
+        self.laser_slider.setValue(0)
+        self.laser_slider.blockSignals(False)
+        self.laser_input.setText("0.0")
+        self.controller.set_laser(0)
+
+    def apply_laser(self):
+        self.release_hold()
+        try:
+            pct = float(self.laser_input.text())
+        except ValueError:
+            self.notify("数值无效", "请输入 0 到 100 之间的激光强度百分比。")
+            return
+        if not 0.0 <= pct <= 100.0:
+            self.notify("超出范围", "激光强度范围必须为 0%–100%。")
+            return
+        permille = int(round(pct * 10))
+        if permille == 0:
+            self.turn_off_laser()
+            return
+        current = int(self.controller.snapshot()["telemetry"].get("LASER", "0") or 0)
+        if current == 0:
+            if not self.confirm(
+                "确认开启激光",
+                f"确认将激光强度设为 {permille / 10:.1f}%？\n请确认已佩戴 450nm 护目镜并远离光路。",
+            ):
+                return
+        self.controller.set_laser(permille)
+
+    def toggle_fan(self):
+        self.release_hold()
+        tel = self.controller.snapshot()["telemetry"]
+        currently_on = tel.get("FAN") == "1"
+        self.controller.set_fan(not currently_on)
 
     def goto(self):
         try:
@@ -936,9 +1048,20 @@ class MainWindow(QMainWindow):
         connection = {"disconnected": "未连接", "connecting": "正在连接", "ready": "USB 已连接",
                       "bootloader": "引导模式", "upgrading": "正在升级"}[state["connection"]]
         motion = "空闲" if tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE" else "运动中"
-        self.badge.setText(("预览 · " if self.preview else "") + connection + (" · " + motion if ready else ""))
-        self.badge.setStyleSheet("color: #28755f; background: #e2f3eb;" if ready else
-                                "color: #86521e; background: #fff1db;")
+        try:
+            laser_permille = max(0, min(1000, int(tel.get("LASER", "0"))))
+        except ValueError:
+            laser_permille = 0
+        fan_on = tel.get("FAN") == "1"
+        has_laser = state["info"].get("LASER") == "1"
+        has_fan = state["info"].get("FAN") == "1"
+        laser_tag = f" · 激光 {laser_permille / 10:.1f}%" if ready and laser_permille > 0 else ""
+        self.badge.setText(("预览 · " if self.preview else "") + connection + (" · " + motion if ready else "") + laser_tag)
+        if ready and laser_permille > 0:
+            self.badge.setStyleSheet("color: white; background: #c75b1a; font-weight: 700;")
+        else:
+            self.badge.setStyleSheet("color: #28755f; background: #e2f3eb;" if ready else
+                                    "color: #86521e; background: #fff1db;")
         for axis, widget in self.coords.items():
             try:
                 value = float(tel[axis])
@@ -947,12 +1070,31 @@ class MainWindow(QMainWindow):
                 widget.setText("—")
             widget.setStyleSheet("" if ready else "color: #a9b1b4;")
         self.origin_status.setText("原点已设置" if tel.get("ORG") == "1" and ready else "原点未设置" if ready else "状态已失效")
-        self.origin_state.setText("XY 原点：已设置" if tel.get("ORG") == "1" else "XY 原点：未设置")
+        self.origin_state.setText("XY 原点：已设置 · 绝对定位可用" if tel.get("ORG") == "1" else "XY 原点：未设置 · 设原点不自动回零")
         self.motor_status.setText("电机已使能" if ready and tel.get("EN") == "1" else "电机已松开" if ready else "状态未知")
         idle = tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE"
         for b in self.motion_buttons:
             b.setEnabled(allowed and (idle or b is self.held))
         self.goto_button.setEnabled(allowed and idle and tel.get("ORG") == "1")
+        if ready and (has_laser or has_fan):
+            self.laser_fan_status.setText(f"激光 {laser_permille / 10:.1f}% · 风扇 {'开' if fan_on else '关'}")
+            self.laser_fan_status.setStyleSheet("color: #b33d42; font-weight: 700;" if laser_permille > 0 else "")
+        elif ready:
+            self.laser_fan_status.setText("当前固件不支持 · 请升级")
+            self.laser_fan_status.setStyleSheet("color: #86521e;")
+        else:
+            self.laser_fan_status.setText("等待设备状态")
+            self.laser_fan_status.setStyleSheet("")
+        self.laser_off_button.setEnabled(ready and has_laser and not state["busy"])
+        laser_ctrl_ok = allowed and idle and has_laser
+        self.laser_slider.setEnabled(laser_ctrl_ok)
+        self.laser_input.setEnabled(laser_ctrl_ok)
+        self.laser_apply_button.setEnabled(laser_ctrl_ok)
+        self.fan_button.blockSignals(True)
+        self.fan_button.setChecked(ready and fan_on)
+        self.fan_button.setText("风扇：开" if (ready and fan_on) else "风扇：关")
+        self.fan_button.blockSignals(False)
+        self.fan_button.setEnabled(ready and has_fan and not state["busy"] and not state["sleeping"] and (fan_on or not state["inhibited"]))
         self.unlock.setVisible(state["inhibited"] and state["connection"] != "upgrading")
         self.unlock.setEnabled(ready and not state["busy"])
         self.message.setText(state["message"])

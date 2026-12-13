@@ -15,7 +15,7 @@ def main(argv=None):
     parser.add_argument("--screenshots", type=Path, help="with --preview: export all pages, then exit")
     parser.add_argument("--camera", help="camera device node, e.g. /dev/video0")
     parser.add_argument("--no-camera", action="store_true", help="do not use the camera")
-    parser.add_argument("--camera-tier", choices=("T1", "T2"), help="camera capture tier")
+    parser.add_argument("--camera-tier", choices=("T1", "T2", "T3"), help="camera capture tier")
     parser.add_argument("--sleep-minutes", type=int, help="idle minutes before the panel sleeps (0 disables)")
     args = parser.parse_args(argv)
     if args.screenshots and not args.preview:

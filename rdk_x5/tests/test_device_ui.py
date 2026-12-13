@@ -61,6 +61,28 @@ class UiTests(unittest.TestCase):
             self.assertGreaterEqual(button.minimumHeight(), 52)
         self.assertTrue(view.bar.isVisible())
 
+    def test_device_page_fan_and_laser_controls(self):
+        self.window.change_page(1)
+        self.app.processEvents()
+        self.assertEqual(self.window.fan_button.text(), "风扇：关")
+        self.assertFalse(self.window.fan_button.isChecked())
+        self.window.toggle_fan()
+        self.window.refresh()
+        self.assertEqual(self.window.fan_button.text(), "风扇：开")
+        self.assertTrue(self.window.fan_button.isChecked())
+        # 调节滑块并应用激光（跳过弹窗确认直接验证交互与关光）
+        self.window.laser_slider.setValue(350)
+        self.assertEqual(self.window.laser_input.text(), "35.0")
+        self.window.confirm = lambda *_: True
+        self.window.apply_laser()
+        self.window.refresh()
+        self.assertIn("35.0%", self.window.laser_fan_status.text())
+        self.assertIn("激光 35.0%", self.window.badge.text())
+        self.window.turn_off_laser()
+        self.window.refresh()
+        self.assertIn("激光 0.0%", self.window.laser_fan_status.text())
+        self.assertNotIn("激光", self.window.badge.text())
+
     def test_sleep_covers_screen_and_wakes_on_touch(self):
         self.window.enter_sleep()
         self.app.processEvents()

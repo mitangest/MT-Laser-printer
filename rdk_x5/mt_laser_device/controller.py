@@ -93,7 +93,8 @@ class DeviceController:
 
         The lease is still renewed by the UI timer, so the machine keeps
         running; only new manual motion is refused until someone wakes the
-        panel and confirms the operation lock.
+        panel and confirms the operation lock. Any active manual laser output
+        is immediately turned off so a beam is never left unattended.
         """
         with self.lock:
             if self.state["sleeping"]:
@@ -102,7 +103,12 @@ class DeviceController:
             self.state["inhibited"] = True
             self.pending = self.hold = None
             self.epoch += 1
-            self._message("面板进入休眠，运动操作已锁定")
+            if (self.state["connection"] == "ready"
+                    and self.state["info"].get("LASER") == "1"
+                    and self.state["telemetry"].get("LASER", "0") != "0"
+                    and self.urgent not in ("ESTOP", "STOP")):
+                self.urgent = "LASER=0"
+            self._message("面板进入休眠，激光已关且运动操作已锁定")
             return True
 
     def wake(self):
@@ -161,6 +167,55 @@ class DeviceController:
 
     def enable(self, value):
         return self._submit("EN=1" if value else "EN=0")
+
+    def set_fan(self, enabled):
+        flag = bool(enabled)
+        with self.lock:
+            if self.state["connection"] != "ready" or self.state["busy"] or self.state["sleeping"]:
+                self._message("当前不可控制排烟风扇")
+                return False
+            if self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE:
+                self._message("设备遥测已失效，无法控制排烟风扇")
+                return False
+            if self.state["info"].get("FAN") != "1":
+                self._message("当前 STM32 固件不支持排烟风扇控制，请先升级固件")
+                return False
+            if flag and self.state["inhibited"]:
+                self._message("当前处于操作锁状态，请先解除操作锁")
+                return False
+            if self.pending is not None or self.urgent is not None:
+                self._message("上一条指令尚未完成")
+                return False
+            self.pending = ("FAN=1" if flag else "FAN=0", self.clock())
+            return True
+
+    def set_laser(self, permille):
+        if isinstance(permille, bool) or not isinstance(permille, int) or not 0 <= permille <= 1000:
+            self._message("激光强度必须在 0..1000（0.0%–100.0%）范围内")
+            return False
+        with self.lock:
+            if self.state["connection"] != "ready" or self.state["busy"]:
+                self._message("当前不可控制激光")
+                return False
+            if self.state["info"].get("LASER") != "1":
+                self._message("当前 STM32 固件不支持激光强度调节，请先升级固件")
+                return False
+            if permille == 0:
+                # 关闭激光始终最高优先级，即使处于运动或操作锁状态也立即下发
+                if self.pending and self.pending[0].startswith("LASER="):
+                    self.pending = None
+                if self.urgent not in ("ESTOP", "STOP"):
+                    self.epoch += 1
+                    self.urgent = "LASER=0"
+                return True
+            if not self._can_control() or self.hold or self.urgent:
+                self._message("当前不可调节激光，或上一条指令尚未完成")
+                return False
+            if self.state["telemetry"].get("STATE") != "IDLE" or self.state["telemetry"].get("ZS") != "IDLE":
+                self._message("请先停止运动，再开启或调节激光强度")
+                return False
+            self.pending = (f"LASER={permille}", self.clock())
+            return True
 
     def begin_hold(self, axis, direction, rpm):
         if (axis == "XY" and direction not in ("U", "D", "L", "R")) or (axis == "Z" and direction not in ("U", "D")):
@@ -347,7 +402,12 @@ class DeviceController:
             # uses ESTOP and reconnect to discard its unknown result/session.
             self.link.request(urgent, timeout=0.12, retries=0)
             self.last_request = self.clock()
-            self._message("急停已应答" if urgent == "ESTOP" else "停止指令已应答")
+            if urgent == "ESTOP":
+                self._message("急停已应答")
+            elif urgent == "LASER=0":
+                self._message("激光已关闭")
+            else:
+                self._message("停止指令已应答")
             return
         if now - max(self.state["telemetry_at"], self.connected_at) >= self.TELEMETRY_LEASE:
             raise LinkError("设备遥测已失效")

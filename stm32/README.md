@@ -2,7 +2,7 @@
 
 STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY + Z 三轴闭环运动。上位机通过 **USB_OTG_FS CDC** 控制、查询遥测及升级固件，三个电机继续使用独立串口 DMA。
 
-当前 App 版本 **3.0.0**，通信采用 **v3 CRC16 文本协议**。USART2 上位机通道已停用；`rdk_x5/`、`esp32/` 保留原代码，本次未适配新协议。完整接入规范、命令表和升级时序见 [USB 主机协议](docs/usb_host_protocol.md)。
+当前 App 版本 **3.0.0**，通信采用 **v3 CRC16 文本协议**（已支持三轴运动、`FAN=` 排烟风扇、`LASER=` 激光强度与安全联锁）。USART2 上位机通道已停用；`rdk_x5/` 设备端已适配本协议。完整接入规范、命令表和升级时序见 [USB 主机协议](docs/usb_host_protocol.md)。
 
 ## 打印开发状态
 
@@ -30,7 +30,7 @@ STM32F407VET6（168 MHz，512 KB Flash，128 KB SRAM + 64 KB CCM）负责 CoreXY
 
 ## 预留硬件接口
 
-X 限位 PB1、Y 限位 PB0 为无上下拉输入，仅提供原始电平读取；PA3/TIM2_CH4 为激光 10 kHz PWM（高电平有效、默认 0%）；PA15 为排烟风扇电平输出（`FAN`，高电平启动、默认低电平关闭）。底层接口位于 `BSP/bsp_reserved_io.h`，尚未接入硬限位联锁和 USB 控制。详见 [IO 总表](项目信号线引脚IO总表.txt) 与 [预留接口交接](docs/reserved_io_handover.md)。
+X 限位 PB1、Y 限位 PB0 为无上下拉输入，仅提供原始电平读取，尚未接入硬限位联锁；PA3/TIM2_CH4 为激光 10 kHz PWM（高电平有效、默认 0%）；PA15 为排烟风扇电平输出（`FAN`，高电平启动、默认低电平关闭）。激光与风扇已接入 USB v3 控制（`LASER=<0..1000>|OFF`、`FAN=1|0|ON|OFF|TOGGLE`）、遥测字段及 `STOP`/`ESTOP`/断连/`LINK_TIMEOUT`/`RX_OVERFLOW`/`OTA_ENTER` 安全联锁。底层接口位于 `BSP/bsp_reserved_io.h`，详见 [IO 总表](项目信号线引脚IO总表.txt) 与 [预留接口交接](docs/reserved_io_handover.md)。
 
 首次更新请烧录完整 Bootloader + App 镜像，确保新版 Bootloader 将 PA3/PA15 保持低电平并在 PB10 上执行快闪状态指示。
 

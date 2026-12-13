@@ -62,9 +62,11 @@ class PreviewController(DeviceController):
     def __init__(self):
         super().__init__()
         self._update(connection="ready", port="/dev/ttyACM0", serial="MT24001236",
-                     info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3"},
+                     info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
+                           "LASER": "1", "FAN": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.00", "ORG": "1",
-                                "EN": "1", "STATE": "IDLE", "ZS": "IDLE"},
+                                "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
+                                "LASER": "0", "FAN": "0"},
                      telemetry_at=time.monotonic(), message="预览模式 · 不连接硬件")
 
     def start(self):
@@ -78,10 +80,27 @@ class PreviewController(DeviceController):
         self._message("预览操作：" + command)
         return True
 
+    def set_fan(self, enabled):
+        flag = bool(enabled)
+        with self.lock:
+            self.state["telemetry"]["FAN"] = "1" if flag else "0"
+        self._message(f"预览操作：排烟风扇已{'开启' if flag else '关闭'}")
+        return True
+
+    def set_laser(self, permille):
+        if isinstance(permille, bool) or not isinstance(permille, int) or not 0 <= permille <= 1000:
+            return False
+        with self.lock:
+            self.state["telemetry"]["LASER"] = str(permille)
+        self._message(f"预览操作：激光强度 {permille / 10:.1f}%")
+        return True
+
     def stop_motion(self, emergency=False):
         self.hold = None
+        with self.lock:
+            self.state["telemetry"]["LASER"] = "0"
         self._update(inhibited=emergency)
-        self._message("预览模式：已停止" if not emergency else "预览模式：操作已锁定")
+        self._message("预览模式：已停止并关光" if not emergency else "预览模式：急停已关光，操作已锁定")
 
     def request_upgrade(self, path):
         self._message("预览模式不执行升级")

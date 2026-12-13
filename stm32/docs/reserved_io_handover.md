@@ -8,8 +8,8 @@
 | --- | --- | --- | --- |
 | X 限位 | PB1 / 36 | `X_LIMIT`，Input，No pull | 只读原始电平 |
 | Y 限位 | PB0 / 35 | `Y_LIMIT`，Input，No pull | 只读原始电平 |
-| 激光 PWM | PA3 / 26 | `LASER_PWM`，AF1，TIM2_CH4 | 10 kHz PWM，高电平有效，默认 0% |
-| 排烟风扇 | PA15 / 77 | `FAN`，GPIO_Output，Push-Pull | 高电平启动风扇，默认低电平关闭 |
+| 激光 PWM | PA3 / 26 | `LASER_PWM`，AF1，TIM2_CH4 | 10 kHz PWM，高电平有效，默认 0%；已接入 USB `LASER=` 控制、遥测与安全联锁 |
+| 排烟风扇 | PA15 / 77 | `FAN`，GPIO_Output，Push-Pull | 高电平启动风扇，默认低电平关闭；已接入 USB `FAN=` 控制、遥测与失联保护 |
 | 运行状态灯 | PB10 / 47 | `LED_G`，GPIO_Output，Push-Pull | 高电平亮：Bootloader 5 Hz 快闪，App 0.5 Hz 闪烁 |
 
 PB1/PB0 **无内部上拉或下拉**，接口未连接或外部没有定义电平时可能浮动。接手者应按实际开关常开/常闭接法、外部偏置及电平转换决定触发逻辑。本次没有定义“高/低即触发”，没有 EXTI、消抖、硬限位停机或自动归零。现有软件原点、软限位行为保持原样。
@@ -21,7 +21,7 @@ PA3/PA15 输出的是 MCU 的 3.3 V 控制信号，应接激光驱动器/PWM 控
 - SYSCLK=168 MHz；APB1 PCLK=42 MHz，分频不为 1，TIM2 输入时钟为 **84 MHz**。
 - TIM2 向上计数，`PSC=0`、`ARR=8399`，`84,000,000 / (0+1) / (8399+1) = 10,000 Hz`。
 - 仅 CH4（PA3）配置为 PWM mode 1、高极性，初始 `CCR4=0`。PA15 已改为普通 GPIO 推挽输出，初始低电平关闭。
-- `MX_TIM2_Init()` 与 `MX_GPIO_Init()` 由 CubeMX 生成；随后 `App_Init()` 调用 `BspReservedIO_Init()`，拉低风扇并以零占空比启动激光 PWM。当前没有任何 USB 命令或运动任务开启激光或风扇。
+- `MX_TIM2_Init()` 与 `MX_GPIO_Init()` 由 CubeMX 生成；随后 `App_Init()` 调用 `BspReservedIO_Init()`，拉低风扇并以零占空比启动激光 PWM。上电默认保持关闭，仅响应有效 USB 会话的 `LASER=` / `FAN=` 控制命令，并在 `STOP`/`ESTOP`/断连/`LINK_TIMEOUT`/`RX_OVERFLOW`/`OTA_ENTER` 路径强制安全关断。
 - Bootloader 在初始化早期将 PA3/PA15 配置为低电平输出，在救援/升级期间持续保持低电平；跳转 App 时由 App 重新接管。
 - MCU 复位到软件初始化之间，引脚仍受芯片复位态影响（PA15 还兼具 JTAG 功能）。负载侧应有硬件默认关闭偏置/使能联锁，软件不能保证上电瞬间的电气状态。当前调试方式为 SWD，只使用 PA13/PA14，不使用 PA15 的 JTAG 功能。
 
@@ -37,6 +37,7 @@ GPIO_PinState BspReservedIO_ReadXLimitLevel(void); /* PB1，RESET=低，SET=高 
 GPIO_PinState BspReservedIO_ReadYLimitLevel(void); /* PB0，RESET=低，SET=高 */
 
 HAL_StatusTypeDef BspReservedIO_SetLaserDuty(uint16_t permille); /* PA3 / TIM2_CH4，0..1000 */
+uint16_t BspReservedIO_GetLaserDuty(void);                       /* 返回当前已应用的千分比占空比 */
 HAL_StatusTypeDef BspReservedIO_SetFanEnable(uint8_t enable);    /* PA15 / FAN，高电平启动 */
 uint8_t BspReservedIO_GetFanEnable(void);
 void BspReservedIO_AllOff(void);
@@ -51,9 +52,9 @@ void BspReservedIO_AllOff(void);
 切片打印执行器尚未实现，运动段队列与激光同步接入请先阅读 [打印流程交接](print_pipeline_handover.md)。
 
 1. **限位**：先确定电气极性、常开/常闭、滤波和断线策略；在 `App/app_main.c` 的 1 ms `Task_MotionSafety()` / `App/motion/motion_manager.c` 中接入，明确朝限位方向停车与反向脱离策略。当前 USB `INFO` 的 `LIM=0` 仍表示未接入硬限位功能。
-2. **激光**：先实现使能/互锁状态机，再从打印运动调度调用 `SetLaserDuty`；应覆盖急停、STOP、通信断开/心跳超时、故障、进入 OTA、复位等路径。当前固件未实现这些激光业务联锁，因此不要仅新增一条“设置功率”命令便直接用于实际激光打印。
-3. **风扇**：按驱动级确认启停延时和故障策略，再接入 `BspReservedIO_SetFanEnable(1/0)`。本次默认低电平关闭，没有自动排烟策略。
-4. **协议**：需要上位机控制/遥测时，在 `App/comm/host_link.c`、`telemetry.c` 中新增命令和字段，并同步 `docs/usb_host_protocol.md` 与 `tools/usb_host.py`；现有协议尚无激光/风扇控制命令。
+2. **激光与打印同步**：USB v3 手动调试命令 `LASER=<0..1000>|OFF` 及 `STOP`/`ESTOP`/断连/`LINK_TIMEOUT`/`RX_OVERFLOW`/`OTA_ENTER` 基础安全联锁已在 `App/comm/host_link.c` 实现；后续切片打印队列接入时，仍需在打印调度器中补充运动段-出光同步、超时保护与硬件安全开关互锁。
+3. **风扇**：USB v3 手动开关 `FAN=1|0|ON|OFF|TOGGLE` 及失联/OTA 全关保护已实现，默认低电平关闭；若后续需要打印自动延时排烟，可基于 `BspReservedIO_SetFanEnable(1/0)` 扩展。
+4. **协议**：`App/comm/host_link.c`、`telemetry.c` 与 `docs/usb_host_protocol.md` 已同步 `INFO` 能力标志（`LASER=1,FAN=1`）、`FAN=`/`LASER=` 命令及 `TEL` 实时状态字段。
 5. **重新生成**：保留 `Core`、`USB_DEVICE` 的 USER CODE，BSP 代码位于生成目录外；核对 TIM2 初始化调用、CMake 中 `Core/Src/tim.c` 和 `BSP/bsp_reserved_io.c`、USB 48 MHz 时钟、App/Boot 链接分区及信箱。
 
 ## 电机引脚迁移
