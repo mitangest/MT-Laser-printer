@@ -35,6 +35,17 @@ class SettingsTests(unittest.TestCase):
             settings.save({"sleep_minutes": 0, "camera_tier": "T1"}, path)
             self.assertEqual(settings.load(path)["sleep_minutes"], 0)
 
+    def test_thresholds_roundtrip_and_sanitization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            self.assertTrue(settings.save({
+                "sleep_minutes": 5,
+                "camera_tier": "T2",
+                "thresholds": {"hma": 340, "pma": 220, "xyma": 1100, "hback": 2.5, "bad": True, "str": "x"},
+            }, path))
+            loaded = settings.load(path)["thresholds"]
+            self.assertEqual(loaded, {"HMA": 340, "PMA": 220, "XYMA": 1100, "HBACK": 2.5})
+
 
 if __name__ == "__main__":
     unittest.main()

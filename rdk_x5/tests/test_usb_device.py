@@ -59,12 +59,12 @@ class Port:
         if command == "HELLO":
             extra = ",PROTO=3,WINDOW=1"
         elif command == "INFO":
-            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,Z_PITCH=12.0"
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0"
         elif command == "Z_CFG" or command.startswith("Z_CFG="):
-            extra = ",HRPM=45,HMA=340,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=220,PMS=60,PMAX=180.0,PRET=3.0,PITCH=12.0"
+            extra = ",HRPM=45,HMA=340,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=220,PMS=60,PMAX=180.0,PRET=3.0,XYMA=1100,XYMS=60,PITCH=12.0,NVM=1"
         op = command.split("=", 1)[0]
         self.data += frame(f"ACK,{seq},{op}{extra}")
-        self.data += frame("TEL,X=10,Y=20,ZT=0,ZM=0.0,EN=1,ORG=1,XH=1,YH=1,XL=0,YL=0,STATE=IDLE,ZS=IDLE,ZH=0,ZC=345,ZP=NA,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE,TEMP=24.6")
+        self.data += frame("TEL,X=10,Y=20,ZT=0,ZM=0.0,EN=1,ORG=1,XH=1,YH=1,XL=0,YL=0,STATE=IDLE,ZS=IDLE,ZH=0,ZC=345,ZP=NA,M1C=120,M2C=115,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE,TEMP=24.6")
         return len(wire)
 
     def close(self):
@@ -178,10 +178,10 @@ class ControllerTests(unittest.TestCase):
         self.controller.connected_at = self.clock()
         self.controller._update(connection="ready",
                                 info={"LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
-                                      "Z_CUR": "1", "Z_PITCH": "12.0"},
+                                      "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0"},
                                 telemetry={"ORG": "1", "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                            "STATE": "IDLE", "ZS": "IDLE", "ZM": "0.0", "ZH": "0",
-                                           "ZC": "345", "ZP": "NA",
+                                           "ZC": "345", "ZP": "NA", "M1C": "120", "M2C": "115",
                                            "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE", "TEMP": "24.6"},
                                 telemetry_at=self.clock())
         self.controller.pulse()
@@ -388,14 +388,23 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(snap["z_config"]["HRPM"], 45)
         self.assertEqual(snap["z_config"]["HMA"], 340)
         self.assertEqual(snap["z_config"]["PMA"], 220)
+        self.assertEqual(snap["z_config"]["XYMA"], 1100)
+        self.assertEqual(snap["z_config"]["XYMS"], 60)
+        self.assertEqual(snap["z_config"]["NVM"], 1)
         self.assertEqual(snap["z_config"]["PRET"], 3.0)
-        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=380, PMA=240, PRET=2.5))
+        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=380, PMA=240, PRET=2.5, XYMA=1200, XYMS=70))
         self.controller._cycle()
-        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=380,PMA=240,PRET=2.5")
+        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=380,PMA=240,PRET=2.5,XYMA=1200,XYMS=70")
         self.assertFalse(self.controller.set_z_config(HMA=90))
         self.assertFalse(self.controller.set_z_config(HMA=520))
         self.assertFalse(self.controller.set_z_config(PMA=520))
+        self.assertFalse(self.controller.set_z_config(XYMA=100))
+        self.assertFalse(self.controller.set_z_config(XYMA=2600))
+        self.assertFalse(self.controller.set_z_config(XYMS=10))
         self.assertFalse(self.controller.set_z_config(UNKNOWN=1))
+        # 验证过流事件播报
+        self.controller._frame(["EVT", "OVERCURRENT", "XY", "MA=1150", "M1=1150", "M2=1120"])
+        self.assertIn("XY 过流防撞保护", self.controller.snapshot()["message"])
         # 原点防越界保护：X/Y=0 时禁止负向点动与长按，Z=0且ZH=1 时禁止继续上升
         self.controller.state["telemetry"].update({"X": "0.0", "Y": "0.0", "XH": "1", "YH": "1", "ZM": "0.0", "ZH": "1"})
         self.assertFalse(self.controller.step(-1, 0, 60))

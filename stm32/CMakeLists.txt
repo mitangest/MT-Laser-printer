@@ -24,7 +24,7 @@ message("Build type: " ${CMAKE_BUILD_TYPE})
 enable_language(C ASM)
 
 # ==============================================================================
-# 1. App 主固件目标 (Flash: 0x08010000, 448 KB — OTA 升级直接推送本目标生成的 .bin)
+# 1. App 主固件目标 (Flash: 0x08010000, 320 KB；Sector 7 0x08060000 128 KB 保留为掉电阈值 NVM)
 # ==============================================================================
 add_executable(${CMAKE_PROJECT_NAME})
 
@@ -63,6 +63,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 
     # RTOS 同步抽象层与应用装配层 (App)
     App/app_os.c
+    App/app_nvm.c
     App/app_rgb.c
     App/app_main.c
 )

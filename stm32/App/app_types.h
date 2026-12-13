@@ -177,6 +177,12 @@ typedef struct
 
 typedef struct
 {
+    uint16_t oc_ma;             /* XY 双电机过流防撞相电流阈值 (mA) */
+    uint16_t oc_ms;             /* XY 过流连续确认时间 (ms) */
+} XYOvercurrentConfig_t;
+
+typedef struct
+{
     MotionMode_t    mode;
     uint8_t         goto_active;
     uint8_t         homing_active;
@@ -195,6 +201,10 @@ typedef struct
     uint16_t        z_current_ma;
     uint8_t         z_probe_valid;
     float           z_probe_mm;
+    uint8_t         m1_current_valid;
+    uint16_t        m1_current_ma;
+    uint8_t         m2_current_valid;
+    uint16_t        m2_current_ma;
     uint16_t        rt_rpm;
     uint8_t         locked;
     uint8_t         origin_valid;

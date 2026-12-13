@@ -169,34 +169,48 @@ class UiTests(unittest.TestCase):
         self.assertFalse(self.window.home_button.isEnabled())
 
     def test_settings_threshold_tab_and_z_probe(self):
+        import tempfile
+        from mt_laser_device import settings as device_settings
         self.window.change_page(0)
         self.app.processEvents()
         self.window.refresh()
         self.assertEqual(self.window.z_current_badge.text(), "185 mA")
+        self.assertEqual(self.window.xy_current_badge.text(), "M1 120 / M2 115 mA")
         self.assertIn("12 mm/圈", self.window.z_status_label.text())
-        # 切换至系统设置 -> 回零与阈值页签，调参（100..500 mA）并测试向下测高
-        self.window.change_page(2)
-        self.window.tabs.setCurrentIndex(3)
-        self.app.processEvents()
-        self.window.refresh()
-        self.assertIn("185 mA", self.window.z_cfg_cur_label.text())
-        self.window._nudge_z_cfg("HMA", 20, 100, 500, False)
-        self.window._nudge_z_cfg("PMA", -20, 100, 500, False)
-        self.assertTrue(self.window.z_cfg_dirty)
-        self.assertTrue(self.window.apply_z_config())
-        self.assertFalse(self.window.z_cfg_dirty)
-        self.assertEqual(self.controller.snapshot()["z_config"]["HMA"], 320)
-        self.assertEqual(self.controller.snapshot()["z_config"]["PMA"], 230)
-        self.window.confirm = lambda *_: True
-        self.assertTrue(self.window.probe_z())
-        self.window.refresh()
-        self.assertIn("-36.4 mm", self.window.z_cfg_probe_label.text())
-        # Z 测高进行中禁用阈值应用与测高按钮
-        self.controller.state["telemetry"]["ZS"] = "PROBE"
-        self.window.refresh()
-        self.assertIn("Z 测高中", self.window.badge.text())
-        self.assertFalse(self.window.z_cfg_apply_btn.isEnabled())
-        self.assertFalse(self.window.z_cfg_probe_btn.isEnabled())
+        # 切换至系统设置 -> 回零与阈值页签，调参（含 XY 过流与 Z 100..500 mA）并持久化写入
+        with tempfile.TemporaryDirectory() as d:
+            self.window.settings_path = Path(d) / "settings.json"
+            self.window.change_page(2)
+            self.window.tabs.setCurrentIndex(3)
+            self.app.processEvents()
+            self.window.refresh()
+            self.assertIn("185 mA", self.window.z_cfg_cur_label.text())
+            self.assertIn("M1 120 / M2 115 mA", self.window.xy_cfg_cur_label.text())
+            self.window._nudge_z_cfg("HMA", 20, 100, 500, False)
+            self.window._nudge_z_cfg("PMA", -20, 100, 500, False)
+            self.window._nudge_z_cfg("XYMA", 50, 150, 2500, False)
+            self.window._nudge_z_cfg("XYMS", -10, 20, 500, False)
+            self.assertTrue(self.window.z_cfg_dirty)
+            self.assertTrue(self.window.apply_z_config())
+            self.assertFalse(self.window.z_cfg_dirty)
+            z_cfg = self.controller.snapshot()["z_config"]
+            self.assertEqual(z_cfg["HMA"], 320)
+            self.assertEqual(z_cfg["PMA"], 230)
+            self.assertEqual(z_cfg["XYMA"], 950)
+            self.assertEqual(z_cfg["XYMS"], 70)
+            saved = device_settings.load(self.window.settings_path)["thresholds"]
+            self.assertEqual(saved["HMA"], 320)
+            self.assertEqual(saved["XYMA"], 950)
+            self.window.confirm = lambda *_: True
+            self.assertTrue(self.window.probe_z())
+            self.window.refresh()
+            self.assertIn("-36.4 mm", self.window.z_cfg_probe_label.text())
+            # Z 测高进行中禁用阈值应用与测高按钮
+            self.controller.state["telemetry"]["ZS"] = "PROBE"
+            self.window.refresh()
+            self.assertIn("Z 测高中", self.window.badge.text())
+            self.assertFalse(self.window.z_cfg_apply_btn.isEnabled())
+            self.assertFalse(self.window.z_cfg_probe_btn.isEnabled())
 
     def test_sleep_covers_screen_and_wakes_on_touch(self):
         self.window.enter_sleep()

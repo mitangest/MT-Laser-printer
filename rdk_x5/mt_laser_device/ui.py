@@ -98,12 +98,14 @@ QSlider::sub-page:horizontal:disabled { background: #c5d1d4; }
 #rgbHardwareTag { color: #4b6770; background: #e8f1f3; border-radius: 8px; padding: 4px 8px; font-size: 12px; }
 #zCurPill { background: #eaf4f1; color: #136954; border: 1px solid #b5dcd1;
             border-radius: 10px; padding: 2px 9px; font-size: 13px; font-weight: 700; }
-QPushButton#stepBtn { min-height: 26px; max-height: 28px; min-width: 32px; max-width: 32px;
-                      padding: 0px; font-size: 17px; font-weight: 700; }
+QPushButton#stepBtn { min-height: 26px; max-height: 28px; min-width: 28px; max-width: 28px;
+                      padding: 0px; font-size: 16px; font-weight: 700; }
 #zLiveBar { background: #101c21; border: 1px solid #2b4249; border-radius: 11px; }
-#zLiveVal { color: #ffffff; font-size: 15px; font-weight: 700; }
+#zLiveVal { color: #ffffff; font-size: 14px; font-weight: 700; }
 #zLiveSub { color: #9eb7bb; font-size: 12px; }
-#zStepVal { font-size: 14px; font-weight: 700; color: #1b4c53; }
+#zStepVal { font-size: 13px; font-weight: 700; color: #1b4c53; }
+#zCardTitle { font-weight: 600; font-size: 14px; color: #1b4c53; }
+#zHintBox { background: #f4f8f9; border: 1px solid #dce5e7; border-radius: 8px; padding: 6px 8px; font-size: 12px; color: #526870; }
 """
 
 PAGE_TITLES = ("基础控制", "设备设置", "系统设置")
@@ -654,7 +656,7 @@ class HoldButton(QPushButton):
 
 class MainWindow(QMainWindow):
     def __init__(self, controller, wifi=None, preview=False, windowed=False,
-                 camera=None, sleep_minutes=5, rgb_sleep_off=True):
+                 camera=None, sleep_minutes=5, rgb_sleep_off=True, saved_thresholds=None):
         super().__init__()
         self.controller = controller
         self.wifi = wifi or NetworkManager()
@@ -680,9 +682,12 @@ class MainWindow(QMainWindow):
         self.file_path = None
         init_snap = self.controller.snapshot()
         self.z_cfg_values = dict(DEFAULT_Z_CONFIG)
+        if isinstance(saved_thresholds, dict):
+            self.z_cfg_values.update(saved_thresholds)
         self.z_cfg_values.update(init_snap.get("z_config") or {})
         self.z_cfg_seq = init_snap.get("z_config_seq", 0)
         self.z_cfg_dirty = False
+        self._z_cfg_synced_conn = False
         self.z_cfg_labels = {}
         self.z_cfg_specs = {
             "HRPM": (10, 200, "RPM", False),
@@ -695,6 +700,8 @@ class MainWindow(QMainWindow):
             "PMS": (20, 500, "ms", False),
             "PRET": (0.0, 50.0, "mm", True),
             "PMAX": (10.0, 300.0, "mm", True),
+            "XYMA": (150, 2500, "mA", False),
+            "XYMS": (20, 500, "ms", False),
         }
         self.setWindowTitle("MT Laser · 设备控制")
         self.resize(1024, 600)
@@ -828,7 +835,13 @@ class MainWindow(QMainWindow):
         layout.addLayout(coords)
         body = QHBoxLayout()
         xy, xy_layout = card()
-        xy_layout.addWidget(label("XY 工作台", "cardTitle"))
+        xy_head = QHBoxLayout()
+        xy_head.addWidget(label("XY 工作台", "cardTitle"))
+        xy_head.addStretch()
+        self.xy_current_badge = label("M1 — / M2 — mA", "zCurPill")
+        self.xy_current_badge.setFixedHeight(26)
+        xy_head.addWidget(self.xy_current_badge, 0, Qt.AlignVCenter)
+        xy_layout.addLayout(xy_head)
         pad = QGridLayout()
         pad.setSpacing(7)
         for text, direction, row, col in [("Y−", "U", 0, 1), ("X−", "L", 1, 0), ("X+", "R", 1, 2), ("Y+", "D", 2, 1)]:
@@ -846,7 +859,8 @@ class MainWindow(QMainWindow):
         z_head.addWidget(label("Z 轴升降", "cardTitle"))
         z_head.addStretch()
         self.z_current_badge = label("— mA", "zCurPill")
-        z_head.addWidget(self.z_current_badge)
+        self.z_current_badge.setFixedHeight(26)
+        z_head.addWidget(self.z_current_badge, 0, Qt.AlignVCenter)
         z_layout.addLayout(z_head)
         for text, direction in [("↑  按住上升", "U"), ("↓  按住下降", "D")]:
             b = HoldButton(text)
@@ -997,9 +1011,9 @@ class MainWindow(QMainWindow):
 
     def _add_threshold_stepper(self, layout, key, title, lo, hi, step, unit, is_float):
         row = QHBoxLayout()
-        row.setSpacing(6)
+        row.setSpacing(4)
         lbl = label(title, "muted")
-        lbl.setFixedWidth(74)
+        lbl.setFixedWidth(58)
         row.addWidget(lbl)
         minus_btn = button("−", lambda checked=False, k=key, d=-step, a=lo, b=hi, fl=is_float: self._nudge_z_cfg(k, d, a, b, fl), "stepBtn")
         plus_btn = button("+", lambda checked=False, k=key, d=step, a=lo, b=hi, fl=is_float: self._nudge_z_cfg(k, d, a, b, fl), "stepBtn")
@@ -1014,48 +1028,65 @@ class MainWindow(QMainWindow):
     def threshold_panel(self):
         panel = QWidget()
         outer = QVBoxLayout(panel)
-        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setContentsMargins(10, 8, 10, 8)
         outer.setSpacing(8)
 
-        # 顶部单行实时监测条
+        # 顶部单行实时监测条（XY 双电机 + Z 相电流 + 料板测高）
         live_bar = QFrame()
         live_bar.setObjectName("zLiveBar")
-        live_bar.setFixedHeight(44)
+        live_bar.setFixedHeight(42)
         lb = QHBoxLayout(live_bar)
-        lb.setContentsMargins(14, 4, 14, 4)
-        lb.setSpacing(16)
-        self.z_cfg_cur_label = label("Z 相电流：— mA", "zLiveVal")
-        self.z_cfg_pos_label = label("Z 位置：0.0 mm（未回零）", "zLiveVal")
-        self.z_cfg_probe_label = label("料板测高：未检测", "zLiveVal")
+        lb.setContentsMargins(12, 4, 12, 4)
+        lb.setSpacing(12)
+        self.xy_cfg_cur_label = label("XY：M1 — / M2 — mA", "zLiveVal")
+        self.z_cfg_cur_label = label("Z：— mA · 0.0 mm", "zLiveVal")
+        self.z_cfg_probe_label = label("测高：未检测", "zLiveVal")
+        lb.addWidget(self.xy_cfg_cur_label, 1)
         lb.addWidget(self.z_cfg_cur_label, 1)
-        lb.addWidget(self.z_cfg_pos_label, 1)
         lb.addWidget(self.z_cfg_probe_label, 1)
         outer.addWidget(live_bar)
 
-        # 中部左右双卡：左卡向上碰撞回零阈值，右卡向下测料板高度阈值
+        # 中部三栏卡片：XY 过流防撞 + Z 向上碰撞回零 + Z 向下测料板高度
         cols = QHBoxLayout()
-        cols.setSpacing(10)
+        cols.setSpacing(8)
+
+        xy_card, xy_lay = card()
+        xy_lay.setContentsMargins(10, 8, 10, 8)
+        xy_lay.setSpacing(5)
+        xy_lay.addWidget(label("XY 过流防撞（双电机）", "zCardTitle"))
+        self._add_threshold_stepper(xy_lay, "XYMA", "过流电流", 150, 2500, 50, "mA", False)
+        self._add_threshold_stepper(xy_lay, "XYMS", "确认时间", 20, 500, 10, "ms", False)
+        self.xy_cfg_status_box = label(
+            "撞框或限位失效立即关激光并急停。\n参数存 STM32 Flash，掉电升级不丢。",
+            "zHintBox",
+            True,
+        )
+        self.xy_cfg_status_box.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        xy_lay.addWidget(self.xy_cfg_status_box, 1)
+        cols.addWidget(xy_card, 1)
 
         home_card, home_lay = card()
-        home_lay.setContentsMargins(12, 8, 12, 8)
+        home_lay.setContentsMargins(10, 8, 10, 8)
         home_lay.setSpacing(5)
-        home_lay.addWidget(label("向上碰撞回零阈值（Emm42 0x9A）", "cardTitle"))
+        home_lay.addWidget(label("Z 向上回零（0x9A）", "zCardTitle"))
         self._add_threshold_stepper(home_lay, "HRPM", "回零转速", 10, 200, 5, "RPM", False)
         self._add_threshold_stepper(home_lay, "HMA", "碰撞电流", 100, 500, 20, "mA", False)
         self._add_threshold_stepper(home_lay, "HMS", "确认时间", 20, 500, 10, "ms", False)
         self._add_threshold_stepper(home_lay, "HSLR", "检测转速", 10, 600, 20, "RPM", False)
         self._add_threshold_stepper(home_lay, "HBACK", "触顶回退", 0.0, 20.0, 0.5, "mm", True)
+        home_lay.addStretch(1)
         cols.addWidget(home_card, 1)
 
         probe_card, probe_lay = card()
-        probe_lay.setContentsMargins(12, 8, 12, 8)
+        probe_lay.setContentsMargins(10, 8, 10, 8)
         probe_lay.setSpacing(5)
-        probe_lay.addWidget(label("向下测料板高度阈值（0x27 · 打印预留）", "cardTitle"))
+        probe_lay.addWidget(label("Z 向下测高（0x27）", "zCardTitle"))
         self._add_threshold_stepper(probe_lay, "PRPM", "测高转速", 8, 150, 5, "RPM", False)
         self._add_threshold_stepper(probe_lay, "PMA", "触碰电流", 100, 500, 20, "mA", False)
         self._add_threshold_stepper(probe_lay, "PMS", "确认时间", 20, 500, 10, "ms", False)
         self._add_threshold_stepper(probe_lay, "PRET", "触碰回退", 0.0, 50.0, 0.5, "mm", True)
         self._add_threshold_stepper(probe_lay, "PMAX", "最大下探", 10.0, 300.0, 10.0, "mm", True)
+        probe_lay.addStretch(1)
         cols.addWidget(probe_card, 1)
 
         outer.addLayout(cols, 1)
@@ -1064,8 +1095,8 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self.z_cfg_read_btn = button("读取设备参数", self.read_z_config)
-        self.z_cfg_apply_btn = button("应用阈值", self.apply_z_config, "primary")
-        self.z_cfg_apply_btn.setMinimumWidth(114)
+        self.z_cfg_apply_btn = button("保存并应用", self.apply_z_config, "primary")
+        self.z_cfg_apply_btn.setMinimumWidth(122)
         self.z_cfg_home_btn = button("单测 Z 回零", self.home_z)
         self.z_cfg_probe_btn = button("向下测高调试", self.probe_z, "stop")
         for b in (self.z_cfg_read_btn, self.z_cfg_apply_btn, self.z_cfg_home_btn, self.z_cfg_probe_btn):
@@ -1293,7 +1324,7 @@ class MainWindow(QMainWindow):
             val = self.z_cfg_values.get(key, 0)
             lbl.setText(f"{float(val):.1f} {unit}" if is_float else f"{int(round(val))} {unit}")
         if hasattr(self, "z_cfg_apply_btn"):
-            self.z_cfg_apply_btn.setText("应用阈值*" if self.z_cfg_dirty else "应用阈值")
+            self.z_cfg_apply_btn.setText("保存并应用*" if self.z_cfg_dirty else "保存并应用")
 
     def read_z_config(self):
         self.z_cfg_dirty = False
@@ -1301,11 +1332,16 @@ class MainWindow(QMainWindow):
         return self.controller.query_z_config()
 
     def apply_z_config(self):
-        payload = {k: self.z_cfg_values[k] for k in self.z_cfg_specs}
+        snap = self.controller.snapshot()
+        has_xy_oc = snap["info"].get("XY_OC") == "1"
+        payload = {k: self.z_cfg_values[k] for k in self.z_cfg_specs
+                   if has_xy_oc or k not in ("XYMA", "XYMS")}
         ok = self.controller.set_z_config(**payload)
         if ok:
             self.z_cfg_dirty = False
             self._sync_z_cfg_labels()
+            if (not self.preview) or (self.settings_path is not None):
+                self.write_settings()
         return ok
 
     def home_z(self):
@@ -1478,9 +1514,11 @@ class MainWindow(QMainWindow):
             self.write_settings()
 
     def write_settings(self):
+        thresholds = {k: self.z_cfg_values[k] for k in self.z_cfg_specs if k in self.z_cfg_values}
         device_settings.save({"sleep_minutes": self.sleep_minutes,
                               "camera_tier": self.camera_tier,
-                              "rgb_sleep_off": self.rgb_sleep_off}, self.settings_path)
+                              "rgb_sleep_off": self.rgb_sleep_off,
+                              "thresholds": thresholds}, self.settings_path)
 
     def camera_capture(self):
         if self.camera is None:
@@ -1769,13 +1807,58 @@ class MainWindow(QMainWindow):
                 widget.setText("—")
             widget.setStyleSheet("" if ready else "color: #a9b1b4;")
         has_z_cur = state["info"].get("Z_CUR") == "1"
+        if not ready:
+            self._z_cfg_synced_conn = False
+        elif has_z_cur and not self._z_cfg_synced_conn and not state["busy"] and not self.z_cfg_dirty:
+            if self.controller.query_z_config():
+                self._z_cfg_synced_conn = True
         if state.get("z_config_seq", 0) != self.z_cfg_seq:
             self.z_cfg_seq = state.get("z_config_seq", 0)
             if not self.z_cfg_dirty:
                 self.z_cfg_values.update(state.get("z_config") or {})
                 self._sync_z_cfg_labels()
-        raw_zc = tel.get("ZC", "NA")
+                if (not self.preview) or (self.settings_path is not None):
+                    self.write_settings()
         z_cfg = state.get("z_config") or DEFAULT_Z_CONFIG
+        # 刷新 XY 双电机实时相电流胶囊与顶部监测栏
+        m1_ma = m2_ma = None
+        if ready:
+            for raw_k, target_name in (("M1C", "m1"), ("M2C", "m2")):
+                rv = tel.get(raw_k, "NA")
+                if rv not in ("", "NA"):
+                    try:
+                        if target_name == "m1":
+                            m1_ma = int(rv)
+                        else:
+                            m2_ma = int(rv)
+                    except ValueError:
+                        pass
+        xy_oc_ma = int(self.z_cfg_values.get("XYMA", z_cfg.get("XYMA", 900)))
+        if m1_ma is not None or m2_ma is not None:
+            m1_s = str(m1_ma) if m1_ma is not None else "—"
+            m2_s = str(m2_ma) if m2_ma is not None else "—"
+            peak_xy = max(m1_ma or 0, m2_ma or 0)
+            self.xy_current_badge.setText(f"M1 {m1_s} / M2 {m2_s} mA")
+            self.xy_cfg_cur_label.setText(f"XY：M1 {m1_s} / M2 {m2_s} mA")
+            if peak_xy >= xy_oc_ma:
+                self.xy_current_badge.setStyleSheet(
+                    "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
+                )
+                self.xy_cfg_cur_label.setStyleSheet("color: #f87171; font-size: 14px; font-weight: 700;")
+            elif peak_xy >= int(xy_oc_ma * 0.75):
+                self.xy_current_badge.setStyleSheet(
+                    "background: #fff1db; color: #b54708; border: 1px solid #edd0a0; font-weight: 700;"
+                )
+                self.xy_cfg_cur_label.setStyleSheet("color: #fbbf24; font-size: 14px; font-weight: 700;")
+            else:
+                self.xy_current_badge.setStyleSheet("")
+                self.xy_cfg_cur_label.setStyleSheet("color: #6ee7b7; font-size: 14px; font-weight: 700;")
+        else:
+            self.xy_current_badge.setText("M1 — / M2 — mA")
+            self.xy_current_badge.setStyleSheet("background: #f2f4f4; color: #8c9ca1; border: 1px solid #e3e9ea;")
+            self.xy_cfg_cur_label.setText("XY：M1 — / M2 — mA")
+            self.xy_cfg_cur_label.setStyleSheet("color: #9eb7bb; font-size: 14px; font-weight: 700;")
+        raw_zc = tel.get("ZC", "NA")
         zc_ma = None
         if ready and raw_zc not in ("", "NA"):
             try:
@@ -1815,30 +1898,29 @@ class MainWindow(QMainWindow):
             self.z_status_label.setText("12 mm/圈 · 状态未就绪")
             self.z_status_label.setStyleSheet("")
         # 同步刷新系统设置「回零与阈值」页签的顶部实时栏
-        if zc_ma is not None:
-            self.z_cfg_cur_label.setText(f"Z 相电流：{zc_ma} mA")
-            if zc_ma >= int(self.z_cfg_values.get("HMA", 300)):
-                self.z_cfg_cur_label.setStyleSheet("color: #f87171; font-size: 15px; font-weight: 700;")
-            elif zc_ma >= int(self.z_cfg_values.get("PMA", 250)):
-                self.z_cfg_cur_label.setStyleSheet("color: #fbbf24; font-size: 15px; font-weight: 700;")
-            else:
-                self.z_cfg_cur_label.setStyleSheet("color: #6ee7b7; font-size: 15px; font-weight: 700;")
-        else:
-            self.z_cfg_cur_label.setText("Z 相电流：— mA")
-            self.z_cfg_cur_label.setStyleSheet("color: #9eb7bb; font-size: 15px; font-weight: 700;")
         try:
             zm_live = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
-            zh_brief = "回零中" if zs_code == "HOME" else "测高中" if zs_code == "PROBE" else ("上限保护" if zh_ok else "未回零")
-            self.z_cfg_pos_label.setText(f"Z 位置：{zm_live:.1f} mm（{zh_brief}）")
+            zm_str = f"{zm_live:.1f} mm"
         except (KeyError, ValueError):
-            self.z_cfg_pos_label.setText("Z 位置：— mm")
+            zm_str = "— mm"
+        if zc_ma is not None:
+            self.z_cfg_cur_label.setText(f"Z：{zc_ma} mA · {zm_str}")
+            if zc_ma >= int(self.z_cfg_values.get("HMA", 300)):
+                self.z_cfg_cur_label.setStyleSheet("color: #f87171; font-size: 14px; font-weight: 700;")
+            elif zc_ma >= int(self.z_cfg_values.get("PMA", 250)):
+                self.z_cfg_cur_label.setStyleSheet("color: #fbbf24; font-size: 14px; font-weight: 700;")
+            else:
+                self.z_cfg_cur_label.setStyleSheet("color: #6ee7b7; font-size: 14px; font-weight: 700;")
+        else:
+            self.z_cfg_cur_label.setText(f"Z：— mA · {zm_str}")
+            self.z_cfg_cur_label.setStyleSheet("color: #9eb7bb; font-size: 14px; font-weight: 700;")
         raw_zp = tel.get("ZP", "NA")
         if ready and raw_zp not in ("", "NA"):
-            self.z_cfg_probe_label.setText(f"料板测高：{raw_zp} mm")
-            self.z_cfg_probe_label.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: 700;")
+            self.z_cfg_probe_label.setText(f"测高：{raw_zp} mm")
+            self.z_cfg_probe_label.setStyleSheet("color: #38bdf8; font-size: 14px; font-weight: 700;")
         else:
-            self.z_cfg_probe_label.setText("料板测高：未检测")
-            self.z_cfg_probe_label.setStyleSheet("color: #9eb7bb; font-size: 15px; font-weight: 700;")
+            self.z_cfg_probe_label.setText("测高：未检测")
+            self.z_cfg_probe_label.setStyleSheet("color: #9eb7bb; font-size: 14px; font-weight: 700;")
         has_lim = state["info"].get("LIM") == "1"
         xl_hit = tel.get("XL") == "1"
         yl_hit = tel.get("YL") == "1"

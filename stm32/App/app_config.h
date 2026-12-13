@@ -127,6 +127,18 @@ extern "C" {
 #define GOTO_STEP_DT_MS           20U     /* 轨迹插补周期 20 ms (50 Hz) */
 #define MOTION_MAX_RPM              220U    /* 插补单步转速上限 */
 
+/* XY 轴双电机（M1/M2）实时相电流 (0x27) 过流防撞保护参数（防止限位开关失效） */
+#define XY_CUR_POLL_IDLE_MS         250U    /* 空闲状态 4 Hz 轮询 M1/M2 相电流 */
+#define XY_CUR_POLL_MOTION_MS       40U     /* 运动/回零期间 25 Hz 交错轮询 M1/M2 相电流 */
+#define XY_CUR_STALE_MS             1200U   /* 超过该时间无新采样则遥测显示 NA */
+#define XY_OC_DEFAULT_MA            900U    /* XY 过流防撞相电流阈值默认 900 mA */
+#define XY_OC_MIN_MA                150U
+#define XY_OC_MAX_MA                2500U
+#define XY_OC_DEFAULT_MS            80U     /* XY 过流连续确认时间默认 80 ms */
+#define XY_OC_MIN_MS                20U
+#define XY_OC_MAX_MS                500U
+#define XY_OC_BLANK_MS              200U    /* XY 起步/换向加速电流屏蔽窗，防启动尖峰误触 */
+
 /* 左上角常开限位（PB1=X、PB0=Y，低电平触发）双段自动回零参数 */
 #define HOME_LIMIT_DEBOUNCE_MS      5U      /* 限位 1 kHz 采样连续 5 ms 消抖 */
 #define HOME_STEP_DT_MS             10U     /* 回零步进周期 10 ms (100 Hz) */

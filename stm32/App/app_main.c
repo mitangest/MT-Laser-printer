@@ -8,6 +8,7 @@
 #include "app_main.h"
 #include "FreeRTOS.h"
 #include "app_config.h"
+#include "app_nvm.h"
 #include "app_os.h"
 #include "app_rgb.h"
 #include "bsp_led.h"
@@ -22,6 +23,11 @@
 #include "telemetry.h"
 
 static volatile uint8_t s_usb_ready = 0U;
+
+static void App_ForceLaserOff(void)
+{
+    (void)BspReservedIO_SetLaserDuty(0U);
+}
 
 /* ======================== 顶层初始化 ======================== */
 
@@ -40,12 +46,24 @@ void App_Init(void)
     HostLink_Init();
     Telemetry_Init();
 
-    /* 3. 初始化统一运动状态机仲裁器并注入事件/遥测钩子 */
+    /* 3. 初始化统一运动状态机仲裁器并注入事件/遥测/急停关光钩子 */
     MotionHooks_t motion_hooks = {
         .notify_event  = HostLink_SendEvent,
-        .notify_urgent = Telemetry_RequestUrgent
+        .notify_urgent = Telemetry_RequestUrgent,
+        .laser_off     = App_ForceLaserOff
     };
     Motion_Init(&motion_hooks);
+
+    /* 3.5 从内部 Flash Sector 7 恢复掉电保存的 Z/XY 电流与回零阈值 */
+    {
+        ZCurrentConfig_t      z_nvm;
+        XYOvercurrentConfig_t xy_nvm;
+        if (AppNvm_LoadThresholds(&z_nvm, &xy_nvm) != 0U)
+        {
+            (void)Motion_SetZConfig(&z_nvm);
+            (void)Motion_SetXYOvercurrentConfig(&xy_nvm);
+        }
+    }
 
     /* 4. 预读三路电机真实细分配置 */
     (void)Emm42Motor_ReadConfig(MOTOR_1);

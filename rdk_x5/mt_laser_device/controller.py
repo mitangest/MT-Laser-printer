@@ -23,7 +23,10 @@ DEFAULT_Z_CONFIG = {
     "PMS": 60,
     "PMAX": 180.0,
     "PRET": 2.0,
+    "XYMA": 900,
+    "XYMS": 80,
     "PITCH": 12.0,
+    "NVM": 0,
 }
 
 Z_CFG_INT_BOUNDS = {
@@ -35,6 +38,8 @@ Z_CFG_INT_BOUNDS = {
     "PRPM": (8, 150),
     "PMA": (100, 500),
     "PMS": (20, 500),
+    "XYMA": (150, 2500),
+    "XYMS": (20, 500),
 }
 
 Z_CFG_FLOAT_BOUNDS = {
@@ -63,6 +68,11 @@ def parse_z_config_fields(raw, base=None):
                     result[key] = round(val, 1)
             except (TypeError, ValueError):
                 pass
+    if "NVM" in raw:
+        try:
+            result["NVM"] = 1 if int(raw["NVM"]) != 0 else 0
+        except (TypeError, ValueError):
+            pass
     return result
 
 
@@ -170,11 +180,20 @@ class DeviceController:
                 else:
                     self._message(f"{detail or 'XY'} 自动回零完成，工作原点已校准")
             elif code == "HOME_FAIL":
-                self._message(f"自动回零失败：{detail or '请检查限位开关与电机参数'}")
+                if detail == "XY_OVERCURRENT":
+                    self._message("自动回零失败：XY 触发过流保护（请检查 PB1/PB0 限位开关是否失效或卡阻）")
+                else:
+                    self._message(f"自动回零失败：{detail or '请检查限位开关与电机参数'}")
             elif code == "HOME_ABORT":
                 self._message(f"自动回零已中止（{detail or 'STOP'}）")
             elif code == "HARD_LIMIT":
                 self._message(f"触发硬件限位保护（{detail or 'XY'}），已停机")
+            elif code == "OVERCURRENT":
+                kv = fields(frame[3:]) if len(frame) > 3 else fields(frame[2:])
+                ma_v = kv.get("MA", "—")
+                m1_v = kv.get("M1", "—")
+                m2_v = kv.get("M2", "—")
+                self._message(f"触发 XY 过流防撞保护（峰值 {ma_v} mA，M1={m1_v} / M2={m2_v} mA），已关激光并急停！")
             elif code == "SOFT_LIMIT":
                 if detail == "Z_ORIGIN":
                     self._message("已到达 Z 轴校准原点上限（0.0 mm），禁止继续上升以保护设备")
@@ -418,8 +437,8 @@ class DeviceController:
             if self.state["info"].get("Z_CUR") != "1":
                 self._message("当前 STM32 固件不支持 Z 轴电流参数调试，请先升级固件")
                 return False
-            if self.state["telemetry"].get("ZS") != "IDLE":
-                self._message("Z 轴运动中，无法修改参数")
+            if self.state["telemetry"].get("STATE") != "IDLE" or self.state["telemetry"].get("ZS") != "IDLE":
+                self._message("电机运动中，无法修改阈值参数")
                 return False
             self.pending = (cmd, self.clock())
             return True
@@ -758,7 +777,10 @@ class DeviceController:
                         with self.lock:
                             self.state["z_config"] = parsed
                             self.state["z_config_seq"] = self.state.get("z_config_seq", 0) + 1
-                        self._message("Z 轴参数已读取" if pending[0] == "Z_CFG" else "Z 轴电流参数已应用")
+                        if pending[0] == "Z_CFG":
+                            self._message("阈值参数已从设备读取" + ("（Flash 已保存）" if parsed.get("NVM") else ""))
+                        else:
+                            self._message("阈值已应用并写入 Flash（掉电不丢失）" if parsed.get("NVM") else "阈值已应用")
                     else:
                         self._message("操作已应答")
             finally:

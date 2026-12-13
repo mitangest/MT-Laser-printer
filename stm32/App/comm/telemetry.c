@@ -30,7 +30,7 @@ static float            s_rt_vy_mms    = 0.0f;
 static float            s_rt_spd_mms   = 0.0f;
 static uint16_t         s_rt_rpm_est   = 0U;
 
-static char s_body_buf[256];
+static char s_body_buf[280];
 
 static void FormatFixed1(char *buf, size_t sz, float val)
 {
@@ -84,7 +84,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
     UpdateVelocityEstimate(snap, now);
     uint16_t out_rpm = (snap->rt_rpm != 0U) ? snap->rt_rpm : s_rt_rpm_est;
 
-    char sx[16], sy[16], svx[16], svy[16], sspd[16], szt[16], szm[16], szc[12], szp[16];
+    char sx[16], sy[16], svx[16], svy[16], sspd[16], szt[16], szm[16], szc[12], szp[16], sm1c[12], sm2c[12];
     FormatFixed1(sx,   sizeof(sx),   snap->x_mm);
     FormatFixed1(sy,   sizeof(sy),   snap->y_mm);
     FormatFixed1(svx,  sizeof(svx),  s_rt_vx_mms);
@@ -109,6 +109,24 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
     else
     {
         (void)snprintf(szp, sizeof(szp), "NA");
+    }
+
+    if (snap->m1_current_valid != 0U)
+    {
+        (void)snprintf(sm1c, sizeof(sm1c), "%u", (unsigned)snap->m1_current_ma);
+    }
+    else
+    {
+        (void)snprintf(sm1c, sizeof(sm1c), "NA");
+    }
+
+    if (snap->m2_current_valid != 0U)
+    {
+        (void)snprintf(sm2c, sizeof(sm2c), "%u", (unsigned)snap->m2_current_ma);
+    }
+    else
+    {
+        (void)snprintf(sm2c, sizeof(sm2c), "NA");
     }
 
     const char *zs_str = "IDLE";
@@ -155,7 +173,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZM=%s,ZS=%s,ZH=%u,ZC=%s,ZP=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZM=%s,ZS=%s,ZH=%u,ZC=%s,ZP=%s,M1C=%s,M2C=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
@@ -171,6 +189,8 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         (unsigned)snap->z_homed_ok,
         szc,
         szp,
+        sm1c,
+        sm2c,
         (unsigned)BspReservedIO_GetLaserDuty(),
         (unsigned)BspReservedIO_GetFanEnable(),
         AppRgb_ModeName(rgb.mode),

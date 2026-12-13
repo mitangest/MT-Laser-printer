@@ -59,7 +59,8 @@ def main(argv=None):
     window = MainWindow(controller, PreviewNetworkManager() if args.preview else None,
                         preview=args.preview, windowed=args.windowed or bool(args.screenshots),
                         camera=camera, sleep_minutes=values["sleep_minutes"],
-                        rgb_sleep_off=values.get("rgb_sleep_off", True))
+                        rgb_sleep_off=values.get("rgb_sleep_off", True),
+                        saved_thresholds=values.get("thresholds"))
     window.show()
     shutdown = SignalShutdown(app, window)
     if args.screenshots:

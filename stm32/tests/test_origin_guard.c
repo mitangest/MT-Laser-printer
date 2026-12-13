@@ -17,17 +17,18 @@ static uint8_t  rx_ring[MOTOR_COUNT][256];
 static uint16_t rx_head[MOTOR_COUNT], rx_tail[MOTOR_COUNT];
 
 static float    phys_x = 30.0f, phys_y = 20.0f;
-static uint8_t  drv_z_fail, drv_z_homing;
+static uint8_t  drv_z_fail, drv_z_homing, force_x_lim_broken;
+static uint16_t drv_m1_ma = 220U, drv_m2_ma = 210U;
 static uint32_t drv_z_done_tick;
 static int32_t  m_last_p[MOTOR_COUNT];
 
 static char     evt_log[1024];
-static unsigned urgent_cnt;
+static unsigned urgent_cnt, laser_off_cnt;
 
 uint32_t HAL_GetTick(void) { return sim_tick; }
 void HAL_Delay(uint32_t ms) { sim_tick += ms; }
 
-uint8_t BspReservedIO_IsXLimitTriggered(void) { return (phys_x <= 0.0f) ? 1U : 0U; }
+uint8_t BspReservedIO_IsXLimitTriggered(void) { return (!force_x_lim_broken && phys_x <= 0.0f) ? 1U : 0U; }
 uint8_t BspReservedIO_IsYLimitTriggered(void) { return (phys_y <= 0.0f) ? 1U : 0U; }
 
 static void push_rx(MotorId_t id, const uint8_t *d, uint16_t n)
@@ -106,9 +107,12 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
         uint8_t r[4] = { 0x01U, cmd, fl, 0x6BU };
         push_rx(id, r, 4U);
     }
-    else if ((id == MOTOR_3) && (cmd == EMM_CMD_READ_PHASE_CUR))
+    else if (cmd == EMM_CMD_READ_PHASE_CUR)
     {
-        uint8_t r[5] = { 0x01U, cmd, 0x00U, 0xB4U, 0x6BU }; /* 180 mA */
+        uint16_t ma = 180U;
+        if (id == MOTOR_1) ma = (force_x_lim_broken && phys_x <= 0.0f) ? 1150U : drv_m1_ma;
+        if (id == MOTOR_2) ma = (force_x_lim_broken && phys_x <= 0.0f) ? 1120U : drv_m2_ma;
+        uint8_t r[5] = { 0x01U, cmd, (uint8_t)(ma >> 8), (uint8_t)(ma & 0xFFU), 0x6BU };
         push_rx(id, r, 5U);
     }
     else
@@ -141,6 +145,7 @@ static void on_evt(const char *code, const char *detail)
     }
 }
 static void on_urgent(void) { urgent_cnt++; }
+static void on_laser_off(void) { laser_off_cnt++; }
 
 static void step_all(uint32_t ms)
 {
@@ -164,11 +169,13 @@ static void reset_all(void)
     memset(m_last_p, 0, sizeof(m_last_p));
     phys_x = 18.0f;
     phys_y = 12.0f;
-    drv_z_fail = drv_z_homing = 0U;
+    drv_z_fail = drv_z_homing = force_x_lim_broken = 0U;
+    drv_m1_ma = 220U;
+    drv_m2_ma = 210U;
     evt_log[0] = '\0';
-    urgent_cnt = 0U;
+    urgent_cnt = laser_off_cnt = 0U;
     Emm42Motor_InitAll();
-    MotionHooks_t hooks = { .notify_event = on_evt, .notify_urgent = on_urgent };
+    MotionHooks_t hooks = { .notify_event = on_evt, .notify_urgent = on_urgent, .laser_off = on_laser_off };
     Motion_Init(&hooks);
 }
 
@@ -247,6 +254,37 @@ int main(void)
     assert(fabsf(phys_x - 18.0f) < 0.01f && fabsf(phys_y - 12.0f) < 0.01f);
     assert(strstr(evt_log, "HOME_FAIL:") != NULL);
 
-    puts("origin_guard: XYZ one-click homing sequence (Z->X->Y), Z-fail abort, strict X/Y/Z origin protection & clear passed");
+    /* 5. 限位开关失效场景：回零撞框后 XY 过流保护立即关光、急停双电机并上报 HOME_FAIL + OVERCURRENT */
+    reset_all();
+    force_x_lim_broken = 1U;
+    MotionCmd_t hxy = { .type = MOTION_CMD_HOME, .param_u8 = (uint8_t)HOME_AXES_XY, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&hxy, sim_tick) == HAL_OK);
+    step_all(2500U);
+    Motion_GetSnapshot(&snap);
+    assert(strcmp(snap.state_code, "IDLE") == 0);
+    assert(snap.x_homed_ok == 0U && laser_off_cnt >= 1U);
+    assert(strstr(evt_log, "HOME_FAIL:XY_OVERCURRENT;") != NULL);
+    assert(strstr(evt_log, "OVERCURRENT:XY,MA=1150,M1=1150,M2=1120;") != NULL);
+
+    /* 6. 手动长按期间抗屏蔽窗/短尖峰干扰，持续超阈值后立即急停关光 */
+    reset_all();
+    MotionCmd_t j_r = { .type = MOTION_CMD_REM_HOLD_SET, .hold_dir = COORD_HOLD_RIGHT, .rpm = 60U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&j_r, sim_tick) == HAL_OK);
+    /* 启动前 200 ms 屏蔽窗内尖峰不误触 */
+    drv_m1_ma = 1400U;
+    step_all(140U);
+    drv_m1_ma = 220U;
+    step_all(120U);
+    Motion_GetSnapshot(&snap);
+    assert(strcmp(snap.state_code, "JOG_R") == 0 && laser_off_cnt == 0U);
+    /* 屏蔽窗后持续 150 ms >= 80 ms 过流：必须急停关光 */
+    drv_m2_ma = 1050U;
+    assert(Motion_DispatchCmd(&j_r, sim_tick) == HAL_OK);
+    step_all(200U);
+    Motion_GetSnapshot(&snap);
+    assert(strcmp(snap.state_code, "IDLE") == 0 && laser_off_cnt >= 1U);
+    assert(strstr(evt_log, "OVERCURRENT:XY,MA=1050,") != NULL);
+
+    puts("origin_guard: XYZ one-click homing (Z->X->Y), Z-fail abort, strict X/Y/Z origin protection, XY overcurrent protection & clear passed");
     return 0;
 }

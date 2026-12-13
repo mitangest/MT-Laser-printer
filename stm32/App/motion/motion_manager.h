@@ -19,6 +19,7 @@ typedef struct
 {
     MotionEventCb_t       notify_event;
     MotionUrgentTelemCb_t notify_urgent;
+    void                (*laser_off)(void);
 } MotionHooks_t;
 
 /* 初始化运动状态机与全部下属子模块（CoreXY、Z轴、轨迹插补） */
@@ -47,9 +48,12 @@ MotionMode_t Motion_GetMode(void);
 uint8_t      Motion_IsAllEnabled(void);
 void         Motion_GetSnapshot(MotionSnapshot_t *out);
 
-/* Z 轴电流检测参数读写（线程安全） */
+/* Z 轴与 XY 过流检测参数读写（线程安全） */
 void              Motion_GetZConfig(ZCurrentConfig_t *out_cfg);
 HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg);
+void              Motion_GetXYOvercurrentConfig(XYOvercurrentConfig_t *out_cfg);
+uint8_t           Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg);
+HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg);
 
 #ifdef __cplusplus
 }

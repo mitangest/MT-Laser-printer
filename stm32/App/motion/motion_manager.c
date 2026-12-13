@@ -15,6 +15,7 @@
 #include "motion_traj.h"
 #include "z_axis_ctrl.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /* ======================== 内部运行状态结构体 ======================== */
@@ -47,7 +48,17 @@ typedef struct
     uint16_t       rt_rpm;
 
     /* 一键回零串联阶段（0=空闲, 1=先Z向上碰撞回零, 2=再XY限位回零） */
-    uint8_t        home_xyz_stage;
+    uint8_t               home_xyz_stage;
+
+    /* XY 双电机（M1/M2）实时相电流与过流防撞保护状态 */
+    XYOvercurrentConfig_t xy_oc_cfg;
+    uint32_t              last_xy_cur_poll_ms;
+    uint8_t               xy_moving_prev;
+    uint32_t              xy_move_start_ms;
+    uint8_t               xy_oc_active;
+    uint32_t              xy_oc_since_ms;
+    uint32_t              last_m1_cur_seq;
+    uint32_t              last_m2_cur_seq;
 
     /* 保活与配置重试计时器 */
     uint32_t       last_guard_tick;
@@ -58,6 +69,9 @@ static MotionMgrCtx_t s_mgr;
 
 static void SetAllEnable(uint8_t enable);
 static void ToggleAllEnable(void);
+static void ResetHoldMotionState(uint8_t clear_remote);
+static void LatchAllAbortPositions(uint32_t now);
+static void Bridge_StopXYMotors(void);
 
 /* ======================== Hook 转发辅助 ======================== */
 
@@ -75,6 +89,136 @@ static void HookNotifyUrgent(void)
     {
         s_mgr.hooks.notify_urgent();
     }
+}
+
+static void HookLaserOff(void)
+{
+    if (s_mgr.hooks.laser_off != NULL)
+    {
+        s_mgr.hooks.laser_off();
+    }
+}
+
+static uint8_t GetMotorLiveCurrentMa(MotorId_t id, uint32_t now, uint16_t *out_ma)
+{
+    const MotorState_t *st = Emm42Motor_GetState(id);
+    if ((st == NULL) || (st->phase_current_valid == 0U))
+    {
+        return 0U;
+    }
+    if ((uint32_t)(now - st->phase_current_tick) > XY_CUR_STALE_MS)
+    {
+        return 0U;
+    }
+    if (out_ma != NULL)
+    {
+        *out_ma = st->phase_current_ma;
+    }
+    return 1U;
+}
+
+/* 1 ms 高频 XY 双电机过流防撞检测：防止限位开关失效或机架/夹具碰撞损坏电机与同步带 */
+static void EvaluateXYOvercurrent(uint32_t now)
+{
+    uint8_t xy_moving = ((Homing_IsActive() != 0U) ||
+                         (MotionTraj_IsGotoActive() != 0U) ||
+                         (s_mgr.hold_dir != COORD_HOLD_NONE)) ? 1U : 0U;
+
+    const MotorState_t *m1 = Emm42Motor_GetState(MOTOR_1);
+    const MotorState_t *m2 = Emm42Motor_GetState(MOTOR_2);
+
+    if (xy_moving == 0U)
+    {
+        s_mgr.xy_moving_prev = 0U;
+        s_mgr.xy_oc_active   = 0U;
+        return;
+    }
+
+    if (s_mgr.xy_moving_prev == 0U)
+    {
+        s_mgr.xy_moving_prev   = 1U;
+        s_mgr.xy_move_start_ms = now;
+        s_mgr.xy_oc_active     = 0U;
+        s_mgr.last_m1_cur_seq  = (m1 != NULL) ? m1->phase_current_seq : 0UL;
+        s_mgr.last_m2_cur_seq  = (m2 != NULL) ? m2->phase_current_seq : 0UL;
+        return;
+    }
+
+    uint8_t stall_prot = (((m1 != NULL) && (m1->stall_protect_flag != 0U)) ||
+                          ((m2 != NULL) && (m2->stall_protect_flag != 0U))) ? 1U : 0U;
+    uint8_t has_new_sample = (((m1 != NULL) && (m1->phase_current_seq != s_mgr.last_m1_cur_seq)) ||
+                              ((m2 != NULL) && (m2->phase_current_seq != s_mgr.last_m2_cur_seq))) ? 1U : 0U;
+
+    if ((stall_prot == 0U) && (has_new_sample == 0U))
+    {
+        return;
+    }
+
+    if (m1 != NULL) s_mgr.last_m1_cur_seq = m1->phase_current_seq;
+    if (m2 != NULL) s_mgr.last_m2_cur_seq = m2->phase_current_seq;
+
+    uint16_t m1_ma = 0U, m2_ma = 0U;
+    uint8_t m1_ok = GetMotorLiveCurrentMa(MOTOR_1, now, &m1_ma);
+    uint8_t m2_ok = GetMotorLiveCurrentMa(MOTOR_2, now, &m2_ma);
+    uint16_t peak_ma = (m1_ok ? m1_ma : 0U);
+    if ((m2_ok != 0U) && (m2_ma > peak_ma))
+    {
+        peak_ma = m2_ma;
+    }
+
+    uint8_t tripped = 0U;
+    if (stall_prot != 0U)
+    {
+        tripped = 1U;
+    }
+    else if ((uint32_t)(now - s_mgr.xy_move_start_ms) >= XY_OC_BLANK_MS)
+    {
+        if (peak_ma >= s_mgr.xy_oc_cfg.oc_ma)
+        {
+            if (s_mgr.xy_oc_active == 0U)
+            {
+                s_mgr.xy_oc_active   = 1U;
+                s_mgr.xy_oc_since_ms = now;
+            }
+            if ((uint32_t)(now - s_mgr.xy_oc_since_ms) >= (uint32_t)s_mgr.xy_oc_cfg.oc_ms)
+            {
+                tripped = 1U;
+            }
+        }
+        else
+        {
+            s_mgr.xy_oc_active = 0U;
+        }
+    }
+
+    if (tripped == 0U)
+    {
+        return;
+    }
+
+    /* 触发 XY 过流防撞急停：立刻关激光、急停双电机、中止当前运动/回零并上报事件 */
+    HookLaserOff();
+    uint8_t was_homing = Homing_IsActive();
+    LatchAllAbortPositions(now);
+    Bridge_StopXYMotors();
+    MotionTraj_GotoForceIdle();
+    ResetHoldMotionState(1U);
+    s_mgr.coord_wait_release = 1U;
+    s_mgr.home_xyz_stage     = 0U;
+    s_mgr.xy_moving_prev     = 0U;
+    s_mgr.xy_oc_active       = 0U;
+
+    if (was_homing != 0U)
+    {
+        Homing_Abort(0U, NULL);
+        HookNotifyEvent("HOME_FAIL", "XY_OVERCURRENT");
+    }
+
+    char detail[56];
+    (void)snprintf(detail, sizeof(detail), "XY,MA=%u,M1=%u,M2=%u",
+                   (unsigned)peak_ma, (unsigned)(m1_ok ? m1_ma : 0U), (unsigned)(m2_ok ? m2_ma : 0U));
+    HookNotifyEvent("OVERCURRENT", detail);
+    HookNotifyUrgent();
 }
 
 /* ======================== 内部状态清理与坐标锁存 ======================== */
@@ -569,6 +713,8 @@ void Motion_Init(const MotionHooks_t *hooks)
     }
 
     s_mgr.rem_hold_rpm        = COORD_HOLD_RPM;
+    s_mgr.xy_oc_cfg.oc_ma     = XY_OC_DEFAULT_MA;
+    s_mgr.xy_oc_cfg.oc_ms     = XY_OC_DEFAULT_MS;
     s_mgr.user_touched_enable = 1U;
     s_mgr.last_guard_tick     = HAL_GetTick();
     s_mgr.last_cfg_retry_tick = s_mgr.last_guard_tick;
@@ -602,9 +748,10 @@ void Motion_SafetyTick(uint32_t now)
 {
     AppOs_LockMotion();
 
-    /* 1 ms 高频采样 PB1(X)/PB0(Y) 限位开关并处理回零触碰瞬间刹停，同时监控 Z 下探相电流 */
+    /* 1 ms 高频采样 PB1(X)/PB0(Y) 限位开关并监控 Z 下探相电流与 XY 过流防撞 */
     Homing_SafetyTick(now);
     ZAxis_SafetyTick(now);
+    EvaluateXYOvercurrent(now);
 
     /* 非回零期间的硬限位碰撞防护：仅在朝向限位 (-X/-Y) 运动时急停，允许反向 (+X/+Y) 脱离 */
     if (Homing_IsActive() == 0U)
@@ -652,10 +799,43 @@ void Motion_SafetyTick(uint32_t now)
 void Motion_ControlTick(uint32_t now)
 {
     AppOs_LockMotion();
-    Homing_Update(now);
-    CoordHold_Update(now);
+
+    /* XY 双电机 (USART6/USART3) 相电流 0x27 交错轮询：
+     *   - 运动/回零期间每 40 ms 让出 1 拍发 0x27，下拍自动补齐 dt_ms，保证帧间串口空闲间隔零粘包；
+     *   - 空闲期间 4 Hz 低负载轮询，实时提供 M1/M2 相电流遥测。
+     */
+    uint8_t xy_moving = ((Homing_IsActive() != 0U) ||
+                         (MotionTraj_IsGotoActive() != 0U) ||
+                         (s_mgr.hold_dir != COORD_HOLD_NONE)) ? 1U : 0U;
+    uint8_t polled_xy_cur = 0U;
+    if ((xy_moving != 0U) && ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= XY_CUR_POLL_MOTION_MS))
+    {
+        if ((BspUart_IsTxReady(BSP_UART_M1) != 0U) && (BspUart_IsTxReady(BSP_UART_M2) != 0U))
+        {
+            s_mgr.last_xy_cur_poll_ms = now;
+            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_1);
+            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_2);
+            polled_xy_cur = 1U;
+        }
+    }
+    else if ((xy_moving == 0U) && (s_mgr.home_xyz_stage == 0U) &&
+             ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= XY_CUR_POLL_IDLE_MS))
+    {
+        if ((BspUart_IsTxReady(BSP_UART_M1) != 0U) && (BspUart_IsTxReady(BSP_UART_M2) != 0U))
+        {
+            s_mgr.last_xy_cur_poll_ms = now;
+            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_1);
+            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_2);
+        }
+    }
+
+    if (polled_xy_cur == 0U)
+    {
+        Homing_Update(now);
+        CoordHold_Update(now);
+        MotionTraj_GotoUpdate(now);
+    }
     ZAxis_Update(now);
-    MotionTraj_GotoUpdate(now);
     AppOs_UnlockMotion();
 }
 
@@ -1044,9 +1224,13 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
     out->z_homed_ok      = ZAxis_IsHomed();
     out->z_current_ma    = 0U;
     out->z_current_valid = ZAxis_GetLiveCurrentMa(now, &out->z_current_ma);
-    out->z_probe_mm      = 0.0f;
-    out->z_probe_valid   = ZAxis_GetLastProbeMm(&out->z_probe_mm, NULL);
-    out->rt_rpm          = s_mgr.rt_rpm;
+    out->z_probe_mm       = 0.0f;
+    out->z_probe_valid    = ZAxis_GetLastProbeMm(&out->z_probe_mm, NULL);
+    out->m1_current_ma    = 0U;
+    out->m1_current_valid = GetMotorLiveCurrentMa(MOTOR_1, now, &out->m1_current_ma);
+    out->m2_current_ma    = 0U;
+    out->m2_current_valid = GetMotorLiveCurrentMa(MOTOR_2, now, &out->m2_current_ma);
+    out->rt_rpm           = s_mgr.rt_rpm;
     out->locked          = ((s_mgr.all_enabled != 0U) || (Emm42Motor_IsAnyEnabled() != 0U)) ? 1U : 0U;
     out->origin_valid    = kin->origin_valid;
     out->x_homed_ok      = kin->x_homed_ok;
@@ -1070,6 +1254,41 @@ HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg)
     HAL_StatusTypeDef ret = ZAxis_SetConfig(cfg);
     AppOs_UnlockMotion();
     return ret;
+}
+
+void Motion_GetXYOvercurrentConfig(XYOvercurrentConfig_t *out_cfg)
+{
+    if (out_cfg == NULL) return;
+    AppOs_LockMotion();
+    *out_cfg = s_mgr.xy_oc_cfg;
+    AppOs_UnlockMotion();
+}
+
+uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg)
+{
+    if (cfg == NULL) return 0U;
+    if ((cfg->oc_ma < XY_OC_MIN_MA) || (cfg->oc_ma > XY_OC_MAX_MA)) return 0U;
+    if ((cfg->oc_ms < XY_OC_MIN_MS) || (cfg->oc_ms > XY_OC_MAX_MS)) return 0U;
+    return 1U;
+}
+
+HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg)
+{
+    AppOs_LockMotion();
+    if ((Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U) ||
+        (MotionTraj_IsGotoActive() != 0U) || (s_mgr.hold_dir != COORD_HOLD_NONE))
+    {
+        AppOs_UnlockMotion();
+        return HAL_BUSY;
+    }
+    if (Motion_ValidateXYOvercurrentConfig(cfg) == 0U)
+    {
+        AppOs_UnlockMotion();
+        return HAL_ERROR;
+    }
+    s_mgr.xy_oc_cfg = *cfg;
+    AppOs_UnlockMotion();
+    return HAL_OK;
 }
 
 /* ======================== 内部电机使能与急停 ======================== */

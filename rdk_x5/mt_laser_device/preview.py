@@ -68,14 +68,15 @@ class PreviewController(DeviceController):
         self._update(connection="ready", port="/dev/ttyACM0", serial="MT24001236",
                      info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
                            "LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
-                           "Z_CUR": "1", "Z_PITCH": "12.0"},
+                           "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.0", "ZM": "0.0", "ORG": "1",
                                 "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
                                 "ZH": "0", "ZC": "185", "ZP": "NA",
+                                "M1C": "120", "M2C": "115",
                                 "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE",
                                 "TEMP": "24.6"},
-                     z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=1,
+                     z_config={**DEFAULT_Z_CONFIG, "NVM": 1}, z_config_seq=1,
                      telemetry_at=time.monotonic(), message="预览模式 · 不连接硬件")
 
     def _sync_preview_rgb(self):
@@ -203,9 +204,10 @@ class PreviewController(DeviceController):
             else:
                 return False
         with self.lock:
+            updated["NVM"] = 1
             self.state["z_config"] = updated
             self.state["z_config_seq"] = self.state.get("z_config_seq", 0) + 1
-        self._message("预览操作：Z 轴电流参数已应用")
+        self._message("预览操作：阈值已应用并写入 Flash（掉电不丢失）")
         return True
 
     def set_fan(self, enabled):

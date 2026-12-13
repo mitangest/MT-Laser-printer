@@ -7,6 +7,7 @@
 
 #include "host_link.h"
 #include "app_config.h"
+#include "app_nvm.h"
 #include "app_os.h"
 #include "app_rgb.h"
 #include "app_types.h"
@@ -237,7 +238,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[240];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)Z_LEAD_MM_PER_REV,
@@ -642,10 +643,11 @@ static void Cmd_ZZero(uint32_t seq, const char *arg, uint32_t now)
     ReplyMotionStatus(seq, "Z_ZERO", st);
 }
 
-static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg)
+static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg,
+                              const XYOvercurrentConfig_t *xy_cfg, uint8_t saved_nvm)
 {
     (void)snprintf(buf, sz,
-                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%.1f,PRPM=%u,PMA=%u,PMS=%u,PMAX=%.1f,PRET=%.1f,PITCH=%.1f",
+                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%.1f,PRPM=%u,PMA=%u,PMS=%u,PMAX=%.1f,PRET=%.1f,XYMA=%u,XYMS=%u,PITCH=%.1f,NVM=%u",
                    (unsigned)cfg->home_rpm,
                    (unsigned)cfg->home_sl_ma,
                    (unsigned)cfg->home_sl_ms,
@@ -657,7 +659,10 @@ static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg)
                    (unsigned)cfg->probe_ms,
                    (double)cfg->probe_max_mm,
                    (double)cfg->probe_retract_mm,
-                   (double)Z_LEAD_MM_PER_REV);
+                   (unsigned)xy_cfg->oc_ma,
+                   (unsigned)xy_cfg->oc_ms,
+                   (double)Z_LEAD_MM_PER_REV,
+                   (unsigned)saved_nvm);
 }
 
 static void Cmd_ZHome(uint32_t seq, const char *arg, uint32_t now)
@@ -717,10 +722,14 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)now;
     ZCurrentConfig_t cfg;
+    XYOvercurrentConfig_t xy_cfg;
     Motion_GetZConfig(&cfg);
+    Motion_GetXYOvercurrentConfig(&xy_cfg);
+    uint8_t saved_nvm = AppNvm_HasValidRecord();
 
     if ((arg != NULL) && (arg[0] != '\0'))
     {
+        ZCurrentConfig_t prev_z = cfg;
         const char *p = arg;
         while (*p != '\0')
         {
@@ -744,9 +753,9 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
                     HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "BAD_Z_CFG_VAL");
                     return;
                 }
-                if (klen == 5U)                     cfg.home_backoff_mm  = fval;
+                if (klen == 5U)                       cfg.home_backoff_mm  = fval;
                 else if (strncmp(p, "PMAX", 4U) == 0) cfg.probe_max_mm     = fval;
-                else                                cfg.probe_retract_mm = fval;
+                else                                  cfg.probe_retract_mm = fval;
             }
             else
             {
@@ -780,6 +789,8 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
                     else if (klen == 4U && strncmp(p, "PRPM", 4U) == 0) cfg.probe_rpm   = (uint16_t)ival;
                     else if (klen == 3U && strncmp(p, "PMA", 3U) == 0)  cfg.probe_ma    = (uint16_t)ival;
                     else if (klen == 3U && strncmp(p, "PMS", 3U) == 0)  cfg.probe_ms    = (uint16_t)ival;
+                    else if (klen == 4U && strncmp(p, "XYMA", 4U) == 0) xy_cfg.oc_ma    = (uint16_t)ival;
+                    else if (klen == 4U && strncmp(p, "XYMS", 4U) == 0) xy_cfg.oc_ms    = (uint16_t)ival;
                     else
                     {
                         HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "UNKNOWN_Z_KEY");
@@ -805,6 +816,11 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
             }
         }
 
+        if (Motion_ValidateXYOvercurrentConfig(&xy_cfg) == 0U)
+        {
+            HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+            return;
+        }
         HAL_StatusTypeDef st = Motion_SetZConfig(&cfg);
         if (st == HAL_BUSY)
         {
@@ -816,11 +832,21 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
             HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
             return;
         }
+        HAL_StatusTypeDef xyst = Motion_SetXYOvercurrentConfig(&xy_cfg);
+        if (xyst != HAL_OK)
+        {
+            (void)Motion_SetZConfig(&prev_z);
+            HostLink_SendNak(seq, "Z_CFG", (xyst == HAL_BUSY) ? HOST_ERR_BUSY : HOST_ERR_BAD_ARG,
+                             (xyst == HAL_BUSY) ? "XY_BUSY" : "Z_CFG_RANGE");
+            return;
+        }
         Motion_GetZConfig(&cfg);
+        Motion_GetXYOvercurrentConfig(&xy_cfg);
+        saved_nvm = AppNvm_SaveThresholds(&cfg, &xy_cfg);
     }
 
-    char extra[160];
-    FormatZCfgSummary(extra, sizeof(extra), &cfg);
+    char extra[200];
+    FormatZCfgSummary(extra, sizeof(extra), &cfg, &xy_cfg, saved_nvm);
     HostLink_SendAck(seq, "Z_CFG", extra);
 }
 
