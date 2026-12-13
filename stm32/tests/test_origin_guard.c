@@ -20,7 +20,32 @@ static float    phys_x = 30.0f, phys_y = 20.0f;
 static uint8_t  drv_z_fail, drv_z_homing, force_x_lim_broken;
 static uint16_t drv_m1_ma = 220U, drv_m2_ma = 210U;
 static uint32_t drv_z_done_tick;
-static int32_t  m_last_p[MOTOR_COUNT];
+
+typedef struct
+{
+    double   pos_p;
+    int32_t  target_p;
+    uint16_t target_rpm;
+    uint8_t  acc;
+    double   cur_rpm;
+    uint8_t  moving;
+} SimMotor_t;
+
+static SimMotor_t sim_m[MOTOR_COUNT];
+
+/* 记录 0xFD / 0x27 时间戳与参数，用于验证 0 丢拍、>=4ms 帧间空闲、无超速与软启动 */
+#define MAX_TX_LOG 512U
+typedef struct
+{
+    uint32_t tick;
+    uint8_t  cmd;
+    uint16_t rpm;
+    uint8_t  acc;
+    int32_t  target_p;
+} TxLogEntry_t;
+
+static TxLogEntry_t tx_log[MOTOR_COUNT][MAX_TX_LOG];
+static unsigned     tx_log_cnt[MOTOR_COUNT];
 
 static char     evt_log[1024];
 static unsigned urgent_cnt, laser_off_cnt;
@@ -42,6 +67,19 @@ static void push_rx(MotorId_t id, const uint8_t *d, uint16_t n)
     }
 }
 
+static void record_tx(MotorId_t id, uint8_t cmd, uint16_t rpm, uint8_t acc, int32_t target_p)
+{
+    if ((id < MOTOR_COUNT) && (tx_log_cnt[id] < MAX_TX_LOG))
+    {
+        TxLogEntry_t *e = &tx_log[id][tx_log_cnt[id]++];
+        e->tick     = sim_tick;
+        e->cmd      = cmd;
+        e->rpm      = rpm;
+        e->acc      = acc;
+        e->target_p = target_p;
+    }
+}
+
 static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
 {
     if ((ch >= BSP_UART_COUNT) || (len < 3U)) return;
@@ -50,32 +88,44 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
 
     if (cmd == EMM_CMD_CLEAR_POS)
     {
-        m_last_p[id] = 0;
+        sim_m[id].pos_p      = 0.0;
+        sim_m[id].target_p   = 0;
+        sim_m[id].cur_rpm    = 0.0;
+        sim_m[id].moving     = 0U;
+        uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
+        push_rx(id, r, 4U);
+    }
+    else if (cmd == EMM_CMD_STOP_NOW)
+    {
+        sim_m[id].target_p = (int32_t)llround(sim_m[id].pos_p);
+        sim_m[id].cur_rpm  = 0.0;
+        sim_m[id].moving   = 0U;
         uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
         push_rx(id, r, 4U);
     }
     else if (cmd == EMM_CMD_POS_CTRL)
     {
-        uint8_t hw_dir = buf[2];
+        uint8_t  hw_dir = buf[2];
+        uint16_t rpm    = (uint16_t)(((uint16_t)buf[3] << 8) | (uint16_t)buf[4]);
+        uint8_t  acc    = buf[5];
         uint32_t pulses = ((uint32_t)buf[6] << 24) | ((uint32_t)buf[7] << 16) |
                           ((uint32_t)buf[8] << 8)  | (uint32_t)buf[9];
-        int32_t sp = (hw_dir != 0U) ? (int32_t)pulses : -(int32_t)pulses;
-        int32_t dp = sp - m_last_p[id];
-        m_last_p[id] = sp;
-        /* 从 M1/M2 反推 CoreXY 物理位移 */
-        float dmm = ((float)dp / (float)MOTOR_PULSES_PER_REV) * COREXY_BELT_MM_PER_REV;
-        if (id == MOTOR_1)
+        uint8_t  is_abs = buf[10];
+        int32_t sp;
+        if (id == MOTOR_3)
         {
-            /* M1 = -(dx) - dy (COREXY_INVERT_X=1) */
-            phys_x -= 0.5f * dmm;
-            phys_y -= 0.5f * dmm;
+            sp = (hw_dir == 0U) ? (int32_t)pulses : -(int32_t)pulses;
         }
-        else if (id == MOTOR_2)
+        else
         {
-            /* M2 = -(dx) + dy */
-            phys_x -= 0.5f * dmm;
-            phys_y += 0.5f * dmm;
+            sp = (hw_dir != 0U) ? (int32_t)pulses : -(int32_t)pulses;
         }
+        int32_t tp = (is_abs != 0U) ? sp : ((int32_t)llround(sim_m[id].pos_p) + sp);
+        sim_m[id].target_p   = tp;
+        sim_m[id].target_rpm = rpm;
+        sim_m[id].acc        = acc;
+        sim_m[id].moving     = 1U;
+        record_tx(id, cmd, rpm, acc, tp);
         uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
         push_rx(id, r, 4U);
     }
@@ -109,6 +159,7 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
     }
     else if (cmd == EMM_CMD_READ_PHASE_CUR)
     {
+        record_tx(id, cmd, 0U, 0U, 0);
         uint16_t ma = 180U;
         if (id == MOTOR_1) ma = (force_x_lim_broken && phys_x <= 0.0f) ? 1150U : drv_m1_ma;
         if (id == MOTOR_2) ma = (force_x_lim_broken && phys_x <= 0.0f) ? 1120U : drv_m2_ma;
@@ -119,6 +170,68 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
     {
         uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
         push_rx(id, r, 4U);
+    }
+}
+
+static void sim_motors_tick_1ms(void)
+{
+    for (uint8_t i = 0U; i < (uint8_t)MOTOR_COUNT; i++)
+    {
+        SimMotor_t *m = &sim_m[i];
+        if (m->moving == 0U) continue;
+        double rem = (double)m->target_p - m->pos_p;
+        if (fabs(rem) < 0.5)
+        {
+            m->pos_p   = (double)m->target_p;
+            m->cur_rpm = 0.0;
+            m->moving  = 0U;
+            continue;
+        }
+        if (m->acc == 0U)
+        {
+            m->cur_rpm = (double)m->target_rpm;
+        }
+        else
+        {
+            double accel_rpm_ms = 1.0 / ((double)(256U - (uint32_t)m->acc) * 0.05);
+            double v_p_ms       = (m->cur_rpm * (double)MOTOR_PULSES_PER_REV) / 60000.0;
+            double t_stop_ms    = m->cur_rpm / accel_rpm_ms;
+            double d_stop_p     = 0.5 * v_p_ms * t_stop_ms;
+            if ((fabs(rem) <= d_stop_p) && (m->cur_rpm > accel_rpm_ms))
+            {
+                m->cur_rpm -= accel_rpm_ms;
+                if (m->cur_rpm < 2.0) m->cur_rpm = 2.0;
+            }
+            else if (m->cur_rpm < (double)m->target_rpm)
+            {
+                m->cur_rpm += accel_rpm_ms;
+                if (m->cur_rpm > (double)m->target_rpm) m->cur_rpm = (double)m->target_rpm;
+            }
+            else
+            {
+                m->cur_rpm = (double)m->target_rpm;
+            }
+        }
+        double step_p = (m->cur_rpm * (double)MOTOR_PULSES_PER_REV) / 60000.0;
+        if (step_p >= fabs(rem))
+        {
+            step_p     = fabs(rem);
+            m->moving  = 0U;
+            m->cur_rpm = 0.0;
+        }
+        double dp = (rem > 0.0) ? step_p : -step_p;
+        m->pos_p += dp;
+        float dmm = (float)((dp / (double)MOTOR_PULSES_PER_REV) * (double)COREXY_BELT_MM_PER_REV);
+        if (i == (uint8_t)MOTOR_1)
+        {
+            phys_x -= 0.5f * dmm;
+            phys_y -= 0.5f * dmm;
+        }
+        else if (i == (uint8_t)MOTOR_2)
+        {
+            phys_x -= 0.5f * dmm;
+            phys_y += 0.5f * dmm;
+        }
     }
 }
 
@@ -152,6 +265,7 @@ static void step_all(uint32_t ms)
     for (uint32_t i = 0U; i < ms; i++)
     {
         sim_tick++;
+        sim_motors_tick_1ms();
         Emm42Motor_ProcessAllRx(sim_tick);
         Motion_SafetyTick(sim_tick);
         if ((sim_tick % 10U) == 0U)
@@ -161,12 +275,35 @@ static void step_all(uint32_t ms)
     }
 }
 
+static void clear_tx_log(void)
+{
+    memset(tx_log, 0, sizeof(tx_log));
+    memset(tx_log_cnt, 0, sizeof(tx_log_cnt));
+}
+
+static void assert_min_fd_27_gap(MotorId_t id, uint32_t min_gap_ms)
+{
+    for (unsigned i = 0U; i < tx_log_cnt[id]; i++)
+    {
+        if (tx_log[id][i].cmd != EMM_CMD_READ_PHASE_CUR) continue;
+        for (unsigned j = 0U; j < tx_log_cnt[id]; j++)
+        {
+            if (tx_log[id][j].cmd != EMM_CMD_POS_CTRL) continue;
+            uint32_t diff = (tx_log[id][i].tick >= tx_log[id][j].tick)
+                                ? (tx_log[id][i].tick - tx_log[id][j].tick)
+                                : (tx_log[id][j].tick - tx_log[id][i].tick);
+            assert(diff >= min_gap_ms);
+        }
+    }
+}
+
 static void reset_all(void)
 {
     sim_tick = 100U;
     memset(rx_head, 0, sizeof(rx_head));
     memset(rx_tail, 0, sizeof(rx_tail));
-    memset(m_last_p, 0, sizeof(m_last_p));
+    memset(sim_m, 0, sizeof(sim_m));
+    clear_tx_log();
     phys_x = 18.0f;
     phys_y = 12.0f;
     drv_z_fail = drv_z_homing = force_x_lim_broken = 0U;
@@ -285,6 +422,159 @@ int main(void)
     assert(strcmp(snap.state_code, "IDLE") == 0 && laser_off_cnt >= 1U);
     assert(strstr(evt_log, "OVERCURRENT:XY,MA=1050,") != NULL);
 
-    puts("origin_guard: XYZ one-click homing (Z->X->Y), Z-fail abort, strict X/Y/Z origin protection, XY overcurrent protection & clear passed");
+    /* 7. 手动长按平滑性全面验收：0x27 中点轮询 0 丢拍、>=4ms 帧间隔、无 1.12x+2 超速、软启动、
+     *    25 ms 前瞻、松手零回抽零漂移收口、HOLD 续租去噪与已校准原点防越界 */
+    reset_all();
+    /* 先完成 XY 回零建立校准原点 (0,0) */
+    MotionCmd_t hxy2 = { .type = MOTION_CMD_HOME, .param_u8 = (uint8_t)HOME_AXES_XY, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&hxy2, sim_tick) == HAL_OK);
+    step_all(6500U);
+    Motion_GetSnapshot(&snap);
+    assert(snap.origin_valid == 1U && fabsf(snap.x_mm) < 0.01f);
+    /* 验证回零全过程 0x27 与 0xFD 间隔 >= 4 ms，且仅下发每阶段单次 0xFD（M1/M2 各 8 帧） */
+    assert_min_fd_27_gap(MOTOR_1, 4U);
+    assert_min_fd_27_gap(MOTOR_2, 4U);
+    {
+        unsigned m1_fd = 0U, m1_27 = 0U;
+        for (unsigned i = 0U; i < tx_log_cnt[MOTOR_1]; i++)
+        {
+            if (tx_log[MOTOR_1][i].cmd == EMM_CMD_POS_CTRL)
+            {
+                assert(tx_log[MOTOR_1][i].acc == HOME_CURVE_ACC);
+                m1_fd++;
+            }
+            else if (tx_log[MOTOR_1][i].cmd == EMM_CMD_READ_PHASE_CUR)
+            {
+                m1_27++;
+            }
+        }
+        assert(m1_fd == 8U && m1_27 >= 20U);
+    }
+
+    /* 手动长按向右 60 RPM 持续 320 ms，中途续租 HOLD 两次 */
+    clear_tx_log();
+    float origin_phys_x = phys_x;
+    MotionCmd_t hold_r = { .type = MOTION_CMD_REM_HOLD_SET, .hold_dir = COORD_HOLD_RIGHT, .rpm = 60U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&hold_r, sim_tick) == HAL_OK);
+    step_all(130U);
+    unsigned urg_before_renew = urgent_cnt;
+    assert(Motion_DispatchCmd(&hold_r, sim_tick) == HAL_OK); /* 纯同方向同转速续租 */
+    assert(urgent_cnt == urg_before_renew);                  /* 续租不触发紧急遥测 */
+    step_all(130U);
+    assert(Motion_DispatchCmd(&hold_r, sim_tick) == HAL_OK);
+    assert(urgent_cnt == urg_before_renew);
+    step_all(60U);
+
+    /* 在运动过程中确认前瞻目标领先当前规划坐标 */
+    Motion_GetSnapshot(&snap);
+    {
+        const CoreXYKinState_t *kin = CoreXYKin_GetState();
+        float hw_target_x = -((float)kin->last_cmd_abs_p[MOTOR_1] / (float)MOTOR_PULSES_PER_REV) * COREXY_BELT_MM_PER_REV;
+        assert(hw_target_x > snap.x_mm + 0.5f);
+    }
+
+    /* 检查 0xFD 序列：每 10 ms 必有 1 帧（0 丢拍）、软启动 12->60 RPM 且无 1.12x+2 超速、0x27 >= 4 ms 隔离 */
+    {
+        unsigned fd_cnt = 0U, cur_cnt = 0U;
+        uint32_t prev_fd_tick = 0U;
+        uint16_t prev_rpm = 0U;
+        uint16_t max_rpm_seen = 0U;
+        for (unsigned i = 0U; i < tx_log_cnt[MOTOR_1]; i++)
+        {
+            TxLogEntry_t *e = &tx_log[MOTOR_1][i];
+            if (e->cmd == EMM_CMD_POS_CTRL)
+            {
+                if (fd_cnt == 0U)
+                {
+                    assert(e->rpm == 12U); /* 软启动首拍 12 RPM */
+                }
+                else
+                {
+                    assert((e->tick - prev_fd_tick) == 10U); /* 严格每 10 ms 0 丢拍 */
+                    assert(e->rpm >= prev_rpm);              /* 软启动单调上升 */
+                }
+                if (e->rpm > max_rpm_seen) max_rpm_seen = e->rpm;
+                prev_rpm     = e->rpm;
+                prev_fd_tick = e->tick;
+                fd_cnt++;
+            }
+            else if (e->cmd == EMM_CMD_READ_PHASE_CUR)
+            {
+                cur_cnt++;
+            }
+        }
+        assert(fd_cnt >= 25U);
+        assert(cur_cnt >= 6U);           /* 运动期间 25 Hz 0x27 正常轮询 */
+        assert(max_rpm_seen == 60U);     /* 精确 60 RPM，绝无 1.12x+2 (69 RPM) 超速 */
+        assert_min_fd_27_gap(MOTOR_1, 4U);
+        assert_min_fd_27_gap(MOTOR_2, 4U);
+    }
+
+    /* 松手平滑收口：验证无回抽、软件坐标与硬件目标脉冲完全一致 */
+    float phys_x_at_release = phys_x;
+    MotionCmd_t hold_stop = { .type = MOTION_CMD_REM_HOLD_STOP, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&hold_stop, sim_tick) == HAL_OK);
+    float min_phys_x_after_rel = phys_x_at_release;
+    for (unsigned k = 0U; k < 100U; k++)
+    {
+        step_all(1U);
+        if (phys_x < min_phys_x_after_rel) min_phys_x_after_rel = phys_x;
+    }
+    assert(min_phys_x_after_rel >= phys_x_at_release - 0.001f); /* 零回抽 */
+    Motion_GetSnapshot(&snap);
+    {
+        const CoreXYKinState_t *kin = CoreXYKin_GetState();
+        int32_t exp_p1 = CoreXYKin_RoundToInt32(((-snap.x_mm - snap.y_mm) / COREXY_BELT_MM_PER_REV) * (float)MOTOR_PULSES_PER_REV);
+        int32_t exp_p2 = CoreXYKin_RoundToInt32(((-snap.x_mm + snap.y_mm) / COREXY_BELT_MM_PER_REV) * (float)MOTOR_PULSES_PER_REV);
+        assert(kin->last_cmd_abs_p[MOTOR_1] == exp_p1);
+        assert(kin->last_cmd_abs_p[MOTOR_2] == exp_p2);
+        assert(fabsf((phys_x - origin_phys_x) - snap.x_mm) < 0.05f); /* 零坐标漂移 */
+    }
+    assert_min_fd_27_gap(MOTOR_1, 4U);
+
+    /* 反向长按向左返回原点：验证前瞻目标与最终坐标绝不越过已校准原点 X=0.0 mm */
+    clear_tx_log();
+    evt_log[0] = '\0';
+    MotionCmd_t hold_l = { .type = MOTION_CMD_REM_HOLD_SET, .hold_dir = COORD_HOLD_LEFT, .rpm = 60U, .from_remote = 1U };
+    for (unsigned k = 0U; k < 15U; k++)
+    {
+        assert(Motion_DispatchCmd(&hold_l, sim_tick) == HAL_OK);
+        step_all(120U);
+    }
+    Motion_GetSnapshot(&snap);
+    assert(snap.x_mm >= -0.001f && snap.x_mm <= 0.01f);
+    assert(strstr(evt_log, "SOFT_LIMIT:X_MIN;") != NULL);
+    /* 验证所有下发的 M1 脉冲目标均未越过 0.0 mm（COREXY_INVERT_X=1 -> X>=0 对应 target_p <= 0） */
+    for (unsigned i = 0U; i < tx_log_cnt[MOTOR_1]; i++)
+    {
+        if (tx_log[MOTOR_1][i].cmd == EMM_CMD_POS_CTRL)
+        {
+            assert(tx_log[MOTOR_1][i].target_p <= 0);
+        }
+    }
+
+    /* 8. GOTO S 曲线前瞻平滑性验证：单调前进零回抽、0x27 >= 4 ms 隔离、精确到达目标 */
+    MotionCmd_t stop_l = { .type = MOTION_CMD_REM_HOLD_STOP, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&stop_l, sim_tick) == HAL_OK);
+    step_all(40U);
+    clear_tx_log();
+    float goto_start_phys_x = phys_x;
+    MotionCmd_t g_far = { .type = MOTION_CMD_GOTO_ABS, .x = 24.0f, .y = 12.0f, .rpm = 60U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&g_far, sim_tick) == HAL_OK);
+    float prev_px = phys_x;
+    for (unsigned k = 0U; k < 2000U; k++)
+    {
+        step_all(1U);
+        assert(phys_x >= prev_px - 0.001f); /* 全程单调前进，末段绝不回抽 */
+        prev_px = phys_x;
+    }
+    Motion_GetSnapshot(&snap);
+    assert(strcmp(snap.state_code, "IDLE") == 0);
+    assert(fabsf(snap.x_mm - 24.0f) < 0.05f && fabsf(snap.y_mm - 12.0f) < 0.05f);
+    assert(fabsf((phys_x - goto_start_phys_x) - 24.0f) < 0.08f);
+    assert_min_fd_27_gap(MOTOR_1, 4U);
+    assert_min_fd_27_gap(MOTOR_2, 4U);
+
+    puts("origin_guard: XYZ one-click homing, smooth streaming 0xFD (0-drop 5ms 0x27, soft-start, lookahead, drift-free settle, monotonic GOTO), HOLD dedup, origin & XY overcurrent guards passed");
     return 0;
 }

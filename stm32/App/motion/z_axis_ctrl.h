@@ -53,6 +53,7 @@ void ZAxis_Update(uint32_t now);
 
 /* 只读状态查询（供遥测与未来打印执行器读取） */
 ZHoldDir_t ZAxis_GetHoldDir(void);
+void       ZAxis_GetRemoteTarget(ZHoldDir_t *out_dir, uint16_t *out_rpm);
 ZOpMode_t  ZAxis_GetOpMode(void);
 float      ZAxis_GetCurrentTurns(void);
 float      ZAxis_GetCurrentMm(void);

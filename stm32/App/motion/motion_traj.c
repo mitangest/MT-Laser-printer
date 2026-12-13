@@ -19,6 +19,7 @@ typedef struct
     uint32_t elapsed_ms;
     uint32_t move_ms;
     uint16_t max_rpm;
+    uint16_t last_seg_rpm;
     float    start_x_mm;
     float    start_y_mm;
     float    step_prev_x_mm;
@@ -121,6 +122,7 @@ HAL_StatusTypeDef MotionTraj_GotoStart(float target_x_mm, float target_y_mm, uin
     s_goto.target_y_mm     = target_y_mm;
     s_goto.move_ms         = move_ms;
     s_goto.max_rpm         = max_rpm;
+    s_goto.last_seg_rpm    = 12U;
     s_goto.elapsed_ms      = 0U;
     s_goto.last_step_dt_ms = 0U;
     s_goto.last_step_tick  = HAL_GetTick();
@@ -180,7 +182,7 @@ void MotionTraj_GotoUpdate(uint32_t now)
     float total_dy = s_goto.target_y_mm - s_goto.start_y_mm;
 
     uint32_t dt_ms = now - s_goto.last_step_tick;
-    if (dt_ms < GOTO_STEP_DT_MS)
+    if (dt_ms < (GOTO_STEP_DT_MS - 2U))
     {
         return;
     }
@@ -199,7 +201,8 @@ void MotionTraj_GotoUpdate(uint32_t now)
         kin->cur_x_mm          = s_goto.target_x_mm;
         kin->cur_y_mm          = s_goto.target_y_mm;
         s_goto.last_step_dt_ms = 0U;
-        (void)CoreXYKin_MoveToAbsCurrentMM(30U, 0U, 1U);
+        uint16_t end_rpm       = (s_goto.last_seg_rpm >= 8U) ? s_goto.last_seg_rpm : 12U;
+        (void)CoreXYKin_MoveToAbsCurrentMM(end_rpm, 0U, 1U);
         s_goto.active = 0U;
         HookSetRpm(0U);
         HookNotifyUrgent();
@@ -220,13 +223,38 @@ void MotionTraj_GotoUpdate(uint32_t now)
     float m2_mm    = fabsf(step_dx + step_dy);
     if (m2_mm > max_m_mm) max_m_mm = m2_mm;
 
-    float seg_rpm_f  = ((max_m_mm / COREXY_BELT_MM_PER_REV) * 60000.0f * 1.12f) / (float)dt_ms;
-    uint16_t seg_rpm = (uint16_t)(seg_rpm_f + 2.0f);
+    /* 精确转速匹配（移除 1.12x+2 暴力超速），并沿 S 曲线单调前瞻 GOTO_LOOKAHEAD_MS */
+    float seg_rpm_f  = ((max_m_mm / COREXY_BELT_MM_PER_REV) * 60000.0f) / (float)dt_ms;
+    uint16_t seg_rpm = (uint16_t)(seg_rpm_f + 0.5f);
     if (seg_rpm < 6U) seg_rpm = 6U;
     if (seg_rpm > MOTION_MAX_RPM) seg_rpm = MOTION_MAX_RPM;
+    s_goto.last_seg_rpm = seg_rpm;
     HookSetRpm(seg_rpm);
 
-    (void)CoreXYKin_MoveToAbsCurrentMM(seg_rpm, 0U, 0U);
+    uint32_t lead_ms = s_goto.elapsed_ms + GOTO_LOOKAHEAD_MS;
+    if (lead_ms > s_goto.move_ms)
+    {
+        lead_ms = s_goto.move_ms;
+    }
+    float u_lead  = (float)lead_ms / (float)s_goto.move_ms;
+    float mu_lead = 0.5f * (1.0f - cosf(MATH_PI_F * u_lead));
+    float look_x  = s_goto.start_x_mm + total_dx * mu_lead;
+    float look_y  = s_goto.start_y_mm + total_dy * mu_lead;
+
+#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
+    if (kin->x_homed_ok != 0U)
+    {
+        if (look_x < 0.0f) look_x = 0.0f;
+        if (look_x > COREXY_MAX_X_MM) look_x = COREXY_MAX_X_MM;
+    }
+    if (kin->y_homed_ok != 0U)
+    {
+        if (look_y < 0.0f) look_y = 0.0f;
+        if (look_y > COREXY_MAX_Y_MM) look_y = COREXY_MAX_Y_MM;
+    }
+#endif
+
+    (void)CoreXYKin_MoveToAbsTargetMM(look_x, look_y, seg_rpm, 0U, 0U);
 }
 
 uint8_t MotionTraj_IsGotoActive(void)

@@ -12,10 +12,14 @@
 #include <string.h>
 
 static CoreXYKinState_t s_kin;
+static uint32_t         s_last_tx_ms;
+static uint8_t          s_has_tx_ts;
 
 void CoreXYKin_Init(void)
 {
     memset(&s_kin, 0, sizeof(s_kin));
+    s_last_tx_ms = 0U;
+    s_has_tx_ts  = 0U;
 }
 
 CoreXYKinState_t *CoreXYKin_GetStateMut(void)
@@ -140,6 +144,8 @@ void CoreXYKin_SyncZeroAnchorHere(void)
 {
     (void)Emm42Motor_ClearPosition(MOTOR_1);
     (void)Emm42Motor_ClearPosition(MOTOR_2);
+    s_last_tx_ms                  = HAL_GetTick();
+    s_has_tx_ts                   = 1U;
     s_kin.abs_anchor_x_mm         = s_kin.cur_x_mm;
     s_kin.abs_anchor_y_mm         = s_kin.cur_y_mm;
     s_kin.last_cmd_abs_p[MOTOR_1] = 0;
@@ -176,10 +182,11 @@ void CoreXYKin_ProcessPendingReanchor(uint32_t now, uint8_t system_is_idle)
     }
 }
 
-HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_t force_send)
+HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_mm,
+                                              uint16_t rpm, uint8_t acc, uint8_t force_send)
 {
-    float rel_x_mm = s_kin.cur_x_mm - s_kin.abs_anchor_x_mm;
-    float rel_y_mm = s_kin.cur_y_mm - s_kin.abs_anchor_y_mm;
+    float rel_x_mm = target_x_mm - s_kin.abs_anchor_x_mm;
+    float rel_y_mm = target_y_mm - s_kin.abs_anchor_y_mm;
 
     int32_t target_p1 = 0;
     int32_t target_p2 = 0;
@@ -213,6 +220,7 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_
 
     HAL_StatusTypeDef r1 = HAL_OK;
     HAL_StatusTypeDef r2 = HAL_OK;
+    uint8_t sent_any     = 0U;
 
     if ((force_send != 0U) || (abs_dp1 > 0U))
     {
@@ -220,6 +228,7 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_
         if (r1 == HAL_OK)
         {
             s_kin.last_cmd_abs_p[MOTOR_1] = target_p1;
+            sent_any                      = 1U;
         }
     }
 
@@ -229,10 +238,32 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_
         if (r2 == HAL_OK)
         {
             s_kin.last_cmd_abs_p[MOTOR_2] = target_p2;
+            sent_any                      = 1U;
         }
     }
 
+    if (sent_any != 0U)
+    {
+        s_last_tx_ms = HAL_GetTick();
+        s_has_tx_ts  = 1U;
+    }
+
     return ((r1 == HAL_OK) && (r2 == HAL_OK)) ? HAL_OK : HAL_ERROR;
+}
+
+HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_t force_send)
+{
+    return CoreXYKin_MoveToAbsTargetMM(s_kin.cur_x_mm, s_kin.cur_y_mm, rpm, acc, force_send);
+}
+
+uint8_t CoreXYKin_HasTxTimestamp(void)
+{
+    return s_has_tx_ts;
+}
+
+uint32_t CoreXYKin_GetLastTxMs(void)
+{
+    return s_last_tx_ms;
 }
 
 HAL_StatusTypeDef CoreXYKin_DualMoveAngleDeg(uint8_t dir1, float angle1_deg,

@@ -65,6 +65,11 @@ extern "C" {
 #define COORD_HOLD_DT_MS            10U     /* 流式插补步进周期 10 ms (100 Hz) */
 #define COORD_SLOW_ZONE_MM          6.0f    /* 靠近软件边界前自动平滑降速缓触区间 */
 #define COORD_SLOW_MIN_RPM          8U      /* 贴近 0.0mm 软件下限时的最低缓触转速 */
+#define MOTION_LOOKAHEAD_MS         25U     /* 流式 0xFD 连续前瞻缓冲时长 (ms)，消除周期末提前急刹 */
+#define GOTO_LOOKAHEAD_MS           30U     /* GOTO 50 Hz 流式 0xFD 连续前瞻缓冲时长 (ms) */
+#define HOLD_RAMP_START_RPM         12.0f   /* 手动长按软启动起步转速 (RPM) */
+#define HOLD_RAMP_RATE_RPM_PER_MS   0.6f    /* 手动长按软启动爬坡斜率 (0.6 RPM/ms，12->60 RPM 约 80 ms) */
+#define HOME_CURVE_ACC              220U    /* 回零/Z测高单次长目标 0xFD 原生曲线加减速档位 ((256-220)*50us=1.8ms/RPM) */
 
 /* Z 轴丝杆长按、导程标定、原点上限保护与混合电流检测参数 */
 #define Z_LEAD_MM_PER_REV           12.0f   /* Z 轴丝杆导程：12.0 mm / 圈 */

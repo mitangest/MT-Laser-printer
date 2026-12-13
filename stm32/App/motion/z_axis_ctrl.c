@@ -37,7 +37,7 @@ typedef struct
     ZAxisHooks_t     hooks;
     ZCurrentConfig_t cfg;
 
-    /* 远程按住升降状态 */
+    /* 远程按住升降状态（含软启动斜坡与 25 ms 前瞻收口） */
     ZHoldDir_t hold_dir;
     ZHoldDir_t rem_dir;
     uint32_t   rem_expire_ms;
@@ -46,6 +46,9 @@ typedef struct
     uint32_t   last_step_tick;
     uint32_t   last_dt_ms;
     float      last_dturns;
+    float      hold_ramp_rpm;
+    float      hold_lead_dturns;
+    uint16_t   last_cmd_rpm;
 
     /* Z 轴位置与标定状态（12.0 mm / 圈） */
     float      cur_turns;
@@ -57,17 +60,24 @@ typedef struct
     float      last_probe_turns;
     float      last_probe_mm;
 
-    /* 周期相电流轮询节拍 */
+    /* 周期相电流轮询节拍与 5 ms 中点调度时间戳 */
     uint32_t   last_cur_poll_ms;
+    uint32_t   last_update_tick_ms;
+    uint32_t   last_motion_tx_ms;
+    uint8_t    has_motion_tx;
 
-    /* 向上回零 / 向下测高共享状态机上下文 */
+    /* 向上回零 / 向下测高共享状态机上下文（单次长目标 0xFD + 曲线加减速） */
     ZPhase_t   phase;
     uint32_t   op_start_ms;
     uint32_t   phase_start_ms;
-    uint32_t   last_op_tick_ms;
     uint32_t   last_poll_ms;
     uint8_t    poll_toggle;
     uint16_t   peak_ma;
+    uint8_t    stage_cmd_sent;
+    uint32_t   stage_cmd_ms;
+    uint32_t   stage_expected_ms;
+    float      stage_start_turns;
+    float      stage_target_mm;
 
     /* 0x9A 回零追踪 */
     uint32_t   base_cmd_seq;
@@ -166,73 +176,100 @@ static uint8_t IsProbePhase(ZPhase_t ph)
     return ((ph >= Z_PH_PROBE_PREP) && (ph <= Z_PH_PROBE_FINAL_SETTLE)) ? 1U : 0U;
 }
 
-/* 向驱动器发出指定增量圈数的绝对脉冲目标（d_turns > 0 上升，d_turns < 0 下降） */
-static uint8_t StepDeltaTurns(float d_turns, uint16_t z_rpm, uint32_t dt_ms)
+static float CalcZAccelCruiseDistMM(float elapsed_ms, uint16_t rpm, uint8_t acc)
 {
-    if (z_rpm < 8U) z_rpm = 8U;
+    if ((elapsed_ms <= 0.0f) || (rpm == 0U))
+    {
+        return 0.0f;
+    }
+    float v_mm_ms = ((float)rpm * Z_LEAD_MM_PER_REV) / 60000.0f;
+    if (acc == 0U)
+    {
+        return v_mm_ms * elapsed_ms;
+    }
+    float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)rpm;
+    if (elapsed_ms <= t_acc_ms)
+    {
+        return 0.5f * (v_mm_ms / t_acc_ms) * elapsed_ms * elapsed_ms;
+    }
+    return (0.5f * v_mm_ms * t_acc_ms) + (v_mm_ms * (elapsed_ms - t_acc_ms));
+}
+
+static uint32_t CalcZCurveMoveTimeMs(float dist_mm, uint16_t rpm, uint8_t acc)
+{
+    if ((dist_mm <= 0.0f) || (rpm == 0U))
+    {
+        return 0U;
+    }
+    float v_mm_ms = ((float)rpm * Z_LEAD_MM_PER_REV) / 60000.0f;
+    float total_ms;
+    if (acc == 0U)
+    {
+        total_ms = dist_mm / v_mm_ms;
+    }
+    else
+    {
+        float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)rpm;
+        if (dist_mm >= (v_mm_ms * t_acc_ms))
+        {
+            total_ms = (dist_mm / v_mm_ms) + t_acc_ms;
+        }
+        else
+        {
+            total_ms = 2.0f * sqrtf((dist_mm * t_acc_ms) / v_mm_ms);
+        }
+    }
+    return (uint32_t)(total_ms + 0.5f);
+}
+
+/* 向驱动器发出指定绝对圈数目标的 0xFD 指令（不修改 s_z.cur_turns，供前瞻与单次长目标复用） */
+static HAL_StatusTypeDef MoveToAbsTargetTurns(float target_turns, uint16_t z_rpm, uint8_t acc,
+                                              uint8_t force_send, uint32_t now)
+{
+    if (z_rpm < 6U) z_rpm = 6U;
     if (z_rpm > Z_HOLD_MAX_RPM) z_rpm = Z_HOLD_MAX_RPM;
 
-    float prev_turns = s_z.cur_turns;
-    s_z.cur_turns   += d_turns;
-
     uint32_t ppr3   = Emm42Motor_GetPulsesPerRev(MOTOR_3);
-    float rel_turns = s_z.cur_turns - s_z.anchor_turns;
+    float rel_turns = target_turns - s_z.anchor_turns;
     if (fabsf(rel_turns) > 50000.0f)
     {
         /* 极长连续单向旋转保护：超过 5 万圈自动重锚定防 32 位脉冲溢出 */
         ZAxis_SyncZeroAnchorHere();
         (void)BspUart_FlushTx(BSP_UART_M3, 5U);
         HAL_Delay(2U);
-        s_z.cur_turns = prev_turns + d_turns;
-        rel_turns     = d_turns;
+        rel_turns = target_turns - s_z.anchor_turns;
     }
 
     int32_t target_p3 = CoreXYKin_RoundToInt32(rel_turns * (float)ppr3);
     int32_t dp3       = target_p3 - s_z.last_cmd_abs_p;
-    if (dp3 == 0)
+    if ((force_send == 0U) && (dp3 == 0))
     {
-        return 1U;
+        return HAL_OK;
     }
 
     uint8_t  dir3 = (target_p3 > 0) ? 1U : 0U;
     uint32_t mag3 = (target_p3 >= 0) ? (uint32_t)target_p3 : (uint32_t)(-target_p3);
 
-    uint16_t cmd_rpm = (uint16_t)(((float)z_rpm * 1.12f) + 2.0f);
-    if (cmd_rpm < 8U)   cmd_rpm = 8U;
-    if (cmd_rpm > 350U) cmd_rpm = 350U;
-
-    if (Emm42Motor_MovePulses(MOTOR_3, dir3, cmd_rpm, 0U, mag3, 1U) == HAL_OK)
+    HAL_StatusTypeDef ret = Emm42Motor_MovePulses(MOTOR_3, dir3, z_rpm, acc, mag3, 1U);
+    if (ret == HAL_OK)
     {
-        s_z.last_cmd_abs_p = target_p3;
-        s_z.sent_any_step  = 1U;
-        s_z.last_dt_ms     = dt_ms;
-        s_z.last_dturns    = d_turns;
-        return 1U;
+        s_z.last_cmd_abs_p    = target_p3;
+        s_z.last_motion_tx_ms = now;
+        s_z.has_motion_tx     = 1U;
     }
-
-    s_z.cur_turns = prev_turns;
-    return 0U;
+    return ret;
 }
 
-/* 向驱动器发出单步绝对脉冲目标（sign > 0 上升，sign < 0 下降） */
-static uint8_t StepDelta(float sign, uint16_t z_rpm, uint32_t dt_ms)
-{
-    if (z_rpm < 8U) z_rpm = 8U;
-    if (z_rpm > Z_HOLD_MAX_RPM) z_rpm = Z_HOLD_MAX_RPM;
-    float d_turns = sign * (((float)z_rpm * (float)dt_ms) / 60000.0f);
-    return StepDeltaTurns(d_turns, z_rpm, dt_ms);
-}
-
-static uint8_t StepManualHold(uint32_t dt_ms)
+static uint8_t StepManualHold(uint32_t dt_ms, uint8_t use_lookahead, uint32_t now)
 {
     if (s_z.hold_dir == Z_HOLD_NONE)
     {
         return 0U;
     }
 
-    uint16_t cur_rpm = s_z.rem_rpm;
-    if (cur_rpm < 8U) cur_rpm = 8U;
-    if (cur_rpm > Z_HOLD_MAX_RPM) cur_rpm = Z_HOLD_MAX_RPM;
+    uint16_t target_rpm = s_z.rem_rpm;
+    if (target_rpm < 8U) target_rpm = 8U;
+    if (target_rpm > Z_HOLD_MAX_RPM) target_rpm = Z_HOLD_MAX_RPM;
 
     if ((s_z.hold_dir == Z_HOLD_UP) && (s_z.z_homed_ok != 0U))
     {
@@ -240,57 +277,112 @@ static uint8_t StepManualHold(uint32_t dt_ms)
         float rem_mm = -s_z.cur_turns * Z_LEAD_MM_PER_REV;
         if (rem_mm <= 0.005f)
         {
-            s_z.cur_turns    = 0.0f;
-            s_z.hold_dir     = Z_HOLD_NONE;
-            s_z.rem_dir      = Z_HOLD_NONE;
-            s_z.last_dt_ms   = 0U;
-            s_z.last_dturns  = 0.0f;
-            s_z.wait_release = 1U;
+            s_z.cur_turns        = 0.0f;
+            (void)MoveToAbsTargetTurns(0.0f, Z_ORIGIN_SLOW_MIN_RPM, 0U, 0U, now);
+            s_z.hold_dir         = Z_HOLD_NONE;
+            s_z.rem_dir          = Z_HOLD_NONE;
+            s_z.last_dt_ms       = 0U;
+            s_z.last_dturns      = 0.0f;
+            s_z.hold_lead_dturns = 0.0f;
+            s_z.hold_ramp_rpm    = 0.0f;
+            s_z.wait_release     = 1U;
             NotifyEvent("SOFT_LIMIT", "Z_ORIGIN");
             NotifyUrgent();
             return 0U;
         }
         if (rem_mm < Z_ORIGIN_SLOW_ZONE_MM)
         {
-            uint16_t lim_rpm = cur_rpm;
+            uint16_t lim_rpm = target_rpm;
             if (rem_mm <= 0.5f)
             {
                 lim_rpm = Z_ORIGIN_SLOW_MIN_RPM;
             }
-            else if (cur_rpm > Z_ORIGIN_SLOW_MIN_RPM)
+            else if (target_rpm > Z_ORIGIN_SLOW_MIN_RPM)
             {
                 float ratio = (rem_mm - 0.5f) / (Z_ORIGIN_SLOW_ZONE_MM - 0.5f);
                 lim_rpm = (uint16_t)((float)Z_ORIGIN_SLOW_MIN_RPM +
-                                     ratio * (float)(cur_rpm - Z_ORIGIN_SLOW_MIN_RPM) + 0.5f);
+                                     ratio * (float)(target_rpm - Z_ORIGIN_SLOW_MIN_RPM) + 0.5f);
             }
-            if (lim_rpm < cur_rpm) cur_rpm = lim_rpm;
+            if (lim_rpm < target_rpm) target_rpm = lim_rpm;
         }
+    }
 
-        float d_turns = ((float)cur_rpm * (float)dt_ms) / 60000.0f;
-        uint8_t hit_top = 0U;
-        if ((s_z.cur_turns + d_turns) >= 0.0f)
+    /* 软件软启动斜坡：从 HOLD_RAMP_START_RPM (12 RPM) 按 0.6 RPM/ms 平滑爬坡至目标转速 */
+    if (s_z.sent_any_step == 0U)
+    {
+        s_z.hold_ramp_rpm = ((float)target_rpm < HOLD_RAMP_START_RPM)
+                                ? (float)target_rpm
+                                : HOLD_RAMP_START_RPM;
+    }
+    else if (s_z.hold_ramp_rpm < (float)target_rpm)
+    {
+        s_z.hold_ramp_rpm += HOLD_RAMP_RATE_RPM_PER_MS * (float)dt_ms;
+        if (s_z.hold_ramp_rpm > (float)target_rpm)
         {
-            d_turns = -s_z.cur_turns;
-            hit_top = 1U;
+            s_z.hold_ramp_rpm = (float)target_rpm;
         }
+    }
+    else
+    {
+        s_z.hold_ramp_rpm = (float)target_rpm;
+    }
 
-        uint8_t ok = StepDeltaTurns(d_turns, cur_rpm, dt_ms);
-        if ((ok != 0U) && (hit_top != 0U))
+    uint16_t cur_rpm = (uint16_t)(s_z.hold_ramp_rpm + 0.5f);
+    if (cur_rpm < 8U) cur_rpm = 8U;
+    if (cur_rpm > target_rpm) cur_rpm = target_rpm;
+
+    float sign    = (s_z.hold_dir == Z_HOLD_UP) ? 1.0f : -1.0f;
+    float d_turns = sign * (((float)cur_rpm * (float)dt_ms) / 60000.0f);
+    uint8_t hit_top = 0U;
+    if ((s_z.hold_dir == Z_HOLD_UP) && (s_z.z_homed_ok != 0U) && ((s_z.cur_turns + d_turns) >= 0.0f))
+    {
+        d_turns = -s_z.cur_turns;
+        hit_top = 1U;
+    }
+
+    float prev_turns = s_z.cur_turns;
+    s_z.cur_turns   += d_turns;
+
+    /* 25 ms 连续前瞻缓冲：驱动目标超前当前规划位置，严格钳位在已校准顶部原点 Z <= 0.0 mm 内 */
+    float look_turns = s_z.cur_turns;
+    if ((use_lookahead != 0U) && (hit_top == 0U))
+    {
+        float lead_turns = sign * (((float)cur_rpm * (float)MOTION_LOOKAHEAD_MS) / 60000.0f);
+        look_turns       = s_z.cur_turns + lead_turns;
+        if ((s_z.z_homed_ok != 0U) && (look_turns > 0.0f))
         {
-            s_z.cur_turns    = 0.0f;
-            s_z.hold_dir     = Z_HOLD_NONE;
-            s_z.rem_dir      = Z_HOLD_NONE;
-            s_z.last_dt_ms   = 0U;
-            s_z.last_dturns  = 0.0f;
-            s_z.wait_release = 1U;
+            look_turns = 0.0f;
+        }
+    }
+
+    /* 精确转速匹配（移除 1.12x+2 暴力超速） */
+    uint8_t force_tx = ((use_lookahead == 0U) || (hit_top != 0U)) ? 1U : 0U;
+    if (MoveToAbsTargetTurns(look_turns, cur_rpm, 0U, force_tx, now) == HAL_OK)
+    {
+        s_z.sent_any_step    = 1U;
+        s_z.last_dt_ms       = dt_ms;
+        s_z.last_dturns      = d_turns;
+        s_z.hold_lead_dturns = look_turns - s_z.cur_turns;
+        s_z.last_cmd_rpm     = cur_rpm;
+
+        if (hit_top != 0U)
+        {
+            s_z.cur_turns        = 0.0f;
+            s_z.hold_dir         = Z_HOLD_NONE;
+            s_z.rem_dir          = Z_HOLD_NONE;
+            s_z.last_dt_ms       = 0U;
+            s_z.last_dturns      = 0.0f;
+            s_z.hold_lead_dturns = 0.0f;
+            s_z.hold_ramp_rpm    = 0.0f;
+            s_z.wait_release     = 1U;
             NotifyEvent("SOFT_LIMIT", "Z_ORIGIN");
             NotifyUrgent();
         }
-        return ok;
+        return 1U;
     }
 
-    float sign = (s_z.hold_dir == Z_HOLD_UP) ? 1.0f : -1.0f;
-    return StepDelta(sign, cur_rpm, dt_ms);
+    s_z.cur_turns = prev_turns;
+    return 0U;
 }
 
 static void StopHomingDriverNow(void)
@@ -304,7 +396,8 @@ static void StopHomingDriverNow(void)
 static void FailHome(const char *reason)
 {
     StopHomingDriverNow();
-    s_z.phase = Z_PH_IDLE;
+    s_z.phase          = Z_PH_IDLE;
+    s_z.stage_cmd_sent = 0U;
     NotifyEvent("Z_HOME_FAIL", reason);
     NotifyUrgent();
 }
@@ -312,9 +405,26 @@ static void FailHome(const char *reason)
 static void FailProbe(const char *reason)
 {
     (void)Emm42Motor_EmergencyStop(MOTOR_3);
-    s_z.phase = Z_PH_IDLE;
+    s_z.phase          = Z_PH_IDLE;
+    s_z.stage_cmd_sent = 0U;
     NotifyEvent("Z_PROBE_FAIL", reason);
     NotifyUrgent();
+}
+
+static void UpdateProbeSeekProgress(uint32_t now)
+{
+    if (s_z.stage_cmd_sent == 0U)
+    {
+        return;
+    }
+    float elapsed_ms = (float)(uint32_t)(now - s_z.stage_cmd_ms);
+    float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, s_z.cfg.probe_rpm, HOME_CURVE_ACC);
+    if (traveled > s_z.stage_target_mm)
+    {
+        traveled = s_z.stage_target_mm;
+    }
+    s_z.traveled_mm = traveled;
+    s_z.cur_turns   = s_z.stage_start_turns - (traveled / Z_LEAD_MM_PER_REV);
 }
 
 /* 检查 0x27 下探相电流（同时在 1 ms SafetyTick 与 10 ms ControlTick 调用，实现毫秒级触碰急停） */
@@ -324,6 +434,8 @@ static uint8_t EvaluateProbeCurrent(uint32_t now)
     {
         return 0U;
     }
+
+    UpdateProbeSeekProgress(now);
 
     const MotorState_t *st = Emm42Motor_GetState(MOTOR_3);
     if (st == NULL)
@@ -343,7 +455,7 @@ static uint8_t EvaluateProbeCurrent(uint32_t now)
         s_z.last_cur_rx_ms = now;
 
         uint16_t ma = st->phase_current_ma;
-        if ((uint32_t)(now - s_z.phase_start_ms) >= Z_PROBE_BLANK_MS)
+        if ((s_z.stage_cmd_sent != 0U) && ((uint32_t)(now - s_z.stage_cmd_ms) >= Z_PROBE_BLANK_MS))
         {
             if (ma > s_z.peak_ma)
             {
@@ -365,6 +477,7 @@ static uint8_t EvaluateProbeCurrent(uint32_t now)
                     s_z.last_probe_turns = s_z.first_hit_turns;
                     s_z.last_probe_mm    = s_z.first_hit_turns * Z_LEAD_MM_PER_REV;
                     s_z.probe_valid      = 1U;
+                    s_z.stage_cmd_sent   = 0U;
                     s_z.phase            = Z_PH_PROBE_SETTLE;
                     s_z.phase_start_ms   = now;
                     NotifyUrgent();
@@ -540,10 +653,15 @@ static void UpdateHomeStateMachine(uint32_t now)
 
             if (s_z.cfg.home_backoff_mm > 0.05f)
             {
-                s_z.phase           = Z_PH_HOME_BACKOFF;
-                s_z.phase_start_ms  = now;
-                s_z.last_op_tick_ms = now;
-                s_z.traveled_mm     = 0.0f;
+                s_z.phase             = Z_PH_HOME_BACKOFF;
+                s_z.phase_start_ms    = now;
+                s_z.stage_cmd_sent    = 0U;
+                s_z.stage_start_turns = 0.0f;
+                s_z.stage_target_mm   = s_z.cfg.home_backoff_mm;
+                s_z.stage_expected_ms = CalcZCurveMoveTimeMs(s_z.cfg.home_backoff_mm,
+                                                             Z_HOME_BACKOFF_RPM,
+                                                             HOME_CURVE_ACC);
+                s_z.traveled_mm       = 0.0f;
             }
             else
             {
@@ -554,25 +672,34 @@ static void UpdateHomeStateMachine(uint32_t now)
 
     case Z_PH_HOME_BACKOFF:
     {
-        if (s_z.traveled_mm >= s_z.cfg.home_backoff_mm)
+        if (s_z.stage_cmd_sent == 0U)
         {
+            if ((uint32_t)(now - s_z.phase_start_ms) >= 5U)
+            {
+                float target_turns = -(s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+                if (MoveToAbsTargetTurns(target_turns, Z_HOME_BACKOFF_RPM, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                {
+                    s_z.stage_cmd_sent = 1U;
+                    s_z.stage_cmd_ms   = now;
+                }
+            }
+            return;
+        }
+        float elapsed_ms = (float)(uint32_t)(now - s_z.stage_cmd_ms);
+        float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, Z_HOME_BACKOFF_RPM, HOME_CURVE_ACC);
+        if (traveled > s_z.stage_target_mm)
+        {
+            traveled = s_z.stage_target_mm;
+        }
+        s_z.traveled_mm = traveled;
+        s_z.cur_turns   = s_z.stage_start_turns - (traveled / Z_LEAD_MM_PER_REV);
+
+        if ((uint32_t)(now - s_z.stage_cmd_ms) >= s_z.stage_expected_ms)
+        {
+            s_z.cur_turns      = s_z.stage_start_turns - (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+            s_z.stage_cmd_sent = 0U;
             s_z.phase          = Z_PH_HOME_FINAL_SETTLE;
             s_z.phase_start_ms = now;
-            return;
-        }
-        uint32_t dt = now - s_z.last_op_tick_ms;
-        if (dt < COORD_HOLD_DT_MS)
-        {
-            return;
-        }
-        if (dt > 30U)
-        {
-            dt = COORD_HOLD_DT_MS;
-        }
-        s_z.last_op_tick_ms = now;
-        if (StepDelta(-1.0f, Z_HOME_BACKOFF_RPM, dt) != 0U)
-        {
-            s_z.traveled_mm += ((float)Z_HOME_BACKOFF_RPM * Z_LEAD_MM_PER_REV * (float)dt) / 60000.0f;
         }
         return;
     }
@@ -615,17 +742,29 @@ static void UpdateProbeStateMachine(uint32_t now)
         }
         if (st->phase_current_seq != s_z.last_cur_seq)
         {
-            /* 首帧 0x27 电流有效返回：确认电机在线后再启动向下探高，防盲撞 */
-            s_z.last_cur_seq    = st->phase_current_seq;
-            s_z.last_cur_rx_ms  = now;
-            s_z.phase           = Z_PH_PROBE_SEEK;
-            s_z.phase_start_ms  = now;
-            s_z.last_op_tick_ms = now;
-            s_z.poll_toggle     = 0U;
-            s_z.over_active     = 0U;
-            s_z.peak_ma         = 0U;
-            s_z.first_hit_turns = s_z.cur_turns;
-            s_z.traveled_mm     = 0.0f;
+            /* 首帧 0x27 电流有效返回：确认电机在线后再进入单次长目标 0xFD 向下探高，防盲撞 */
+            s_z.last_cur_seq      = st->phase_current_seq;
+            s_z.last_cur_rx_ms    = now;
+            s_z.phase             = Z_PH_PROBE_SEEK;
+            s_z.phase_start_ms    = now;
+            s_z.stage_cmd_sent    = 0U;
+            s_z.stage_start_turns = s_z.cur_turns;
+            s_z.stage_target_mm   = s_z.cfg.probe_max_mm;
+            s_z.over_active       = 0U;
+            s_z.peak_ma           = 0U;
+            s_z.first_hit_turns   = s_z.cur_turns;
+            s_z.traveled_mm       = 0.0f;
+            if (((uint32_t)(now - s_z.last_poll_ms) >= 4U) &&
+                (BspUart_IsTxReady(BSP_UART_M3) != 0U))
+            {
+                float target_turns = s_z.stage_start_turns - (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+                if (MoveToAbsTargetTurns(target_turns, s_z.cfg.probe_rpm, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                {
+                    s_z.stage_cmd_sent = 1U;
+                    s_z.stage_cmd_ms   = now;
+                    s_z.last_poll_ms   = now;
+                }
+            }
             NotifyUrgent();
             return;
         }
@@ -643,6 +782,23 @@ static void UpdateProbeStateMachine(uint32_t now)
 
     case Z_PH_PROBE_SEEK:
     {
+        if (s_z.stage_cmd_sent == 0U)
+        {
+            if (((uint32_t)(now - s_z.last_poll_ms) >= 4U) &&
+                (BspUart_IsTxReady(BSP_UART_M3) != 0U))
+            {
+                float target_turns = s_z.stage_start_turns - (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+                if (MoveToAbsTargetTurns(target_turns, s_z.cfg.probe_rpm, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                {
+                    s_z.stage_cmd_sent = 1U;
+                    s_z.stage_cmd_ms   = now;
+                    s_z.phase_start_ms = now;
+                    s_z.last_poll_ms   = now;
+                }
+            }
+            return;
+        }
+
         if (EvaluateProbeCurrent(now) != 0U)
         {
             return;
@@ -658,24 +814,12 @@ static void UpdateProbeStateMachine(uint32_t now)
             return;
         }
 
-        uint32_t dt = now - s_z.last_op_tick_ms;
-        if (dt < COORD_HOLD_DT_MS)
+        /* 下探全程单次 0xFD 已在阶段入口发出，串口 100% 留给 50 Hz (20 ms) 0x27 读相电流 */
+        if (((uint32_t)(now - s_z.last_poll_ms) >= Z_PROBE_STEP_DT_MS) &&
+            ((uint32_t)(now - s_z.last_motion_tx_ms) >= 4U) &&
+            (BspUart_IsTxReady(BSP_UART_M3) != 0U))
         {
-            return;
-        }
-        s_z.last_op_tick_ms = now;
-        s_z.poll_toggle ^= 1U;
-
-        /* 10 ms 奇偶交错：奇数拍发 20 ms 步长下探 0xFD，偶数拍发 0x27 读相电流，彻底避免背靠背粘包 */
-        if (s_z.poll_toggle == 1U)
-        {
-            if (StepDelta(-1.0f, s_z.cfg.probe_rpm, Z_PROBE_STEP_DT_MS) != 0U)
-            {
-                s_z.traveled_mm += ((float)s_z.cfg.probe_rpm * Z_LEAD_MM_PER_REV * (float)Z_PROBE_STEP_DT_MS) / 60000.0f;
-            }
-        }
-        else if (BspUart_IsTxReady(BSP_UART_M3) != 0U)
-        {
+            s_z.last_poll_ms = now;
             (void)Emm42Motor_ReadPhaseCurrent(MOTOR_3);
         }
         return;
@@ -687,15 +831,32 @@ static void UpdateProbeStateMachine(uint32_t now)
             ZAxis_SyncZeroAnchorHere();
             (void)BspUart_FlushTx(BSP_UART_M3, 5U);
 
-            if (s_z.cfg.probe_retract_mm > 0.05f)
+            float retract_mm = s_z.cfg.probe_retract_mm;
+            if (s_z.z_homed_ok != 0U)
             {
-                s_z.phase           = Z_PH_PROBE_RETRACT;
-                s_z.phase_start_ms  = now;
-                s_z.last_op_tick_ms = now;
-                s_z.traveled_mm     = 0.0f;
+                float max_up_mm = -s_z.cur_turns * Z_LEAD_MM_PER_REV;
+                if (max_up_mm < 0.0f) max_up_mm = 0.0f;
+                if (retract_mm > max_up_mm) retract_mm = max_up_mm;
+            }
+
+            if (retract_mm > 0.05f)
+            {
+                s_z.phase             = Z_PH_PROBE_RETRACT;
+                s_z.phase_start_ms    = now;
+                s_z.stage_cmd_sent    = 0U;
+                s_z.stage_start_turns = s_z.cur_turns;
+                s_z.stage_target_mm   = retract_mm;
+                s_z.stage_expected_ms = CalcZCurveMoveTimeMs(retract_mm,
+                                                             Z_PROBE_RETRACT_RPM,
+                                                             HOME_CURVE_ACC);
+                s_z.traveled_mm       = 0.0f;
             }
             else
             {
+                if ((s_z.z_homed_ok != 0U) && (s_z.cur_turns > 0.0f))
+                {
+                    s_z.cur_turns = 0.0f;
+                }
                 CompleteProbe();
             }
         }
@@ -703,35 +864,46 @@ static void UpdateProbeStateMachine(uint32_t now)
 
     case Z_PH_PROBE_RETRACT:
     {
-        if ((s_z.traveled_mm >= s_z.cfg.probe_retract_mm) ||
-            ((s_z.z_homed_ok != 0U) && (s_z.cur_turns >= -0.0005f)))
+        if (s_z.stage_cmd_sent == 0U)
         {
+            if ((uint32_t)(now - s_z.phase_start_ms) >= 5U)
+            {
+                float target_turns = s_z.stage_start_turns + (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+                if ((s_z.z_homed_ok != 0U) && (target_turns > 0.0f))
+                {
+                    target_turns = 0.0f;
+                }
+                if (MoveToAbsTargetTurns(target_turns, Z_PROBE_RETRACT_RPM, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                {
+                    s_z.stage_cmd_sent = 1U;
+                    s_z.stage_cmd_ms   = now;
+                }
+            }
+            return;
+        }
+        float elapsed_ms = (float)(uint32_t)(now - s_z.stage_cmd_ms);
+        float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, Z_PROBE_RETRACT_RPM, HOME_CURVE_ACC);
+        if (traveled > s_z.stage_target_mm)
+        {
+            traveled = s_z.stage_target_mm;
+        }
+        s_z.traveled_mm = traveled;
+        s_z.cur_turns   = s_z.stage_start_turns + (traveled / Z_LEAD_MM_PER_REV);
+        if ((s_z.z_homed_ok != 0U) && (s_z.cur_turns > 0.0f))
+        {
+            s_z.cur_turns = 0.0f;
+        }
+
+        if ((uint32_t)(now - s_z.stage_cmd_ms) >= s_z.stage_expected_ms)
+        {
+            s_z.cur_turns = s_z.stage_start_turns + (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
             if ((s_z.z_homed_ok != 0U) && (s_z.cur_turns > 0.0f))
             {
                 s_z.cur_turns = 0.0f;
             }
+            s_z.stage_cmd_sent = 0U;
             s_z.phase          = Z_PH_PROBE_FINAL_SETTLE;
             s_z.phase_start_ms = now;
-            return;
-        }
-        uint32_t dt = now - s_z.last_op_tick_ms;
-        if (dt < COORD_HOLD_DT_MS)
-        {
-            return;
-        }
-        if (dt > 30U)
-        {
-            dt = COORD_HOLD_DT_MS;
-        }
-        s_z.last_op_tick_ms = now;
-        float d_turns = ((float)Z_PROBE_RETRACT_RPM * (float)dt) / 60000.0f;
-        if ((s_z.z_homed_ok != 0U) && ((s_z.cur_turns + d_turns) > 0.0f))
-        {
-            d_turns = -s_z.cur_turns;
-        }
-        if (StepDeltaTurns(d_turns, Z_PROBE_RETRACT_RPM, dt) != 0U)
-        {
-            s_z.traveled_mm += d_turns * Z_LEAD_MM_PER_REV;
         }
         return;
     }
@@ -758,7 +930,8 @@ void ZAxis_Init(const ZAxisHooks_t *hooks)
     {
         s_z.hooks = *hooks;
     }
-    s_z.rem_rpm = Z_HOLD_DEFAULT_RPM;
+    s_z.rem_rpm             = Z_HOLD_DEFAULT_RPM;
+    s_z.last_update_tick_ms = HAL_GetTick();
     LoadDefaultConfig(&s_z.cfg);
 }
 
@@ -941,8 +1114,10 @@ HAL_StatusTypeDef ZAxis_SetConfig(const ZCurrentConfig_t *cfg)
 void ZAxis_SyncZeroAnchorHere(void)
 {
     (void)Emm42Motor_ClearPosition(MOTOR_3);
-    s_z.anchor_turns   = s_z.cur_turns;
-    s_z.last_cmd_abs_p = 0;
+    s_z.last_motion_tx_ms = HAL_GetTick();
+    s_z.has_motion_tx     = 1U;
+    s_z.anchor_turns      = s_z.cur_turns;
+    s_z.last_cmd_abs_p    = 0;
 }
 
 void ZAxis_LatchAbortPosition(uint32_t now)
@@ -964,6 +1139,9 @@ void ZAxis_LatchAbortPosition(uint32_t now)
         s_z.last_dturns = 0.0f;
     }
 
+    s_z.hold_lead_dturns = 0.0f;
+    s_z.hold_ramp_rpm    = 0.0f;
+
     uint32_t ppr3 = Emm42Motor_GetPulsesPerRev(MOTOR_3);
     s_z.last_cmd_abs_p = CoreXYKin_RoundToInt32((s_z.cur_turns - s_z.anchor_turns) * (float)ppr3);
 }
@@ -972,9 +1150,12 @@ void ZAxis_AbortAll(uint32_t now, uint8_t send_estop, const char *reason)
 {
     ZPhase_t prev_phase = s_z.phase;
     ZAxis_LatchAbortPosition(now);
-    s_z.hold_dir = Z_HOLD_NONE;
-    s_z.rem_dir  = Z_HOLD_NONE;
-    s_z.phase    = Z_PH_IDLE;
+    s_z.hold_dir         = Z_HOLD_NONE;
+    s_z.rem_dir          = Z_HOLD_NONE;
+    s_z.hold_lead_dturns = 0.0f;
+    s_z.hold_ramp_rpm    = 0.0f;
+    s_z.stage_cmd_sent   = 0U;
+    s_z.phase            = Z_PH_IDLE;
 
     if (IsHomePhase(prev_phase) != 0U)
     {
@@ -1013,11 +1194,46 @@ void ZAxis_SafetyTick(uint32_t now)
     if (s_z.phase == Z_PH_PROBE_SEEK)
     {
         (void)EvaluateProbeCurrent(now);
+        return;
+    }
+
+    if (s_z.phase != Z_PH_IDLE)
+    {
+        return;
+    }
+
+    uint8_t tx_clear = ((s_z.has_motion_tx == 0U) ||
+                        ((uint32_t)(now - s_z.last_motion_tx_ms) >= 4U)) ? 1U : 0U;
+
+    if (s_z.hold_dir != Z_HOLD_NONE)
+    {
+        /* 手动升降期间在 10 ms 运动拍正中点（偏移 4~6 ms）发 0x27，0 丢拍且零粘包 */
+        uint32_t upd_offset = (uint32_t)(now - s_z.last_update_tick_ms);
+        if ((upd_offset >= 4U) && (upd_offset <= 6U) && (tx_clear != 0U) &&
+            ((uint32_t)(now - s_z.last_cur_poll_ms) >= Z_CUR_POLL_JOG_MS) &&
+            (BspUart_IsTxReady(BSP_UART_M3) != 0U))
+        {
+            s_z.last_cur_poll_ms = now;
+            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_3);
+        }
+    }
+    else
+    {
+        /* 空闲状态下 5 Hz 低负载轮询 Z 轴相电流 */
+        if ((tx_clear != 0U) &&
+            ((uint32_t)(now - s_z.last_cur_poll_ms) >= Z_CUR_POLL_IDLE_MS) &&
+            (BspUart_IsTxReady(BSP_UART_M3) != 0U))
+        {
+            s_z.last_cur_poll_ms = now;
+            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_3);
+        }
     }
 }
 
 void ZAxis_Update(uint32_t now)
 {
+    s_z.last_update_tick_ms = now;
+
     if ((s_z.rem_dir != Z_HOLD_NONE) && ((int32_t)(now - s_z.rem_expire_ms) >= 0))
     {
         s_z.rem_dir = Z_HOLD_NONE;
@@ -1044,32 +1260,44 @@ void ZAxis_Update(uint32_t now)
         {
             if (s_z.sent_any_step == 0U)
             {
-                (void)StepManualHold(COORD_HOLD_DT_MS);
+                (void)StepManualHold(COORD_HOLD_DT_MS, 0U, now);
             }
-            s_z.hold_dir    = Z_HOLD_NONE;
-            s_z.last_dt_ms  = 0U;
-            s_z.last_dturns = 0.0f;
+            else
+            {
+                /* 松手平滑收口：顺延一小段正向收口距（严格钳位顶部原点 Z <= 0），零回抽、零漂移 */
+                uint32_t elapsed_ms = (uint32_t)(now - s_z.last_step_tick);
+                float coast_frac = 0.5f;
+                if (elapsed_ms > (MOTION_LOOKAHEAD_MS / 2U))
+                {
+                    coast_frac = (float)(elapsed_ms + 3U) / (float)MOTION_LOOKAHEAD_MS;
+                    if (coast_frac > 1.0f) coast_frac = 1.0f;
+                }
+                s_z.cur_turns += s_z.hold_lead_dturns * coast_frac;
+                if ((s_z.z_homed_ok != 0U) && (s_z.cur_turns > 0.0f))
+                {
+                    s_z.cur_turns = 0.0f;
+                }
+                uint16_t settle_rpm = (s_z.last_cmd_rpm >= 8U) ? s_z.last_cmd_rpm : 12U;
+                (void)MoveToAbsTargetTurns(s_z.cur_turns, settle_rpm, 0U, 1U, now);
+            }
+            s_z.hold_dir         = Z_HOLD_NONE;
+            s_z.last_dt_ms       = 0U;
+            s_z.last_dturns      = 0.0f;
+            s_z.hold_lead_dturns = 0.0f;
+            s_z.hold_ramp_rpm    = 0.0f;
             NotifyUrgent();
             return;
         }
 
         if (want != s_z.hold_dir)
         {
-            s_z.hold_dir = want;
+            s_z.hold_dir      = want;
+            s_z.hold_ramp_rpm = HOLD_RAMP_START_RPM;
             NotifyUrgent();
         }
 
-        /* 手动升降期间每隔 80 ms 让出 1 拍发 0x27 读相电流，下拍自动补齐 dt_ms，零粘包且实时显示空载电流 */
-        if (((uint32_t)(now - s_z.last_cur_poll_ms) >= Z_CUR_POLL_JOG_MS) &&
-            (BspUart_IsTxReady(BSP_UART_M3) != 0U))
-        {
-            s_z.last_cur_poll_ms = now;
-            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_3);
-            return;
-        }
-
         uint32_t dt_ms = now - s_z.last_step_tick;
-        if (dt_ms < COORD_HOLD_DT_MS)
+        if (dt_ms < 8U)
         {
             return;
         }
@@ -1079,20 +1307,13 @@ void ZAxis_Update(uint32_t now)
         }
         s_z.last_step_tick = now;
 
-        (void)StepManualHold(dt_ms);
+        (void)StepManualHold(dt_ms, 1U, now);
         return;
     }
 
     if (want == Z_HOLD_NONE)
     {
         s_z.wait_release = 0U;
-        /* 空闲状态下 5 Hz 低负载轮询 Z 轴相电流，方便上位机实时监控 */
-        if (((uint32_t)(now - s_z.last_cur_poll_ms) >= Z_CUR_POLL_IDLE_MS) &&
-            (BspUart_IsTxReady(BSP_UART_M3) != 0U))
-        {
-            s_z.last_cur_poll_ms = now;
-            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_3);
-        }
         return;
     }
 
@@ -1114,17 +1335,26 @@ void ZAxis_Update(uint32_t now)
 
     EnsureEnabledAndAnchored();
 
-    s_z.hold_dir       = want;
-    s_z.sent_any_step  = 0U;
-    s_z.last_dt_ms     = 0U;
-    s_z.last_dturns    = 0.0f;
-    s_z.last_step_tick = now;
+    s_z.hold_dir         = want;
+    s_z.sent_any_step    = 0U;
+    s_z.last_dt_ms       = 0U;
+    s_z.last_dturns      = 0.0f;
+    s_z.hold_ramp_rpm    = HOLD_RAMP_START_RPM;
+    s_z.hold_lead_dturns = 0.0f;
+    s_z.last_cmd_rpm     = 0U;
+    s_z.last_step_tick   = now;
     NotifyUrgent();
 }
 
 ZHoldDir_t ZAxis_GetHoldDir(void)
 {
     return s_z.hold_dir;
+}
+
+void ZAxis_GetRemoteTarget(ZHoldDir_t *out_dir, uint16_t *out_rpm)
+{
+    if (out_dir != NULL) *out_dir = s_z.rem_dir;
+    if (out_rpm != NULL) *out_rpm = s_z.rem_rpm;
 }
 
 ZOpMode_t ZAxis_GetOpMode(void)

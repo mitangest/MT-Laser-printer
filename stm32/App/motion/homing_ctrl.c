@@ -43,14 +43,19 @@ typedef struct
     uint8_t  x_cnt;
     uint8_t  y_cnt;
 
-    /* 双段回零状态机 */
+    /* 双段回零状态机（每阶段单次连续 0xFD + 曲线加减速 HOME_CURVE_ACC） */
     uint8_t      active;
     HomeAxes_t   req_axes;
     HomeAxisId_t cur_axis;
     HomePhase_t  phase;
     uint32_t     phase_start_ms;
     uint32_t     axis_start_ms;
-    uint32_t     last_step_ms;
+    uint8_t      stage_cmd_sent;
+    uint32_t     stage_cmd_ms;
+    uint32_t     stage_expected_ms;
+    float        stage_start_x;
+    float        stage_start_y;
+    float        stage_target_mm;
     float        traveled_mm;
     float        clear_mm;
 } HomingCtx_t;
@@ -106,13 +111,60 @@ static uint8_t CurrentAxisLimitHit(void)
     return 0U;
 }
 
+static float CalcAccelCruiseDistMM(float elapsed_ms, uint16_t rpm, uint8_t acc)
+{
+    if ((elapsed_ms <= 0.0f) || (rpm == 0U))
+    {
+        return 0.0f;
+    }
+    float v_mm_ms = ((float)rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    if (acc == 0U)
+    {
+        return v_mm_ms * elapsed_ms;
+    }
+    float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)rpm;
+    if (elapsed_ms <= t_acc_ms)
+    {
+        return 0.5f * (v_mm_ms / t_acc_ms) * elapsed_ms * elapsed_ms;
+    }
+    return (0.5f * v_mm_ms * t_acc_ms) + (v_mm_ms * (elapsed_ms - t_acc_ms));
+}
+
+static uint32_t CalcCurveMoveTimeMs(float dist_mm, uint16_t rpm, uint8_t acc)
+{
+    if ((dist_mm <= 0.0f) || (rpm == 0U))
+    {
+        return 0U;
+    }
+    float v_mm_ms = ((float)rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    float total_ms;
+    if (acc == 0U)
+    {
+        total_ms = dist_mm / v_mm_ms;
+    }
+    else
+    {
+        float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)rpm;
+        if (dist_mm >= (v_mm_ms * t_acc_ms))
+        {
+            total_ms = (dist_mm / v_mm_ms) + t_acc_ms;
+        }
+        else
+        {
+            total_ms = 2.0f * sqrtf((dist_mm * t_acc_ms) / v_mm_ms);
+        }
+    }
+    return (uint32_t)(total_ms + 0.5f);
+}
+
 static void FailHoming(const char *reason)
 {
     HookStopXY();
     HookSetRpm(0U);
-    s_home.active   = 0U;
-    s_home.phase    = HOME_ST_IDLE;
-    s_home.cur_axis = HOME_AXIS_NONE;
+    s_home.active         = 0U;
+    s_home.phase          = HOME_ST_IDLE;
+    s_home.cur_axis       = HOME_AXIS_NONE;
+    s_home.stage_cmd_sent = 0U;
     HookEvent("HOME_FAIL", reason);
     HookUrgent();
 }
@@ -123,7 +175,7 @@ static void BeginAxis(HomeAxisId_t axis, uint32_t now)
     s_home.cur_axis       = axis;
     s_home.axis_start_ms  = now;
     s_home.phase_start_ms = now;
-    s_home.last_step_ms   = now;
+    s_home.stage_cmd_sent = 0U;
     s_home.traveled_mm    = 0.0f;
     s_home.clear_mm       = 0.0f;
 
@@ -154,40 +206,59 @@ static void BeginAxis(HomeAxisId_t axis, uint32_t now)
     HookUrgent();
 }
 
-static void StepAxisMM(float dir_sign, uint16_t rpm, uint32_t dt_ms)
+/* 阶段入口下发单次连续长目标 0xFD（搭配 Emm42 原生曲线加减速 HOME_CURVE_ACC=220） */
+static uint8_t DispatchStageMove(float dir_sign, float dist_mm, uint16_t rpm, uint32_t now)
 {
     CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
-    float step_mm = ((float)rpm * COREXY_BELT_MM_PER_REV * (float)dt_ms) / 60000.0f;
-    float dx_mm   = (s_home.cur_axis == HOME_AXIS_X) ? (dir_sign * step_mm) : 0.0f;
-    float dy_mm   = (s_home.cur_axis == HOME_AXIS_Y) ? (dir_sign * step_mm) : 0.0f;
+    float tx = kin->cur_x_mm + ((s_home.cur_axis == HOME_AXIS_X) ? (dir_sign * dist_mm) : 0.0f);
+    float ty = kin->cur_y_mm + ((s_home.cur_axis == HOME_AXIS_Y) ? (dir_sign * dist_mm) : 0.0f);
 
-    float prev_x = kin->cur_x_mm;
-    float prev_y = kin->cur_y_mm;
-    kin->cur_x_mm += dx_mm;
-    kin->cur_y_mm += dy_mm;
-
-    float max_m_mm  = fabsf(dx_mm - dy_mm);
-    float m2_mm     = fabsf(dx_mm + dy_mm);
-    if (m2_mm > max_m_mm) max_m_mm = m2_mm;
-
-    float req_rpm_f  = ((max_m_mm / COREXY_BELT_MM_PER_REV) * 60000.0f * 1.12f) / (float)dt_ms;
-    uint16_t cmd_rpm = (uint16_t)(req_rpm_f + 2.0f);
-    if (cmd_rpm < 8U)   cmd_rpm = 8U;
-    if (cmd_rpm > 120U) cmd_rpm = 120U;
-
-    HookSetRpm(rpm);
-    if (CoreXYKin_MoveToAbsCurrentMM(cmd_rpm, 0U, 0U) == HAL_OK)
+    if (CoreXYKin_MoveToAbsTargetMM(tx, ty, rpm, HOME_CURVE_ACC, 1U) == HAL_OK)
     {
-        s_home.traveled_mm += step_mm;
-        if ((s_home.phase == HOME_ST_BACKOFF) && (CurrentAxisLimitHit() == 0U))
-        {
-            s_home.clear_mm += step_mm;
-        }
+        s_home.stage_cmd_sent    = 1U;
+        s_home.stage_cmd_ms      = now;
+        s_home.stage_start_x     = kin->cur_x_mm;
+        s_home.stage_start_y     = kin->cur_y_mm;
+        s_home.stage_target_mm   = dist_mm;
+        s_home.stage_expected_ms = CalcCurveMoveTimeMs(dist_mm, rpm, HOME_CURVE_ACC);
+        s_home.traveled_mm       = 0.0f;
+        s_home.clear_mm          = 0.0f;
+        HookSetRpm(rpm);
+        return 1U;
     }
-    else
+    return 0U;
+}
+
+/* 依据时间积分维护回零已走行程、开关释放后退离距离与实时遥测坐标 */
+static void UpdateStageProgress(float dir_sign, uint16_t rpm, uint32_t now)
+{
+    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
+    float elapsed_ms   = (float)(uint32_t)(now - s_home.stage_cmd_ms);
+    float new_traveled = CalcAccelCruiseDistMM(elapsed_ms, rpm, HOME_CURVE_ACC);
+    if (new_traveled > s_home.stage_target_mm)
     {
-        kin->cur_x_mm = prev_x;
-        kin->cur_y_mm = prev_y;
+        new_traveled = s_home.stage_target_mm;
+    }
+
+    float delta_mm = new_traveled - s_home.traveled_mm;
+    if (delta_mm < 0.0f)
+    {
+        delta_mm = 0.0f;
+    }
+    s_home.traveled_mm = new_traveled;
+
+    if (s_home.cur_axis == HOME_AXIS_X)
+    {
+        kin->cur_x_mm = s_home.stage_start_x + (dir_sign * new_traveled);
+    }
+    else if (s_home.cur_axis == HOME_AXIS_Y)
+    {
+        kin->cur_y_mm = s_home.stage_start_y + (dir_sign * new_traveled);
+    }
+
+    if ((s_home.phase == HOME_ST_BACKOFF) && (CurrentAxisLimitHit() == 0U))
+    {
+        s_home.clear_mm += delta_mm;
     }
 }
 
@@ -218,9 +289,10 @@ static void CompleteCurrentAxis(uint32_t now)
         return;
     }
 
-    s_home.active   = 0U;
-    s_home.phase    = HOME_ST_IDLE;
-    s_home.cur_axis = HOME_AXIS_NONE;
+    s_home.active         = 0U;
+    s_home.phase          = HOME_ST_IDLE;
+    s_home.cur_axis       = HOME_AXIS_NONE;
+    s_home.stage_cmd_sent = 0U;
     HookSetRpm(0U);
 
     const char *detail = (s_home.req_axes == HOME_AXES_X) ? "X" :
@@ -264,8 +336,14 @@ void Homing_SafetyTick(uint32_t now)
     if (((s_home.phase == HOME_ST_FAST_SEEK) || (s_home.phase == HOME_ST_SLOW_SEEK)) &&
         (CurrentAxisLimitHit() != 0U))
     {
+        if (s_home.stage_cmd_sent != 0U)
+        {
+            uint16_t rpm = (s_home.phase == HOME_ST_FAST_SEEK) ? HOME_FAST_RPM : HOME_SLOW_RPM;
+            UpdateStageProgress(-1.0f, rpm, now);
+        }
         HookStopXY();
         HookSetRpm(0U);
+        s_home.stage_cmd_sent = 0U;
         s_home.phase          = (s_home.phase == HOME_ST_FAST_SEEK)
                                     ? HOME_ST_SETTLE_AFTER_FAST
                                     : HOME_ST_SETTLE_AFTER_SLOW;
@@ -295,21 +373,27 @@ void Homing_Update(uint32_t now)
         {
             HookStopXY();
             HookSetRpm(0U);
+            s_home.stage_cmd_sent = 0U;
             s_home.phase          = HOME_ST_SETTLE_AFTER_FAST;
             s_home.phase_start_ms = now;
             return;
         }
         float max_seek = (s_home.cur_axis == HOME_AXIS_X) ? HOME_X_SEEK_MAX_MM : HOME_Y_SEEK_MAX_MM;
+        if (s_home.stage_cmd_sent == 0U)
+        {
+            /* 保留 >=5 ms 串口空闲间隔（紧跟 0x0A 清零后），对齐 10 ms 节拍下发单次长目标 0xFD */
+            if ((uint32_t)(now - s_home.phase_start_ms) >= 5U)
+            {
+                (void)DispatchStageMove(-1.0f, max_seek, HOME_FAST_RPM, now);
+            }
+            return;
+        }
+        UpdateStageProgress(-1.0f, HOME_FAST_RPM, now);
         if (s_home.traveled_mm >= max_seek)
         {
             FailHoming((s_home.cur_axis == HOME_AXIS_X) ? "X_NOT_FOUND" : "Y_NOT_FOUND");
             return;
         }
-        uint32_t dt = now - s_home.last_step_ms;
-        if (dt < HOME_STEP_DT_MS) return;
-        if (dt > 30U) dt = HOME_STEP_DT_MS;
-        s_home.last_step_ms = now;
-        StepAxisMM(-1.0f, HOME_FAST_RPM, dt);
         return;
     }
 
@@ -321,7 +405,7 @@ void Homing_Update(uint32_t now)
             (void)BspUart_FlushTx(BSP_UART_M2, 5U);
             s_home.phase          = HOME_ST_BACKOFF;
             s_home.phase_start_ms = now;
-            s_home.last_step_ms   = now;
+            s_home.stage_cmd_sent = 0U;
             s_home.traveled_mm    = 0.0f;
             s_home.clear_mm       = 0.0f;
         }
@@ -329,9 +413,20 @@ void Homing_Update(uint32_t now)
 
     case HOME_ST_BACKOFF:
     {
+        if (s_home.stage_cmd_sent == 0U)
+        {
+            if ((uint32_t)(now - s_home.phase_start_ms) >= 5U)
+            {
+                (void)DispatchStageMove(+1.0f, HOME_BACKOFF_MAX_MM, HOME_BACKOFF_RPM, now);
+            }
+            return;
+        }
+        UpdateStageProgress(+1.0f, HOME_BACKOFF_RPM, now);
         if ((CurrentAxisLimitHit() == 0U) && (s_home.clear_mm >= HOME_BACKOFF_EXTRA_MM))
         {
+            HookStopXY();
             HookSetRpm(0U);
+            s_home.stage_cmd_sent = 0U;
             s_home.phase          = HOME_ST_SETTLE_BEFORE_SLOW;
             s_home.phase_start_ms = now;
             return;
@@ -341,11 +436,6 @@ void Homing_Update(uint32_t now)
             FailHoming((s_home.cur_axis == HOME_AXIS_X) ? "X_STUCK" : "Y_STUCK");
             return;
         }
-        uint32_t dt = now - s_home.last_step_ms;
-        if (dt < HOME_STEP_DT_MS) return;
-        if (dt > 30U) dt = HOME_STEP_DT_MS;
-        s_home.last_step_ms = now;
-        StepAxisMM(+1.0f, HOME_BACKOFF_RPM, dt);
         return;
     }
 
@@ -357,7 +447,7 @@ void Homing_Update(uint32_t now)
             (void)BspUart_FlushTx(BSP_UART_M2, 5U);
             s_home.phase          = HOME_ST_SLOW_SEEK;
             s_home.phase_start_ms = now;
-            s_home.last_step_ms   = now;
+            s_home.stage_cmd_sent = 0U;
             s_home.traveled_mm    = 0.0f;
         }
         return;
@@ -368,20 +458,25 @@ void Homing_Update(uint32_t now)
         {
             HookStopXY();
             HookSetRpm(0U);
+            s_home.stage_cmd_sent = 0U;
             s_home.phase          = HOME_ST_SETTLE_AFTER_SLOW;
             s_home.phase_start_ms = now;
             return;
         }
+        if (s_home.stage_cmd_sent == 0U)
+        {
+            if ((uint32_t)(now - s_home.phase_start_ms) >= 5U)
+            {
+                (void)DispatchStageMove(-1.0f, HOME_SLOW_MAX_MM, HOME_SLOW_RPM, now);
+            }
+            return;
+        }
+        UpdateStageProgress(-1.0f, HOME_SLOW_RPM, now);
         if (s_home.traveled_mm >= HOME_SLOW_MAX_MM)
         {
             FailHoming((s_home.cur_axis == HOME_AXIS_X) ? "X_SLOW_TIMEOUT" : "Y_SLOW_TIMEOUT");
             return;
         }
-        uint32_t dt = now - s_home.last_step_ms;
-        if (dt < HOME_STEP_DT_MS) return;
-        if (dt > 30U) dt = HOME_STEP_DT_MS;
-        s_home.last_step_ms = now;
-        StepAxisMM(-1.0f, HOME_SLOW_RPM, dt);
         return;
     }
 
@@ -393,30 +488,36 @@ void Homing_Update(uint32_t now)
             (void)BspUart_FlushTx(BSP_UART_M2, 5U);
             s_home.phase          = HOME_ST_PULLOFF;
             s_home.phase_start_ms = now;
-            s_home.last_step_ms   = now;
+            s_home.stage_cmd_sent = 0U;
             s_home.traveled_mm    = 0.0f;
         }
         return;
 
     case HOME_ST_PULLOFF:
     {
-        if ((s_home.traveled_mm >= HOME_PULLOFF_MM) && (CurrentAxisLimitHit() == 0U))
+        if (s_home.stage_cmd_sent == 0U)
+        {
+            if ((uint32_t)(now - s_home.phase_start_ms) >= 5U)
+            {
+                (void)DispatchStageMove(+1.0f, HOME_PULLOFF_MM, HOME_BACKOFF_RPM, now);
+            }
+            return;
+        }
+        UpdateStageProgress(+1.0f, HOME_BACKOFF_RPM, now);
+        uint32_t elapsed = (uint32_t)(now - s_home.stage_cmd_ms);
+        if ((elapsed >= s_home.stage_expected_ms) && (CurrentAxisLimitHit() == 0U))
         {
             HookSetRpm(0U);
+            s_home.stage_cmd_sent = 0U;
             s_home.phase          = HOME_ST_SETTLE_FINAL;
             s_home.phase_start_ms = now;
             return;
         }
-        if (s_home.traveled_mm >= HOME_PULLOFF_MAX_MM)
+        if (elapsed >= (s_home.stage_expected_ms + 300U))
         {
             FailHoming((s_home.cur_axis == HOME_AXIS_X) ? "X_STUCK" : "Y_STUCK");
             return;
         }
-        uint32_t dt = now - s_home.last_step_ms;
-        if (dt < HOME_STEP_DT_MS) return;
-        if (dt > 30U) dt = HOME_STEP_DT_MS;
-        s_home.last_step_ms = now;
-        StepAxisMM(+1.0f, HOME_BACKOFF_RPM, dt);
         return;
     }
 
@@ -464,9 +565,10 @@ void Homing_Abort(uint8_t emit_event, const char *reason)
     {
         return;
     }
-    s_home.active   = 0U;
-    s_home.phase    = HOME_ST_IDLE;
-    s_home.cur_axis = HOME_AXIS_NONE;
+    s_home.active         = 0U;
+    s_home.phase          = HOME_ST_IDLE;
+    s_home.cur_axis       = HOME_AXIS_NONE;
+    s_home.stage_cmd_sent = 0U;
     HookSetRpm(0U);
     if (emit_event != 0U)
     {

@@ -26,7 +26,7 @@ typedef struct
     uint8_t        all_enabled;
     uint8_t        user_touched_enable;
 
-    /* 远程八向 / 摇杆 360° 向量长按状态 */
+    /* 远程八向 / 摇杆 360° 向量长按状态（含软启动斜坡与 25 ms 前瞻收口） */
     CoordHoldDir_t hold_dir;
     uint8_t        coord_wait_release;
     uint8_t        hold_sent_any_step;
@@ -34,6 +34,10 @@ typedef struct
     uint32_t       hold_last_dt_ms;
     float          hold_last_dx_mm;
     float          hold_last_dy_mm;
+    float          hold_ramp_rpm;
+    float          hold_lead_dx_mm;
+    float          hold_lead_dy_mm;
+    uint16_t       hold_last_cmd_rpm;
     float          hold_ux;
     float          hold_uy;
 
@@ -52,6 +56,7 @@ typedef struct
 
     /* XY 双电机（M1/M2）实时相电流与过流防撞保护状态 */
     XYOvercurrentConfig_t xy_oc_cfg;
+    uint32_t              last_ctrl_tick_ms;
     uint32_t              last_xy_cur_poll_ms;
     uint8_t               xy_moving_prev;
     uint32_t              xy_move_start_ms;
@@ -225,13 +230,17 @@ static void EvaluateXYOvercurrent(uint32_t now)
 
 static void ResetHoldMotionState(uint8_t clear_remote)
 {
-    s_mgr.hold_dir        = COORD_HOLD_NONE;
-    s_mgr.hold_ux         = 0.0f;
-    s_mgr.hold_uy         = 0.0f;
-    s_mgr.hold_last_dt_ms = 0U;
-    s_mgr.hold_last_dx_mm = 0.0f;
-    s_mgr.hold_last_dy_mm = 0.0f;
-    s_mgr.rt_rpm          = 0U;
+    s_mgr.hold_dir          = COORD_HOLD_NONE;
+    s_mgr.hold_ux           = 0.0f;
+    s_mgr.hold_uy           = 0.0f;
+    s_mgr.hold_last_dt_ms   = 0U;
+    s_mgr.hold_last_dx_mm   = 0.0f;
+    s_mgr.hold_last_dy_mm   = 0.0f;
+    s_mgr.hold_ramp_rpm     = 0.0f;
+    s_mgr.hold_lead_dx_mm   = 0.0f;
+    s_mgr.hold_lead_dy_mm   = 0.0f;
+    s_mgr.hold_last_cmd_rpm = 0U;
+    s_mgr.rt_rpm            = 0U;
     if (clear_remote != 0U)
     {
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
@@ -366,19 +375,19 @@ static void NotifySoftLimitEvent(uint8_t x_min, uint8_t y_min, uint8_t x_max, ui
 
 /* ======================== CoordHold 长按与 360° 摇杆引擎 ======================== */
 
-static uint8_t CoordHold_StepOnce(uint32_t dt_ms)
+static uint8_t CoordHold_StepOnce(uint32_t dt_ms, uint8_t use_lookahead)
 {
     CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
     uint16_t base_rpm     = (s_mgr.rem_hold_dir != COORD_HOLD_NONE) ? s_mgr.rem_hold_rpm : COORD_HOLD_RPM;
     if (base_rpm < 8U) base_rpm = 8U;
     if (base_rpm > MOTION_MAX_RPM) base_rpm = MOTION_MAX_RPM;
-    uint16_t cur_rpm = base_rpm;
+    uint16_t target_rpm = base_rpm;
 
 #if (COREXY_SOFT_LIMIT_ENABLE != 0U)
     /* 已标定软件原点后，靠近 0.0 mm 下限或 MAX 上限前 6.0 mm 内自动线性平滑降速 */
     if ((s_mgr.hold_ux < -0.05f) && (kin->x_homed_ok != 0U) && (kin->cur_x_mm < COORD_SLOW_ZONE_MM))
     {
-        uint16_t lim_rpm = cur_rpm;
+        uint16_t lim_rpm = target_rpm;
         if (kin->cur_x_mm <= 0.8f)
         {
             lim_rpm = COORD_SLOW_MIN_RPM;
@@ -388,12 +397,12 @@ static uint8_t CoordHold_StepOnce(uint32_t dt_ms)
             float ratio = (kin->cur_x_mm - 0.8f) / (COORD_SLOW_ZONE_MM - 0.8f);
             lim_rpm     = (uint16_t)((float)COORD_SLOW_MIN_RPM + ratio * (float)(base_rpm - COORD_SLOW_MIN_RPM) + 0.5f);
         }
-        if (lim_rpm < cur_rpm) cur_rpm = lim_rpm;
+        if (lim_rpm < target_rpm) target_rpm = lim_rpm;
     }
 
     if ((s_mgr.hold_uy < -0.05f) && (kin->y_homed_ok != 0U) && (kin->cur_y_mm < COORD_SLOW_ZONE_MM))
     {
-        uint16_t lim_rpm = cur_rpm;
+        uint16_t lim_rpm = target_rpm;
         if (kin->cur_y_mm <= 0.8f)
         {
             lim_rpm = COORD_SLOW_MIN_RPM;
@@ -403,13 +412,13 @@ static uint8_t CoordHold_StepOnce(uint32_t dt_ms)
             float ratio = (kin->cur_y_mm - 0.8f) / (COORD_SLOW_ZONE_MM - 0.8f);
             lim_rpm     = (uint16_t)((float)COORD_SLOW_MIN_RPM + ratio * (float)(base_rpm - COORD_SLOW_MIN_RPM) + 0.5f);
         }
-        if (lim_rpm < cur_rpm) cur_rpm = lim_rpm;
+        if (lim_rpm < target_rpm) target_rpm = lim_rpm;
     }
 
     if ((s_mgr.hold_ux > 0.05f) && (kin->x_homed_ok != 0U) && ((COREXY_MAX_X_MM - kin->cur_x_mm) < COORD_SLOW_ZONE_MM))
     {
         float rem        = COREXY_MAX_X_MM - kin->cur_x_mm;
-        uint16_t lim_rpm = cur_rpm;
+        uint16_t lim_rpm = target_rpm;
         if (rem <= 0.8f)
         {
             lim_rpm = 10U;
@@ -419,13 +428,13 @@ static uint8_t CoordHold_StepOnce(uint32_t dt_ms)
             float ratio = (rem - 0.8f) / (COORD_SLOW_ZONE_MM - 0.8f);
             lim_rpm     = (uint16_t)(10.0f + ratio * (float)(base_rpm - 10U) + 0.5f);
         }
-        if (lim_rpm < cur_rpm) cur_rpm = lim_rpm;
+        if (lim_rpm < target_rpm) target_rpm = lim_rpm;
     }
 
     if ((s_mgr.hold_uy > 0.05f) && (kin->y_homed_ok != 0U) && ((COREXY_MAX_Y_MM - kin->cur_y_mm) < COORD_SLOW_ZONE_MM))
     {
         float rem        = COREXY_MAX_Y_MM - kin->cur_y_mm;
-        uint16_t lim_rpm = cur_rpm;
+        uint16_t lim_rpm = target_rpm;
         if (rem <= 0.8f)
         {
             lim_rpm = 10U;
@@ -435,10 +444,33 @@ static uint8_t CoordHold_StepOnce(uint32_t dt_ms)
             float ratio = (rem - 0.8f) / (COORD_SLOW_ZONE_MM - 0.8f);
             lim_rpm     = (uint16_t)(10.0f + ratio * (float)(base_rpm - 10U) + 0.5f);
         }
-        if (lim_rpm < cur_rpm) cur_rpm = lim_rpm;
+        if (lim_rpm < target_rpm) target_rpm = lim_rpm;
     }
 #endif
 
+    /* 软件软启动斜坡：从 HOLD_RAMP_START_RPM (12 RPM) 按 0.6 RPM/ms 平滑爬坡至目标转速 */
+    if (s_mgr.hold_sent_any_step == 0U)
+    {
+        s_mgr.hold_ramp_rpm = ((float)target_rpm < HOLD_RAMP_START_RPM)
+                                  ? (float)target_rpm
+                                  : HOLD_RAMP_START_RPM;
+    }
+    else if (s_mgr.hold_ramp_rpm < (float)target_rpm)
+    {
+        s_mgr.hold_ramp_rpm += HOLD_RAMP_RATE_RPM_PER_MS * (float)dt_ms;
+        if (s_mgr.hold_ramp_rpm > (float)target_rpm)
+        {
+            s_mgr.hold_ramp_rpm = (float)target_rpm;
+        }
+    }
+    else
+    {
+        s_mgr.hold_ramp_rpm = (float)target_rpm;
+    }
+
+    uint16_t cur_rpm = (uint16_t)(s_mgr.hold_ramp_rpm + 0.5f);
+    if (cur_rpm < 8U) cur_rpm = 8U;
+    if (cur_rpm > target_rpm) cur_rpm = target_rpm;
     s_mgr.rt_rpm = cur_rpm;
 
     float step_mm = ((float)cur_rpm * COREXY_BELT_MM_PER_REV * (float)dt_ms) / 60000.0f;
@@ -515,6 +547,7 @@ static uint8_t CoordHold_StepOnce(uint32_t dt_ms)
 
     if ((fabsf(dx_mm) <= 0.0005f) && (fabsf(dy_mm) <= 0.0005f))
     {
+        (void)CoreXYKin_MoveToAbsCurrentMM(COORD_SLOW_MIN_RPM, 0U, 0U);
         ResetHoldMotionState(1U);
         s_mgr.coord_wait_release = 1U;
         NotifySoftLimitEvent(clamp_x_min, clamp_y_min, clamp_x_max, clamp_y_max);
@@ -528,22 +561,48 @@ static uint8_t CoordHold_StepOnce(uint32_t dt_ms)
     kin->cur_x_mm  += dx_mm;
     kin->cur_y_mm  += dy_mm;
 
-    /* 按 CoreXY 双轴合成行程计算主导电机转速，保持 360° 任意方向恒定线速度 */
+    /* 按 CoreXY 双轴合成行程计算精确主导电机转速（移除 1.12x+2 暴力超速） */
     float max_m_mm = fabsf(dx_mm - dy_mm);
     float m2_mm    = fabsf(dx_mm + dy_mm);
     if (m2_mm > max_m_mm) max_m_mm = m2_mm;
 
-    float req_rpm_f  = ((max_m_mm / COREXY_BELT_MM_PER_REV) * 60000.0f * 1.12f) / (float)dt_ms;
-    uint16_t cmd_rpm = (uint16_t)(req_rpm_f + 2.0f);
-    if (cmd_rpm < 8U)   cmd_rpm = 8U;
+    float req_rpm_f  = ((max_m_mm / COREXY_BELT_MM_PER_REV) * 60000.0f) / (float)dt_ms;
+    uint16_t cmd_rpm = (uint16_t)(req_rpm_f + 0.5f);
+    if (cmd_rpm < 6U)   cmd_rpm = 6U;
     if (cmd_rpm > 260U) cmd_rpm = 260U;
 
-    if (CoreXYKin_MoveToAbsCurrentMM(cmd_rpm, 0U, 0U) == HAL_OK)
+    /* 25 ms 连续前瞻缓冲：驱动目标超前当前规划位置，严格钳位在已校准软限位 [0, MAX] 内 */
+    float look_x = kin->cur_x_mm;
+    float look_y = kin->cur_y_mm;
+    if (use_lookahead != 0U)
+    {
+        float lead_mm = ((float)cur_rpm * COREXY_BELT_MM_PER_REV * (float)MOTION_LOOKAHEAD_MS) / 60000.0f;
+        look_x += lead_mm * s_mgr.hold_ux;
+        look_y += lead_mm * s_mgr.hold_uy;
+#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
+        if (kin->x_homed_ok != 0U)
+        {
+            if (look_x < 0.0f) look_x = 0.0f;
+            if (look_x > COREXY_MAX_X_MM) look_x = COREXY_MAX_X_MM;
+        }
+        if (kin->y_homed_ok != 0U)
+        {
+            if (look_y < 0.0f) look_y = 0.0f;
+            if (look_y > COREXY_MAX_Y_MM) look_y = COREXY_MAX_Y_MM;
+        }
+#endif
+    }
+
+    uint8_t force_tx = (use_lookahead == 0U) ? 1U : 0U;
+    if (CoreXYKin_MoveToAbsTargetMM(look_x, look_y, cmd_rpm, 0U, force_tx) == HAL_OK)
     {
         s_mgr.hold_sent_any_step = 1U;
         s_mgr.hold_last_dt_ms    = dt_ms;
         s_mgr.hold_last_dx_mm    = dx_mm;
         s_mgr.hold_last_dy_mm    = dy_mm;
+        s_mgr.hold_lead_dx_mm    = look_x - kin->cur_x_mm;
+        s_mgr.hold_lead_dy_mm    = look_y - kin->cur_y_mm;
+        s_mgr.hold_last_cmd_rpm  = cmd_rpm;
         return 1U;
     }
 
@@ -579,7 +638,37 @@ static void CoordHold_Update(uint32_t now)
             /* 若极短点按 (<10ms) 尚未发步，补 1 个微步便于 0.1mm 级微调 */
             if (s_mgr.hold_sent_any_step == 0U)
             {
-                (void)CoordHold_StepOnce(COORD_HOLD_DT_MS);
+                (void)CoordHold_StepOnce(COORD_HOLD_DT_MS, 0U);
+            }
+            else
+            {
+                /* 松手平滑收口：顺延一小段正向收口距（严格钳位软限位），零回抽、零坐标漂移 */
+                CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
+                uint32_t elapsed_ms   = (uint32_t)(now - s_mgr.hold_last_step_tick);
+                float coast_frac      = 0.5f;
+                if (elapsed_ms > (MOTION_LOOKAHEAD_MS / 2U))
+                {
+                    coast_frac = (float)(elapsed_ms + 3U) / (float)MOTION_LOOKAHEAD_MS;
+                    if (coast_frac > 1.0f) coast_frac = 1.0f;
+                }
+                float settle_x = kin->cur_x_mm + (s_mgr.hold_lead_dx_mm * coast_frac);
+                float settle_y = kin->cur_y_mm + (s_mgr.hold_lead_dy_mm * coast_frac);
+#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
+                if (kin->x_homed_ok != 0U)
+                {
+                    if (settle_x < 0.0f) settle_x = 0.0f;
+                    if (settle_x > COREXY_MAX_X_MM) settle_x = COREXY_MAX_X_MM;
+                }
+                if (kin->y_homed_ok != 0U)
+                {
+                    if (settle_y < 0.0f) settle_y = 0.0f;
+                    if (settle_y > COREXY_MAX_Y_MM) settle_y = COREXY_MAX_Y_MM;
+                }
+#endif
+                kin->cur_x_mm = settle_x;
+                kin->cur_y_mm = settle_y;
+                uint16_t settle_rpm = (s_mgr.hold_last_cmd_rpm >= 8U) ? s_mgr.hold_last_cmd_rpm : 12U;
+                (void)CoreXYKin_MoveToAbsCurrentMM(settle_rpm, 0U, 1U);
             }
 
             ResetHoldMotionState(0U);
@@ -592,11 +681,16 @@ static void CoordHold_Update(uint32_t now)
             (fabsf(want_ux - s_mgr.hold_ux) > 0.01f) ||
             (fabsf(want_uy - s_mgr.hold_uy) > 0.01f))
         {
+            float dot = (s_mgr.hold_ux * want_ux) + (s_mgr.hold_uy * want_uy);
             CoordHoldDir_t prev_oct = CoreXYKin_NearestOctant(s_mgr.hold_ux, s_mgr.hold_uy);
             CoordHoldDir_t new_oct  = CoreXYKin_NearestOctant(want_ux, want_uy);
             s_mgr.hold_dir = want;
             s_mgr.hold_ux  = want_ux;
             s_mgr.hold_uy  = want_uy;
+            if (dot < 0.0f)
+            {
+                s_mgr.hold_ramp_rpm = HOLD_RAMP_START_RPM;
+            }
             if ((want != COORD_HOLD_VEC) || (new_oct != prev_oct))
             {
                 HookNotifyUrgent();
@@ -604,7 +698,7 @@ static void CoordHold_Update(uint32_t now)
         }
 
         uint32_t dt_ms = now - s_mgr.hold_last_step_tick;
-        if (dt_ms < COORD_HOLD_DT_MS)
+        if (dt_ms < 8U)
         {
             return;
         }
@@ -613,7 +707,7 @@ static void CoordHold_Update(uint32_t now)
             dt_ms = COORD_HOLD_DT_MS;
         }
         s_mgr.hold_last_step_tick = now;
-        (void)CoordHold_StepOnce(dt_ms);
+        (void)CoordHold_StepOnce(dt_ms, 1U);
         return;
     }
 
@@ -672,7 +766,11 @@ static void CoordHold_Update(uint32_t now)
     s_mgr.hold_last_dt_ms     = 0U;
     s_mgr.hold_last_dx_mm     = 0.0f;
     s_mgr.hold_last_dy_mm     = 0.0f;
-    s_mgr.hold_last_step_tick = HAL_GetTick();
+    s_mgr.hold_ramp_rpm       = HOLD_RAMP_START_RPM;
+    s_mgr.hold_lead_dx_mm     = 0.0f;
+    s_mgr.hold_lead_dy_mm     = 0.0f;
+    s_mgr.hold_last_cmd_rpm   = 0U;
+    s_mgr.hold_last_step_tick = now;
     HookNotifyUrgent();
 }
 
@@ -718,6 +816,7 @@ void Motion_Init(const MotionHooks_t *hooks)
     s_mgr.user_touched_enable = 1U;
     s_mgr.last_guard_tick     = HAL_GetTick();
     s_mgr.last_cfg_retry_tick = s_mgr.last_guard_tick;
+    s_mgr.last_ctrl_tick_ms   = s_mgr.last_guard_tick;
 
     CoreXYKin_Init();
     ZAxisHooks_t z_hooks = {
@@ -787,54 +886,54 @@ void Motion_SafetyTick(uint32_t now)
         }
     }
 
-    uint8_t is_idle = ((MotionTraj_IsGotoActive() == 0U) &&
-                       (Homing_IsActive() == 0U) &&
-                       (s_mgr.hold_dir == COORD_HOLD_NONE)) ? 1U : 0U;
+    uint8_t xy_moving = ((Homing_IsActive() != 0U) ||
+                         (MotionTraj_IsGotoActive() != 0U) ||
+                         (s_mgr.hold_dir != COORD_HOLD_NONE)) ? 1U : 0U;
+
+    /* XY 双电机 (USART6/USART3) 相电流 0x27 中点轮询：
+     *   - 运动/回零期间在两次 10 ms 运动拍正中点（偏移 4~6 ms）且距最近 0xFD >=4 ms 时发送，
+     *     彻底实现运动 0 丢拍、零串口粘包；
+     *   - 空闲期间 4 Hz 低负载轮询，实时提供 M1/M2 相电流遥测。
+     */
+    uint8_t xy_tx_clear = ((CoreXYKin_HasTxTimestamp() == 0U) ||
+                           ((uint32_t)(now - CoreXYKin_GetLastTxMs()) >= 4U)) ? 1U : 0U;
+    if (xy_moving != 0U)
+    {
+        uint32_t ctrl_offset = (uint32_t)(now - s_mgr.last_ctrl_tick_ms);
+        if ((ctrl_offset >= 4U) && (ctrl_offset <= 6U) && (xy_tx_clear != 0U) &&
+            ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= XY_CUR_POLL_MOTION_MS) &&
+            (BspUart_IsTxReady(BSP_UART_M1) != 0U) &&
+            (BspUart_IsTxReady(BSP_UART_M2) != 0U))
+        {
+            s_mgr.last_xy_cur_poll_ms = now;
+            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_1);
+            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_2);
+        }
+    }
+    else if ((s_mgr.home_xyz_stage == 0U) && (xy_tx_clear != 0U) &&
+             ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= XY_CUR_POLL_IDLE_MS) &&
+             (BspUart_IsTxReady(BSP_UART_M1) != 0U) &&
+             (BspUart_IsTxReady(BSP_UART_M2) != 0U))
+    {
+        s_mgr.last_xy_cur_poll_ms = now;
+        (void)Emm42Motor_ReadPhaseCurrent(MOTOR_1);
+        (void)Emm42Motor_ReadPhaseCurrent(MOTOR_2);
+    }
 
     /* 急停停稳后的编码器重锚定 */
-    CoreXYKin_ProcessPendingReanchor(now, is_idle);
+    CoreXYKin_ProcessPendingReanchor(now, (xy_moving == 0U) ? 1U : 0U);
     AppOs_UnlockMotion();
 }
 
 void Motion_ControlTick(uint32_t now)
 {
     AppOs_LockMotion();
+    s_mgr.last_ctrl_tick_ms = now;
 
-    /* XY 双电机 (USART6/USART3) 相电流 0x27 交错轮询：
-     *   - 运动/回零期间每 40 ms 让出 1 拍发 0x27，下拍自动补齐 dt_ms，保证帧间串口空闲间隔零粘包；
-     *   - 空闲期间 4 Hz 低负载轮询，实时提供 M1/M2 相电流遥测。
-     */
-    uint8_t xy_moving = ((Homing_IsActive() != 0U) ||
-                         (MotionTraj_IsGotoActive() != 0U) ||
-                         (s_mgr.hold_dir != COORD_HOLD_NONE)) ? 1U : 0U;
-    uint8_t polled_xy_cur = 0U;
-    if ((xy_moving != 0U) && ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= XY_CUR_POLL_MOTION_MS))
-    {
-        if ((BspUart_IsTxReady(BSP_UART_M1) != 0U) && (BspUart_IsTxReady(BSP_UART_M2) != 0U))
-        {
-            s_mgr.last_xy_cur_poll_ms = now;
-            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_1);
-            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_2);
-            polled_xy_cur = 1U;
-        }
-    }
-    else if ((xy_moving == 0U) && (s_mgr.home_xyz_stage == 0U) &&
-             ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= XY_CUR_POLL_IDLE_MS))
-    {
-        if ((BspUart_IsTxReady(BSP_UART_M1) != 0U) && (BspUart_IsTxReady(BSP_UART_M2) != 0U))
-        {
-            s_mgr.last_xy_cur_poll_ms = now;
-            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_1);
-            (void)Emm42Motor_ReadPhaseCurrent(MOTOR_2);
-        }
-    }
-
-    if (polled_xy_cur == 0U)
-    {
-        Homing_Update(now);
-        CoordHold_Update(now);
-        MotionTraj_GotoUpdate(now);
-    }
+    /* 每个 10 ms 周期运动状态机必执行（0x27 轮询已迁至 5 ms 串口空闲中点，运动 0 丢拍） */
+    Homing_Update(now);
+    CoordHold_Update(now);
+    MotionTraj_GotoUpdate(now);
     ZAxis_Update(now);
     AppOs_UnlockMotion();
 }
@@ -889,10 +988,6 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     }
 
     s_mgr.user_touched_enable = 1U;
-    if (cmd->from_remote != 0U)
-    {
-        HookNotifyUrgent();
-    }
 
     switch (cmd->type)
     {
@@ -943,6 +1038,10 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         }
         s_mgr.home_xyz_stage = 0U;
         MotionTraj_GotoStop();
+        if (cmd->from_remote != 0U)
+        {
+            HookNotifyUrgent();
+        }
         return HAL_OK;
 
     case MOTION_CMD_ENABLE_SET:
@@ -1055,19 +1154,36 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         }
         MotionTraj_GotoStop();
         s_mgr.coord_wait_release = 1U;
+        if (cmd->from_remote != 0U)
+        {
+            HookNotifyUrgent();
+        }
         return HAL_OK;
 
     case MOTION_CMD_REM_HOLD_SET:
+    {
         if ((MotionTraj_IsGotoActive() != 0U) || (Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U))
         {
             return HAL_BUSY;
         }
+        uint8_t state_changed = 0U;
         if ((cmd->rpm >= 8U) && (cmd->rpm <= MOTION_MAX_RPM))
         {
-            s_mgr.rem_hold_rpm = cmd->rpm;
+            if (cmd->rpm != s_mgr.rem_hold_rpm)
+            {
+                state_changed      = 1U;
+                s_mgr.rem_hold_rpm = cmd->rpm;
+            }
         }
         if (cmd->hold_dir != COORD_HOLD_NONE)
         {
+            if ((cmd->hold_dir != s_mgr.rem_hold_dir) ||
+                ((cmd->hold_dir == COORD_HOLD_VEC) &&
+                 ((fabsf(cmd->x - s_mgr.rem_hold_ux) > 0.01f) ||
+                  (fabsf(cmd->y - s_mgr.rem_hold_uy) > 0.01f))))
+            {
+                state_changed = 1U;
+            }
             /* 远程方向或 360° 向量变更时自动解除前一次软/硬限位互锁，允许直接驶离 */
             if ((cmd->hold_dir != s_mgr.rem_hold_dir) ||
                 ((cmd->hold_dir == COORD_HOLD_VEC) &&
@@ -1084,25 +1200,70 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
             s_mgr.rem_hold_dir       = cmd->hold_dir;
             s_mgr.rem_hold_expire_ms = now + REM_HOLD_WATCHDOG_MS;
         }
+        /* 纯同方向同转速 HOLD 续租不触发紧急遥测，降低互斥锁争抢 */
+        if ((cmd->from_remote != 0U) && (state_changed != 0U))
+        {
+            HookNotifyUrgent();
+        }
         return HAL_OK;
+    }
 
     case MOTION_CMD_REM_HOLD_STOP:
+    {
+        uint8_t was_active = (s_mgr.rem_hold_dir != COORD_HOLD_NONE) ? 1U : 0U;
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
+        if ((cmd->from_remote != 0U) && (was_active != 0U))
+        {
+            HookNotifyUrgent();
+        }
         return HAL_OK;
+    }
 
     case MOTION_CMD_Z_HOLD_SET:
+    {
         if (Homing_IsActive() != 0U)
         {
             return HAL_BUSY;
         }
-        return ZAxis_SetRemoteHold(cmd->z_dir, cmd->rpm, now);
+        ZHoldDir_t prev_dir = Z_HOLD_NONE;
+        uint16_t   prev_rpm = 0U;
+        ZAxis_GetRemoteTarget(&prev_dir, &prev_rpm);
+
+        HAL_StatusTypeDef ret = ZAxis_SetRemoteHold(cmd->z_dir, cmd->rpm, now);
+        if ((ret == HAL_OK) && (cmd->from_remote != 0U))
+        {
+            ZHoldDir_t new_dir = Z_HOLD_NONE;
+            uint16_t   new_rpm = 0U;
+            ZAxis_GetRemoteTarget(&new_dir, &new_rpm);
+            if ((new_dir != prev_dir) || (new_rpm != prev_rpm))
+            {
+                HookNotifyUrgent();
+            }
+        }
+        return ret;
+    }
 
     case MOTION_CMD_Z_HOLD_STOP:
+    {
+        ZHoldDir_t prev_dir = Z_HOLD_NONE;
+        ZAxis_GetRemoteTarget(&prev_dir, NULL);
         ZAxis_StopRemote();
+        if ((cmd->from_remote != 0U) && (prev_dir != Z_HOLD_NONE))
+        {
+            HookNotifyUrgent();
+        }
         return HAL_OK;
+    }
 
     case MOTION_CMD_Z_ZERO:
-        return ZAxis_Zero();
+    {
+        HAL_StatusTypeDef ret = ZAxis_Zero();
+        if ((ret == HAL_OK) && (cmd->from_remote != 0U))
+        {
+            HookNotifyUrgent();
+        }
+        return ret;
+    }
 
     case MOTION_CMD_HOME:
         if ((MotionTraj_IsGotoActive() != 0U) ||

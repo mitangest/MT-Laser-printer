@@ -134,11 +134,11 @@ void MX_FREERTOS_Init(void) {
 
   /* Create the thread(s) */
   /* definition and creation of defaultTask */
-  osThreadDef(defaultTask, StartDefaultTask, osPriorityHigh, 0, 768);
+  osThreadDef(defaultTask, StartDefaultTask, osPriorityAboveNormal, 0, 768);
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
   /* definition and creation of motionTask */
-  osThreadDef(motionTask, StartMotionTask, osPriorityAboveNormal, 0, 768);
+  osThreadDef(motionTask, StartMotionTask, osPriorityHigh, 0, 768);
   motionTaskHandle = osThreadCreate(osThread(motionTask), NULL);
 
   /* definition and creation of telemTask */

@@ -121,10 +121,18 @@ void App_TaskMotion(void)
         /* 1 ms 高频安全守护：急停后编码器重锚定 */
         Motion_SafetyTick(now);
 
-        /* 10 ms 运动控制：XY/Z 100 Hz 长按插补 + 50 Hz GOTO 轨迹插补 */
-        if ((uint32_t)(now - last_ctrl_ms) >= COORD_HOLD_DT_MS)
+        /* 10 ms 固定相位运动控制节拍：定步累加防 TIM6/SysTick 1 ms 拍频累积漂移，大滞后时重同步 */
+        uint32_t ctrl_elapsed = (uint32_t)(now - last_ctrl_ms);
+        if (ctrl_elapsed >= COORD_HOLD_DT_MS)
         {
-            last_ctrl_ms = now;
+            if (ctrl_elapsed >= 30U)
+            {
+                last_ctrl_ms = now;
+            }
+            else
+            {
+                last_ctrl_ms += COORD_HOLD_DT_MS;
+            }
             Motion_ControlTick(now);
         }
 
