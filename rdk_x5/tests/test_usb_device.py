@@ -61,7 +61,7 @@ class Port:
         elif command == "INFO":
             extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0"
         elif command == "Z_CFG" or command.startswith("Z_CFG="):
-            extra = ",HRPM=45,HMA=340,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=220,PMS=60,PMAX=180.0,PRET=3.0,XYMA=1100,XYMS=60,PITCH=12.0,NVM=1"
+            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1"
         op = command.split("=", 1)[0]
         self.data += frame(f"ACK,{seq},{op}{extra}")
         self.data += frame("TEL,X=10,Y=20,ZT=0,ZM=0.0,EN=1,ORG=1,XH=1,YH=1,XL=0,YL=0,STATE=IDLE,ZS=IDLE,ZH=0,ZC=345,ZP=NA,M1C=120,M2C=115,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE,TEMP=24.6")
@@ -386,21 +386,27 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(last_cmd(), "Z_CFG")
         snap = self.controller.snapshot()
         self.assertEqual(snap["z_config"]["HRPM"], 45)
-        self.assertEqual(snap["z_config"]["HMA"], 340)
-        self.assertEqual(snap["z_config"]["PMA"], 220)
-        self.assertEqual(snap["z_config"]["XYMA"], 1100)
-        self.assertEqual(snap["z_config"]["XYMS"], 60)
+        self.assertEqual(snap["z_config"]["HMA"], 347)
+        self.assertEqual(snap["z_config"]["HMS"], 15)
+        self.assertEqual(snap["z_config"]["PMA"], 223)
+        self.assertEqual(snap["z_config"]["PMS"], 1)
+        self.assertEqual(snap["z_config"]["XYMA"], 955)
+        self.assertEqual(snap["z_config"]["XYMS"], 63)
         self.assertEqual(snap["z_config"]["NVM"], 1)
         self.assertEqual(snap["z_config"]["PRET"], 3.0)
-        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=380, PMA=240, PRET=2.5, XYMA=1200, XYMS=70))
+        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17))
         self.controller._cycle()
-        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=380,PMA=240,PRET=2.5,XYMA=1200,XYMS=70")
-        self.assertFalse(self.controller.set_z_config(HMA=90))
-        self.assertFalse(self.controller.set_z_config(HMA=520))
-        self.assertFalse(self.controller.set_z_config(PMA=520))
-        self.assertFalse(self.controller.set_z_config(XYMA=100))
-        self.assertFalse(self.controller.set_z_config(XYMA=2600))
-        self.assertFalse(self.controller.set_z_config(XYMS=10))
+        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17")
+        self.assertFalse(self.controller.set_z_config(HMA=49))
+        self.assertFalse(self.controller.set_z_config(HMA=1001))
+        self.assertFalse(self.controller.set_z_config(PMA=49))
+        self.assertFalse(self.controller.set_z_config(PMA=1001))
+        self.assertFalse(self.controller.set_z_config(XYMA=49))
+        self.assertFalse(self.controller.set_z_config(XYMA=1001))
+        self.assertFalse(self.controller.set_z_config(XYMS=0))
+        self.assertFalse(self.controller.set_z_config(XYMS=201))
+        self.assertFalse(self.controller.set_z_config(HMS=0))
+        self.assertFalse(self.controller.set_z_config(PMS=201))
         self.assertFalse(self.controller.set_z_config(UNKNOWN=1))
         # 验证过流事件播报
         self.controller._frame(["EVT", "OVERCURRENT", "XY", "MA=1150", "M1=1150", "M2=1120"])

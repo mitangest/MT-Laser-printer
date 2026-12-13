@@ -86,11 +86,11 @@ extern "C" {
 #define Z_HOME_MIN_SL_RPM           10U
 #define Z_HOME_MAX_SL_RPM           600U
 #define Z_HOME_DEFAULT_SL_MA        300U    /* 驱动内置碰撞检测相电流阈值 O_SL_Ma (mA) */
-#define Z_HOME_MIN_SL_MA            100U
-#define Z_HOME_MAX_SL_MA            500U
+#define Z_HOME_MIN_SL_MA            50U
+#define Z_HOME_MAX_SL_MA            1000U
 #define Z_HOME_DEFAULT_SL_MS        60U     /* 驱动内置碰撞检测持续时间 O_SL_Ms (ms) */
-#define Z_HOME_MIN_SL_MS            20U
-#define Z_HOME_MAX_SL_MS            500U
+#define Z_HOME_MIN_SL_MS            1U
+#define Z_HOME_MAX_SL_MS            200U
 #define Z_HOME_DEFAULT_TIMEOUT_MS   20000UL /* 驱动内置回零超时时间 O_Tmo_Ms (ms) */
 #define Z_HOME_DEFAULT_BACKOFF_MM   2.0f    /* 触顶完成后向下回退释放应力距离 (mm) */
 #define Z_HOME_MAX_BACKOFF_MM       20.0f
@@ -105,11 +105,11 @@ extern "C" {
 #define Z_PROBE_MIN_RPM             8U
 #define Z_PROBE_MAX_RPM             150U
 #define Z_PROBE_DEFAULT_MA          250U    /* 向下轻触相电流阈值 (mA) */
-#define Z_PROBE_MIN_MA              100U
-#define Z_PROBE_MAX_MA              500U
+#define Z_PROBE_MIN_MA              50U
+#define Z_PROBE_MAX_MA              1000U
 #define Z_PROBE_DEFAULT_MS          60U     /* 持续超阈值确认时间 (ms) */
-#define Z_PROBE_MIN_MS              20U
-#define Z_PROBE_MAX_MS              500U
+#define Z_PROBE_MIN_MS              1U
+#define Z_PROBE_MAX_MS              200U
 #define Z_PROBE_BLANK_MS            220U    /* 起步加速电流屏蔽窗，防启动尖峰误触 */
 #define Z_PROBE_DEFAULT_MAX_MM      180.0f  /* 最大下探行程保护 (mm) */
 #define Z_PROBE_MIN_MAX_MM          5.0f
@@ -132,11 +132,11 @@ extern "C" {
 #define XY_CUR_POLL_MOTION_MS       40U     /* 运动/回零期间 25 Hz 交错轮询 M1/M2 相电流 */
 #define XY_CUR_STALE_MS             1200U   /* 超过该时间无新采样则遥测显示 NA */
 #define XY_OC_DEFAULT_MA            900U    /* XY 过流防撞相电流阈值默认 900 mA */
-#define XY_OC_MIN_MA                150U
-#define XY_OC_MAX_MA                2500U
+#define XY_OC_MIN_MA                50U
+#define XY_OC_MAX_MA                1000U
 #define XY_OC_DEFAULT_MS            80U     /* XY 过流连续确认时间默认 80 ms */
-#define XY_OC_MIN_MS                20U
-#define XY_OC_MAX_MS                500U
+#define XY_OC_MIN_MS                1U
+#define XY_OC_MAX_MS                200U
 #define XY_OC_BLANK_MS              200U    /* XY 起步/换向加速电流屏蔽窗，防启动尖峰误触 */
 
 /* 左上角常开限位（PB1=X、PB0=Y，低电平触发）双段自动回零参数 */

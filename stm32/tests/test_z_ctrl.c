@@ -415,17 +415,25 @@ int main(void)
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
     assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "MAX_TRAVEL") == 0);
 
-    /* 7. 在线配置合法性校验（100..500 mA 边界）与空闲相电流上报 */
+    /* 7. 在线配置合法性校验（50..1000 mA、1..200 ms 边界与个位数精度）与空闲相电流上报 */
     reset_env();
     ZAxis_GetConfig(&cfg);
-    cfg.probe_ma = 90U; /* 低于下限 100 mA */
+    cfg.probe_ma = 49U; /* 低于下限 50 mA */
     assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
     ZAxis_GetConfig(&cfg);
-    cfg.home_sl_ma = 510U; /* 高于上限 500 mA */
+    cfg.home_sl_ma = 1001U; /* 高于上限 1000 mA */
     assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
     ZAxis_GetConfig(&cfg);
-    cfg.probe_ma = 220U;
-    cfg.home_sl_ma = 360U;
+    cfg.probe_ms = 0U; /* 低于下限 1 ms */
+    assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
+    ZAxis_GetConfig(&cfg);
+    cfg.home_sl_ms = 201U; /* 高于上限 200 ms */
+    assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
+    ZAxis_GetConfig(&cfg);
+    cfg.probe_ma = 53U;
+    cfg.probe_ms = 1U;
+    cfg.home_sl_ma = 997U;
+    cfg.home_sl_ms = 199U;
     assert(ZAxis_SetConfig(&cfg) == HAL_OK);
     drv_cur_ma = 175U;
     step_sim(250U);

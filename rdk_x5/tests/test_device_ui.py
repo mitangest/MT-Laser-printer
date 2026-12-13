@@ -177,8 +177,9 @@ class UiTests(unittest.TestCase):
         self.assertEqual(self.window.z_current_badge.text(), "185 mA")
         self.assertEqual(self.window.xy_current_badge.text(), "M1 120 / M2 115 mA")
         self.assertIn("12 mm/圈", self.window.z_status_label.text())
-        # 切换至系统设置 -> 回零与阈值页签，调参（含 XY 过流与 Z 100..500 mA）并持久化写入
+        # 切换至系统设置 -> 回零与阈值页签，验证个位数微调、直接输入弹窗(50..1000 mA / 1..200 ms)与持久化写入
         with tempfile.TemporaryDirectory() as d:
+            from mt_laser_device.ui import ThresholdInputDialog
             self.window.settings_path = Path(d) / "settings.json"
             self.window.change_page(2)
             self.window.tabs.setCurrentIndex(3)
@@ -186,21 +187,63 @@ class UiTests(unittest.TestCase):
             self.window.refresh()
             self.assertIn("185 mA", self.window.z_cfg_cur_label.text())
             self.assertIn("M1 120 / M2 115 mA", self.window.xy_cfg_cur_label.text())
-            self.window._nudge_z_cfg("HMA", 20, 100, 500, False)
-            self.window._nudge_z_cfg("PMA", -20, 100, 500, False)
-            self.window._nudge_z_cfg("XYMA", 50, 150, 2500, False)
-            self.window._nudge_z_cfg("XYMS", -10, 20, 500, False)
+            # 1) 个位数 ±1 步进微调
+            self.window._nudge_z_cfg("HMA", 1, 50, 1000, False)
+            self.window._nudge_z_cfg("PMA", -1, 50, 1000, False)
+            self.window._nudge_z_cfg("XYMA", 1, 50, 1000, False)
+            self.window._nudge_z_cfg("XYMS", -1, 1, 200, False)
+            self.assertEqual(self.window.z_cfg_labels["HMA"][0].text(), "301 mA")
+            self.assertEqual(self.window.z_cfg_labels["PMA"][0].text(), "249 mA")
+            self.assertEqual(self.window.z_cfg_labels["XYMA"][0].text(), "901 mA")
+            self.assertEqual(self.window.z_cfg_labels["XYMS"][0].text(), "79 ms")
+            # 2) 直接输入弹窗：越界拦截 + 个位数字键盘输入 + 快捷微调
+            dlg_ma = ThresholdInputDialog("碰撞电流", 301, 50, 1000, "mA", False, self.window)
+            dlg_ma.edit.setText("49")
+            self.assertFalse(dlg_ma._try_accept())
+            self.assertIn("50 – 1000 mA", dlg_ma.err_label.text())
+            dlg_ma.edit.setText("1001")
+            self.assertFalse(dlg_ma._try_accept())
+            dlg_ma.pad_buttons["清空"].click()
+            for ch in "687":
+                dlg_ma.pad_buttons[ch].click()
+            self.assertTrue(dlg_ma._try_accept())
+            self.assertEqual(dlg_ma.parsed_value, 687)
+            dlg_ma.deleteLater()
+
+            dlg_ms = ThresholdInputDialog("确认时间", 79, 1, 200, "ms", False, self.window)
+            dlg_ms.edit.setText("0")
+            self.assertFalse(dlg_ms._try_accept())
+            dlg_ms.edit.setText("201")
+            self.assertFalse(dlg_ms._try_accept())
+            dlg_ms.pad_buttons["清空"].click()
+            dlg_ms.pad_buttons["1"].click()
+            dlg_ms.pad_buttons["7"].click()
+            self.assertTrue(dlg_ms._try_accept())
+            self.assertEqual(dlg_ms.parsed_value, 17)
+            dlg_ms.deleteLater()
+
+            # 模拟直接输入写入边界与个位数精度并落盘保存
+            self.window.z_cfg_values["HMA"] = 687
+            self.window.z_cfg_values["PMA"] = 53
+            self.window.z_cfg_values["XYMA"] = 973
+            self.window.z_cfg_values["XYMS"] = 17
+            self.window.z_cfg_values["HMS"] = 1
+            self.window.z_cfg_values["PMS"] = 199
+            self.window._sync_z_cfg_labels()
             self.assertTrue(self.window.z_cfg_dirty)
             self.assertTrue(self.window.apply_z_config())
             self.assertFalse(self.window.z_cfg_dirty)
             z_cfg = self.controller.snapshot()["z_config"]
-            self.assertEqual(z_cfg["HMA"], 320)
-            self.assertEqual(z_cfg["PMA"], 230)
-            self.assertEqual(z_cfg["XYMA"], 950)
-            self.assertEqual(z_cfg["XYMS"], 70)
+            self.assertEqual(z_cfg["HMA"], 687)
+            self.assertEqual(z_cfg["PMA"], 53)
+            self.assertEqual(z_cfg["XYMA"], 973)
+            self.assertEqual(z_cfg["XYMS"], 17)
+            self.assertEqual(z_cfg["HMS"], 1)
+            self.assertEqual(z_cfg["PMS"], 199)
             saved = device_settings.load(self.window.settings_path)["thresholds"]
-            self.assertEqual(saved["HMA"], 320)
-            self.assertEqual(saved["XYMA"], 950)
+            self.assertEqual(saved["HMA"], 687)
+            self.assertEqual(saved["XYMA"], 973)
+            self.assertEqual(saved["XYMS"], 17)
             self.window.confirm = lambda *_: True
             self.assertTrue(self.window.probe_z())
             self.window.refresh()

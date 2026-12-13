@@ -1,5 +1,6 @@
 """1024x600 native touch panel. No embedded browser or network server."""
 from __future__ import annotations
+import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -104,6 +105,22 @@ QPushButton#stepBtn { min-height: 26px; max-height: 28px; min-width: 28px; max-w
 #zLiveVal { color: #ffffff; font-size: 14px; font-weight: 700; }
 #zLiveSub { color: #9eb7bb; font-size: 12px; }
 #zStepVal { font-size: 13px; font-weight: 700; color: #1b4c53; }
+QPushButton#zStepValBtn {
+    min-height: 26px; max-height: 28px;
+    background: #f5f9fa; color: #1b4c53;
+    border: 1px solid #c5d6da; border-radius: 6px;
+    padding: 0px 4px; font-size: 13px; font-weight: 700;
+}
+QPushButton#zStepValBtn:pressed { background: #dff1ec; border-color: #247c69; }
+QPushButton#zStepValBtn:disabled { background: #f2f4f4; color: #96a4a8; border-color: #e2e8ea; }
+QPushButton#numQuickBtn {
+    min-height: 36px; max-height: 38px; padding: 2px 6px; font-size: 13px; font-weight: 700;
+    background: #eef5f6; color: #1b4c53; border: 1px solid #c7d9dd; border-radius: 8px;
+}
+QPushButton#numQuickBtn:pressed { background: #d6ece6; }
+QPushButton#numPadBtn {
+    min-height: 44px; max-height: 48px; padding: 2px 4px; font-size: 18px; font-weight: 700;
+}
 #zCardTitle { font-weight: 600; font-size: 14px; color: #1b4c53; }
 #zHintBox { background: #f4f8f9; border: 1px solid #dce5e7; border-radius: 8px; padding: 6px 8px; font-size: 12px; color: #526870; }
 """
@@ -253,6 +270,174 @@ class Keyboard(QDialog):
         symbols = "!@#$%^&*()_+-=[]{};:'\",.<>/?\\|`~"
         for i, (key, char) in enumerate(self.keys):
             key.setText(symbols[i % len(symbols)] if self.symbols else char.upper() if self.upper else char)
+
+
+class ThresholdInputDialog(QDialog):
+    """触屏与键盘双支持的参数直接输入弹窗（含范围提示、个位微调与合法性校验）。"""
+
+    def __init__(self, title, value, lo, hi, unit, is_float=False, parent=None):
+        super().__init__(parent)
+        self.lo = float(lo)
+        self.hi = float(hi)
+        self.unit = unit
+        self.is_float = bool(is_float)
+        self.init_value = round(float(value), 1) if self.is_float else int(round(float(value)))
+        self.parsed_value = None
+
+        self.setWindowTitle(f"设置 {title}")
+        self.setFixedSize(450, 512)
+
+        lo_s = f"{self.lo:.1f}" if self.is_float else str(int(self.lo))
+        hi_s = f"{self.hi:.1f}" if self.is_float else str(int(self.hi))
+        self.range_text = f"{lo_s} – {hi_s} {unit}"
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.addWidget(label(f"设置 {title}", "cardTitle"))
+        head.addStretch()
+        head.addWidget(label(f"范围 {self.range_text}", "muted"))
+        layout.addLayout(head)
+
+        edit_row = QHBoxLayout()
+        edit_row.setSpacing(8)
+        init_txt = f"{self.init_value:.1f}" if self.is_float else str(int(self.init_value))
+        self.edit = QLineEdit(init_txt)
+        self.edit.setMaxLength(8)
+        self.edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.edit.setStyleSheet("font-size: 22px; font-weight: 700; padding: 6px 10px; min-height: 44px;")
+        self.edit.selectAll()
+        edit_row.addWidget(self.edit, 1)
+        unit_lbl = label(unit, "cardTitle")
+        unit_lbl.setMinimumWidth(42)
+        edit_row.addWidget(unit_lbl)
+        layout.addLayout(edit_row)
+
+        self.err_label = label("点击数字直接覆盖输入，或使用下方个位微调", "muted")
+        self.err_label.setFixedHeight(20)
+        layout.addWidget(self.err_label)
+
+        quick = QHBoxLayout()
+        quick.setSpacing(6)
+        deltas = [(-1.0, "−1.0"), (-0.1, "−0.1"), (0.1, "+0.1"), (1.0, "+1.0")] if self.is_float else [
+            (-10, "−10"), (-1, "−1"), (1, "+1"), (10, "+10"),
+        ]
+        self.quick_buttons = []
+        for delta, text in deltas:
+            btn = button(text, lambda checked=False, d=delta: self._step(d), "numQuickBtn")
+            btn.setFocusPolicy(Qt.NoFocus)
+            quick.addWidget(btn)
+            self.quick_buttons.append(btn)
+        layout.addLayout(quick)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        pad_rows = [
+            ("7", "8", "9"),
+            ("4", "5", "6"),
+            ("1", "2", "3"),
+            ("." if self.is_float else "清空", "0", "退格"),
+        ]
+        self.pad_buttons = {}
+        for r, cols in enumerate(pad_rows):
+            for c, tok in enumerate(cols):
+                btn = button(tok, name="numPadBtn")
+                btn.setFocusPolicy(Qt.NoFocus)
+                if tok == "退格":
+                    btn.clicked.connect(self._backspace)
+                elif tok == "清空":
+                    btn.clicked.connect(self._clear)
+                else:
+                    btn.clicked.connect(lambda checked=False, ch=tok: self._insert_char(ch))
+                grid.addWidget(btn, r, c)
+                self.pad_buttons[tok] = btn
+        layout.addLayout(grid)
+        layout.addSpacing(4)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        cancel_btn = button("取消", self.reject)
+        cancel_btn.setFocusPolicy(Qt.NoFocus)
+        actions.addWidget(cancel_btn, 1)
+        if self.is_float:
+            clear_btn = button("清空", self._clear)
+            clear_btn.setFocusPolicy(Qt.NoFocus)
+            actions.addWidget(clear_btn, 1)
+        ok_btn = button("确定", self._try_accept, "primary")
+        ok_btn.setFocusPolicy(Qt.NoFocus)
+        actions.addWidget(ok_btn, 2)
+        layout.addLayout(actions)
+
+        self.edit.returnPressed.connect(self._try_accept)
+        self.edit.setFocus()
+
+    def _reset_hint(self):
+        self.err_label.setText("点击数字直接覆盖输入，或使用下方个位微调")
+        self.err_label.setStyleSheet("")
+
+    def _insert_char(self, ch):
+        if ch == ".":
+            cur = self.edit.text()
+            sel = self.edit.selectedText()
+            if "." in cur and "." not in sel:
+                return
+            if not cur or cur == sel:
+                self.edit.insert("0.")
+                self._reset_hint()
+                return
+        self.edit.insert(ch)
+        self._reset_hint()
+
+    def _backspace(self):
+        self.edit.backspace()
+        self._reset_hint()
+
+    def _clear(self):
+        self.edit.clear()
+        self._reset_hint()
+
+    def _step(self, delta):
+        txt = self.edit.text().strip()
+        try:
+            cur = float(txt)
+            if not math.isfinite(cur):
+                cur = float(self.init_value)
+        except ValueError:
+            cur = float(self.init_value)
+        nxt = max(self.lo, min(self.hi, cur + delta))
+        if self.is_float:
+            self.edit.setText(f"{round(nxt, 1):.1f}")
+        else:
+            self.edit.setText(str(int(round(nxt))))
+        self._reset_hint()
+
+    def _try_accept(self):
+        txt = self.edit.text().strip()
+        val = None
+        if txt:
+            try:
+                if self.is_float:
+                    parsed = float(txt)
+                    if math.isfinite(parsed):
+                        val = round(parsed, 1)
+                else:
+                    if "." not in txt:
+                        val = int(txt)
+            except ValueError:
+                val = None
+        if val is None or val < self.lo or val > self.hi:
+            kind = "数值" if self.is_float else "整数"
+            self.err_label.setText(f"超出范围：请输入 {self.range_text} 之间的{kind}")
+            self.err_label.setStyleSheet("color: #b33d42; font-weight: 600;")
+            self.edit.setFocus()
+            self.edit.selectAll()
+            return False
+        self.parsed_value = val
+        self.accept()
+        return True
 
 
 class ChoiceDialog(QDialog):
@@ -681,28 +866,32 @@ class MainWindow(QMainWindow):
         self.rpm = 20
         self.file_path = None
         init_snap = self.controller.snapshot()
+        self.z_cfg_specs = {
+            "HRPM": (10, 200, "RPM", False),
+            "HMA": (50, 1000, "mA", False),
+            "HMS": (1, 200, "ms", False),
+            "HSLR": (10, 600, "RPM", False),
+            "HBACK": (0.0, 20.0, "mm", True),
+            "PRPM": (8, 150, "RPM", False),
+            "PMA": (50, 1000, "mA", False),
+            "PMS": (1, 200, "ms", False),
+            "PRET": (0.0, 50.0, "mm", True),
+            "PMAX": (5.0, 300.0, "mm", True),
+            "XYMA": (50, 1000, "mA", False),
+            "XYMS": (1, 200, "ms", False),
+        }
         self.z_cfg_values = dict(DEFAULT_Z_CONFIG)
         if isinstance(saved_thresholds, dict):
-            self.z_cfg_values.update(saved_thresholds)
+            for k, v in saved_thresholds.items():
+                if k in self.z_cfg_specs and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    lo, hi, _u, is_f = self.z_cfg_specs[k]
+                    clamped = max(lo, min(hi, float(v)))
+                    self.z_cfg_values[k] = round(clamped, 1) if is_f else int(round(clamped))
         self.z_cfg_values.update(init_snap.get("z_config") or {})
         self.z_cfg_seq = init_snap.get("z_config_seq", 0)
         self.z_cfg_dirty = False
         self._z_cfg_synced_conn = False
         self.z_cfg_labels = {}
-        self.z_cfg_specs = {
-            "HRPM": (10, 200, "RPM", False),
-            "HMA": (100, 500, "mA", False),
-            "HMS": (20, 500, "ms", False),
-            "HSLR": (10, 600, "RPM", False),
-            "HBACK": (0.0, 20.0, "mm", True),
-            "PRPM": (8, 150, "RPM", False),
-            "PMA": (100, 500, "mA", False),
-            "PMS": (20, 500, "ms", False),
-            "PRET": (0.0, 50.0, "mm", True),
-            "PMAX": (10.0, 300.0, "mm", True),
-            "XYMA": (150, 2500, "mA", False),
-            "XYMS": (20, 500, "ms", False),
-        }
         self.setWindowTitle("MT Laser · 设备控制")
         self.resize(1024, 600)
         self.setMinimumSize(1024, 600)
@@ -1017,13 +1206,21 @@ class MainWindow(QMainWindow):
         row.addWidget(lbl)
         minus_btn = button("−", lambda checked=False, k=key, d=-step, a=lo, b=hi, fl=is_float: self._nudge_z_cfg(k, d, a, b, fl), "stepBtn")
         plus_btn = button("+", lambda checked=False, k=key, d=step, a=lo, b=hi, fl=is_float: self._nudge_z_cfg(k, d, a, b, fl), "stepBtn")
-        val_lbl = label("—", "zStepVal")
-        val_lbl.setAlignment(Qt.AlignCenter)
+        for b in (minus_btn, plus_btn):
+            b.setAutoRepeat(True)
+            b.setAutoRepeatDelay(350)
+            b.setAutoRepeatInterval(45)
+        val_btn = button(
+            "—",
+            lambda checked=False, k=key, t=title, a=lo, b=hi, u=unit, fl=is_float: self._edit_z_cfg_direct(k, t, a, b, u, fl),
+            "zStepValBtn",
+        )
+        val_btn.setToolTip(f"点击直接输入 {title}（{lo}–{hi} {unit}）")
         row.addWidget(minus_btn)
-        row.addWidget(val_lbl, 1)
+        row.addWidget(val_btn, 1)
         row.addWidget(plus_btn)
         layout.addLayout(row)
-        self.z_cfg_labels[key] = (val_lbl, unit, is_float)
+        self.z_cfg_labels[key] = (val_btn, unit, is_float)
 
     def threshold_panel(self):
         panel = QWidget()
@@ -1054,10 +1251,10 @@ class MainWindow(QMainWindow):
         xy_lay.setContentsMargins(10, 8, 10, 8)
         xy_lay.setSpacing(5)
         xy_lay.addWidget(label("XY 过流防撞（双电机）", "zCardTitle"))
-        self._add_threshold_stepper(xy_lay, "XYMA", "过流电流", 150, 2500, 50, "mA", False)
-        self._add_threshold_stepper(xy_lay, "XYMS", "确认时间", 20, 500, 10, "ms", False)
+        self._add_threshold_stepper(xy_lay, "XYMA", "过流电流", 50, 1000, 1, "mA", False)
+        self._add_threshold_stepper(xy_lay, "XYMS", "确认时间", 1, 200, 1, "ms", False)
         self.xy_cfg_status_box = label(
-            "撞框或限位失效立即关激光并急停。\n参数存 STM32 Flash，掉电升级不丢。",
+            "点击数值可直接输入，± 按个位微调。\n撞框即关光急停，参数存 Flash 不丢。",
             "zHintBox",
             True,
         )
@@ -1069,11 +1266,11 @@ class MainWindow(QMainWindow):
         home_lay.setContentsMargins(10, 8, 10, 8)
         home_lay.setSpacing(5)
         home_lay.addWidget(label("Z 向上回零（0x9A）", "zCardTitle"))
-        self._add_threshold_stepper(home_lay, "HRPM", "回零转速", 10, 200, 5, "RPM", False)
-        self._add_threshold_stepper(home_lay, "HMA", "碰撞电流", 100, 500, 20, "mA", False)
-        self._add_threshold_stepper(home_lay, "HMS", "确认时间", 20, 500, 10, "ms", False)
-        self._add_threshold_stepper(home_lay, "HSLR", "检测转速", 10, 600, 20, "RPM", False)
-        self._add_threshold_stepper(home_lay, "HBACK", "触顶回退", 0.0, 20.0, 0.5, "mm", True)
+        self._add_threshold_stepper(home_lay, "HRPM", "回零转速", 10, 200, 1, "RPM", False)
+        self._add_threshold_stepper(home_lay, "HMA", "碰撞电流", 50, 1000, 1, "mA", False)
+        self._add_threshold_stepper(home_lay, "HMS", "确认时间", 1, 200, 1, "ms", False)
+        self._add_threshold_stepper(home_lay, "HSLR", "检测转速", 10, 600, 1, "RPM", False)
+        self._add_threshold_stepper(home_lay, "HBACK", "触顶回退", 0.0, 20.0, 0.1, "mm", True)
         home_lay.addStretch(1)
         cols.addWidget(home_card, 1)
 
@@ -1081,11 +1278,11 @@ class MainWindow(QMainWindow):
         probe_lay.setContentsMargins(10, 8, 10, 8)
         probe_lay.setSpacing(5)
         probe_lay.addWidget(label("Z 向下测高（0x27）", "zCardTitle"))
-        self._add_threshold_stepper(probe_lay, "PRPM", "测高转速", 8, 150, 5, "RPM", False)
-        self._add_threshold_stepper(probe_lay, "PMA", "触碰电流", 100, 500, 20, "mA", False)
-        self._add_threshold_stepper(probe_lay, "PMS", "确认时间", 20, 500, 10, "ms", False)
-        self._add_threshold_stepper(probe_lay, "PRET", "触碰回退", 0.0, 50.0, 0.5, "mm", True)
-        self._add_threshold_stepper(probe_lay, "PMAX", "最大下探", 10.0, 300.0, 10.0, "mm", True)
+        self._add_threshold_stepper(probe_lay, "PRPM", "测高转速", 8, 150, 1, "RPM", False)
+        self._add_threshold_stepper(probe_lay, "PMA", "触碰电流", 50, 1000, 1, "mA", False)
+        self._add_threshold_stepper(probe_lay, "PMS", "确认时间", 1, 200, 1, "ms", False)
+        self._add_threshold_stepper(probe_lay, "PRET", "触碰回退", 0.0, 50.0, 0.1, "mm", True)
+        self._add_threshold_stepper(probe_lay, "PMAX", "最大下探", 5.0, 300.0, 1.0, "mm", True)
         probe_lay.addStretch(1)
         cols.addWidget(probe_card, 1)
 
@@ -1319,6 +1516,19 @@ class MainWindow(QMainWindow):
         self.z_cfg_dirty = True
         self._sync_z_cfg_labels()
 
+    def _edit_z_cfg_direct(self, key, title, lo, hi, unit, is_float):
+        cur = self.z_cfg_values.get(key, lo)
+        dialog = ThresholdInputDialog(title, cur, lo, hi, unit, is_float, self)
+        accepted = dialog.exec() == QDialog.Accepted and dialog.parsed_value is not None
+        value = dialog.parsed_value
+        dialog.deleteLater()
+        if accepted:
+            self.z_cfg_values[key] = value
+            self.z_cfg_dirty = True
+            self._sync_z_cfg_labels()
+            return True
+        return False
+
     def _sync_z_cfg_labels(self):
         for key, (lbl, unit, is_float) in self.z_cfg_labels.items():
             val = self.z_cfg_values.get(key, 0)
@@ -1346,7 +1556,7 @@ class MainWindow(QMainWindow):
 
     def home_z(self):
         if self.z_cfg_dirty:
-            self.notify("请先应用阈值", "检测到尚未下发的新参数，请先点击「应用阈值*」后再执行 Z 向上回零。")
+            self.notify("请先保存参数", "检测到尚未下发的新参数，请先点击「保存并应用*」后再执行 Z 向上回零。")
             return False
         cfg = self.z_cfg_values
         if self.confirm(
@@ -1358,7 +1568,7 @@ class MainWindow(QMainWindow):
 
     def probe_z(self):
         if self.z_cfg_dirty:
-            self.notify("请先应用阈值", "检测到尚未下发的新参数，请先点击「应用阈值*」后再执行向下测高。")
+            self.notify("请先保存参数", "检测到尚未下发的新参数，请先点击「保存并应用*」后再执行向下测高。")
             return False
         cfg = self.z_cfg_values
         if self.confirm(

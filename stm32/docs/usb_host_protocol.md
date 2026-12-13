@@ -76,7 +76,7 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 | `HOME` / `HOME=XYZ` / `HOME=XY` / `HOME=X` / `HOME=Y` / `HOME=Z` | 自动回零校准（先强制关光）：`HOME` / `HOME=XYZ` 执行一键回零校准——先将 Z 轴向上碰撞回零清空台面，完成后自动衔接 X→Y 左上角双段限位回零并激活三轴原点防越界保护（`X>=0, Y>=0, Z<=0`）；也可单独指定 `XY/X/Y/Z` |
 | `Z_HOME` | Z 轴向上碰撞回零（先关光，通过 Emm42 V5.0 `0x4C`+`0x9A` 模式 2 向上触顶，随后下退 `HBACK` mm 设顶零 `Z=0.0 mm, ZH=1`）；回零中 `ZS=HOME`，完成 `EVT,Z_HOME_DONE,...`，失败 `EVT,Z_HOME_FAIL,...`，中止时同时发送 `0x9C`+`0xFE` |
 | `Z_PROBE` | Z 轴向下检测料板高度（打印预留/调试用；先关光，STM32 以 50 Hz 交错轮询 `0x27` 实时相电流，含起步屏蔽窗与持续确认消抖，触碰立即 `0xFE` 刹停记录 `ZP` mm 并向上回退 `PRET` mm）；探测中 `ZS=PROBE`，完成 `EVT,Z_PROBE_DONE,...` |
-| `Z_CFG` / `Z_CFG=<k=v,...>` | 读写并持久化存储 Z 轴与 XY 过流保护阈值（`HRPM,HMA,HMS,HSLR,HTMO,HBACK,PRPM,PMA,PMS,PMAX,PRET,XYMA,XYMS`）；修改时自动追加写入 STM32 Flash Sector 7（掉电与后续 OTA 升级均不丢失），回复完整参数快照（含 `PITCH=12.0,NVM=1`） |
+| `Z_CFG` / `Z_CFG=<k=v,...>` | 读写并持久化存储 Z 轴与 XY 过流保护阈值（`HRPM,HMA,HMS,HSLR,HTMO,HBACK,PRPM,PMA,PMS,PMAX,PRET,XYMA,XYMS`；其中电流 `XYMA/HMA/PMA` 范围为 `50..1000 mA`，确认时间 `XYMS/HMS/PMS` 范围为 `1..200 ms`，均支持个位数精准配置）；修改时自动追加写入 STM32 Flash Sector 7（掉电与后续 OTA 升级均不丢失），回复完整参数快照（含 `PITCH=12.0,NVM=1`） |
 | `XY_ZERO` / `SET_ZERO=XY` | 将当前位置设为 XY 原点并激活软限位 |
 | `SET_ZERO=X,Y,Z,ALL,CLEAR` | **每次一个枚举值**，例如 `SET_ZERO=X`；CLEAR 清除软件原点标定 |
 | `Z_ZERO` | Z 原点标定 |
