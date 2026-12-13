@@ -265,7 +265,7 @@ static void reset_env(void)
     drv_offline = drv_drop_cur = drv_trig_reject = drv_home_fail = drv_stall_prot = 0U;
     drv_homing_active = 0U;
     drv_homing_done_tick = 0U;
-    drv_cur_ma = 320U;
+    drv_cur_ma = 140U;
     memset(last_4c_frame, 0, sizeof(last_4c_frame));
     last_4c_len = 0U;
     cnt_9a = cnt_9c = cnt_fe = cnt_0a = cnt_27 = cnt_3b = cnt_fd = 0U;
@@ -274,7 +274,7 @@ static void reset_env(void)
     phys_z_mm = -25.0f;
     board_z_mm = -12.0f;
     enable_board_contact = 0U;
-    board_contact_ma = 820U;
+    board_contact_ma = 320U;
     transient_spike_ma = 0U;
     spike_start_ms = spike_end_ms = 0U;
     last_drv_abs_p = 0;
@@ -307,7 +307,7 @@ int main(void)
 
     /* 2. 向上碰撞回零（Emm42 内置 0x9A 模式 2）正常闭环 + 向下回退 2.0 mm + 设零 */
     reset_env();
-    drv_cur_ma = 540U;
+    drv_cur_ma = 210U;
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
     assert(ZAxis_GetOpMode() == Z_OP_HOME);
     assert(last_4c_len == 20U);
@@ -360,17 +360,17 @@ int main(void)
     phys_z_mm = 0.0f;
     board_z_mm = -12.0f;
     enable_board_contact = 1U;
-    board_contact_ma = 820U;
-    drv_cur_ma = 280U;
+    board_contact_ma = 320U;
+    drv_cur_ma = 140U;
     /* 构造一个启动屏蔽窗内尖峰（sim_tick+80..+180）及运行期 25ms 短干扰（<60ms 阈值），均不应误触 */
-    transient_spike_ma = 1200U;
+    transient_spike_ma = 420U;
     spike_start_ms = sim_tick + 60U;
     spike_end_ms   = sim_tick + 170U;
     assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
     assert(ZAxis_GetOpMode() == Z_OP_PROBE);
     step_sim(400U);
     assert(ZAxis_GetOpMode() == Z_OP_PROBE); /* 屏蔽窗内尖峰没有误触 */
-    transient_spike_ma = 950U;
+    transient_spike_ma = 380U;
     spike_start_ms = sim_tick + 20U;
     spike_end_ms   = sim_tick + 45U; /* 仅 25 ms < 60 ms */
     step_sim(120U);
@@ -415,19 +415,22 @@ int main(void)
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
     assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "MAX_TRAVEL") == 0);
 
-    /* 7. 在线配置合法性校验与空闲相电流上报 */
+    /* 7. 在线配置合法性校验（100..500 mA 边界）与空闲相电流上报 */
     reset_env();
     ZAxis_GetConfig(&cfg);
-    cfg.probe_ma = 50U; /* 低于下限 150 mA */
+    cfg.probe_ma = 90U; /* 低于下限 100 mA */
     assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
     ZAxis_GetConfig(&cfg);
-    cfg.probe_ma = 520U;
-    cfg.home_sl_ma = 920U;
+    cfg.home_sl_ma = 510U; /* 高于上限 500 mA */
+    assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
+    ZAxis_GetConfig(&cfg);
+    cfg.probe_ma = 220U;
+    cfg.home_sl_ma = 360U;
     assert(ZAxis_SetConfig(&cfg) == HAL_OK);
-    drv_cur_ma = 415U;
+    drv_cur_ma = 175U;
     step_sim(250U);
     uint16_t live_ma = 0U;
-    assert(ZAxis_GetLiveCurrentMa(sim_tick, &live_ma) == 1U && live_ma == 415U);
+    assert(ZAxis_GetLiveCurrentMa(sim_tick, &live_ma) == 1U && live_ma == 175U);
 
     puts("z_ctrl: Emm42 0x4C/0x9A upward collision homing, 0x27 downward probe, blanking, debounce, retract, offline/timeout/max-travel guards passed");
     return 0;

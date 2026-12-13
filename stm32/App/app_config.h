@@ -83,9 +83,9 @@ extern "C" {
 #define Z_HOME_DEFAULT_SL_RPM       300U    /* 驱动内置碰撞检测转速阈值 O_SL_Rpm */
 #define Z_HOME_MIN_SL_RPM           10U
 #define Z_HOME_MAX_SL_RPM           600U
-#define Z_HOME_DEFAULT_SL_MA        800U    /* 驱动内置碰撞检测相电流阈值 O_SL_Ma (mA) */
-#define Z_HOME_MIN_SL_MA            200U
-#define Z_HOME_MAX_SL_MA            2800U
+#define Z_HOME_DEFAULT_SL_MA        300U    /* 驱动内置碰撞检测相电流阈值 O_SL_Ma (mA) */
+#define Z_HOME_MIN_SL_MA            100U
+#define Z_HOME_MAX_SL_MA            500U
 #define Z_HOME_DEFAULT_SL_MS        60U     /* 驱动内置碰撞检测持续时间 O_SL_Ms (ms) */
 #define Z_HOME_MIN_SL_MS            20U
 #define Z_HOME_MAX_SL_MS            500U
@@ -102,9 +102,9 @@ extern "C" {
 #define Z_PROBE_DEFAULT_RPM         25U     /* 向下测高转速 (25 RPM = 5.0 mm/s) */
 #define Z_PROBE_MIN_RPM             8U
 #define Z_PROBE_MAX_RPM             150U
-#define Z_PROBE_DEFAULT_MA          600U    /* 向下轻触相电流阈值 (mA) */
-#define Z_PROBE_MIN_MA              150U
-#define Z_PROBE_MAX_MA              2800U
+#define Z_PROBE_DEFAULT_MA          250U    /* 向下轻触相电流阈值 (mA) */
+#define Z_PROBE_MIN_MA              100U
+#define Z_PROBE_MAX_MA              500U
 #define Z_PROBE_DEFAULT_MS          60U     /* 持续超阈值确认时间 (ms) */
 #define Z_PROBE_MIN_MS              20U
 #define Z_PROBE_MAX_MS              500U

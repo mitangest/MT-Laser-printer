@@ -677,7 +677,7 @@ class ZAxisConfigDialog(QDialog):
         home_lay.setSpacing(7)
         home_lay.addWidget(label("向上碰撞回零（Emm42 内置 0x9A）", "cardTitle"))
         self._add_stepper(home_lay, "HRPM", "回零转速", 10, 200, 5, "RPM", False)
-        self._add_stepper(home_lay, "HMA", "碰撞电流", 200, 2800, 50, "mA", False)
+        self._add_stepper(home_lay, "HMA", "碰撞电流", 100, 500, 20, "mA", False)
         self._add_stepper(home_lay, "HMS", "确认时间", 20, 500, 10, "ms", False)
         self._add_stepper(home_lay, "HSLR", "检测转速", 10, 600, 20, "RPM", False)
         self._add_stepper(home_lay, "HBACK", "触顶回退", 0.0, 20.0, 0.5, "mm", True)
@@ -692,7 +692,7 @@ class ZAxisConfigDialog(QDialog):
         probe_lay.setSpacing(7)
         probe_lay.addWidget(label("向下测料板高度（STM32 0x27 · 调试）", "cardTitle"))
         self._add_stepper(probe_lay, "PRPM", "测高转速", 8, 150, 5, "RPM", False)
-        self._add_stepper(probe_lay, "PMA", "触碰电流", 150, 2800, 50, "mA", False)
+        self._add_stepper(probe_lay, "PMA", "触碰电流", 100, 500, 20, "mA", False)
         self._add_stepper(probe_lay, "PMS", "确认时间", 20, 500, 10, "ms", False)
         self._add_stepper(probe_lay, "PRET", "触碰回退", 0.0, 50.0, 0.5, "mm", True)
         self._add_stepper(probe_lay, "PMAX", "最大下探", 10.0, 300.0, 10.0, "mm", True)
@@ -725,12 +725,12 @@ class ZAxisConfigDialog(QDialog):
 
         self._specs = {
             "HRPM": (10, 200, "RPM", False),
-            "HMA": (200, 2800, "mA", False),
+            "HMA": (100, 500, "mA", False),
             "HMS": (20, 500, "ms", False),
             "HSLR": (10, 600, "RPM", False),
             "HBACK": (0.0, 20.0, "mm", True),
             "PRPM": (8, 150, "RPM", False),
-            "PMA": (150, 2800, "mA", False),
+            "PMA": (100, 500, "mA", False),
             "PMS": (20, 500, "ms", False),
             "PRET": (0.0, 50.0, "mm", True),
             "PMAX": (10.0, 300.0, "mm", True),
@@ -836,9 +836,9 @@ class ZAxisConfigDialog(QDialog):
             try:
                 cur_ma = int(raw_zc)
                 self.live_cur_label.setText(f"{cur_ma} mA")
-                if cur_ma >= int(self.values.get("HMA", 800)):
+                if cur_ma >= int(self.values.get("HMA", 300)):
                     self.live_cur_label.setStyleSheet("color: #f87171; font-size: 21px; font-weight: 700;")
-                elif cur_ma >= int(self.values.get("PMA", 600)):
+                elif cur_ma >= int(self.values.get("PMA", 250)):
                     self.live_cur_label.setStyleSheet("color: #fbbf24; font-size: 21px; font-weight: 700;")
                 else:
                     self.live_cur_label.setStyleSheet("color: #6ee7b7; font-size: 21px; font-weight: 700;")
@@ -1436,7 +1436,7 @@ class MainWindow(QMainWindow):
         cfg = self.controller.snapshot().get("z_config") or DEFAULT_Z_CONFIG
         if self.confirm(
             "确认 Z 轴向上回零",
-            f"设备将先关闭激光，再调用 Emm42 内置碰撞回零向上触顶（{int(cfg.get('HRPM', 40))} RPM / {int(cfg.get('HMA', 800))} mA），触顶后下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设零。\n过程中可随时点击停止或急停，确认开始？",
+            f"设备将先关闭激光，再调用 Emm42 内置碰撞回零向上触顶（{int(cfg.get('HRPM', 40))} RPM / {int(cfg.get('HMA', 300))} mA），触顶后下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设零。\n过程中可随时点击停止或急停，确认开始？",
         ):
             self.controller.home_z()
 
@@ -1892,11 +1892,11 @@ class MainWindow(QMainWindow):
             try:
                 zc_ma = int(raw_zc)
                 self.z_current_badge.setText(f"{zc_ma} mA")
-                if zc_ma >= int(z_cfg.get("HMA", 800)):
+                if zc_ma >= int(z_cfg.get("HMA", 300)):
                     self.z_current_badge.setStyleSheet(
                         "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
                     )
-                elif zc_ma >= int(z_cfg.get("PMA", 600)):
+                elif zc_ma >= int(z_cfg.get("PMA", 250)):
                     self.z_current_badge.setStyleSheet(
                         "background: #fff1db; color: #b54708; border: 1px solid #edd0a0; font-weight: 700;"
                     )

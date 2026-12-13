@@ -72,7 +72,7 @@ class PreviewController(DeviceController):
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.0", "ZM": "0.0", "ORG": "1",
                                 "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
-                                "ZH": "0", "ZC": "345", "ZP": "NA",
+                                "ZH": "0", "ZC": "185", "ZP": "NA",
                                 "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE",
                                 "TEMP": "24.6"},
                      z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=1,
@@ -129,9 +129,9 @@ class PreviewController(DeviceController):
             self.state["telemetry"]["ZM"] = "0.0"
             self.state["telemetry"]["ZH"] = "1"
             self.state["telemetry"]["ZP"] = "NA"
-            self.state["telemetry"]["ZC"] = "340"
+            self.state["telemetry"]["ZC"] = "180"
             self._sync_preview_rgb()
-        self._message("预览操作：Z 轴向上回零完成，已设顶部零点（峰值 840 mA）")
+        self._message("预览操作：Z 轴向上回零完成，已设顶部零点（峰值 340 mA）")
         return True
 
     def probe_z(self):
@@ -143,9 +143,9 @@ class PreviewController(DeviceController):
             self.state["telemetry"]["ZP"] = f"{probe_mm:.1f}"
             self.state["telemetry"]["ZM"] = f"{cur_mm:.1f}"
             self.state["telemetry"]["ZT"] = f"{cur_mm / 12.0:.1f}"
-            self.state["telemetry"]["ZC"] = "350"
+            self.state["telemetry"]["ZC"] = "190"
             self._sync_preview_rgb()
-        self._message(f"预览操作：料板高度检测完成：Z={probe_mm:.1f} mm（峰值 680 mA，已回退 {ret_mm:.1f} mm）")
+        self._message(f"预览操作：料板高度检测完成：Z={probe_mm:.1f} mm（峰值 290 mA，已回退 {ret_mm:.1f} mm）")
         return True
 
     def query_z_config(self):

@@ -13,13 +13,13 @@ from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkErro
 
 DEFAULT_Z_CONFIG = {
     "HRPM": 40,
-    "HMA": 800,
+    "HMA": 300,
     "HMS": 60,
     "HSLR": 300,
     "HTMO": 20000,
     "HBACK": 2.0,
     "PRPM": 25,
-    "PMA": 600,
+    "PMA": 250,
     "PMS": 60,
     "PMAX": 180.0,
     "PRET": 2.0,
@@ -28,12 +28,12 @@ DEFAULT_Z_CONFIG = {
 
 Z_CFG_INT_BOUNDS = {
     "HRPM": (10, 200),
-    "HMA": (200, 2800),
+    "HMA": (100, 500),
     "HMS": (20, 500),
     "HSLR": (10, 600),
     "HTMO": (2000, 60000),
     "PRPM": (8, 150),
-    "PMA": (150, 2800),
+    "PMA": (100, 500),
     "PMS": (20, 500),
 }
 
