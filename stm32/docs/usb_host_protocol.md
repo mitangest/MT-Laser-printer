@@ -73,7 +73,7 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 | `HOLD=STOP` / `HOLD=0` | 停止 XY 长按 |
 | `Z_HOLD=U[,rpm]` / `Z_HOLD=D[,rpm]` | Z 长按；U 可写 F，D 可写 R；`8..300 rpm`（导程 `12.0 mm/圈`） |
 | `Z_HOLD=STOP` / `Z_HOLD=0` | 停止 Z 长按 |
-| `HOME` / `HOME=XY` / `HOME=X` / `HOME=Y` / `HOME=Z` | 自动回零校准（先强制关光）：XY 按 X→Y 顺序向左上角双段限位回零；`HOME=Z` 触发 Z 轴向上碰撞回零（等价 `Z_HOME`） |
+| `HOME` / `HOME=XYZ` / `HOME=XY` / `HOME=X` / `HOME=Y` / `HOME=Z` | 自动回零校准（先强制关光）：`HOME` / `HOME=XYZ` 执行一键回零校准——先将 Z 轴向上碰撞回零清空台面，完成后自动衔接 X→Y 左上角双段限位回零并激活三轴原点防越界保护（`X>=0, Y>=0, Z<=0`）；也可单独指定 `XY/X/Y/Z` |
 | `Z_HOME` | Z 轴向上碰撞回零（先关光，通过 Emm42 V5.0 `0x4C`+`0x9A` 模式 2 向上触顶，随后下退 `HBACK` mm 设顶零 `Z=0.0 mm, ZH=1`）；回零中 `ZS=HOME`，完成 `EVT,Z_HOME_DONE,...`，失败 `EVT,Z_HOME_FAIL,...`，中止时同时发送 `0x9C`+`0xFE` |
 | `Z_PROBE` | Z 轴向下检测料板高度（打印预留/调试用；先关光，STM32 以 50 Hz 交错轮询 `0x27` 实时相电流，含起步屏蔽窗与持续确认消抖，触碰立即 `0xFE` 刹停记录 `ZP` mm 并向上回退 `PRET` mm）；探测中 `ZS=PROBE`，完成 `EVT,Z_PROBE_DONE,...` |
 | `Z_CFG` / `Z_CFG=<k=v,...>` | 读写 Z 轴混合电流参数（`HRPM,HMA,HMS,HSLR,HTMO,HBACK,PRPM,PMA,PMS,PMAX,PRET`）；查询或修改均返回完整参数快照（含 `PITCH=12.0`） |

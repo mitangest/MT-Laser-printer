@@ -98,20 +98,16 @@ QSlider::sub-page:horizontal:disabled { background: #c5d1d4; }
 #rgbHardwareTag { color: #4b6770; background: #e8f1f3; border-radius: 8px; padding: 4px 8px; font-size: 12px; }
 #zCurPill { background: #eaf4f1; color: #136954; border: 1px solid #b5dcd1;
             border-radius: 10px; padding: 2px 9px; font-size: 13px; font-weight: 700; }
-QPushButton#zCompactBtn { min-height: 32px; max-height: 34px; padding: 0px 10px; font-size: 14px; }
-QPushButton#zCompactPrimary { background: #247c69; color: white; border: none; font-weight: 600;
-                              min-height: 32px; max-height: 34px; padding: 0px 10px; font-size: 14px; }
-QPushButton#zCompactPrimary:disabled { background: #baccc6; color: #f0f5f3; }
-QPushButton#stepBtn { min-height: 28px; max-height: 30px; min-width: 34px; max-width: 34px;
-                      padding: 0px; font-size: 18px; font-weight: 700; }
-#zLiveBar { background: #101c21; border: 1px solid #2b4249; border-radius: 14px; }
-#zLiveVal { color: #ffffff; font-size: 21px; font-weight: 700; }
+QPushButton#stepBtn { min-height: 26px; max-height: 28px; min-width: 32px; max-width: 32px;
+                      padding: 0px; font-size: 17px; font-weight: 700; }
+#zLiveBar { background: #101c21; border: 1px solid #2b4249; border-radius: 11px; }
+#zLiveVal { color: #ffffff; font-size: 15px; font-weight: 700; }
 #zLiveSub { color: #9eb7bb; font-size: 12px; }
-#zStepVal { font-size: 15px; font-weight: 700; color: #1b4c53; }
+#zStepVal { font-size: 14px; font-weight: 700; color: #1b4c53; }
 """
 
 PAGE_TITLES = ("基础控制", "设备设置", "系统设置")
-PAGE_SUBTITLES = ("手动调整位置，设置工作原点", "监控、原点、电机与激光风扇", "网络、维护与电源")
+PAGE_SUBTITLES = ("手动调整位置，保护已校准原点", "监控、一键回零、电机与激光风扇", "网络、维护、电源与回零阈值")
 CELL_CAMERA = (410, 231)
 CELL_TOP = (414, 231)
 CELL_BOTTOM = (410, 176)
@@ -617,265 +613,6 @@ class RgbControlDialog(QDialog):
             )
 
 
-class ZAxisConfigDialog(QDialog):
-    """Z 轴混合电流检测调试弹窗：实时相电流监控 + 向上碰撞回零(0x9A)与向下测高(0x27)在线调参。"""
-
-    def __init__(self, controller, parent=None):
-        super().__init__(parent)
-        self.controller = controller
-        self.setWindowTitle("Z 轴电流回零与料板测高调试")
-        self.setModal(True)
-        self.setFixedSize(790, 506)
-
-        snap = self.controller.snapshot()
-        self.values = dict(DEFAULT_Z_CONFIG)
-        self.values.update(snap.get("z_config") or {})
-        self._last_cfg_seq = snap.get("z_config_seq", 0)
-        self._dirty = False
-        self._val_labels = {}
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
-
-        # 顶部实时状态与相电流监测条
-        live_bar = QFrame()
-        live_bar.setObjectName("zLiveBar")
-        live_bar.setFixedHeight(64)
-        lb = QHBoxLayout(live_bar)
-        lb.setContentsMargins(16, 8, 16, 8)
-        lb.setSpacing(18)
-
-        cur_col = QVBoxLayout()
-        cur_col.setSpacing(1)
-        cur_col.addWidget(label("Z 轴实时相电流 (0x27)", "zLiveSub"))
-        self.live_cur_label = label("— mA", "zLiveVal")
-        cur_col.addWidget(self.live_cur_label)
-        lb.addLayout(cur_col, 1)
-
-        pos_col = QVBoxLayout()
-        pos_col.setSpacing(1)
-        pos_col.addWidget(label("当前位置 · 12 mm/圈", "zLiveSub"))
-        self.live_pos_label = label("0.0 mm · 未回零", "zLiveVal")
-        pos_col.addWidget(self.live_pos_label)
-        lb.addLayout(pos_col, 1)
-
-        probe_col = QVBoxLayout()
-        probe_col.setSpacing(1)
-        probe_col.addWidget(label("最近料板测高（打印预留）", "zLiveSub"))
-        self.live_probe_label = label("未检测", "zLiveVal")
-        probe_col.addWidget(self.live_probe_label)
-        lb.addLayout(probe_col, 1)
-        root.addWidget(live_bar)
-
-        # 中部左右双卡：左卡向上碰撞回零 (0x9A)，右卡向下电流测高 (0x27)
-        cols = QHBoxLayout()
-        cols.setSpacing(12)
-
-        home_card, home_lay = card()
-        home_lay.setContentsMargins(14, 12, 14, 12)
-        home_lay.setSpacing(7)
-        home_lay.addWidget(label("向上碰撞回零（Emm42 内置 0x9A）", "cardTitle"))
-        self._add_stepper(home_lay, "HRPM", "回零转速", 10, 200, 5, "RPM", False)
-        self._add_stepper(home_lay, "HMA", "碰撞电流", 100, 500, 20, "mA", False)
-        self._add_stepper(home_lay, "HMS", "确认时间", 20, 500, 10, "ms", False)
-        self._add_stepper(home_lay, "HSLR", "检测转速", 10, 600, 20, "RPM", False)
-        self._add_stepper(home_lay, "HBACK", "触顶回退", 0.0, 20.0, 0.5, "mm", True)
-        home_lay.addStretch()
-        self.run_home_btn = button("执行 Z 向上回零", self._run_home, "primary")
-        self.run_home_btn.setMinimumHeight(40)
-        home_lay.addWidget(self.run_home_btn)
-        cols.addWidget(home_card, 1)
-
-        probe_card, probe_lay = card()
-        probe_lay.setContentsMargins(14, 12, 14, 12)
-        probe_lay.setSpacing(7)
-        probe_lay.addWidget(label("向下测料板高度（STM32 0x27 · 调试）", "cardTitle"))
-        self._add_stepper(probe_lay, "PRPM", "测高转速", 8, 150, 5, "RPM", False)
-        self._add_stepper(probe_lay, "PMA", "触碰电流", 100, 500, 20, "mA", False)
-        self._add_stepper(probe_lay, "PMS", "确认时间", 20, 500, 10, "ms", False)
-        self._add_stepper(probe_lay, "PRET", "触碰回退", 0.0, 50.0, 0.5, "mm", True)
-        self._add_stepper(probe_lay, "PMAX", "最大下探", 10.0, 300.0, 10.0, "mm", True)
-        probe_lay.addStretch()
-        self.run_probe_btn = button("向下测料板高度（调试）", self._run_probe, "stop")
-        self.run_probe_btn.setMinimumHeight(40)
-        probe_lay.addWidget(self.run_probe_btn)
-        cols.addWidget(probe_card, 1)
-
-        root.addLayout(cols, 1)
-
-        # 底部操作条
-        footer = QHBoxLayout()
-        footer.setSpacing(8)
-        self.read_btn = button("读取设备参数", self._read_from_device)
-        self.read_btn.setMinimumHeight(42)
-        self.apply_btn = button("应用参数", self.apply_config, "primary")
-        self.apply_btn.setMinimumHeight(42)
-        self.apply_btn.setMinimumWidth(116)
-        self.stop_btn = button("停止 Z 运动", self._stop_z, "stop")
-        self.stop_btn.setMinimumHeight(42)
-        close_btn = button("完成", self.accept)
-        close_btn.setMinimumHeight(42)
-        footer.addWidget(self.read_btn)
-        footer.addWidget(self.apply_btn)
-        footer.addStretch()
-        footer.addWidget(self.stop_btn)
-        footer.addWidget(close_btn)
-        root.addLayout(footer)
-
-        self._specs = {
-            "HRPM": (10, 200, "RPM", False),
-            "HMA": (100, 500, "mA", False),
-            "HMS": (20, 500, "ms", False),
-            "HSLR": (10, 600, "RPM", False),
-            "HBACK": (0.0, 20.0, "mm", True),
-            "PRPM": (8, 150, "RPM", False),
-            "PMA": (100, 500, "mA", False),
-            "PMS": (20, 500, "ms", False),
-            "PRET": (0.0, 50.0, "mm", True),
-            "PMAX": (10.0, 300.0, "mm", True),
-        }
-        self._sync_labels()
-
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._refresh_live)
-        self._timer.start(120)
-        self._refresh_live()
-
-        # 打开时向设备发起一次异步读取，确保与 STM32 运行时参数一致
-        self.controller.query_z_config()
-
-    def _add_stepper(self, layout, key, title, lo, hi, step, unit, is_float):
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        lbl = label(title, "muted")
-        lbl.setFixedWidth(74)
-        row.addWidget(lbl)
-        minus_btn = button("−", lambda checked=False, k=key, d=-step, a=lo, b=hi, fl=is_float: self._nudge(k, d, a, b, fl), "stepBtn")
-        plus_btn = button("+", lambda checked=False, k=key, d=step, a=lo, b=hi, fl=is_float: self._nudge(k, d, a, b, fl), "stepBtn")
-        val_lbl = label("—", "zStepVal")
-        val_lbl.setAlignment(Qt.AlignCenter)
-        row.addWidget(minus_btn)
-        row.addWidget(val_lbl, 1)
-        row.addWidget(plus_btn)
-        layout.addLayout(row)
-        self._val_labels[key] = (val_lbl, unit, is_float)
-
-    def _nudge(self, key, delta, lo, hi, is_float):
-        cur = float(self.values.get(key, lo))
-        nxt = max(lo, min(hi, cur + delta))
-        self.values[key] = round(nxt, 1) if is_float else int(round(nxt))
-        self._dirty = True
-        self._sync_labels()
-
-    def _sync_labels(self):
-        for key, (lbl, unit, is_float) in self._val_labels.items():
-            val = self.values.get(key, 0)
-            lbl.setText(f"{float(val):.1f} {unit}" if is_float else f"{int(round(val))} {unit}")
-        if hasattr(self, "apply_btn"):
-            self.apply_btn.setText("应用参数*" if self._dirty else "应用参数")
-
-    def _read_from_device(self):
-        self._dirty = False
-        self._sync_labels()
-        self.controller.query_z_config()
-
-    def apply_config(self):
-        payload = {k: self.values[k] for k in self._specs}
-        ok = self.controller.set_z_config(**payload)
-        if ok:
-            self._dirty = False
-            self._sync_labels()
-        return ok
-
-    def _run_home(self):
-        parent = self.parent()
-        if self._dirty:
-            if hasattr(parent, "notify"):
-                parent.notify("请先应用参数", "检测到尚未下发的新参数，请先点击「应用参数*」确认生效后再执行 Z 向上回零。")
-            return False
-        if hasattr(parent, "confirm") and not parent.confirm(
-            "确认 Z 轴向上回零",
-            f"将关闭激光并执行 Emm42 内置向上碰撞回零（{int(self.values['HRPM'])} RPM / {int(self.values['HMA'])} mA），触顶后下退 {float(self.values['HBACK']):.1f} mm 设零。\n过程中可随时停止或急停，确认开始？",
-        ):
-            return False
-        return self.controller.home_z()
-
-    def _run_probe(self):
-        parent = self.parent()
-        if self._dirty:
-            if hasattr(parent, "notify"):
-                parent.notify("请先应用参数", "检测到尚未下发的新参数，请先点击「应用参数*」确认生效后再执行向下测高。")
-            return False
-        if hasattr(parent, "confirm") and not parent.confirm(
-            "确认向下测料板高度",
-            f"将关闭激光并以 {int(self.values['PRPM'])} RPM 向下探高，相电流持续达到 {int(self.values['PMA'])} mA ({int(self.values['PMS'])} ms) 即停并向上回退 {float(self.values['PRET']):.1f} mm。\n请确认下方已放置测试料板，确认开始？",
-        ):
-            return False
-        return self.controller.probe_z()
-
-    def _stop_z(self):
-        self.controller.stop_motion()
-
-    def _refresh_live(self):
-        snap = self.controller.snapshot()
-        tel = snap["telemetry"]
-        ready = snap["connection"] == "ready" and snap["fresh"]
-        allowed = ready and not snap["inhibited"] and not snap["busy"]
-        idle = tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE"
-        has_z_cur = snap["info"].get("Z_CUR") == "1"
-
-        if snap.get("z_config_seq", 0) != self._last_cfg_seq:
-            self._last_cfg_seq = snap.get("z_config_seq", 0)
-            if not self._dirty:
-                self.values.update(snap.get("z_config") or {})
-                self._sync_labels()
-
-        raw_zc = tel.get("ZC", "NA")
-        if ready and raw_zc not in ("", "NA"):
-            try:
-                cur_ma = int(raw_zc)
-                self.live_cur_label.setText(f"{cur_ma} mA")
-                if cur_ma >= int(self.values.get("HMA", 300)):
-                    self.live_cur_label.setStyleSheet("color: #f87171; font-size: 21px; font-weight: 700;")
-                elif cur_ma >= int(self.values.get("PMA", 250)):
-                    self.live_cur_label.setStyleSheet("color: #fbbf24; font-size: 21px; font-weight: 700;")
-                else:
-                    self.live_cur_label.setStyleSheet("color: #6ee7b7; font-size: 21px; font-weight: 700;")
-            except ValueError:
-                self.live_cur_label.setText("— mA")
-                self.live_cur_label.setStyleSheet("")
-        else:
-            self.live_cur_label.setText("— mA")
-            self.live_cur_label.setStyleSheet("color: #9eb7bb; font-size: 21px; font-weight: 700;")
-
-        zs = tel.get("ZS", "IDLE")
-        zh_tag = "回零中…" if zs == "HOME" else "测高中…" if zs == "PROBE" else ("已回零" if tel.get("ZH") == "1" else "未回零")
-        try:
-            zm_val = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
-            self.live_pos_label.setText(f"{zm_val:.1f} mm · {zh_tag}")
-        except (KeyError, ValueError):
-            self.live_pos_label.setText(f"— mm · {zh_tag}")
-
-        raw_zp = tel.get("ZP", "NA")
-        if ready and raw_zp not in ("", "NA"):
-            self.live_probe_label.setText(f"Z = {raw_zp} mm")
-            self.live_probe_label.setStyleSheet("color: #38bdf8; font-size: 21px; font-weight: 700;")
-        else:
-            self.live_probe_label.setText("未检测")
-            self.live_probe_label.setStyleSheet("color: #9eb7bb; font-size: 21px; font-weight: 700;")
-
-        self.read_btn.setEnabled(ready and not snap["busy"] and has_z_cur)
-        self.apply_btn.setEnabled(allowed and idle and has_z_cur)
-        self.run_home_btn.setEnabled(allowed and idle and has_z_cur)
-        self.run_probe_btn.setEnabled(allowed and idle and has_z_cur)
-        self.stop_btn.setEnabled(ready)
-
-    def closeEvent(self, event):
-        self._timer.stop()
-        super().closeEvent(event)
-
-
 class HoldButton(QPushButton):
     begun = Signal()
     ended = Signal()
@@ -941,6 +678,24 @@ class MainWindow(QMainWindow):
         self.step_size = 1
         self.rpm = 20
         self.file_path = None
+        init_snap = self.controller.snapshot()
+        self.z_cfg_values = dict(DEFAULT_Z_CONFIG)
+        self.z_cfg_values.update(init_snap.get("z_config") or {})
+        self.z_cfg_seq = init_snap.get("z_config_seq", 0)
+        self.z_cfg_dirty = False
+        self.z_cfg_labels = {}
+        self.z_cfg_specs = {
+            "HRPM": (10, 200, "RPM", False),
+            "HMA": (100, 500, "mA", False),
+            "HMS": (20, 500, "ms", False),
+            "HSLR": (10, 600, "RPM", False),
+            "HBACK": (0.0, 20.0, "mm", True),
+            "PRPM": (8, 150, "RPM", False),
+            "PMA": (100, 500, "mA", False),
+            "PMS": (20, 500, "ms", False),
+            "PRET": (0.0, 50.0, "mm", True),
+            "PMAX": (10.0, 300.0, "mm", True),
+        }
         self.setWindowTitle("MT Laser · 设备控制")
         self.resize(1024, 600)
         self.setMinimumSize(1024, 600)
@@ -1086,7 +841,7 @@ class MainWindow(QMainWindow):
         xy_layout.addLayout(pad)
         body.addWidget(xy, 3)
         z, z_layout = card()
-        z_layout.setSpacing(6)
+        z_layout.setSpacing(10)
         z_head = QHBoxLayout()
         z_head.addWidget(label("Z 轴升降", "cardTitle"))
         z_head.addStretch()
@@ -1099,14 +854,7 @@ class MainWindow(QMainWindow):
             b.ended.connect(self.release_hold)
             self.motion_buttons.append(b)
             z_layout.addWidget(b, 1)
-        z_actions = QHBoxLayout()
-        z_actions.setSpacing(8)
-        self.z_home_button = button("Z 向上回零", self.home_z, "zCompactPrimary")
-        self.z_tune_button = button("测高 / 调参", self.open_z_dialog, "zCompactBtn")
-        z_actions.addWidget(self.z_home_button, 1)
-        z_actions.addWidget(self.z_tune_button, 1)
-        z_layout.addLayout(z_actions)
-        self.z_status_label = label("12 mm/圈 · 未回零 · 料板未测", "muted")
+        self.z_status_label = label("12 mm/圈 · 未回零 · 阈值见系统设置", "muted")
         z_layout.addWidget(self.z_status_label)
         body.addWidget(z, 2)
         layout.addLayout(body, 1)
@@ -1150,7 +898,7 @@ class MainWindow(QMainWindow):
         items.addLayout(origin_head)
         origin_buttons = QHBoxLayout()
         origin_buttons.setSpacing(8)
-        self.home_button = button("XY 自动回零", self.home_xy, "primary")
+        self.home_button = button("一键回零校准", self.home_all, "primary")
         origin_buttons.addWidget(self.home_button)
         for text, mode in [("设 XY 原点", "XY"), ("设 Z 零点", "Z")]:
             b = button(text, lambda checked=False, m=mode: self.set_origin(m))
@@ -1242,9 +990,95 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.wifi_panel(), "无线网络")
         self.tabs.addTab(self.maintenance_panel(), "设备与维护")
         self.tabs.addTab(self.power_panel(), "显示与电源")
+        self.tabs.addTab(self.threshold_panel(), "回零与阈值")
         self.tabs.currentChanged.connect(self.tab_changed)
         layout.addWidget(self.tabs)
         return page
+
+    def _add_threshold_stepper(self, layout, key, title, lo, hi, step, unit, is_float):
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        lbl = label(title, "muted")
+        lbl.setFixedWidth(74)
+        row.addWidget(lbl)
+        minus_btn = button("−", lambda checked=False, k=key, d=-step, a=lo, b=hi, fl=is_float: self._nudge_z_cfg(k, d, a, b, fl), "stepBtn")
+        plus_btn = button("+", lambda checked=False, k=key, d=step, a=lo, b=hi, fl=is_float: self._nudge_z_cfg(k, d, a, b, fl), "stepBtn")
+        val_lbl = label("—", "zStepVal")
+        val_lbl.setAlignment(Qt.AlignCenter)
+        row.addWidget(minus_btn)
+        row.addWidget(val_lbl, 1)
+        row.addWidget(plus_btn)
+        layout.addLayout(row)
+        self.z_cfg_labels[key] = (val_lbl, unit, is_float)
+
+    def threshold_panel(self):
+        panel = QWidget()
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(8)
+
+        # 顶部单行实时监测条
+        live_bar = QFrame()
+        live_bar.setObjectName("zLiveBar")
+        live_bar.setFixedHeight(44)
+        lb = QHBoxLayout(live_bar)
+        lb.setContentsMargins(14, 4, 14, 4)
+        lb.setSpacing(16)
+        self.z_cfg_cur_label = label("Z 相电流：— mA", "zLiveVal")
+        self.z_cfg_pos_label = label("Z 位置：0.0 mm（未回零）", "zLiveVal")
+        self.z_cfg_probe_label = label("料板测高：未检测", "zLiveVal")
+        lb.addWidget(self.z_cfg_cur_label, 1)
+        lb.addWidget(self.z_cfg_pos_label, 1)
+        lb.addWidget(self.z_cfg_probe_label, 1)
+        outer.addWidget(live_bar)
+
+        # 中部左右双卡：左卡向上碰撞回零阈值，右卡向下测料板高度阈值
+        cols = QHBoxLayout()
+        cols.setSpacing(10)
+
+        home_card, home_lay = card()
+        home_lay.setContentsMargins(12, 8, 12, 8)
+        home_lay.setSpacing(5)
+        home_lay.addWidget(label("向上碰撞回零阈值（Emm42 0x9A）", "cardTitle"))
+        self._add_threshold_stepper(home_lay, "HRPM", "回零转速", 10, 200, 5, "RPM", False)
+        self._add_threshold_stepper(home_lay, "HMA", "碰撞电流", 100, 500, 20, "mA", False)
+        self._add_threshold_stepper(home_lay, "HMS", "确认时间", 20, 500, 10, "ms", False)
+        self._add_threshold_stepper(home_lay, "HSLR", "检测转速", 10, 600, 20, "RPM", False)
+        self._add_threshold_stepper(home_lay, "HBACK", "触顶回退", 0.0, 20.0, 0.5, "mm", True)
+        cols.addWidget(home_card, 1)
+
+        probe_card, probe_lay = card()
+        probe_lay.setContentsMargins(12, 8, 12, 8)
+        probe_lay.setSpacing(5)
+        probe_lay.addWidget(label("向下测料板高度阈值（0x27 · 打印预留）", "cardTitle"))
+        self._add_threshold_stepper(probe_lay, "PRPM", "测高转速", 8, 150, 5, "RPM", False)
+        self._add_threshold_stepper(probe_lay, "PMA", "触碰电流", 100, 500, 20, "mA", False)
+        self._add_threshold_stepper(probe_lay, "PMS", "确认时间", 20, 500, 10, "ms", False)
+        self._add_threshold_stepper(probe_lay, "PRET", "触碰回退", 0.0, 50.0, 0.5, "mm", True)
+        self._add_threshold_stepper(probe_lay, "PMAX", "最大下探", 10.0, 300.0, 10.0, "mm", True)
+        cols.addWidget(probe_card, 1)
+
+        outer.addLayout(cols, 1)
+
+        # 底部操作行
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.z_cfg_read_btn = button("读取设备参数", self.read_z_config)
+        self.z_cfg_apply_btn = button("应用阈值", self.apply_z_config, "primary")
+        self.z_cfg_apply_btn.setMinimumWidth(114)
+        self.z_cfg_home_btn = button("单测 Z 回零", self.home_z)
+        self.z_cfg_probe_btn = button("向下测高调试", self.probe_z, "stop")
+        for b in (self.z_cfg_read_btn, self.z_cfg_apply_btn, self.z_cfg_home_btn, self.z_cfg_probe_btn):
+            b.setFixedHeight(38)
+        actions.addWidget(self.z_cfg_read_btn)
+        actions.addWidget(self.z_cfg_apply_btn)
+        actions.addStretch()
+        actions.addWidget(self.z_cfg_home_btn)
+        actions.addWidget(self.z_cfg_probe_btn)
+        outer.addLayout(actions)
+
+        self._sync_z_cfg_labels()
+        return panel
 
     def wifi_panel(self):
         panel = QWidget()
@@ -1368,10 +1202,14 @@ class MainWindow(QMainWindow):
         self.subtitle.setText(PAGE_SUBTITLES[index])
         if index == 2 and self.tabs.currentIndex() == 0:
             self.wifi_scan()
+        elif index == 2 and self.tabs.currentIndex() == 3 and not self.z_cfg_dirty:
+            self.controller.query_z_config()
 
     def tab_changed(self, index):
         if index == 0:
             self.wifi_scan()
+        elif index == 3 and not self.z_cfg_dirty:
+            self.controller.query_z_config()
 
     def set_mode(self, mode):
         self.release_hold()
@@ -1422,8 +1260,19 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, title, message)
 
     def set_origin(self, mode):
-        if self.confirm("确认标定", "清除 XY 原点和软件限位标定？" if mode == "CLEAR" else "将当前位置设置为工作零点？这不会自动寻找限位开关。"):
+        if self.confirm("确认标定", "清除 XYZ 原点标定和防越界软限位？" if mode == "CLEAR" else "将当前位置设置为工作零点？这不会自动寻找限位开关。"):
             self.controller.set_origin(mode)
+
+    def home_all(self):
+        cfg = self.controller.snapshot().get("z_config") or DEFAULT_Z_CONFIG
+        if self.confirm(
+            "确认一键回零校准",
+            f"设备将先关闭激光，按安全顺序：\n"
+            f"1. 先将 Z 轴向上碰撞回零（{int(cfg.get('HRPM', 40))} RPM / {int(cfg.get('HMA', 300))} mA）并下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设顶零；\n"
+            f"2. 再顺序向左(X−)与向上(Y−)回零至左上角限位设零。\n"
+            f"校准后将自动禁止越过已校准原点，确认开始？",
+        ):
+            self.controller.home_all()
 
     def home_xy(self):
         if self.confirm(
@@ -1432,24 +1281,56 @@ class MainWindow(QMainWindow):
         ):
             self.controller.home_xy("XY")
 
-    def home_z(self):
-        cfg = self.controller.snapshot().get("z_config") or DEFAULT_Z_CONFIG
-        if self.confirm(
-            "确认 Z 轴向上回零",
-            f"设备将先关闭激光，再调用 Emm42 内置碰撞回零向上触顶（{int(cfg.get('HRPM', 40))} RPM / {int(cfg.get('HMA', 300))} mA），触顶后下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设零。\n过程中可随时点击停止或急停，确认开始？",
-        ):
-            self.controller.home_z()
+    def _nudge_z_cfg(self, key, delta, lo, hi, is_float):
+        cur = float(self.z_cfg_values.get(key, lo))
+        nxt = max(lo, min(hi, cur + delta))
+        self.z_cfg_values[key] = round(nxt, 1) if is_float else int(round(nxt))
+        self.z_cfg_dirty = True
+        self._sync_z_cfg_labels()
 
-    def open_z_dialog(self):
-        self.release_hold()
-        state = self.controller.snapshot()
-        if state["connection"] != "ready" or state["info"].get("Z_CUR") != "1":
-            self.notify("Z 轴电流调试不可用", "当前未连接设备，或 STM32 固件不支持 Z 轴电流回零/测高。")
-            return
-        dialog = ZAxisConfigDialog(self.controller, self)
-        dialog.exec()
-        dialog.deleteLater()
-        self.refresh()
+    def _sync_z_cfg_labels(self):
+        for key, (lbl, unit, is_float) in self.z_cfg_labels.items():
+            val = self.z_cfg_values.get(key, 0)
+            lbl.setText(f"{float(val):.1f} {unit}" if is_float else f"{int(round(val))} {unit}")
+        if hasattr(self, "z_cfg_apply_btn"):
+            self.z_cfg_apply_btn.setText("应用阈值*" if self.z_cfg_dirty else "应用阈值")
+
+    def read_z_config(self):
+        self.z_cfg_dirty = False
+        self._sync_z_cfg_labels()
+        return self.controller.query_z_config()
+
+    def apply_z_config(self):
+        payload = {k: self.z_cfg_values[k] for k in self.z_cfg_specs}
+        ok = self.controller.set_z_config(**payload)
+        if ok:
+            self.z_cfg_dirty = False
+            self._sync_z_cfg_labels()
+        return ok
+
+    def home_z(self):
+        if self.z_cfg_dirty:
+            self.notify("请先应用阈值", "检测到尚未下发的新参数，请先点击「应用阈值*」后再执行 Z 向上回零。")
+            return False
+        cfg = self.z_cfg_values
+        if self.confirm(
+            "确认单测 Z 轴向上回零",
+            f"设备将先关闭激光，调用 Emm42 内置碰撞回零向上触顶（{int(cfg.get('HRPM', 40))} RPM / {int(cfg.get('HMA', 300))} mA），触顶后下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设零。\n确认开始？",
+        ):
+            return self.controller.home_z()
+        return False
+
+    def probe_z(self):
+        if self.z_cfg_dirty:
+            self.notify("请先应用阈值", "检测到尚未下发的新参数，请先点击「应用阈值*」后再执行向下测高。")
+            return False
+        cfg = self.z_cfg_values
+        if self.confirm(
+            "确认向下测料板高度（调试）",
+            f"将关闭激光并以 {int(cfg.get('PRPM', 25))} RPM 向下探高，相电流持续达到 {int(cfg.get('PMA', 250))} mA（{int(cfg.get('PMS', 60))} ms）即停并向上回退 {float(cfg.get('PRET', 2.0)):.1f} mm。\n请确认下方已放置测试料板，确认开始？",
+        ):
+            return self.controller.probe_z()
+        return False
 
     def set_enabled(self, enabled):
         if enabled or self.confirm("松开电机", "确认松轴？请先支撑可能因失去保持力而移动的机构。"):
@@ -1783,8 +1664,10 @@ class MainWindow(QMainWindow):
         allowed = ready and not state["inhibited"] and not state["busy"]
         connection = {"disconnected": "未连接", "connecting": "正在连接", "ready": "USB 已连接",
                       "bootloader": "引导模式", "upgrading": "正在升级"}[state["connection"]]
-        if tel.get("STATE") == "HOMING":
-            motion = "XY 回零中"
+        if tel.get("STATE") == "HOMING" and tel.get("ZS") == "HOME":
+            motion = "一键回零(Z)"
+        elif tel.get("STATE") == "HOMING":
+            motion = "回零中"
         elif tel.get("ZS") == "HOME":
             motion = "Z 回零中"
         elif tel.get("ZS") == "PROBE":
@@ -1886,8 +1769,14 @@ class MainWindow(QMainWindow):
                 widget.setText("—")
             widget.setStyleSheet("" if ready else "color: #a9b1b4;")
         has_z_cur = state["info"].get("Z_CUR") == "1"
+        if state.get("z_config_seq", 0) != self.z_cfg_seq:
+            self.z_cfg_seq = state.get("z_config_seq", 0)
+            if not self.z_cfg_dirty:
+                self.z_cfg_values.update(state.get("z_config") or {})
+                self._sync_z_cfg_labels()
         raw_zc = tel.get("ZC", "NA")
         z_cfg = state.get("z_config") or DEFAULT_Z_CONFIG
+        zc_ma = None
         if ready and raw_zc not in ("", "NA"):
             try:
                 zc_ma = int(raw_zc)
@@ -1903,12 +1792,14 @@ class MainWindow(QMainWindow):
                 else:
                     self.z_current_badge.setStyleSheet("")
             except ValueError:
+                zc_ma = None
                 self.z_current_badge.setText("— mA")
                 self.z_current_badge.setStyleSheet("background: #f2f4f4; color: #8c9ca1; border: 1px solid #e3e9ea;")
         else:
             self.z_current_badge.setText("— mA")
             self.z_current_badge.setStyleSheet("background: #f2f4f4; color: #8c9ca1; border: 1px solid #e3e9ea;")
         zs_code = tel.get("ZS", "IDLE")
+        zh_ok = tel.get("ZH") == "1"
         if ready and zs_code == "HOME":
             self.z_status_label.setText("正在向上碰撞回零(0x9A)… 可随时停止")
             self.z_status_label.setStyleSheet("color: #136954; font-weight: 600;")
@@ -1916,38 +1807,69 @@ class MainWindow(QMainWindow):
             self.z_status_label.setText("正在向下测料板高度(0x27)… 可随时停止")
             self.z_status_label.setStyleSheet("color: #b54708; font-weight: 600;")
         elif ready:
-            zh_txt = "已回零" if tel.get("ZH") == "1" else "未回零"
-            raw_zp = tel.get("ZP", "NA")
-            zp_txt = f"料板 {raw_zp} mm" if raw_zp not in ("", "NA") else "料板未测"
-            self.z_status_label.setText(f"12 mm/圈 · {zh_txt} · {zp_txt}")
-            self.z_status_label.setStyleSheet("")
+            self.z_status_label.setText(
+                "12 mm/圈 · 已回零 · 上限 0 mm 保护" if zh_ok else "12 mm/圈 · 未回零 · 阈值见系统设置"
+            )
+            self.z_status_label.setStyleSheet("color: #136954; font-weight: 600;" if zh_ok else "")
         else:
             self.z_status_label.setText("12 mm/圈 · 状态未就绪")
             self.z_status_label.setStyleSheet("")
+        # 同步刷新系统设置「回零与阈值」页签的顶部实时栏
+        if zc_ma is not None:
+            self.z_cfg_cur_label.setText(f"Z 相电流：{zc_ma} mA")
+            if zc_ma >= int(self.z_cfg_values.get("HMA", 300)):
+                self.z_cfg_cur_label.setStyleSheet("color: #f87171; font-size: 15px; font-weight: 700;")
+            elif zc_ma >= int(self.z_cfg_values.get("PMA", 250)):
+                self.z_cfg_cur_label.setStyleSheet("color: #fbbf24; font-size: 15px; font-weight: 700;")
+            else:
+                self.z_cfg_cur_label.setStyleSheet("color: #6ee7b7; font-size: 15px; font-weight: 700;")
+        else:
+            self.z_cfg_cur_label.setText("Z 相电流：— mA")
+            self.z_cfg_cur_label.setStyleSheet("color: #9eb7bb; font-size: 15px; font-weight: 700;")
+        try:
+            zm_live = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
+            zh_brief = "回零中" if zs_code == "HOME" else "测高中" if zs_code == "PROBE" else ("上限保护" if zh_ok else "未回零")
+            self.z_cfg_pos_label.setText(f"Z 位置：{zm_live:.1f} mm（{zh_brief}）")
+        except (KeyError, ValueError):
+            self.z_cfg_pos_label.setText("Z 位置：— mm")
+        raw_zp = tel.get("ZP", "NA")
+        if ready and raw_zp not in ("", "NA"):
+            self.z_cfg_probe_label.setText(f"料板测高：{raw_zp} mm")
+            self.z_cfg_probe_label.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: 700;")
+        else:
+            self.z_cfg_probe_label.setText("料板测高：未检测")
+            self.z_cfg_probe_label.setStyleSheet("color: #9eb7bb; font-size: 15px; font-weight: 700;")
         has_lim = state["info"].get("LIM") == "1"
         xl_hit = tel.get("XL") == "1"
         yl_hit = tel.get("YL") == "1"
-        self.origin_status.setText("正在回零…" if ready and tel.get("STATE") == "HOMING" else
-                                   "原点已校准" if tel.get("ORG") == "1" and ready else
+        self.origin_status.setText("正在一键回零…" if ready and tel.get("STATE") == "HOMING" else
+                                   "XYZ 原点已保护" if (ready and tel.get("ORG") == "1" and zh_ok) else
+                                   "XY 已校 · Z 未回零" if (ready and tel.get("ORG") == "1") else
                                    "原点未校准" if ready else "状态已失效")
-        if ready and tel.get("STATE") == "HOMING":
-            self.origin_state.setText("正在执行 XY 自动回零（左上角）… 可随时停止或急停")
+        if ready and tel.get("STATE") == "HOMING" and zs_code == "HOME":
+            self.origin_state.setText("一键回零中 (1/2)：Z 轴向上碰撞回零…")
+            self.origin_state.setStyleSheet("color: #136954; font-weight: 600;")
+        elif ready and tel.get("STATE") == "HOMING":
+            self.origin_state.setText("一键回零中 (2/2)：XY 左上角限位寻零…")
             self.origin_state.setStyleSheet("color: #136954; font-weight: 600;")
         elif ready and has_lim:
-            org_txt = "XY 原点：已校准" if tel.get("ORG") == "1" else "XY 原点：未校准"
+            xy_txt = "已校" if tel.get("ORG") == "1" else "未校"
+            z_txt = "已校" if zh_ok else "未校"
             lim_txt = f"限位 X:{'触发' if xl_hit else '正常'} Y:{'触发' if yl_hit else '正常'}"
-            self.origin_state.setText(f"{org_txt} · {lim_txt}")
+            self.origin_state.setText(f"原点 XY:{xy_txt} Z:{z_txt} · {lim_txt}")
             self.origin_state.setStyleSheet("color: #b54708; font-weight: 600;" if (xl_hit or yl_hit) else "")
         else:
-            self.origin_state.setText("XY 原点：已设置 · 绝对定位可用" if tel.get("ORG") == "1" else "XY 原点：未校准 · 请先自动回零或设零")
+            self.origin_state.setText("XY 原点：已设置 · 绝对定位可用" if tel.get("ORG") == "1" else "XY 原点：未校准 · 请先一键回零或设零")
             self.origin_state.setStyleSheet("")
         self.motor_status.setText("电机已使能" if ready and tel.get("EN") == "1" else "电机已松开" if ready else "状态未知")
         idle = tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE"
         for b in self.motion_buttons:
             b.setEnabled(allowed and (idle or b is self.held))
-        self.home_button.setEnabled(allowed and idle and has_lim)
-        self.z_home_button.setEnabled(allowed and idle and has_z_cur)
-        self.z_tune_button.setEnabled(ready and not state["busy"] and has_z_cur)
+        self.home_button.setEnabled(allowed and idle and has_lim and has_z_cur)
+        self.z_cfg_read_btn.setEnabled(ready and not state["busy"] and has_z_cur)
+        self.z_cfg_apply_btn.setEnabled(allowed and idle and has_z_cur)
+        self.z_cfg_home_btn.setEnabled(allowed and idle and has_z_cur)
+        self.z_cfg_probe_btn.setEnabled(allowed and idle and has_z_cur)
         self.goto_button.setEnabled(allowed and idle and tel.get("ORG") == "1")
         if ready and (has_laser or has_fan):
             self.laser_fan_status.setText(f"激光 {laser_permille / 10:.1f}% · 风扇 {'开' if fan_on else '关'}")

@@ -44,12 +44,12 @@ class UiTests(unittest.TestCase):
         for b in self.window.findChildren(HoldButton):
             self.assertGreaterEqual(b.height(), 50)
 
-    def test_settings_page_has_three_tabs(self):
+    def test_settings_page_has_four_tabs(self):
         self.window.change_page(2)
         self.app.processEvents()
-        self.assertEqual(self.window.tabs.count(), 3)
-        self.assertEqual([self.window.tabs.tabText(i) for i in range(3)],
-                         ["无线网络", "设备与维护", "显示与电源"])
+        self.assertEqual(self.window.tabs.count(), 4)
+        self.assertEqual([self.window.tabs.tabText(i) for i in range(4)],
+                         ["无线网络", "设备与维护", "显示与电源", "回零与阈值"])
 
     def test_device_page_camera_cell_and_buttons(self):
         self.window.change_page(1)
@@ -133,10 +133,11 @@ class UiTests(unittest.TestCase):
         self.window.refresh()
         self.assertEqual(self.window.temp_badge.text(), "--.-°C")
 
-    def test_device_page_xy_homing_button_and_limit_readout(self):
+    def test_device_page_one_click_xyz_homing_and_origin_guard(self):
         self.window.change_page(1)
         self.app.processEvents()
         self.window.refresh()
+        self.assertEqual(self.window.home_button.text(), "一键回零校准")
         self.assertTrue(self.window.home_button.isEnabled())
         self.assertIn("限位 X:正常 Y:正常", self.window.origin_state.text())
         # 触发 PB1 X 限位时即时显示触发状态
@@ -144,54 +145,58 @@ class UiTests(unittest.TestCase):
         self.window.refresh()
         self.assertIn("限位 X:触发 Y:正常", self.window.origin_state.text())
         self.controller.state["telemetry"]["XL"] = "0"
-        # 模拟点击 XY 自动回零
+        # 模拟点击一键回零校准（先 Z 后 XY）
         self.window.confirm = lambda *_: True
-        self.window.home_xy()
+        self.window.home_all()
         self.window.refresh()
-        self.assertEqual(self.controller.snapshot()["telemetry"]["X"], "0.0")
-        self.assertEqual(self.controller.snapshot()["telemetry"]["Y"], "0.0")
-        # 回零进行中状态徽章显示“回零中”且禁用按钮
+        tel = self.controller.snapshot()["telemetry"]
+        self.assertEqual(tel["X"], "0.0")
+        self.assertEqual(tel["Y"], "0.0")
+        self.assertEqual(tel["ZM"], "0.0")
+        self.assertEqual(tel["ORG"], "1")
+        self.assertEqual(tel["ZH"], "1")
+        # 校准原点后禁止越过原点（X<0 / Y<0 / Z>0）
+        self.assertFalse(self.controller.step(-1, 0, 20))
+        self.assertFalse(self.controller.begin_hold("Z", "U", 60))
+        self.assertTrue(self.controller.begin_hold("Z", "D", 60))
+        self.controller.release_hold()
+        # 一键回零进行中徽章与状态文案
         self.controller.state["telemetry"]["STATE"] = "HOMING"
+        self.controller.state["telemetry"]["ZS"] = "HOME"
         self.window.refresh()
-        self.assertIn("回零中", self.window.badge.text())
+        self.assertIn("一键回零", self.window.badge.text())
+        self.assertIn("(1/2)", self.window.origin_state.text())
         self.assertFalse(self.window.home_button.isEnabled())
 
-    def test_control_page_z_current_homing_and_tune_dialog(self):
-        from mt_laser_device.ui import ZAxisConfigDialog
+    def test_settings_threshold_tab_and_z_probe(self):
         self.window.change_page(0)
         self.app.processEvents()
         self.window.refresh()
         self.assertEqual(self.window.z_current_badge.text(), "185 mA")
-        self.assertTrue(self.window.z_home_button.isEnabled())
-        self.assertTrue(self.window.z_tune_button.isEnabled())
         self.assertIn("12 mm/圈", self.window.z_status_label.text())
-        # 触发 Z 向上回零
-        self.window.confirm = lambda *_: True
-        self.window.home_z()
+        # 切换至系统设置 -> 回零与阈值页签，调参（100..500 mA）并测试向下测高
+        self.window.change_page(2)
+        self.window.tabs.setCurrentIndex(3)
+        self.app.processEvents()
         self.window.refresh()
-        self.assertEqual(self.controller.snapshot()["telemetry"]["ZH"], "1")
-        self.assertIn("已回零", self.window.z_status_label.text())
-        # 打开 Z 轴调试弹窗，调参并执行向下测料板高度调试
-        dialog = ZAxisConfigDialog(self.controller, self.window)
-        try:
-            dialog._nudge("HMA", 20, 100, 500, False)
-            dialog._nudge("PMA", -20, 100, 500, False)
-            self.assertTrue(dialog.apply_config())
-            self.assertEqual(self.controller.snapshot()["z_config"]["HMA"], 320)
-            self.assertEqual(self.controller.snapshot()["z_config"]["PMA"], 230)
-            self.assertTrue(dialog._run_probe())
-            self.window.refresh()
-            dialog._refresh_live()
-            self.assertIn("-36.4 mm", self.window.z_status_label.text())
-            self.assertIn("-36.4 mm", dialog.live_probe_label.text())
-        finally:
-            dialog.close()
-            dialog.deleteLater()
-        # Z 回零/测高进行中徽章状态与按钮互斥
+        self.assertIn("185 mA", self.window.z_cfg_cur_label.text())
+        self.window._nudge_z_cfg("HMA", 20, 100, 500, False)
+        self.window._nudge_z_cfg("PMA", -20, 100, 500, False)
+        self.assertTrue(self.window.z_cfg_dirty)
+        self.assertTrue(self.window.apply_z_config())
+        self.assertFalse(self.window.z_cfg_dirty)
+        self.assertEqual(self.controller.snapshot()["z_config"]["HMA"], 320)
+        self.assertEqual(self.controller.snapshot()["z_config"]["PMA"], 230)
+        self.window.confirm = lambda *_: True
+        self.assertTrue(self.window.probe_z())
+        self.window.refresh()
+        self.assertIn("-36.4 mm", self.window.z_cfg_probe_label.text())
+        # Z 测高进行中禁用阈值应用与测高按钮
         self.controller.state["telemetry"]["ZS"] = "PROBE"
         self.window.refresh()
         self.assertIn("Z 测高中", self.window.badge.text())
-        self.assertFalse(self.window.z_home_button.isEnabled())
+        self.assertFalse(self.window.z_cfg_apply_btn.isEnabled())
+        self.assertFalse(self.window.z_cfg_probe_btn.isEnabled())
 
     def test_sleep_covers_screen_and_wakes_on_touch(self):
         self.window.enter_sleep()

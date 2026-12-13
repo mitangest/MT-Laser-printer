@@ -24,10 +24,11 @@ typedef struct
 
 void ZAxis_Init(const ZAxisHooks_t *hooks);
 
-/* 远程按住升降与清零指令接口 */
+/* 远程按住升降、设零与清除标定接口 */
 HAL_StatusTypeDef ZAxis_SetRemoteHold(ZHoldDir_t dir, uint16_t rpm, uint32_t now);
 void              ZAxis_StopRemote(void);
 HAL_StatusTypeDef ZAxis_Zero(void);
+void              ZAxis_ClearHomed(void);
 
 /* 混合电流检测任务接口：
  *   - ZAxis_StartHome : 向上回零（Emm42 V5.0 内置 0x9A 无限位碰撞回零 + 向下微退设零）

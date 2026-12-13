@@ -432,6 +432,42 @@ int main(void)
     uint16_t live_ma = 0U;
     assert(ZAxis_GetLiveCurrentMa(sim_tick, &live_ma) == 1U && live_ma == 175U);
 
-    puts("z_ctrl: Emm42 0x4C/0x9A upward collision homing, 0x27 downward probe, blanking, debounce, retract, offline/timeout/max-travel guards passed");
+    /* 8. Z 轴顶部校准原点防越界保护（禁止 Z > 0.0 mm） */
+    reset_env();
+    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
+    step_sim(1500U);
+    assert(ZAxis_IsHomed() == 1U && fabsf(ZAxis_GetCurrentMm()) < 0.05f);
+    unsigned fd_before = cnt_fd;
+    last_evt_code[0] = last_evt_detail[0] = '\0';
+    /* 已在顶部 0.0 mm 时按住上升：必须立即拦截并上报 SOFT_LIMIT,Z_ORIGIN，严禁发送上升脉冲 */
+    assert(ZAxis_SetRemoteHold(Z_HOLD_UP, 60U, sim_tick) == HAL_OK);
+    step_sim(100U);
+    assert(cnt_fd == fd_before);
+    assert(ZAxis_GetCurrentMm() <= 0.001f);
+    assert(strcmp(last_evt_code, "SOFT_LIMIT") == 0 && strcmp(last_evt_detail, "Z_ORIGIN") == 0);
+    /* 向下移动不受阻，随后再向上移动必须在 0.0 mm 精准停住，绝不越过原点 */
+    assert(ZAxis_SetRemoteHold(Z_HOLD_DOWN, 60U, sim_tick) == HAL_OK);
+    step_sim(300U);
+    ZAxis_StopRemote();
+    step_sim(30U);
+    assert(ZAxis_GetCurrentMm() < -1.5f);
+    last_evt_code[0] = last_evt_detail[0] = '\0';
+    for (int k = 0; k < 15; k++)
+    {
+        assert(ZAxis_SetRemoteHold(Z_HOLD_UP, 60U, sim_tick) == HAL_OK);
+        step_sim(100U);
+    }
+    assert(ZAxis_GetCurrentMm() <= 0.001f && ZAxis_GetCurrentMm() >= -0.05f);
+    assert(strcmp(last_evt_code, "SOFT_LIMIT") == 0 && strcmp(last_evt_detail, "Z_ORIGIN") == 0);
+    ZAxis_StopRemote();
+    step_sim(30U);
+    /* 清除标定后允许向上自由调整 */
+    ZAxis_ClearHomed();
+    assert(ZAxis_IsHomed() == 0U);
+    assert(ZAxis_SetRemoteHold(Z_HOLD_UP, 60U, sim_tick) == HAL_OK);
+    step_sim(150U);
+    assert(ZAxis_GetCurrentMm() > 0.5f);
+
+    puts("z_ctrl: Emm42 0x4C/0x9A upward collision homing, 0x27 downward probe, blanking, debounce, retract, Z-origin protection & offline/timeout/max-travel guards passed");
     return 0;
 }

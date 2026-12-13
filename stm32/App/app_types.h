@@ -78,9 +78,10 @@ typedef enum
 
 typedef enum
 {
-    HOME_AXES_XY = 0,       /* 先 X 后 Y 自动回零至左上角 (0,0) */
-    HOME_AXES_X  = 1,       /* 仅 X 轴回零 */
-    HOME_AXES_Y  = 2        /* 仅 Y 轴回零 */
+    HOME_AXES_XY  = 0,      /* 先 X 后 Y 自动回零至左上角 (0,0) */
+    HOME_AXES_X   = 1,      /* 仅 X 轴回零 */
+    HOME_AXES_Y   = 2,      /* 仅 Y 轴回零 */
+    HOME_AXES_XYZ = 3       /* 一键回零校准：先 Z 向上碰撞回零，再 X -> Y 限位回零 */
 } HomeAxes_t;
 
 typedef enum

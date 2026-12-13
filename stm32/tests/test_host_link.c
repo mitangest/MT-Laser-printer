@@ -192,8 +192,8 @@ int main(void) {
     clear_output(); send_command(38,"RGB=SOLID,256,0,0"); assert(strstr(output,"NAK,38,RGB,3,BAD_RGB_ARG"));
     clear_output(); send_command(39,"RGB=BAD"); assert(strstr(output,"NAK,39,RGB,3,BAD_RGB_ARG"));
     clear_output(); send_command(40,"LASER=300"); assert(laser_duty==300 && fan_state==1);
-    /* HOME 自动回零前强制关光，支持 XY/X/Y/Z，拒绝非法参数 */
-    clear_output(); send_command(41,"HOME=BAD"); assert(strstr(output,"NAK,41,HOME,3,EXPECT_XY_X_Y_Z") && laser_duty==300);
+    /* HOME 自动回零前强制关光，默认/XYZ 触发一键回零，支持 XY/X/Y/Z，拒绝非法参数 */
+    clear_output(); send_command(41,"HOME=BAD"); assert(strstr(output,"NAK,41,HOME,3,EXPECT_XYZ_XY_X_Y_Z") && laser_duty==300);
     clear_output(); send_command(42,"HOME=Z"); assert(strstr(output,"ACK,42,HOME,AXES=Z") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
     clear_output(); send_command(43,"LASER=250"); assert(laser_duty==250);
     clear_output(); send_command(44,"Z_HOME"); assert(strstr(output,"ACK,44,Z_HOME,RPM=40,MA=300,MS=60") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
@@ -205,17 +205,18 @@ int main(void) {
     clear_output(); send_command(50,"Z_CFG=HMA=90"); assert(strstr(output,"NAK,50,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(51,"Z_CFG=HRPM=65576"); assert(strstr(output,"NAK,51,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(52,"Z_CFG=BADKEY=10"); assert(strstr(output,"NAK,52,Z_CFG,3,UNKNOWN_Z_KEY"));
-    clear_output(); send_command(53,"HOME=XY"); assert(strstr(output,"ACK,53,HOME,AXES=XY") && laser_duty==0 && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
-    clear_output(); send_command(54,"HOME"); assert(strstr(output,"ACK,54,HOME,AXES=XY") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
-    clear_output(); send_command(55,"HOME=X"); assert(strstr(output,"ACK,55,HOME,AXES=X") && last_motion.param_u8==HOME_AXES_X);
-    clear_output(); send_command(56,"LASER=300"); assert(laser_duty==300 && fan_state==1);
+    clear_output(); send_command(53,"HOME=XYZ"); assert(strstr(output,"ACK,53,HOME,AXES=XYZ") && laser_duty==0 && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XYZ);
+    clear_output(); send_command(54,"HOME"); assert(strstr(output,"ACK,54,HOME,AXES=XYZ") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XYZ);
+    clear_output(); send_command(55,"HOME=XY"); assert(strstr(output,"ACK,55,HOME,AXES=XY") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
+    clear_output(); send_command(56,"HOME=X"); assert(strstr(output,"ACK,56,HOME,AXES=X") && last_motion.param_u8==HOME_AXES_X);
+    clear_output(); send_command(57,"LASER=300"); assert(laser_duty==300 && fan_state==1);
     tick+=1000; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
     {
         AppRgbSnapshot_t rs;
         AppRgb_GetSnapshot(&rs);
         assert(rs.estop_latched==1U);
     }
-    send_command(57,"HELLO"); send_command(58,"FAN=1"); send_command(59,"LASER=150");
+    send_command(58,"HELLO"); send_command(59,"FAN=1"); send_command(60,"LASER=150");
     assert(laser_duty==150 && fan_state==1);
     disconnect_event=1; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
     puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan/rgb/home/z-cur interlocks and disconnect passed");

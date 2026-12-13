@@ -35,6 +35,11 @@ static void HookEnsureEnabled(void)
     if (s_hooks.ensure_enabled_anchored != NULL) s_hooks.ensure_enabled_anchored();
 }
 
+static void HookNotifyEvent(const char *code, const char *detail)
+{
+    if (s_hooks.notify_event != NULL) s_hooks.notify_event(code, detail);
+}
+
 static void HookNotifyUrgent(void)
 {
     if (s_hooks.notify_urgent != NULL) s_hooks.notify_urgent();
@@ -64,15 +69,27 @@ HAL_StatusTypeDef MotionTraj_GotoStart(float target_x_mm, float target_y_mm, uin
     CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
 
 #if (COREXY_SOFT_LIMIT_ENABLE != 0U)
-    if (kin->x_homed_ok != 0U)
     {
-        if (target_x_mm < 0.0f)            target_x_mm = 0.0f;
-        if (target_x_mm > COREXY_MAX_X_MM) target_x_mm = COREXY_MAX_X_MM;
-    }
-    if (kin->y_homed_ok != 0U)
-    {
-        if (target_y_mm < 0.0f)            target_y_mm = 0.0f;
-        if (target_y_mm > COREXY_MAX_Y_MM) target_y_mm = COREXY_MAX_Y_MM;
+        /* 严格原点与行程保护：已校准轴禁止越过 0.0 mm 原点或最大行程，拒绝执行并上报 SOFT_LIMIT */
+        uint8_t x_min = ((kin->x_homed_ok != 0U) && (target_x_mm < -0.005f)) ? 1U : 0U;
+        uint8_t y_min = ((kin->y_homed_ok != 0U) && (target_y_mm < -0.005f)) ? 1U : 0U;
+        uint8_t x_max = ((kin->x_homed_ok != 0U) && (target_x_mm > (COREXY_MAX_X_MM + 0.005f))) ? 1U : 0U;
+        uint8_t y_max = ((kin->y_homed_ok != 0U) && (target_y_mm > (COREXY_MAX_Y_MM + 0.005f))) ? 1U : 0U;
+        if ((x_min != 0U) || (y_min != 0U) || (x_max != 0U) || (y_max != 0U))
+        {
+            const char *detail = (x_min && y_min) ? "XY_MIN" :
+                                 (x_max && y_max) ? "XY_MAX" :
+                                 (x_min)          ? "X_MIN"  :
+                                 (y_min)          ? "Y_MIN"  :
+                                 (x_max)          ? "X_MAX"  : "Y_MAX";
+            HookNotifyEvent("SOFT_LIMIT", detail);
+            HookNotifyUrgent();
+            return HAL_ERROR;
+        }
+        if ((kin->x_homed_ok != 0U) && (target_x_mm < 0.0f)) target_x_mm = 0.0f;
+        if ((kin->x_homed_ok != 0U) && (target_x_mm > COREXY_MAX_X_MM)) target_x_mm = COREXY_MAX_X_MM;
+        if ((kin->y_homed_ok != 0U) && (target_y_mm < 0.0f)) target_y_mm = 0.0f;
+        if ((kin->y_homed_ok != 0U) && (target_y_mm > COREXY_MAX_Y_MM)) target_y_mm = COREXY_MAX_Y_MM;
     }
 #endif
 

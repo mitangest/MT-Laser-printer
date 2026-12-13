@@ -18,6 +18,7 @@ extern "C" {
 typedef struct
 {
     void (*ensure_enabled_anchored)(void);
+    void (*notify_event)(const char *event_code, const char *detail);
     void (*notify_urgent)(void);
     void (*update_rt_rpm)(uint16_t rpm);
 } TrajHooks_t;

@@ -101,7 +101,35 @@ class PreviewController(DeviceController):
         self._update(telemetry_at=time.monotonic())
 
     def _submit(self, command):
+        with self.lock:
+            if command == "SET_ZERO=CLEAR":
+                self.state["telemetry"]["ORG"] = "0"
+                self.state["telemetry"]["XH"] = "0"
+                self.state["telemetry"]["YH"] = "0"
+                self.state["telemetry"]["ZH"] = "0"
+            elif command == "Z_ZERO":
+                self.state["telemetry"]["ZT"] = "0.0"
+                self.state["telemetry"]["ZM"] = "0.0"
+                self.state["telemetry"]["ZH"] = "1"
+                self.state["telemetry"]["ZP"] = "NA"
         self._message("预览操作：" + command)
+        return True
+
+    def home_all(self):
+        with self.lock:
+            self.state["telemetry"]["LASER"] = "0"
+            self.state["telemetry"]["X"] = "0.0"
+            self.state["telemetry"]["Y"] = "0.0"
+            self.state["telemetry"]["XH"] = "1"
+            self.state["telemetry"]["YH"] = "1"
+            self.state["telemetry"]["ORG"] = "1"
+            self.state["telemetry"]["ZT"] = "0.0"
+            self.state["telemetry"]["ZM"] = "0.0"
+            self.state["telemetry"]["ZH"] = "1"
+            self.state["telemetry"]["ZP"] = "NA"
+            self.state["telemetry"]["ZC"] = "180"
+            self._sync_preview_rgb()
+        self._message("预览操作：一键回零校准完成，XYZ 工作原点与防越界保护已激活")
         return True
 
     def home_xy(self, axes="XY"):

@@ -160,15 +160,30 @@ class DeviceController:
             code = frame[1] if len(frame) > 1 else ""
             detail = ",".join(frame[2:])
             if code == "HOME_START":
-                self._message(f"正在执行 {detail or 'XY'} 自动回零（左上角）…")
+                if detail == "XYZ":
+                    self._message("正在执行一键回零校准（先 Z 向上回零 → 再 XY 限位回零）…")
+                else:
+                    self._message(f"正在执行 {detail or 'XY'} 自动回零（左上角）…")
             elif code == "HOME_DONE":
-                self._message(f"{detail or 'XY'} 自动回零完成，工作原点已校准")
+                if detail == "XYZ":
+                    self._message("一键回零校准完成，XYZ 工作原点与防越界保护已激活")
+                else:
+                    self._message(f"{detail or 'XY'} 自动回零完成，工作原点已校准")
             elif code == "HOME_FAIL":
-                self._message(f"自动回零失败：{detail or '请检查限位开关与行程'}")
+                self._message(f"自动回零失败：{detail or '请检查限位开关与电机参数'}")
             elif code == "HOME_ABORT":
                 self._message(f"自动回零已中止（{detail or 'STOP'}）")
             elif code == "HARD_LIMIT":
                 self._message(f"触发硬件限位保护（{detail or 'XY'}），已停机")
+            elif code == "SOFT_LIMIT":
+                if detail == "Z_ORIGIN":
+                    self._message("已到达 Z 轴校准原点上限（0.0 mm），禁止继续上升以保护设备")
+                elif detail in ("X_MIN", "Y_MIN", "XY_MIN"):
+                    self._message(f"已到达已校准原点边界（{detail}），禁止越过原点以保护设备")
+                else:
+                    self._message(f"已到达工作台最大行程边界（{detail or 'LIMIT'}），已保护停机")
+            elif code == "ORIGIN_CLEARED":
+                self._message("已清除 XYZ 原点标定与防越界限位")
             elif code == "Z_HOME_START":
                 self._message(f"正在执行 Z 轴向上碰撞回零（{detail or '0x9A'}）…")
             elif code == "Z_HOME_DONE":
@@ -273,6 +288,30 @@ class DeviceController:
     def step(self, dx, dy, rpm):
         if not all(math.isfinite(v) for v in (dx, dy)) or not 8 <= rpm <= 220:
             return False
+        with self.lock:
+            tel = self.state["telemetry"]
+            if tel.get("XH") == "1" and "X" in tel:
+                try:
+                    nx = float(tel["X"]) + dx
+                except ValueError:
+                    nx = None
+                if nx is not None and nx < -0.005:
+                    self._message("禁止越过已校准 X 原点（0.0 mm），操作已拦截")
+                    return False
+                if nx is not None and nx > 280.005:
+                    self._message("目标超出 X 最大行程（280.0 mm），操作已拦截")
+                    return False
+            if tel.get("YH") == "1" and "Y" in tel:
+                try:
+                    ny = float(tel["Y"]) + dy
+                except ValueError:
+                    ny = None
+                if ny is not None and ny < -0.005:
+                    self._message("禁止越过已校准 Y 原点（0.0 mm），操作已拦截")
+                    return False
+                if ny is not None and ny > 180.005:
+                    self._message("目标超出 Y 最大行程（180.0 mm），操作已拦截")
+                    return False
         # No unbounded burst queue: only one command can wait/execute.
         return self._submit(f"STEP={dx:.3f},{dy:.3f},{int(rpm)}")
 
@@ -305,6 +344,13 @@ class DeviceController:
                 self._message("当前 STM32 固件不支持限位自动回零，请先升级固件")
                 return False
         return self._submit(f"HOME={axes_up}")
+
+    def home_all(self):
+        with self.lock:
+            if self.state["info"].get("LIM") != "1" or self.state["info"].get("Z_CUR") != "1":
+                self._message("当前 STM32 固件不支持 XYZ 一键回零校准，请先升级固件")
+                return False
+        return self._submit("HOME=XYZ")
 
     def home_z(self):
         with self.lock:
@@ -481,8 +527,33 @@ class DeviceController:
         with self.lock:
             if not self._can_control() or self.urgent or self.hold:
                 return False
-            if self.state["telemetry"].get("STATE") != "IDLE" or self.state["telemetry"].get("ZS") != "IDLE":
+            tel = self.state["telemetry"]
+            if tel.get("STATE") != "IDLE" or tel.get("ZS") != "IDLE":
                 return False
+            # 原点防越界前置保护（与 STM32 固件硬拦截双向兜底）
+            if axis == "Z" and direction == "U" and tel.get("ZH") == "1":
+                try:
+                    zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
+                except (KeyError, ValueError):
+                    zm = None
+                if zm is not None and zm >= -0.02:
+                    self._message("已到达 Z 轴校准原点上限（0.0 mm），禁止继续上升以保护设备")
+                    return False
+            if axis == "XY":
+                if direction == "L" and tel.get("XH") == "1" and "X" in tel:
+                    try:
+                        if float(tel["X"]) <= 0.02:
+                            self._message("已到达已校准 X 原点（0.0 mm），禁止越过原点以保护设备")
+                            return False
+                    except ValueError:
+                        pass
+                if direction == "U" and tel.get("YH") == "1" and "Y" in tel:
+                    try:
+                        if float(tel["Y"]) <= 0.02:
+                            self._message("已到达已校准 Y 原点（0.0 mm），禁止越过原点以保护设备")
+                            return False
+                    except ValueError:
+                        pass
             self.hold = f"{'HOLD' if axis == 'XY' else 'Z_HOLD'}={direction},{int(rpm)}"
             self.hold_seen = self.clock()
             self.hold_sent = -math.inf

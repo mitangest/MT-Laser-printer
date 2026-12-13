@@ -66,10 +66,12 @@ extern "C" {
 #define COORD_SLOW_ZONE_MM          6.0f    /* 靠近软件边界前自动平滑降速缓触区间 */
 #define COORD_SLOW_MIN_RPM          8U      /* 贴近 0.0mm 软件下限时的最低缓触转速 */
 
-/* Z 轴丝杆长按、导程标定与混合电流检测参数 */
+/* Z 轴丝杆长按、导程标定、原点上限保护与混合电流检测参数 */
 #define Z_LEAD_MM_PER_REV           12.0f   /* Z 轴丝杆导程：12.0 mm / 圈 */
 #define Z_HOLD_DEFAULT_RPM          60U     /* 电机3 默认转速 */
 #define Z_HOLD_MAX_RPM              300U    /* 电机3 转速上限 */
+#define Z_ORIGIN_SLOW_ZONE_MM       4.0f    /* 靠近已校准顶部原点 0.0 mm 前自动平滑降速区间 */
+#define Z_ORIGIN_SLOW_MIN_RPM       8U      /* 贴近 Z=0.0 mm 上限时的最低缓触转速 */
 
 /* Z 轴实时相电流 (0x27) 轮询节拍 */
 #define Z_CUR_POLL_IDLE_MS          200U    /* 空闲状态 5 Hz 轮询相电流 */

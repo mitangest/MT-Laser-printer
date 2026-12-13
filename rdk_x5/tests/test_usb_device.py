@@ -372,6 +372,9 @@ class ControllerTests(unittest.TestCase):
 
     def test_z_current_homing_probing_and_config(self):
         last_cmd = lambda: ",".join(p.decode_text(self.port.writes[-1])[2:])
+        self.assertTrue(self.controller.home_all())
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "HOME=XYZ")
         self.assertTrue(self.controller.home_z())
         self.controller._cycle()
         self.assertEqual(last_cmd(), "Z_HOME")
@@ -393,13 +396,28 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.controller.set_z_config(HMA=520))
         self.assertFalse(self.controller.set_z_config(PMA=520))
         self.assertFalse(self.controller.set_z_config(UNKNOWN=1))
+        # 原点防越界保护：X/Y=0 时禁止负向点动与长按，Z=0且ZH=1 时禁止继续上升
+        self.controller.state["telemetry"].update({"X": "0.0", "Y": "0.0", "XH": "1", "YH": "1", "ZM": "0.0", "ZH": "1"})
+        self.assertFalse(self.controller.step(-1, 0, 60))
+        self.assertFalse(self.controller.step(0, -1, 60))
+        self.assertFalse(self.controller.begin_hold("XY", "L", 60))
+        self.assertFalse(self.controller.begin_hold("XY", "U", 60))
+        self.assertFalse(self.controller.begin_hold("Z", "U", 60))
+        # 向工作区内部移动和 Z 向下移动正常放行
+        self.assertTrue(self.controller.step(5, 0, 60))
+        self.controller._cycle()
+        self.assertTrue(self.controller.begin_hold("Z", "D", 60))
+        self.controller.release_hold()
+        self.controller._cycle()
         # Z 运动期间拒绝发新命令
         self.controller.state["telemetry"]["ZS"] = "PROBE"
         self.assertFalse(self.controller.probe_z())
         self.assertFalse(self.controller.home_z())
+        self.assertFalse(self.controller.home_all())
         self.assertFalse(self.controller.set_z_config(PMA=260))
         self.controller.state["telemetry"]["ZS"] = "IDLE"
-        self.controller._update(info={"HW": "STM32F407VE", "Z_CUR": "0"})
+        self.controller._update(info={"HW": "STM32F407VE", "Z_CUR": "0", "LIM": "1"})
+        self.assertFalse(self.controller.home_all())
         self.assertFalse(self.controller.home_z())
         self.assertFalse(self.controller.probe_z())
         self.assertFalse(self.controller.query_z_config())

@@ -939,9 +939,14 @@ static void Cmd_Home(uint32_t seq, const char *arg, uint32_t now)
         return;
     }
 
-    HomeAxes_t axes = HOME_AXES_XY;
-    const char *label = "XY";
-    if ((arg[0] == '\0') || (strcmp(arg, "XY") == 0))
+    HomeAxes_t axes = HOME_AXES_XYZ;
+    const char *label = "XYZ";
+    if ((arg[0] == '\0') || (strcmp(arg, "XYZ") == 0) || (strcmp(arg, "ALL") == 0))
+    {
+        axes  = HOME_AXES_XYZ;
+        label = "XYZ";
+    }
+    else if (strcmp(arg, "XY") == 0)
     {
         axes  = HOME_AXES_XY;
         label = "XY";
@@ -958,7 +963,7 @@ static void Cmd_Home(uint32_t seq, const char *arg, uint32_t now)
     }
     else
     {
-        HostLink_SendNak(seq, "HOME", HOST_ERR_BAD_ARG, "EXPECT_XY_X_Y_Z");
+        HostLink_SendNak(seq, "HOME", HOST_ERR_BAD_ARG, "EXPECT_XYZ_XY_X_Y_Z");
         return;
     }
 
