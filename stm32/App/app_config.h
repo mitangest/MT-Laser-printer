@@ -70,10 +70,26 @@ extern "C" {
 #define Z_HOLD_DEFAULT_RPM          60U     /* 电机3 默认转速 */
 #define Z_HOLD_MAX_RPM              300U    /* 电机3 转速上限 */
 
-/* ======================== 4. 基础定位插补参数 ======================== */
+/* ======================== 4. 基础定位与 XY 自动回零参数 ======================== */
 
 #define GOTO_STEP_DT_MS           20U     /* 轨迹插补周期 20 ms (50 Hz) */
 #define MOTION_MAX_RPM              220U    /* 插补单步转速上限 */
+
+/* 左上角常开限位（PB1=X、PB0=Y，低电平触发）双段自动回零参数 */
+#define HOME_LIMIT_DEBOUNCE_MS      5U      /* 限位 1 kHz 采样连续 5 ms 消抖 */
+#define HOME_STEP_DT_MS             10U     /* 回零步进周期 10 ms (100 Hz) */
+#define HOME_FAST_RPM               45U     /* 一段粗寻零转速 (30.0 mm/s) */
+#define HOME_BACKOFF_RPM            20U     /* 退离与回零释放转速 (13.3 mm/s) */
+#define HOME_SLOW_RPM               12U     /* 二段慢速精准触发转速 (8.0 mm/s) */
+#define HOME_SETTLE_MS              100U    /* 触发急停/换向后的机械稳定延时 */
+#define HOME_BACKOFF_EXTRA_MM       4.0f    /* 一段触发后开关释放后再退离距离 */
+#define HOME_BACKOFF_MAX_MM         15.0f   /* 开关卡死保护最大退离距离 */
+#define HOME_SLOW_MAX_MM            20.0f   /* 二段慢寻零最大行程保护 */
+#define HOME_PULLOFF_MM             1.5f    /* 二段触发后脱离微动开关的清零停靠距 */
+#define HOME_PULLOFF_MAX_MM         6.0f    /* 脱离阶段仍未释放的卡死上限 */
+#define HOME_X_SEEK_MAX_MM          (COREXY_MAX_X_MM + 40.0f) /* 320 mm 行程保护 */
+#define HOME_Y_SEEK_MAX_MM          (COREXY_MAX_Y_MM + 40.0f) /* 220 mm 行程保护 */
+#define HOME_AXIS_TIMEOUT_MS        25000U  /* 单轴寻零最大超时保护 */
 
 /* ======================== 5. 版本与通信定时参数 ======================== */
 

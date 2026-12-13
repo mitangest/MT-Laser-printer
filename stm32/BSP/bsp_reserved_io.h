@@ -19,10 +19,11 @@ extern "C" {
  * changes these outputs yet. */
 HAL_StatusTypeDef BspReservedIO_Init(void);
 
-/* Raw electrical levels only: PB1=X, PB0=Y, GPIO_NOPULL.
- * No trigger polarity, debounce, homing or hard-limit interlock is implied. */
+/* X/Y 限位输入：PB1=X（左限位），PB0=Y（上限位），常开型接 GND，内部上拉（低电平触发）。 */
 GPIO_PinState BspReservedIO_ReadXLimitLevel(void);
 GPIO_PinState BspReservedIO_ReadYLimitLevel(void);
+uint8_t BspReservedIO_IsXLimitTriggered(void);
+uint8_t BspReservedIO_IsYLimitTriggered(void);
 
 /* Active-high 10kHz laser PWM: PA3=TIM2_CH4.
  * Rejects >1000 or calls before successful Init; invalid requests leave the

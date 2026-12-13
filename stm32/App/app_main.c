@@ -155,7 +155,8 @@ void App_TaskLed(void)
         Motion_GetSnapshot(&snap);
         uint8_t motion_active = ((snap.hold_dir != COORD_HOLD_NONE) ||
                                  (snap.z_hold_dir != Z_HOLD_NONE) ||
-                                 (snap.goto_active != 0U)) ? 1U : 0U;
+                                 (snap.goto_active != 0U) ||
+                                 (snap.homing_active != 0U)) ? 1U : 0U;
 
         AppRgb_Tick(now, HostLink_IsSessionReady(), motion_active, BspReservedIO_GetLaserDuty());
         BspSht4x_Poll(now);

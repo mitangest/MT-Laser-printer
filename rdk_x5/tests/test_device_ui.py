@@ -133,6 +133,29 @@ class UiTests(unittest.TestCase):
         self.window.refresh()
         self.assertEqual(self.window.temp_badge.text(), "--.-°C")
 
+    def test_device_page_xy_homing_button_and_limit_readout(self):
+        self.window.change_page(1)
+        self.app.processEvents()
+        self.window.refresh()
+        self.assertTrue(self.window.home_button.isEnabled())
+        self.assertIn("限位 X:正常 Y:正常", self.window.origin_state.text())
+        # 触发 PB1 X 限位时即时显示触发状态
+        self.controller.state["telemetry"]["XL"] = "1"
+        self.window.refresh()
+        self.assertIn("限位 X:触发 Y:正常", self.window.origin_state.text())
+        self.controller.state["telemetry"]["XL"] = "0"
+        # 模拟点击 XY 自动回零
+        self.window.confirm = lambda *_: True
+        self.window.home_xy()
+        self.window.refresh()
+        self.assertEqual(self.controller.snapshot()["telemetry"]["X"], "0.0")
+        self.assertEqual(self.controller.snapshot()["telemetry"]["Y"], "0.0")
+        # 回零进行中状态徽章显示“回零中”且禁用按钮
+        self.controller.state["telemetry"]["STATE"] = "HOMING"
+        self.window.refresh()
+        self.assertIn("回零中", self.window.badge.text())
+        self.assertFalse(self.window.home_button.isEnabled())
+
     def test_sleep_covers_screen_and_wakes_on_touch(self):
         self.window.enter_sleep()
         self.app.processEvents()

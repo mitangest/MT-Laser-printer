@@ -6,8 +6,8 @@
 
 | 用途 | MCU 引脚 / LQFP100 脚号 | CubeMX 配置 | 当前状态 |
 | --- | --- | --- | --- |
-| X 限位 | PB1 / 36 | `X_LIMIT`，Input，No pull | 只读原始电平 |
-| Y 限位 | PB0 / 35 | `Y_LIMIT`，Input，No pull | 只读原始电平 |
+| X 限位 | PB1 / 36 | `X_LIMIT`，Input，Pull-up | 左上角常开接 GND（低电平触发）；已接入 5 ms 消抖、双段自动回零与硬限位保护 |
+| Y 限位 | PB0 / 35 | `Y_LIMIT`，Input，Pull-up | 左上角常开接 GND（低电平触发）；已接入 5 ms 消抖、双段自动回零与硬限位保护 |
 | 激光 PWM | PA3 / 26 | `LASER_PWM`，AF1，TIM2_CH4 | 10 kHz PWM，高电平有效，默认 0%；已接入 USB `LASER=` 控制、遥测与安全联锁 |
 | 排烟风扇 | PA15 / 77 | `FAN`，GPIO_Output，Push-Pull | 高电平启动风扇，默认低电平关闭；已接入 USB `FAN=` 控制、遥测与失联保护 |
 | 运行状态灯 | PB10 / 47 | `LED_G`，GPIO_Output，Push-Pull | 高电平亮：Bootloader 5 Hz 快闪，App 0.5 Hz 闪烁 |
@@ -51,7 +51,7 @@ void BspReservedIO_AllOff(void);
 
 切片打印执行器尚未实现，运动段队列与激光同步接入请先阅读 [打印流程交接](print_pipeline_handover.md)。
 
-1. **限位**：先确定电气极性、常开/常闭、滤波和断线策略；在 `App/app_main.c` 的 1 ms `Task_MotionSafety()` / `App/motion/motion_manager.c` 中接入，明确朝限位方向停车与反向脱离策略。当前 USB `INFO` 的 `LIM=0` 仍表示未接入硬限位功能。
+1. **限位与自动回零**：PB1（X 左限位）/ PB0（Y 上限位）已启用内部上拉（常开接 GND、低电平触发），在 `App/motion/homing_ctrl.c` 与 `motion_manager.c` 中实现 1 ms 消抖、双段精准 XY 自动回零（`HOME=XY|X|Y`，脱离开关 1.5 mm 设零）及常规运动负向硬限位急停防护（允许向 `+X/+Y` 脱离），USB `INFO` 已声明 `LIM=1`。Z 轴暂未接入堵转检测回零，留待后续硬件测试。
 2. **激光与打印同步**：USB v3 手动调试命令 `LASER=<0..1000>|OFF` 及 `STOP`/`ESTOP`/断连/`LINK_TIMEOUT`/`RX_OVERFLOW`/`OTA_ENTER` 基础安全联锁已在 `App/comm/host_link.c` 实现；后续切片打印队列接入时，仍需在打印调度器中补充运动段-出光同步、超时保护与硬件安全开关互锁。
 3. **风扇**：USB v3 手动开关 `FAN=1|0|ON|OFF|TOGGLE` 及失联/OTA 全关保护已实现，默认低电平关闭；若后续需要打印自动延时排烟，可基于 `BspReservedIO_SetFanEnable(1/0)` 扩展。
 4. **协议**：`App/comm/host_link.c`、`telemetry.c` 与 `docs/usb_host_protocol.md` 已同步 `INFO` 能力标志（`LASER=1,FAN=1`）、`FAN=`/`LASER=` 命令及 `TEL` 实时状态字段。

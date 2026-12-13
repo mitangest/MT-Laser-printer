@@ -31,6 +31,8 @@ void    MotionTraj_GotoForceIdle(void);
 void    MotionTraj_GotoLatchAbort(uint32_t now);
 void    MotionTraj_GotoUpdate(uint32_t now);
 uint8_t MotionTraj_IsGotoActive(void);
+uint8_t MotionTraj_IsMovingNegX(void);
+uint8_t MotionTraj_IsMovingNegY(void);
 
 #ifdef __cplusplus
 }

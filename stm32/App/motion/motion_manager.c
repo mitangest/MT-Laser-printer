@@ -11,6 +11,7 @@
 #include "bsp_uart_bus.h"
 #include "corexy_kinematics.h"
 #include "emm42_motor.h"
+#include "homing_ctrl.h"
 #include "motion_traj.h"
 #include "z_axis_ctrl.h"
 #include <math.h>
@@ -146,6 +147,12 @@ static void EnsureCoreXYEnabledAndAnchored(void)
 static void Bridge_UpdateRtRpm(uint16_t rpm)
 {
     s_mgr.rt_rpm = rpm;
+}
+
+static void Bridge_StopXYMotors(void)
+{
+    (void)Emm42Motor_EmergencyStop(MOTOR_1);
+    (void)Emm42Motor_EmergencyStop(MOTOR_2);
 }
 
 static void NotifySoftLimitEvent(uint8_t x_min, uint8_t y_min, uint8_t x_max, uint8_t y_max)
@@ -354,8 +361,8 @@ static void CoordHold_Update(uint32_t now)
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
     }
 
-    /* 未处于 GOTO模式时响应远程八向或 360° 向量长按 */
-    if (MotionTraj_IsGotoActive() != 0U)
+    /* 未处于 GOTO 或回零模式时响应远程八向或 360° 向量长按 */
+    if ((MotionTraj_IsGotoActive() != 0U) || (Homing_IsActive() != 0U))
     {
         return;
     }
@@ -423,6 +430,20 @@ static void CoordHold_Update(uint32_t now)
         return;
     }
 
+    /* 硬限位起步拦截：已触发左(X-)或上(Y-)限位时禁止继续向限位方向移动，但允许向 +X/+Y 脱离 */
+    {
+        uint8_t hx_blk = ((Homing_IsXLimitTriggered() != 0U) && (want_ux < -0.05f)) ? 1U : 0U;
+        uint8_t hy_blk = ((Homing_IsYLimitTriggered() != 0U) && (want_uy < -0.05f)) ? 1U : 0U;
+        if ((hx_blk != 0U) || (hy_blk != 0U))
+        {
+            s_mgr.rem_hold_dir       = COORD_HOLD_NONE;
+            s_mgr.coord_wait_release = 1U;
+            HookNotifyEvent("HARD_LIMIT", (hx_blk && hy_blk) ? "XY_MIN" : (hx_blk ? "X_MIN" : "Y_MIN"));
+            HookNotifyUrgent();
+            return;
+        }
+    }
+
 #if (COREXY_SOFT_LIMIT_ENABLE != 0U)
     {
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
@@ -460,6 +481,7 @@ static void CoordHold_Update(uint32_t now)
 
 static const char *ComputeStateCode(void)
 {
+    if (Homing_IsActive() != 0U)                              return "HOMING";
     if (MotionTraj_IsGotoActive() != 0U)                      return "GOTO";
 
     if (s_mgr.hold_dir != COORD_HOLD_NONE)
@@ -506,12 +528,60 @@ void Motion_Init(const MotionHooks_t *hooks)
         .update_rt_rpm           = Bridge_UpdateRtRpm
     };
     MotionTraj_Init(&t_hooks);
+
+    HomingHooks_t h_hooks = {
+        .ensure_enabled_anchored = EnsureCoreXYEnabledAndAnchored,
+        .stop_xy_motors          = Bridge_StopXYMotors,
+        .notify_event            = HookNotifyEvent,
+        .notify_urgent           = HookNotifyUrgent,
+        .update_rt_rpm           = Bridge_UpdateRtRpm
+    };
+    Homing_Init(&h_hooks);
 }
 
 void Motion_SafetyTick(uint32_t now)
 {
     AppOs_LockMotion();
+
+    /* 1 ms 高频采样 PB1(X)/PB0(Y) 限位开关并处理回零触碰瞬间刹停 */
+    Homing_SafetyTick(now);
+
+    /* 非回零期间的硬限位碰撞防护：仅在朝向限位 (-X/-Y) 运动时急停，允许反向 (+X/+Y) 脱离 */
+    if (Homing_IsActive() == 0U)
+    {
+        uint8_t xl = Homing_IsXLimitTriggered();
+        uint8_t yl = Homing_IsYLimitTriggered();
+        if (s_mgr.hold_dir != COORD_HOLD_NONE)
+        {
+            uint8_t hx = ((xl != 0U) && (s_mgr.hold_ux < -0.05f)) ? 1U : 0U;
+            uint8_t hy = ((yl != 0U) && (s_mgr.hold_uy < -0.05f)) ? 1U : 0U;
+            if ((hx != 0U) || (hy != 0U))
+            {
+                LatchAllAbortPositions(now);
+                ResetHoldMotionState(1U);
+                Bridge_StopXYMotors();
+                s_mgr.coord_wait_release = 1U;
+                HookNotifyEvent("HARD_LIMIT", (hx && hy) ? "XY_MIN" : (hx ? "X_MIN" : "Y_MIN"));
+                HookNotifyUrgent();
+            }
+        }
+        if (MotionTraj_IsGotoActive() != 0U)
+        {
+            uint8_t hx = ((xl != 0U) && (MotionTraj_IsMovingNegX() != 0U)) ? 1U : 0U;
+            uint8_t hy = ((yl != 0U) && (MotionTraj_IsMovingNegY() != 0U)) ? 1U : 0U;
+            if ((hx != 0U) || (hy != 0U))
+            {
+                LatchAllAbortPositions(now);
+                MotionTraj_GotoForceIdle();
+                Bridge_StopXYMotors();
+                HookNotifyEvent("HARD_LIMIT", (hx && hy) ? "XY_MIN" : (hx ? "X_MIN" : "Y_MIN"));
+                HookNotifyUrgent();
+            }
+        }
+    }
+
     uint8_t is_idle = ((MotionTraj_IsGotoActive() == 0U) &&
+                       (Homing_IsActive() == 0U) &&
                        (s_mgr.hold_dir == COORD_HOLD_NONE)) ? 1U : 0U;
 
     /* 急停停稳后的编码器重锚定 */
@@ -522,6 +592,7 @@ void Motion_SafetyTick(uint32_t now)
 void Motion_ControlTick(uint32_t now)
 {
     AppOs_LockMotion();
+    Homing_Update(now);
     CoordHold_Update(now);
     ZAxis_Update(now);
     MotionTraj_GotoUpdate(now);
@@ -550,6 +621,7 @@ void Motion_KeepAliveTick(uint32_t now)
         }
     }
     else if ((MotionTraj_IsGotoActive() == 0U) &&
+             (Homing_IsActive() == 0U) &&
              (s_mgr.hold_dir == COORD_HOLD_NONE) &&
              (ZAxis_IsActive() == 0U) &&
              ((now - s_mgr.last_cfg_retry_tick) >= CFG_RETRY_INTERVAL_MS))
@@ -589,6 +661,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
 
         LatchAllAbortPositions(now);
+        Homing_Abort(1U, "ESTOP");
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
         ZAxis_AbortAll(now, 0U);
@@ -613,12 +686,18 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     }
 
     case MOTION_CMD_STOP_ALL:
+        if (Homing_IsActive() != 0U)
+        {
+            Homing_Abort(1U, "STOP");
+            Bridge_StopXYMotors();
+        }
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
         ZAxis_StopRemote();
         MotionTraj_GotoStop();
         return HAL_OK;
 
     case MOTION_CMD_ENABLE_SET:
+        Homing_Abort(1U, "DISABLE");
         MotionTraj_GotoForceIdle();
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
         ZAxis_StopRemote();
@@ -628,6 +707,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_ENABLE_TOGGLE:
         LatchAllAbortPositions(now);
+        Homing_Abort(1U, "DISABLE");
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
         ZAxis_AbortAll(now, 0U);
@@ -639,6 +719,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     case MOTION_CMD_SET_ZERO:
     {
         if ((MotionTraj_IsGotoActive() != 0U) ||
+            (Homing_IsActive() != 0U) ||
             (s_mgr.hold_dir != COORD_HOLD_NONE))
         {
             return HAL_BUSY;
@@ -692,6 +773,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_GOTO_ABS:
     {
+        if (Homing_IsActive() != 0U) return HAL_BUSY;
         HAL_StatusTypeDef ret = MotionTraj_GotoStart(cmd->x, cmd->y, cmd->rpm);
         if (ret == HAL_OK)
         {
@@ -702,6 +784,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_GOTO_REL:
     {
+        if (Homing_IsActive() != 0U) return HAL_BUSY;
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
         HAL_StatusTypeDef ret = MotionTraj_GotoStart(kin->cur_x_mm + cmd->x, kin->cur_y_mm + cmd->y, cmd->rpm);
         if (ret == HAL_OK)
@@ -712,12 +795,17 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     }
 
     case MOTION_CMD_GOTO_STOP:
+        if (Homing_IsActive() != 0U)
+        {
+            Homing_Abort(1U, "STOP");
+            Bridge_StopXYMotors();
+        }
         MotionTraj_GotoStop();
         s_mgr.coord_wait_release = 1U;
         return HAL_OK;
 
     case MOTION_CMD_REM_HOLD_SET:
-        if (MotionTraj_IsGotoActive() != 0U)
+        if ((MotionTraj_IsGotoActive() != 0U) || (Homing_IsActive() != 0U))
         {
             return HAL_BUSY;
         }
@@ -761,6 +849,16 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         ZAxis_Zero();
         return HAL_OK;
 
+    case MOTION_CMD_HOME:
+        if ((MotionTraj_IsGotoActive() != 0U) ||
+            (Homing_IsActive() != 0U) ||
+            (s_mgr.hold_dir != COORD_HOLD_NONE) ||
+            (ZAxis_IsActive() != 0U))
+        {
+            return HAL_BUSY;
+        }
+        return Homing_Start((HomeAxes_t)cmd->param_u8, now);
+
     default:
         return HAL_ERROR;
     }
@@ -794,7 +892,8 @@ MotionMode_t Motion_GetMode(void)
 {
     AppOs_LockMotion();
     MotionMode_t mode = MOTION_MODE_IDLE;
-    if (MotionTraj_IsGotoActive() != 0U) mode = MOTION_MODE_GOTO;
+    if (Homing_IsActive() != 0U) mode = MOTION_MODE_HOMING;
+    else if (MotionTraj_IsGotoActive() != 0U) mode = MOTION_MODE_GOTO;
     else if (s_mgr.hold_dir != COORD_HOLD_NONE) mode = MOTION_MODE_JOG;
     AppOs_UnlockMotion();
     return mode;
@@ -818,21 +917,24 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
     AppOs_LockMotion();
     const CoreXYKinState_t *kin = CoreXYKin_GetState();
 
-    out->mode         = Motion_GetMode();
-    out->goto_active  = MotionTraj_IsGotoActive();
-    out->hold_dir     = s_mgr.hold_dir;
-    out->hold_ux      = s_mgr.hold_ux;
-    out->hold_uy      = s_mgr.hold_uy;
-    out->z_hold_dir   = ZAxis_GetHoldDir();
-    out->x_mm         = kin->cur_x_mm;
-    out->y_mm         = kin->cur_y_mm;
-    out->z_turns      = ZAxis_GetCurrentTurns();
-    out->rt_rpm       = s_mgr.rt_rpm;
-    out->locked       = ((s_mgr.all_enabled != 0U) || (Emm42Motor_IsAnyEnabled() != 0U)) ? 1U : 0U;
-    out->origin_valid = kin->origin_valid;
-    out->x_homed_ok   = kin->x_homed_ok;
-    out->y_homed_ok   = kin->y_homed_ok;
-    out->state_code   = ComputeStateCode();
+    out->mode          = Motion_GetMode();
+    out->goto_active   = MotionTraj_IsGotoActive();
+    out->homing_active = Homing_IsActive();
+    out->hold_dir      = s_mgr.hold_dir;
+    out->hold_ux       = s_mgr.hold_ux;
+    out->hold_uy       = s_mgr.hold_uy;
+    out->z_hold_dir    = ZAxis_GetHoldDir();
+    out->x_mm          = kin->cur_x_mm;
+    out->y_mm          = kin->cur_y_mm;
+    out->z_turns       = ZAxis_GetCurrentTurns();
+    out->rt_rpm        = s_mgr.rt_rpm;
+    out->locked        = ((s_mgr.all_enabled != 0U) || (Emm42Motor_IsAnyEnabled() != 0U)) ? 1U : 0U;
+    out->origin_valid  = kin->origin_valid;
+    out->x_homed_ok    = kin->x_homed_ok;
+    out->y_homed_ok    = kin->y_homed_ok;
+    out->x_limit_hit   = Homing_IsXLimitTriggered();
+    out->y_limit_hit   = Homing_IsYLimitTriggered();
+    out->state_code    = ComputeStateCode();
     AppOs_UnlockMotion();
 }
 
@@ -869,6 +971,7 @@ static void SetAllEnable(uint8_t enable)
     {
         uint32_t now = HAL_GetTick();
         LatchAllAbortPositions(now);
+        Homing_Abort(0U, NULL);
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
         ZAxis_AbortAll(now, 0U);

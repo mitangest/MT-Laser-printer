@@ -59,10 +59,10 @@ class Port:
         if command == "HELLO":
             extra = ",PROTO=3,WINDOW=1"
         elif command == "INFO":
-            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LASER=1,FAN=1,RGB=1"
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1"
         op = command.split("=", 1)[0]
         self.data += frame(f"ACK,{seq},{op}{extra}")
-        self.data += frame("TEL,X=10,Y=20,ZT=0,EN=1,ORG=1,STATE=IDLE,ZS=IDLE,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE")
+        self.data += frame("TEL,X=10,Y=20,ZT=0,EN=1,ORG=1,XH=1,YH=1,XL=0,YL=0,STATE=IDLE,ZS=IDLE,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE,TEMP=24.6")
         return len(wire)
 
     def close(self):
@@ -174,9 +174,10 @@ class ControllerTests(unittest.TestCase):
         self.controller = DeviceController(clock=self.clock)
         self.controller.link = UsbLink(self.port, self.controller._frame, self.clock)
         self.controller.connected_at = self.clock()
-        self.controller._update(connection="ready", info={"LASER": "1", "FAN": "1", "RGB": "1"},
-                                telemetry={"ORG": "1", "STATE": "IDLE", "ZS": "IDLE",
-                                           "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE"},
+        self.controller._update(connection="ready", info={"LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1"},
+                                telemetry={"ORG": "1", "XH": "1", "YH": "1", "XL": "0", "YL": "0",
+                                           "STATE": "IDLE", "ZS": "IDLE",
+                                           "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE", "TEMP": "24.6"},
                                 telemetry_at=self.clock())
         self.controller.pulse()
 
@@ -347,6 +348,22 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(self.controller.enter_sleep(rgb_off=True))
         self.controller._cycle()
         self.assertEqual(last_cmd(), "RGB=OFF")
+
+    def test_xy_homing_command_and_safety(self):
+        last_cmd = lambda: ",".join(p.decode_text(self.port.writes[-1])[2:])
+        self.assertTrue(self.controller.home_xy("XY"))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "HOME=XY")
+        self.assertTrue(self.controller.home_xy("X"))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "HOME=X")
+        self.assertFalse(self.controller.home_xy("Z"))
+        self.controller.state["telemetry"]["STATE"] = "HOMING"
+        self.assertFalse(self.controller.home_xy("XY"))
+        self.assertFalse(self.controller.step(1, 0, 60))
+        self.controller.state["telemetry"]["STATE"] = "IDLE"
+        self.controller._update(info={"HW": "STM32F407VE", "LIM": "0"})
+        self.assertFalse(self.controller.home_xy("XY"))
 
 
 if __name__ == "__main__":

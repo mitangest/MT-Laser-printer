@@ -865,7 +865,9 @@ class MainWindow(QMainWindow):
         items.addLayout(origin_head)
         origin_buttons = QHBoxLayout()
         origin_buttons.setSpacing(8)
-        for text, mode in [("设 XY 原点", "XY"), ("设 Z 零点", "Z"), ("清除标定", "CLEAR")]:
+        self.home_button = button("XY 自动回零", self.home_xy, "primary")
+        origin_buttons.addWidget(self.home_button)
+        for text, mode in [("设 XY 原点", "XY"), ("设 Z 零点", "Z")]:
             b = button(text, lambda checked=False, m=mode: self.set_origin(m))
             self.motion_buttons.append(b)
             origin_buttons.addWidget(b)
@@ -876,8 +878,11 @@ class MainWindow(QMainWindow):
             b = button(text, lambda checked=False, v=value: self.set_enabled(v))
             self.motion_buttons.append(b)
             motor_buttons.addWidget(b)
+        clear_btn = button("清除标定", lambda checked=False: self.set_origin("CLEAR"))
+        self.motion_buttons.append(clear_btn)
+        motor_buttons.addWidget(clear_btn)
         items.addLayout(motor_buttons)
-        self.origin_state = label("XY 原点：未设置 · 设原点不自动回零", "muted")
+        self.origin_state = label("XY 原点：未校准 · 限位状态未知", "muted")
         items.addWidget(self.origin_state)
         grid.addWidget(origin, 0, 1)
 
@@ -1134,6 +1139,13 @@ class MainWindow(QMainWindow):
     def set_origin(self, mode):
         if self.confirm("确认标定", "清除 XY 原点和软件限位标定？" if mode == "CLEAR" else "将当前位置设置为工作零点？这不会自动寻找限位开关。"):
             self.controller.set_origin(mode)
+
+    def home_xy(self):
+        if self.confirm(
+            "确认 XY 自动回零",
+            "设备将先关闭激光，再顺序向左(X−)与向上(Y−)寻零至左上角限位并退离设零（暂不动 Z 轴）。\n过程中可随时点击停止或急停，确认开始？",
+        ):
+            self.controller.home_xy("XY")
 
     def set_enabled(self, enabled):
         if enabled or self.confirm("松开电机", "确认松轴？请先支撑可能因失去保持力而移动的机构。"):
@@ -1467,7 +1479,12 @@ class MainWindow(QMainWindow):
         allowed = ready and not state["inhibited"] and not state["busy"]
         connection = {"disconnected": "未连接", "connecting": "正在连接", "ready": "USB 已连接",
                       "bootloader": "引导模式", "upgrading": "正在升级"}[state["connection"]]
-        motion = "空闲" if tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE" else "运动中"
+        if tel.get("STATE") == "HOMING":
+            motion = "回零中"
+        elif tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE":
+            motion = "空闲"
+        else:
+            motion = "运动中"
         try:
             laser_permille = max(0, min(1000, int(tel.get("LASER", "0"))))
         except ValueError:
@@ -1556,12 +1573,28 @@ class MainWindow(QMainWindow):
             except (KeyError, ValueError):
                 widget.setText("—")
             widget.setStyleSheet("" if ready else "color: #a9b1b4;")
-        self.origin_status.setText("原点已设置" if tel.get("ORG") == "1" and ready else "原点未设置" if ready else "状态已失效")
-        self.origin_state.setText("XY 原点：已设置 · 绝对定位可用" if tel.get("ORG") == "1" else "XY 原点：未设置 · 设原点不自动回零")
+        has_lim = state["info"].get("LIM") == "1"
+        xl_hit = tel.get("XL") == "1"
+        yl_hit = tel.get("YL") == "1"
+        self.origin_status.setText("正在回零…" if ready and tel.get("STATE") == "HOMING" else
+                                   "原点已校准" if tel.get("ORG") == "1" and ready else
+                                   "原点未校准" if ready else "状态已失效")
+        if ready and tel.get("STATE") == "HOMING":
+            self.origin_state.setText("正在执行 XY 自动回零（左上角）… 可随时停止或急停")
+            self.origin_state.setStyleSheet("color: #136954; font-weight: 600;")
+        elif ready and has_lim:
+            org_txt = "XY 原点：已校准" if tel.get("ORG") == "1" else "XY 原点：未校准"
+            lim_txt = f"限位 X:{'触发' if xl_hit else '正常'} Y:{'触发' if yl_hit else '正常'}"
+            self.origin_state.setText(f"{org_txt} · {lim_txt}")
+            self.origin_state.setStyleSheet("color: #b54708; font-weight: 600;" if (xl_hit or yl_hit) else "")
+        else:
+            self.origin_state.setText("XY 原点：已设置 · 绝对定位可用" if tel.get("ORG") == "1" else "XY 原点：未校准 · 请先自动回零或设零")
+            self.origin_state.setStyleSheet("")
         self.motor_status.setText("电机已使能" if ready and tel.get("EN") == "1" else "电机已松开" if ready else "状态未知")
         idle = tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE"
         for b in self.motion_buttons:
             b.setEnabled(allowed and (idle or b is self.held))
+        self.home_button.setEnabled(allowed and idle and has_lim)
         self.goto_button.setEnabled(allowed and idle and tel.get("ORG") == "1")
         if ready and (has_laser or has_fan):
             self.laser_fan_status.setText(f"激光 {laser_permille / 10:.1f}% · 风扇 {'开' if fan_on else '关'}")

@@ -57,10 +57,10 @@ void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(FAN_GPIO_Port, FAN_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : Y_LIMIT_Pin X_LIMIT_Pin */
+  /*Configure GPIO pins : Y_LIMIT_Pin X_LIMIT_Pin (常开微动接 GND，启用内部上拉，低电平触发) */
   GPIO_InitStruct.Pin = Y_LIMIT_Pin|X_LIMIT_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pin : LED_G_Pin */

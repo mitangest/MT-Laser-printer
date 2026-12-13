@@ -121,13 +121,15 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,STATE=%s,ZT=%s,ZS=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZS=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
         (unsigned)snap->origin_valid,
         (unsigned)snap->x_homed_ok,
         (unsigned)snap->y_homed_ok,
+        (unsigned)snap->x_limit_hit,
+        (unsigned)snap->y_limit_hit,
         (snap->state_code != NULL) ? snap->state_code : "IDLE",
         szt,
         zs_str,
@@ -204,7 +206,8 @@ void Telemetry_Tick(uint32_t now)
 
     uint8_t motion_busy = ((snap.hold_dir != COORD_HOLD_NONE) ||
                            (snap.z_hold_dir != Z_HOLD_NONE) ||
-                           (snap.goto_active != 0U)) ? 1U : 0U;
+                           (snap.goto_active != 0U) ||
+                           (snap.homing_active != 0U)) ? 1U : 0U;
 
     uint32_t base_int = (motion_busy != 0U) ? HOST_TELEM_MOTION_MS : HOST_TELEM_INTERVAL_MS;
     uint32_t interval = (s_urgent != 0U) ? HOST_TELEM_URGENT_MIN_MS : base_int;

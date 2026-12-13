@@ -67,8 +67,9 @@ class PreviewController(DeviceController):
         self._rgb_estop = False
         self._update(connection="ready", port="/dev/ttyACM0", serial="MT24001236",
                      info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
-                           "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1"},
+                           "LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.00", "ORG": "1",
+                                "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
                                 "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE",
                                 "TEMP": "24.6"},
@@ -98,6 +99,24 @@ class PreviewController(DeviceController):
 
     def _submit(self, command):
         self._message("预览操作：" + command)
+        return True
+
+    def home_xy(self, axes="XY"):
+        axes_up = str(axes).upper()
+        if axes_up not in ("XY", "X", "Y"):
+            return False
+        with self.lock:
+            self.state["telemetry"]["LASER"] = "0"
+            if axes_up in ("XY", "X"):
+                self.state["telemetry"]["X"] = "0.0"
+                self.state["telemetry"]["XH"] = "1"
+            if axes_up in ("XY", "Y"):
+                self.state["telemetry"]["Y"] = "0.0"
+                self.state["telemetry"]["YH"] = "1"
+            if self.state["telemetry"].get("XH") == "1" and self.state["telemetry"].get("YH") == "1":
+                self.state["telemetry"]["ORG"] = "1"
+            self._sync_preview_rgb()
+        self._message(f"预览操作：{axes_up} 自动回零完成，工作原点已校准")
         return True
 
     def set_fan(self, enabled):

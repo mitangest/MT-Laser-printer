@@ -216,3 +216,13 @@ uint8_t MotionTraj_IsGotoActive(void)
 {
     return s_goto.active;
 }
+
+uint8_t MotionTraj_IsMovingNegX(void)
+{
+    return ((s_goto.active != 0U) && (s_goto.target_x_mm < (s_goto.start_x_mm - 0.01f))) ? 1U : 0U;
+}
+
+uint8_t MotionTraj_IsMovingNegY(void)
+{
+    return ((s_goto.active != 0U) && (s_goto.target_y_mm < (s_goto.start_y_mm - 0.01f))) ? 1U : 0U;
+}

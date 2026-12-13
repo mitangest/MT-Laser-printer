@@ -58,7 +58,15 @@ typedef enum
     MOTION_MODE_IDLE   = 0, /* 空闲待机 */
     MOTION_MODE_JOG    = 1, /* 上位机八向/摇杆360°连续移动 */
     MOTION_MODE_GOTO   = 2, /* S曲线绝对/相对定点移动 */
+    MOTION_MODE_HOMING = 3  /* XY 限位自动回零校准中 */
 } MotionMode_t;
+
+typedef enum
+{
+    HOME_AXES_XY = 0,       /* 先 X 后 Y 自动回零至左上角 (0,0) */
+    HOME_AXES_X  = 1,       /* 仅 X 轴回零 */
+    HOME_AXES_Y  = 2        /* 仅 Y 轴回零 */
+} HomeAxes_t;
 
 typedef enum
 {
@@ -107,7 +115,8 @@ typedef enum
     MOTION_CMD_REM_HOLD_STOP,  /* 停止远程 XY 长按 */
     MOTION_CMD_Z_HOLD_SET,     /* z_dir, rpm (含 450ms 看门狗) */
     MOTION_CMD_Z_HOLD_STOP,    /* 停止远程 Z 长按 */
-    MOTION_CMD_Z_ZERO          /* 清零 Z 轴圈数与编码器零点 */
+    MOTION_CMD_Z_ZERO,         /* 清零 Z 轴圈数与编码器零点 */
+    MOTION_CMD_HOME            /* param_u8: HomeAxes_t（XY 限位自动回零，不动 Z 轴） */
 } MotionCmdType_t;
 
 typedef struct
@@ -126,6 +135,7 @@ typedef struct
 {
     MotionMode_t    mode;
     uint8_t         goto_active;
+    uint8_t         homing_active;
     CoordHoldDir_t  hold_dir;
     float           hold_ux;
     float           hold_uy;
@@ -138,6 +148,8 @@ typedef struct
     uint8_t         origin_valid;
     uint8_t         x_homed_ok;
     uint8_t         y_homed_ok;
+    uint8_t         x_limit_hit;
+    uint8_t         y_limit_hit;
     const char     *state_code;
 } MotionSnapshot_t;
 

@@ -60,7 +60,7 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 | --- | --- |
 | `HELLO` | 建立/恢复会话；返回 `PROTO=3,CRC=CCITT_FALSE,WINDOW=1,HB_MS=1000,MAX_CMD=191,APP_MAX=458752` |
 | `PING` | 心跳，回复 `UPTIME` 毫秒 |
-| `VER` / `INFO` | 固件/协议版本；硬件型号、USB、App 容量、能力标志（`LIM=0,LASER=1,FAN=1,RGB=1,TEMP=1`）、行程和起始地址 |
+| `VER` / `INFO` | 固件/协议版本；硬件型号、USB、App 容量、能力标志（`LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1`）、行程和起始地址 |
 | `TEL=ON` / `TEL=OFF` / `TEL=NOW` | 开/关周期遥测或获取一次快照；也接受 `1` / `0` |
 | `ESTOP` | 三轴急停；立即将激光归零并锁存 64 颗 WS2812B 全红警示覆盖，重置轨迹和长按状态（保留手动风扇） |
 | `STOP` / `GOTO_STOP` | 停止当前运动并立即将激光归零（保留手动风扇以便继续排烟，不锁存急停红灯） |
@@ -73,6 +73,7 @@ App 默认关闭遥测，主机显式 `TEL=ON` 开启。TX 不阻塞运动循环
 | `HOLD=STOP` / `HOLD=0` | 停止 XY 长按 |
 | `Z_HOLD=U[,rpm]` / `Z_HOLD=D[,rpm]` | Z 长按；U 可写 F，D 可写 R；`8..300 rpm` |
 | `Z_HOLD=STOP` / `Z_HOLD=0` | 停止 Z 长按 |
+| `HOME` / `HOME=XY` / `HOME=X` / `HOME=Y` | XY 限位自动回零校准（先强制关光，按 X→Y 顺序向左上角粗寻零→退离→慢速精准触发→脱离 1.5 mm 设为 0.0 mm；拒绝 Z）；回零中 `STATE=HOMING`，完成发送 `EVT,HOME_DONE,...`，失败发送 `EVT,HOME_FAIL,...` |
 | `XY_ZERO` / `SET_ZERO=XY` | 将当前位置设为 XY 原点并激活软限位 |
 | `SET_ZERO=X,Y,Z,ALL,CLEAR` | **每次一个枚举值**，例如 `SET_ZERO=X`；CLEAR 清除软件原点标定 |
 | `Z_ZERO` | Z 原点标定 |
@@ -88,7 +89,7 @@ XY 转速范围以 `App/app_config.h` 的 `MOTION_MAX_RPM` 为上限，最小 8 
 
 错误码：`0 OK`、`1 BAD_FRAME/CRC`、`2 UNKNOWN_CMD`、`3 BAD_ARG/SEQ`、`4 BUSY`、`5 REJECTED/HELLO_REQUIRED`。同时检查 reason 字段，不应只匹配自然语言。
 
-遥测字段沿用原运动快照并新增激光、风扇、灯光与温度实时状态（`X,Y,VX,VY,SPD,RPM,EN,ORG,XH,YH,STATE,ZT,ZS,LASER,FAN,RGB,TEMP`，其中 `LASER` 为 `0..1000` 千分比、`FAN` 为 `0|1`、`RGB` 为 `<MODE>-<RRGGBB>-<BRI>-<OVR>`、`TEMP` 为 SHT4x 温度 `±XX.X` ℃ 或 `NA`），外层帧为 v3 CRC16。主机按键名解析并允许未来新增字段。无硬件限位，`XH/YH` 不代表实际硬限位开关。
+遥测字段沿用原运动快照并新增硬限位、激光、风扇、灯光与温度实时状态（`X,Y,VX,VY,SPD,RPM,EN,ORG,XH,YH,XL,YL,STATE,ZT,ZS,LASER,FAN,RGB,TEMP`，其中 `XH/YH` 为各轴已校准标志、`XL/YL` 为 PB1/PB0 消抖限位实时触发状态 `0|1`、`STATE=HOMING` 表示自动回零中、`LASER` 为 `0..1000` 千分比、`FAN` 为 `0|1`、`RGB` 为 `<MODE>-<RRGGBB>-<BRI>-<OVR>`、`TEMP` 为 SHT4x 温度 `±XX.X` ℃ 或 `NA`），外层帧为 v3 CRC16。主机按键名解析并允许未来新增字段。
 
 ## 4. USB Bootloader 升级
 

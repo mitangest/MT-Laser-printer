@@ -237,7 +237,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[240];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=0,LASER=1,FAN=1,RGB=1,TEMP=1,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)COREXY_MAX_X_MM,
@@ -736,6 +736,52 @@ static void Cmd_XyZero(uint32_t seq, const char *arg, uint32_t now)
     ReplyMotionStatus(seq, "XY_ZERO", st);
 }
 
+static void Cmd_Home(uint32_t seq, const char *arg, uint32_t now)
+{
+    HomeAxes_t axes = HOME_AXES_XY;
+    const char *label = "XY";
+    if ((arg[0] == '\0') || (strcmp(arg, "XY") == 0))
+    {
+        axes  = HOME_AXES_XY;
+        label = "XY";
+    }
+    else if (strcmp(arg, "X") == 0)
+    {
+        axes  = HOME_AXES_X;
+        label = "X";
+    }
+    else if (strcmp(arg, "Y") == 0)
+    {
+        axes  = HOME_AXES_Y;
+        label = "Y";
+    }
+    else
+    {
+        HostLink_SendNak(seq, "HOME", HOST_ERR_BAD_ARG, "EXPECT_XY_X_Y");
+        return;
+    }
+
+    /* 回零前强制关光，防止带光寻零 */
+    (void)BspReservedIO_SetLaserDuty(0U);
+
+    MotionCmd_t cmd = {
+        .type     = MOTION_CMD_HOME,
+        .param_u8 = (uint8_t)axes
+    };
+    HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
+    if (st == HAL_OK)
+    {
+        char extra[24];
+        (void)snprintf(extra, sizeof(extra), "AXES=%s", label);
+        Telemetry_RequestUrgent();
+        HostLink_SendAck(seq, "HOME", extra);
+    }
+    else
+    {
+        ReplyMotionStatus(seq, "HOME", st);
+    }
+}
+
 static void Cmd_SetZero(uint32_t seq, const char *arg, uint32_t now)
 {
     MotionCmd_t cmd = {0};
@@ -804,7 +850,9 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "Z_HOLD=",     0U, Cmd_ZHold         },
     { "Z_ZERO",      1U, Cmd_ZZero         },
 
-    /* 定点与软件设零 */
+    /* 定点、自动回零与软件设零 */
+    { "HOME",        1U, Cmd_Home          },
+    { "HOME=",       0U, Cmd_Home          },
     { "XY_ZERO",     1U, Cmd_XyZero        },
     { "SET_ZERO=",   0U, Cmd_SetZero       },
     { "GOTO_ZERO",   1U, Cmd_GotoZero      },

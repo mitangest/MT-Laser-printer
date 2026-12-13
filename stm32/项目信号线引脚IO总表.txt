@@ -14,8 +14,8 @@ M2 TX | PC10 | 78 | M2_UART_TX | USART3_TX / AF7 | 输出，接电机2 RX
 M2 RX | PC11 | 79 | M2_UART_RX | USART3_RX / AF7 | 输入，接电机2 TX
 Z TX | PC12 | 80 | M3_TX | UART5_TX / AF8 | 输出，接Z电机 RX
 Z RX | PD2 | 83 | M3_RX | UART5_RX / AF8 | 输入，接Z电机 TX
-X限位（预留） | PB1 | 36 | X_LIMIT | GPIO Input / NOPULL | 原始电平，无极性定义/消抖/运动联锁
-Y限位（预留） | PB0 | 35 | Y_LIMIT | GPIO Input / NOPULL | 原始电平，无极性定义/消抖/运动联锁
+X限位 | PB1 | 36 | X_LIMIT | GPIO Input / PULLUP | 左上角X左限位，常开接GND低电平触发，5ms消抖/自动回零/硬限位急停
+Y限位 | PB0 | 35 | Y_LIMIT | GPIO Input / PULLUP | 左上角Y上限位，常开接GND低电平触发，5ms消抖/自动回零/硬限位急停
 激光PWM（预留） | PA3 | 26 | LASER_PWM | TIM2_CH4 / AF1 | 高电平有效，10kHz，默认0%
 排烟风扇（预留） | PA15 | 77 | FAN | GPIO Output Push-Pull | 高电平启动风扇，默认低电平关闭
 运行状态灯 | PB10 | 47 | LED_G | GPIO Output Push-Pull | 高电平亮：Bootloader 5 Hz 快闪，App 0.5 Hz 闪烁

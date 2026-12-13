@@ -37,6 +37,16 @@ GPIO_PinState BspReservedIO_ReadYLimitLevel(void)
     return HAL_GPIO_ReadPin(Y_LIMIT_GPIO_Port, Y_LIMIT_Pin);
 }
 
+uint8_t BspReservedIO_IsXLimitTriggered(void)
+{
+    return (BspReservedIO_ReadXLimitLevel() == GPIO_PIN_RESET) ? 1U : 0U;
+}
+
+uint8_t BspReservedIO_IsYLimitTriggered(void)
+{
+    return (BspReservedIO_ReadYLimitLevel() == GPIO_PIN_RESET) ? 1U : 0U;
+}
+
 HAL_StatusTypeDef BspReservedIO_SetLaserDuty(uint16_t permille)
 {
     if (!s_ready || permille > BSP_RESERVED_DUTY_MAX) return HAL_ERROR;

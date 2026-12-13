@@ -138,9 +138,9 @@ int main(void) {
     clear_output(); send_command(16,"SHAPE=3"); assert(strstr(output,"NAK,16,CMD,2,UNKNOWN"));
     clear_output(); send_command(17,"PRINT_BEGIN=1"); assert(strstr(output,"UNKNOWN"));
     assert(moves==previous_moves && stops==before);
-    /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB & SHT4x TEMP capability. */
+    /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP & XY HOME capability. */
     AppRgb_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1"));
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1"));
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -168,15 +168,21 @@ int main(void) {
     clear_output(); send_command(38,"RGB=SOLID,256,0,0"); assert(strstr(output,"NAK,38,RGB,3,BAD_RGB_ARG"));
     clear_output(); send_command(39,"RGB=BAD"); assert(strstr(output,"NAK,39,RGB,3,BAD_RGB_ARG"));
     clear_output(); send_command(40,"LASER=300"); assert(laser_duty==300 && fan_state==1);
+    /* HOME 自动回零前强制关光，仅允许 XY/X/Y（拒绝 Z） */
+    clear_output(); send_command(41,"HOME=Z"); assert(strstr(output,"NAK,41,HOME,3,EXPECT_XY_X_Y") && laser_duty==300);
+    clear_output(); send_command(42,"HOME=XY"); assert(strstr(output,"ACK,42,HOME,AXES=XY") && laser_duty==0 && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
+    clear_output(); send_command(43,"HOME"); assert(strstr(output,"ACK,43,HOME,AXES=XY") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
+    clear_output(); send_command(44,"HOME=X"); assert(strstr(output,"ACK,44,HOME,AXES=X") && last_motion.param_u8==HOME_AXES_X);
+    clear_output(); send_command(45,"LASER=300"); assert(laser_duty==300 && fan_state==1);
     tick+=1000; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
     {
         AppRgbSnapshot_t rs;
         AppRgb_GetSnapshot(&rs);
         assert(rs.estop_latched==1U);
     }
-    send_command(41,"HELLO"); send_command(42,"FAN=1"); send_command(43,"LASER=150");
+    send_command(46,"HELLO"); send_command(47,"FAN=1"); send_command(48,"LASER=150");
     assert(laser_duty==150 && fan_state==1);
     disconnect_event=1; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan/rgb interlocks and disconnect passed");
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan/rgb/home interlocks and disconnect passed");
     return 0;
 }

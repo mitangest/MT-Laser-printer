@@ -53,6 +53,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/motion/corexy_kinematics.c
     App/motion/z_axis_ctrl.c
     App/motion/motion_traj.c
+    App/motion/homing_ctrl.c
     App/motion/motion_manager.c
 
     # 通信与遥测层 (App/comm)

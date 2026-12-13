@@ -1,0 +1,158 @@
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "homing_ctrl.h"
+#include "corexy_kinematics.h"
+#include "bsp_reserved_io.h"
+#include "bsp_uart_bus.h"
+
+/* 虚拟物理台面：限位开关位于左上角 (phys_x <= 0.0 -> PB1 低电平触发, phys_y <= 0.0 -> PB0 低电平触发) */
+static CoreXYKinState_t s_kin;
+static float            phys_x, phys_y;
+static float            prev_kin_x, prev_kin_y;
+static uint8_t          force_x_stuck, force_y_never;
+static unsigned         enable_calls, stop_calls, sync_calls, urgent_calls;
+static char             last_event_code[32];
+static char             last_event_detail[32];
+static uint32_t         sim_tick;
+
+uint32_t HAL_GetTick(void) { return sim_tick; }
+void HAL_Delay(uint32_t ms) { sim_tick += ms; }
+HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t ms) { (void)ch; (void)ms; return HAL_OK; }
+
+uint8_t BspReservedIO_IsXLimitTriggered(void)
+{
+    if (force_x_stuck) return 1U;
+    return (phys_x <= 0.0f) ? 1U : 0U;
+}
+
+uint8_t BspReservedIO_IsYLimitTriggered(void)
+{
+    if (force_y_never) return 0U;
+    return (phys_y <= 0.0f) ? 1U : 0U;
+}
+
+CoreXYKinState_t *CoreXYKin_GetStateMut(void) { return &s_kin; }
+const CoreXYKinState_t *CoreXYKin_GetState(void) { return &s_kin; }
+uint8_t CoreXYKin_CheckCoordDispChanged(void) { return 1U; }
+
+void CoreXYKin_SyncZeroAnchorHere(void)
+{
+    sync_calls++;
+    prev_kin_x = s_kin.cur_x_mm;
+    prev_kin_y = s_kin.cur_y_mm;
+}
+
+HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_t force_send)
+{
+    (void)rpm; (void)acc; (void)force_send;
+    float dx = s_kin.cur_x_mm - prev_kin_x;
+    float dy = s_kin.cur_y_mm - prev_kin_y;
+    phys_x += dx;
+    phys_y += dy;
+    prev_kin_x = s_kin.cur_x_mm;
+    prev_kin_y = s_kin.cur_y_mm;
+    return HAL_OK;
+}
+
+static void on_enable(void) { enable_calls++; }
+static void on_stop(void)   { stop_calls++; }
+static void on_urgent(void) { urgent_calls++; }
+static void on_rpm(uint16_t rpm) { (void)rpm; }
+static void on_event(const char *code, const char *detail)
+{
+    snprintf(last_event_code, sizeof(last_event_code), "%s", code ? code : "");
+    snprintf(last_event_detail, sizeof(last_event_detail), "%s", detail ? detail : "");
+}
+
+static void step_sim(uint32_t total_ms)
+{
+    for (uint32_t i = 0U; i < total_ms; i++)
+    {
+        sim_tick++;
+        Homing_SafetyTick(sim_tick);
+        if ((sim_tick % 10U) == 0U)
+        {
+            Homing_Update(sim_tick);
+        }
+    }
+}
+
+static void reset_sim(float x, float y)
+{
+    memset(&s_kin, 0, sizeof(s_kin));
+    s_kin.cur_x_mm = x;
+    s_kin.cur_y_mm = y;
+    phys_x = x;
+    phys_y = y;
+    prev_kin_x = x;
+    prev_kin_y = y;
+    force_x_stuck = 0U;
+    force_y_never = 0U;
+    enable_calls = stop_calls = sync_calls = urgent_calls = 0U;
+    last_event_code[0] = '\0';
+    last_event_detail[0] = '\0';
+    sim_tick = 0U;
+    HomingHooks_t hooks = { on_enable, on_stop, on_event, on_urgent, on_rpm };
+    Homing_Init(&hooks);
+}
+
+int main(void)
+{
+    /* 1. 正常双段 XY 自动回零：从 (45, 30) 顺序完成 X 与 Y 回零并脱离开关 1.5 mm */
+    reset_sim(45.0f, 30.0f);
+    assert(Homing_Start(HOME_AXES_XY, sim_tick) == HAL_OK);
+    assert(Homing_IsActive() == 1U);
+    assert(Homing_Start(HOME_AXES_XY, sim_tick) == HAL_BUSY);
+    step_sim(8000U);
+    assert(Homing_IsActive() == 0U);
+    assert(strcmp(last_event_code, "HOME_DONE") == 0 && strcmp(last_event_detail, "XY") == 0);
+    assert(s_kin.x_homed_ok == 1U && s_kin.y_homed_ok == 1U && s_kin.origin_valid == 1U);
+    assert(fabsf(s_kin.cur_x_mm) < 0.001f && fabsf(s_kin.cur_y_mm) < 0.001f);
+    assert(phys_x >= 1.4f && phys_x <= 2.2f);
+    assert(phys_y >= 1.4f && phys_y <= 2.2f);
+    assert(Homing_IsXLimitTriggered() == 0U && Homing_IsYLimitTriggered() == 0U);
+
+    /* 2. 启动时 X 开关已压下 (-1.0 mm)：跳过快寻零直接退离再慢速精准二次触发 */
+    reset_sim(-1.0f, 15.0f);
+    assert(Homing_IsXLimitTriggered() == 1U);
+    assert(Homing_Start(HOME_AXES_X, sim_tick) == HAL_OK);
+    step_sim(4000U);
+    assert(Homing_IsActive() == 0U);
+    assert(strcmp(last_event_code, "HOME_DONE") == 0 && strcmp(last_event_detail, "X") == 0);
+    assert(s_kin.x_homed_ok == 1U && s_kin.y_homed_ok == 0U && s_kin.origin_valid == 0U);
+    assert(phys_x >= 1.4f && Homing_IsXLimitTriggered() == 0U);
+
+    /* 3. X 限位卡死/短接保护：退离 15 mm 仍未释放立即报错停机 */
+    reset_sim(10.0f, 10.0f);
+    force_x_stuck = 1U;
+    step_sim(10U);
+    assert(Homing_Start(HOME_AXES_X, sim_tick) == HAL_OK);
+    step_sim(3000U);
+    assert(Homing_IsActive() == 0U);
+    assert(strcmp(last_event_code, "HOME_FAIL") == 0 && strcmp(last_event_detail, "X_STUCK") == 0);
+    assert(s_kin.x_homed_ok == 0U);
+
+    /* 4. Y 限位缺失/断线行程保护：超过 220 mm 未触发报错停机 */
+    reset_sim(10.0f, 50.0f);
+    force_y_never = 1U;
+    assert(Homing_Start(HOME_AXES_Y, sim_tick) == HAL_OK);
+    step_sim(12000U);
+    assert(Homing_IsActive() == 0U);
+    assert(strcmp(last_event_code, "HOME_FAIL") == 0 && strcmp(last_event_detail, "Y_NOT_FOUND") == 0);
+    assert(s_kin.y_homed_ok == 0U);
+
+    /* 5. 回零途中急停/停止中止：不错误标记为已回零 */
+    reset_sim(80.0f, 60.0f);
+    assert(Homing_Start(HOME_AXES_XY, sim_tick) == HAL_OK);
+    step_sim(300U);
+    assert(Homing_IsActive() == 1U);
+    Homing_Abort(1U, "ESTOP");
+    assert(Homing_IsActive() == 0U);
+    assert(strcmp(last_event_code, "HOME_ABORT") == 0 && strcmp(last_event_detail, "ESTOP") == 0);
+    assert(s_kin.x_homed_ok == 0U && s_kin.y_homed_ok == 0U && s_kin.origin_valid == 0U);
+
+    puts("homing: 2-stage CoreXY XY homing, pre-pressed backoff, stuck/missing switch guards & abort passed");
+    return 0;
+}

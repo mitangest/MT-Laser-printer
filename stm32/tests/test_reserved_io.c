@@ -96,6 +96,14 @@ int main(void)
     test_gpiob.input = Y_LIMIT_Pin;
     assert(BspReservedIO_ReadXLimitLevel() == GPIO_PIN_RESET);
     assert(BspReservedIO_ReadYLimitLevel() == GPIO_PIN_SET);
-    puts("reserved_io + led: PB10 high-active LED, default off, laser PWM bounds, PA15 high-active FAN and raw limits passed");
+    /* 常开限位接 GND：高电平未触发，低电平触发 */
+    test_gpiob.input = X_LIMIT_Pin | Y_LIMIT_Pin;
+    assert(BspReservedIO_IsXLimitTriggered() == 0U && BspReservedIO_IsYLimitTriggered() == 0U);
+    test_gpiob.input = Y_LIMIT_Pin; /* PB1 拉低 */
+    assert(BspReservedIO_IsXLimitTriggered() == 1U && BspReservedIO_IsYLimitTriggered() == 0U);
+    test_gpiob.input = X_LIMIT_Pin; /* PB0 拉低 */
+    assert(BspReservedIO_IsXLimitTriggered() == 0U && BspReservedIO_IsYLimitTriggered() == 1U);
+
+    puts("reserved_io + led: PB10 high-active LED, default off, laser PWM bounds, PA15 high-active FAN and NO active-low limits passed");
     return 0;
 }

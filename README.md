@@ -9,10 +9,10 @@ STM32F407VET6三轴底层固件与RDK X5设备触控面板。当前采用 **RDK 
 
 ## 当前边界
 
-- 基础定位、点动、设零、急停、风扇开关、激光强度调节、64 颗 WS2812B 灯光控制、遥测与USB固件升级已实现。
+- 基础定位、点动、XY 限位自动回零、设零、急停、风扇开关、激光强度调节、64 颗 WS2812B 灯光控制、SHT4x 温度采集、遥测与USB固件升级已实现。
 - 预设图形已删除。打印文件由未来上层处理成切片运动段；底层打印执行器目前只有 [接口声明](stm32/App/print/print_control.h) 和 [交接文档](stm32/docs/print_pipeline_handover.md)，尚未实现队列/连续打印。
 - 服务器网页管理端以后单独部署，本仓库当前不启动HTTP/WebSocket服务。
-- 限位PB1/PB0仅原始电平读取，尚未接入硬限位联锁；激光PA3（10kHz TIM2_CH4 PWM，默认0%）、排烟风扇PA15（高电平启动GPIO，默认低电平关闭）与 64 颗 WS2812B 灯光 PB4（TIM3_CH1 + DMA1_Stream4 Ch5 800 kHz）均已接入USB v3控制命令（`LASER=`/`FAN=`/`RGB=`）、遥测、安全联锁/急停全红覆盖与RDK X5面板控制。
+- X/Y 左上角常开限位 PB1/PB0（接 GND，内部上拉低电平触发）已接入 1 ms 消抖、双段精准 XY 自动回零（`HOME=XY|X|Y`，暂不含 Z 轴堵转回零）及常规运动负向硬限位急停防护；激光PA3、排烟风扇PA15、64 颗 WS2812B（PB4）与 SHT4x（PB8/PB9）均已接入 USB v3 协议与 RDK X5 面板。
 - App已启用FreeRTOS（CMSIS_V1，TIM6 HAL时基，通信/运动/遥测/状态灯四任务协作）。
 
 ## 接线速查
@@ -23,6 +23,7 @@ STM32F407VET6三轴底层固件与RDK X5设备触控面板。当前采用 **RDK 
 | M1 / CoreXY A | USART6：PC6 TX、PC7 RX |
 | M2 / CoreXY B | USART3：PC10 TX、PC11 RX |
 | Z | UART5：PC12 TX、PD2 RX |
+| X / Y 限位 | PB1（X 左限位）、PB0（Y 上限位），左上角常开接 GND，内部上拉低电平触发，支持双段自动回零 |
 | 激光 PWM | PA3 / TIM2_CH4（10 kHz PWM，高电平有效，默认 0%） |
 | 排烟风扇 | PA15（GPIO 推挽，高电平启动，默认低电平关闭） |
 | WS2812B 灯光 | PB4 / TIM3_CH1 + DMA1_Stream4 Ch5（64 颗，800 kHz PWM+DMA，急停全红/出光警示橙优先覆盖） |

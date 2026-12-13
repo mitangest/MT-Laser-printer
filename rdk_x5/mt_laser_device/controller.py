@@ -101,8 +101,21 @@ class DeviceController:
                 return
             self._update(telemetry=values, telemetry_at=self.clock())
         elif frame[0] == "EVT":
-            self._message("设备事件：" + ",".join(frame[1:]))
-            if len(frame) > 1 and frame[1] in ("LINK_TIMEOUT", "RX_OVERFLOW"):
+            code = frame[1] if len(frame) > 1 else ""
+            detail = ",".join(frame[2:])
+            if code == "HOME_START":
+                self._message(f"正在执行 {detail or 'XY'} 自动回零（左上角）…")
+            elif code == "HOME_DONE":
+                self._message(f"{detail or 'XY'} 自动回零完成，工作原点已校准")
+            elif code == "HOME_FAIL":
+                self._message(f"自动回零失败：{detail or '请检查限位开关与行程'}")
+            elif code == "HOME_ABORT":
+                self._message(f"自动回零已中止（{detail or 'STOP'}）")
+            elif code == "HARD_LIMIT":
+                self._message(f"触发硬件限位保护（{detail or 'XY'}），已停机")
+            else:
+                self._message("设备事件：" + ",".join(frame[1:]))
+            if code in ("LINK_TIMEOUT", "RX_OVERFLOW"):
                 self.stop_motion(emergency=True)
 
     def _can_control(self):
@@ -203,6 +216,17 @@ class DeviceController:
                 self._message("请先停止运动，再设置工作原点")
                 return False
         return self._submit("Z_ZERO" if mode == "Z" else f"SET_ZERO={mode}")
+
+    def home_xy(self, axes="XY"):
+        axes_up = str(axes).upper()
+        if axes_up not in ("XY", "X", "Y"):
+            self._message("仅支持 XY / X / Y 自动回零（暂不含 Z 轴）")
+            return False
+        with self.lock:
+            if self.state["info"].get("LIM") != "1":
+                self._message("当前 STM32 固件不支持限位自动回零，请先升级固件")
+                return False
+        return self._submit(f"HOME={axes_up}")
 
     def enable(self, value):
         return self._submit("EN=1" if value else "EN=0")
