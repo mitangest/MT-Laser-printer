@@ -46,6 +46,21 @@ typedef struct
     uint32_t         pulses_per_rev;
     uint8_t          hw_enabled_flag;
     uint8_t          in_position_flag;
+    uint8_t          stall_flag;
+    uint8_t          stall_protect_flag;
+    uint16_t         phase_current_ma;
+    uint8_t          phase_current_valid;
+    uint32_t         phase_current_seq;
+    uint32_t         phase_current_tick;
+    uint8_t          origin_flags;
+    uint8_t          origin_flags_valid;
+    uint32_t         origin_flags_seq;
+    uint32_t         origin_flags_tick;
+    uint8_t          origin_cmd_code;
+    uint8_t          origin_cmd_status;
+    uint32_t         origin_cmd_seq;
+    int32_t          rt_pos_raw;
+    int16_t          rt_speed_rpm;
     uint8_t          last_cmd;
     uint8_t          last_status;
     uint32_t         rx_frames;
@@ -98,6 +113,32 @@ typedef enum
     Z_HOLD_DOWN = 2
 } ZHoldDir_t;
 
+typedef enum
+{
+    Z_OP_IDLE  = 0, /* Z 轴空闲 */
+    Z_OP_JOG   = 1, /* Z 轴远程按住升降 */
+    Z_OP_HOME  = 2, /* Z 轴向上碰撞回零（Emm42 内置 0x9A） */
+    Z_OP_PROBE = 3  /* Z 轴向下检测料板高度（STM32 0x27 相电流监测） */
+} ZOpMode_t;
+
+typedef struct
+{
+    /* 向上碰撞回零（Emm42 内置 0x9A 模式 2）参数 */
+    uint16_t home_rpm;          /* 回零转速 (RPM) */
+    uint16_t home_sl_rpm;       /* 碰撞检测转速阈值 O_SL_Rpm (RPM) */
+    uint16_t home_sl_ma;        /* 碰撞检测相电流阈值 O_SL_Ma (mA) */
+    uint16_t home_sl_ms;        /* 碰撞检测持续时间 O_SL_Ms (ms) */
+    uint32_t home_timeout_ms;   /* 驱动内置回零超时 O_Tmo_Ms (ms) */
+    float    home_backoff_mm;   /* 触顶后向下回退释放距离 (mm) */
+
+    /* 向下测料板高度（STM32 0x27 相电流检测）参数 */
+    uint16_t probe_rpm;         /* 向下测高转速 (RPM) */
+    uint16_t probe_ma;          /* 触碰相电流阈值 (mA) */
+    uint16_t probe_ms;          /* 连续超阈值确认时间 (ms) */
+    float    probe_max_mm;      /* 最大下探行程保护 (mm) */
+    float    probe_retract_mm;  /* 触碰后向上回退距离 (mm) */
+} ZCurrentConfig_t;
+
 /* ======================== 统一运动命令与状态快照 ======================== */
 
 typedef enum
@@ -116,7 +157,9 @@ typedef enum
     MOTION_CMD_Z_HOLD_SET,     /* z_dir, rpm (含 450ms 看门狗) */
     MOTION_CMD_Z_HOLD_STOP,    /* 停止远程 Z 长按 */
     MOTION_CMD_Z_ZERO,         /* 清零 Z 轴圈数与编码器零点 */
-    MOTION_CMD_HOME            /* param_u8: HomeAxes_t（XY 限位自动回零，不动 Z 轴） */
+    MOTION_CMD_HOME,           /* param_u8: HomeAxes_t（XY 限位自动回零，不动 Z 轴） */
+    MOTION_CMD_Z_HOME,         /* Z 轴向上碰撞回零（Emm42 0x9A 模式 2） */
+    MOTION_CMD_Z_PROBE         /* Z 轴向下测料板高度（STM32 0x27 电流检测） */
 } MotionCmdType_t;
 
 typedef struct
@@ -140,9 +183,17 @@ typedef struct
     float           hold_ux;
     float           hold_uy;
     ZHoldDir_t      z_hold_dir;
+    ZOpMode_t       z_op_mode;
+    uint8_t         z_active;
     float           x_mm;
     float           y_mm;
     float           z_turns;
+    float           z_mm;
+    uint8_t         z_homed_ok;
+    uint8_t         z_current_valid;
+    uint16_t        z_current_ma;
+    uint8_t         z_probe_valid;
+    float           z_probe_mm;
     uint16_t        rt_rpm;
     uint8_t         locked;
     uint8_t         origin_valid;

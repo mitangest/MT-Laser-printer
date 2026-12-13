@@ -47,6 +47,10 @@ MotionMode_t Motion_GetMode(void);
 uint8_t      Motion_IsAllEnabled(void);
 void         Motion_GetSnapshot(MotionSnapshot_t *out);
 
+/* Z 轴电流检测参数读写（线程安全） */
+void              Motion_GetZConfig(ZCurrentConfig_t *out_cfg);
+HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg);
+
 #ifdef __cplusplus
 }
 #endif

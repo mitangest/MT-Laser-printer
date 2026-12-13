@@ -519,8 +519,11 @@ void Motion_Init(const MotionHooks_t *hooks)
     s_mgr.last_cfg_retry_tick = s_mgr.last_guard_tick;
 
     CoreXYKin_Init();
-    ZAxis_Init();
-    ZAxis_SetUrgentTelemCallback(HookNotifyUrgent);
+    ZAxisHooks_t z_hooks = {
+        .notify_event  = HookNotifyEvent,
+        .notify_urgent = HookNotifyUrgent
+    };
+    ZAxis_Init(&z_hooks);
 
     TrajHooks_t t_hooks = {
         .ensure_enabled_anchored = EnsureCoreXYEnabledAndAnchored,
@@ -543,8 +546,9 @@ void Motion_SafetyTick(uint32_t now)
 {
     AppOs_LockMotion();
 
-    /* 1 ms 高频采样 PB1(X)/PB0(Y) 限位开关并处理回零触碰瞬间刹停 */
+    /* 1 ms 高频采样 PB1(X)/PB0(Y) 限位开关并处理回零触碰瞬间刹停，同时监控 Z 下探相电流 */
     Homing_SafetyTick(now);
+    ZAxis_SafetyTick(now);
 
     /* 非回零期间的硬限位碰撞防护：仅在朝向限位 (-X/-Y) 运动时急停，允许反向 (+X/+Y) 脱离 */
     if (Homing_IsActive() == 0U)
@@ -664,7 +668,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         Homing_Abort(1U, "ESTOP");
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
-        ZAxis_AbortAll(now, 0U);
+        ZAxis_AbortAll(now, 0U, "ESTOP");
 
         (void)Emm42Motor_EmergencyStop(MOTOR_1);
         (void)Emm42Motor_EmergencyStop(MOTOR_2);
@@ -692,7 +696,14 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
             Bridge_StopXYMotors();
         }
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
-        ZAxis_StopRemote();
+        if (ZAxis_IsAutoOpActive() != 0U)
+        {
+            ZAxis_AbortAll(now, 1U, "STOP");
+        }
+        else
+        {
+            ZAxis_StopRemote();
+        }
         MotionTraj_GotoStop();
         return HAL_OK;
 
@@ -700,7 +711,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         Homing_Abort(1U, "DISABLE");
         MotionTraj_GotoForceIdle();
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
-        ZAxis_StopRemote();
+        ZAxis_AbortAll(now, 0U, "DISABLE");
         SetAllEnable(cmd->param_u8);
         HookNotifyUrgent();
         return HAL_OK;
@@ -710,7 +721,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         Homing_Abort(1U, "DISABLE");
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
-        ZAxis_AbortAll(now, 0U);
+        ZAxis_AbortAll(now, 0U, "DISABLE");
         s_mgr.coord_wait_release = 1U;
         ToggleAllEnable();
         HookNotifyUrgent();
@@ -720,6 +731,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     {
         if ((MotionTraj_IsGotoActive() != 0U) ||
             (Homing_IsActive() != 0U) ||
+            (ZAxis_IsAutoOpActive() != 0U) ||
             (s_mgr.hold_dir != COORD_HOLD_NONE))
         {
             return HAL_BUSY;
@@ -758,7 +770,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
         if (zmode == ZERO_MODE_ALL)
         {
-            ZAxis_Zero();
+            (void)ZAxis_Zero();
             (void)BspUart_FlushTx(BSP_UART_M3, 5U);
         }
 
@@ -773,7 +785,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_GOTO_ABS:
     {
-        if (Homing_IsActive() != 0U) return HAL_BUSY;
+        if ((Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U)) return HAL_BUSY;
         HAL_StatusTypeDef ret = MotionTraj_GotoStart(cmd->x, cmd->y, cmd->rpm);
         if (ret == HAL_OK)
         {
@@ -784,7 +796,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_GOTO_REL:
     {
-        if (Homing_IsActive() != 0U) return HAL_BUSY;
+        if ((Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U)) return HAL_BUSY;
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
         HAL_StatusTypeDef ret = MotionTraj_GotoStart(kin->cur_x_mm + cmd->x, kin->cur_y_mm + cmd->y, cmd->rpm);
         if (ret == HAL_OK)
@@ -805,7 +817,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         return HAL_OK;
 
     case MOTION_CMD_REM_HOLD_SET:
-        if ((MotionTraj_IsGotoActive() != 0U) || (Homing_IsActive() != 0U))
+        if ((MotionTraj_IsGotoActive() != 0U) || (Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U))
         {
             return HAL_BUSY;
         }
@@ -838,16 +850,18 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         return HAL_OK;
 
     case MOTION_CMD_Z_HOLD_SET:
-        ZAxis_SetRemoteHold(cmd->z_dir, cmd->rpm, now);
-        return HAL_OK;
+        if (Homing_IsActive() != 0U)
+        {
+            return HAL_BUSY;
+        }
+        return ZAxis_SetRemoteHold(cmd->z_dir, cmd->rpm, now);
 
     case MOTION_CMD_Z_HOLD_STOP:
         ZAxis_StopRemote();
         return HAL_OK;
 
     case MOTION_CMD_Z_ZERO:
-        ZAxis_Zero();
-        return HAL_OK;
+        return ZAxis_Zero();
 
     case MOTION_CMD_HOME:
         if ((MotionTraj_IsGotoActive() != 0U) ||
@@ -858,6 +872,26 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
             return HAL_BUSY;
         }
         return Homing_Start((HomeAxes_t)cmd->param_u8, now);
+
+    case MOTION_CMD_Z_HOME:
+        if ((MotionTraj_IsGotoActive() != 0U) ||
+            (Homing_IsActive() != 0U) ||
+            (s_mgr.hold_dir != COORD_HOLD_NONE) ||
+            (ZAxis_IsActive() != 0U))
+        {
+            return HAL_BUSY;
+        }
+        return ZAxis_StartHome(now);
+
+    case MOTION_CMD_Z_PROBE:
+        if ((MotionTraj_IsGotoActive() != 0U) ||
+            (Homing_IsActive() != 0U) ||
+            (s_mgr.hold_dir != COORD_HOLD_NONE) ||
+            (ZAxis_IsActive() != 0U))
+        {
+            return HAL_BUSY;
+        }
+        return ZAxis_StartProbe(now);
 
     default:
         return HAL_ERROR;
@@ -916,26 +950,50 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
 
     AppOs_LockMotion();
     const CoreXYKinState_t *kin = CoreXYKin_GetState();
+    uint32_t now = HAL_GetTick();
 
-    out->mode          = Motion_GetMode();
-    out->goto_active   = MotionTraj_IsGotoActive();
-    out->homing_active = Homing_IsActive();
-    out->hold_dir      = s_mgr.hold_dir;
-    out->hold_ux       = s_mgr.hold_ux;
-    out->hold_uy       = s_mgr.hold_uy;
-    out->z_hold_dir    = ZAxis_GetHoldDir();
-    out->x_mm          = kin->cur_x_mm;
-    out->y_mm          = kin->cur_y_mm;
-    out->z_turns       = ZAxis_GetCurrentTurns();
-    out->rt_rpm        = s_mgr.rt_rpm;
-    out->locked        = ((s_mgr.all_enabled != 0U) || (Emm42Motor_IsAnyEnabled() != 0U)) ? 1U : 0U;
-    out->origin_valid  = kin->origin_valid;
-    out->x_homed_ok    = kin->x_homed_ok;
-    out->y_homed_ok    = kin->y_homed_ok;
-    out->x_limit_hit   = Homing_IsXLimitTriggered();
-    out->y_limit_hit   = Homing_IsYLimitTriggered();
-    out->state_code    = ComputeStateCode();
+    out->mode            = Motion_GetMode();
+    out->goto_active     = MotionTraj_IsGotoActive();
+    out->homing_active   = Homing_IsActive();
+    out->hold_dir        = s_mgr.hold_dir;
+    out->hold_ux         = s_mgr.hold_ux;
+    out->hold_uy         = s_mgr.hold_uy;
+    out->z_hold_dir      = ZAxis_GetHoldDir();
+    out->z_op_mode       = ZAxis_GetOpMode();
+    out->z_active        = ZAxis_IsActive();
+    out->x_mm            = kin->cur_x_mm;
+    out->y_mm            = kin->cur_y_mm;
+    out->z_turns         = ZAxis_GetCurrentTurns();
+    out->z_mm            = ZAxis_GetCurrentMm();
+    out->z_homed_ok      = ZAxis_IsHomed();
+    out->z_current_ma    = 0U;
+    out->z_current_valid = ZAxis_GetLiveCurrentMa(now, &out->z_current_ma);
+    out->z_probe_mm      = 0.0f;
+    out->z_probe_valid   = ZAxis_GetLastProbeMm(&out->z_probe_mm, NULL);
+    out->rt_rpm          = s_mgr.rt_rpm;
+    out->locked          = ((s_mgr.all_enabled != 0U) || (Emm42Motor_IsAnyEnabled() != 0U)) ? 1U : 0U;
+    out->origin_valid    = kin->origin_valid;
+    out->x_homed_ok      = kin->x_homed_ok;
+    out->y_homed_ok      = kin->y_homed_ok;
+    out->x_limit_hit     = Homing_IsXLimitTriggered();
+    out->y_limit_hit     = Homing_IsYLimitTriggered();
+    out->state_code      = ComputeStateCode();
     AppOs_UnlockMotion();
+}
+
+void Motion_GetZConfig(ZCurrentConfig_t *out_cfg)
+{
+    AppOs_LockMotion();
+    ZAxis_GetConfig(out_cfg);
+    AppOs_UnlockMotion();
+}
+
+HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg)
+{
+    AppOs_LockMotion();
+    HAL_StatusTypeDef ret = ZAxis_SetConfig(cfg);
+    AppOs_UnlockMotion();
+    return ret;
 }
 
 /* ======================== 内部电机使能与急停 ======================== */
@@ -974,7 +1032,7 @@ static void SetAllEnable(uint8_t enable)
         Homing_Abort(0U, NULL);
         MotionTraj_GotoForceIdle();
         ResetHoldMotionState(1U);
-        ZAxis_AbortAll(now, 0U);
+        ZAxis_AbortAll(now, 0U, NULL);
         CoreXYKin_ClearPendingReanchor();
 
         if (Emm42Motor_IsAnyEnabled() != 0U)

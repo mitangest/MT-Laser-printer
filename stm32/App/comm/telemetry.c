@@ -84,16 +84,50 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
     UpdateVelocityEstimate(snap, now);
     uint16_t out_rpm = (snap->rt_rpm != 0U) ? snap->rt_rpm : s_rt_rpm_est;
 
-    char sx[16], sy[16], svx[16], svy[16], sspd[16], szt[16];
+    char sx[16], sy[16], svx[16], svy[16], sspd[16], szt[16], szm[16], szc[12], szp[16];
     FormatFixed1(sx,   sizeof(sx),   snap->x_mm);
     FormatFixed1(sy,   sizeof(sy),   snap->y_mm);
     FormatFixed1(svx,  sizeof(svx),  s_rt_vx_mms);
     FormatFixed1(svy,  sizeof(svy),  s_rt_vy_mms);
     FormatFixed1(sspd, sizeof(sspd), s_rt_spd_mms);
     FormatFixed1(szt,  sizeof(szt),  snap->z_turns);
+    FormatFixed1(szm,  sizeof(szm),  snap->z_mm);
 
-    const char *zs_str = (snap->z_hold_dir == Z_HOLD_UP) ? "UP" :
-                         ((snap->z_hold_dir == Z_HOLD_DOWN) ? "DN" : "IDLE");
+    if (snap->z_current_valid != 0U)
+    {
+        (void)snprintf(szc, sizeof(szc), "%u", (unsigned)snap->z_current_ma);
+    }
+    else
+    {
+        (void)snprintf(szc, sizeof(szc), "NA");
+    }
+
+    if (snap->z_probe_valid != 0U)
+    {
+        FormatFixed1(szp, sizeof(szp), snap->z_probe_mm);
+    }
+    else
+    {
+        (void)snprintf(szp, sizeof(szp), "NA");
+    }
+
+    const char *zs_str = "IDLE";
+    if (snap->z_op_mode == Z_OP_HOME)
+    {
+        zs_str = "HOME";
+    }
+    else if (snap->z_op_mode == Z_OP_PROBE)
+    {
+        zs_str = "PROBE";
+    }
+    else if (snap->z_hold_dir == Z_HOLD_UP)
+    {
+        zs_str = "UP";
+    }
+    else if (snap->z_hold_dir == Z_HOLD_DOWN)
+    {
+        zs_str = "DN";
+    }
 
     AppRgbSnapshot_t rgb;
     AppRgb_GetSnapshot(&rgb);
@@ -121,7 +155,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZS=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZM=%s,ZS=%s,ZH=%u,ZC=%s,ZP=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
@@ -132,7 +166,11 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         (unsigned)snap->y_limit_hit,
         (snap->state_code != NULL) ? snap->state_code : "IDLE",
         szt,
+        szm,
         zs_str,
+        (unsigned)snap->z_homed_ok,
+        szc,
+        szp,
         (unsigned)BspReservedIO_GetLaserDuty(),
         (unsigned)BspReservedIO_GetFanEnable(),
         AppRgb_ModeName(rgb.mode),
@@ -205,7 +243,7 @@ void Telemetry_Tick(uint32_t now)
     Motion_GetSnapshot(&snap);
 
     uint8_t motion_busy = ((snap.hold_dir != COORD_HOLD_NONE) ||
-                           (snap.z_hold_dir != Z_HOLD_NONE) ||
+                           (snap.z_active != 0U) ||
                            (snap.goto_active != 0U) ||
                            (snap.homing_active != 0U)) ? 1U : 0U;
 

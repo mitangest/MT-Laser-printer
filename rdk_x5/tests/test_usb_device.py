@@ -59,10 +59,12 @@ class Port:
         if command == "HELLO":
             extra = ",PROTO=3,WINDOW=1"
         elif command == "INFO":
-            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1"
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,Z_PITCH=12.0"
+        elif command == "Z_CFG" or command.startswith("Z_CFG="):
+            extra = ",HRPM=45,HMA=850,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=550,PMS=60,PMAX=180.0,PRET=3.0,PITCH=12.0"
         op = command.split("=", 1)[0]
         self.data += frame(f"ACK,{seq},{op}{extra}")
-        self.data += frame("TEL,X=10,Y=20,ZT=0,EN=1,ORG=1,XH=1,YH=1,XL=0,YL=0,STATE=IDLE,ZS=IDLE,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE,TEMP=24.6")
+        self.data += frame("TEL,X=10,Y=20,ZT=0,ZM=0.0,EN=1,ORG=1,XH=1,YH=1,XL=0,YL=0,STATE=IDLE,ZS=IDLE,ZH=0,ZC=345,ZP=NA,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE,TEMP=24.6")
         return len(wire)
 
     def close(self):
@@ -174,9 +176,12 @@ class ControllerTests(unittest.TestCase):
         self.controller = DeviceController(clock=self.clock)
         self.controller.link = UsbLink(self.port, self.controller._frame, self.clock)
         self.controller.connected_at = self.clock()
-        self.controller._update(connection="ready", info={"LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1"},
+        self.controller._update(connection="ready",
+                                info={"LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
+                                      "Z_CUR": "1", "Z_PITCH": "12.0"},
                                 telemetry={"ORG": "1", "XH": "1", "YH": "1", "XL": "0", "YL": "0",
-                                           "STATE": "IDLE", "ZS": "IDLE",
+                                           "STATE": "IDLE", "ZS": "IDLE", "ZM": "0.0", "ZH": "0",
+                                           "ZC": "345", "ZP": "NA",
                                            "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE", "TEMP": "24.6"},
                                 telemetry_at=self.clock())
         self.controller.pulse()
@@ -364,6 +369,37 @@ class ControllerTests(unittest.TestCase):
         self.controller.state["telemetry"]["STATE"] = "IDLE"
         self.controller._update(info={"HW": "STM32F407VE", "LIM": "0"})
         self.assertFalse(self.controller.home_xy("XY"))
+
+    def test_z_current_homing_probing_and_config(self):
+        last_cmd = lambda: ",".join(p.decode_text(self.port.writes[-1])[2:])
+        self.assertTrue(self.controller.home_z())
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "Z_HOME")
+        self.assertTrue(self.controller.probe_z())
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "Z_PROBE")
+        self.assertTrue(self.controller.query_z_config())
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "Z_CFG")
+        snap = self.controller.snapshot()
+        self.assertEqual(snap["z_config"]["HRPM"], 45)
+        self.assertEqual(snap["z_config"]["PMA"], 550)
+        self.assertEqual(snap["z_config"]["PRET"], 3.0)
+        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=900, PMA=520, PRET=2.5))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=900,PMA=520,PRET=2.5")
+        self.assertFalse(self.controller.set_z_config(HMA=50))
+        self.assertFalse(self.controller.set_z_config(UNKNOWN=1))
+        # Z 运动期间拒绝发新命令
+        self.controller.state["telemetry"]["ZS"] = "PROBE"
+        self.assertFalse(self.controller.probe_z())
+        self.assertFalse(self.controller.home_z())
+        self.assertFalse(self.controller.set_z_config(PMA=500))
+        self.controller.state["telemetry"]["ZS"] = "IDLE"
+        self.controller._update(info={"HW": "STM32F407VE", "Z_CUR": "0"})
+        self.assertFalse(self.controller.home_z())
+        self.assertFalse(self.controller.probe_z())
+        self.assertFalse(self.controller.query_z_config())
 
 
 if __name__ == "__main__":

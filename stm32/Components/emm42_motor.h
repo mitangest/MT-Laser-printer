@@ -37,8 +37,17 @@ HAL_StatusTypeDef Emm42Motor_ToggleRun(MotorId_t id);
 
 /* 查询与辅助命令 */
 HAL_StatusTypeDef Emm42Motor_ReadStatusFlags(MotorId_t id);
+HAL_StatusTypeDef Emm42Motor_ReadPhaseCurrent(MotorId_t id);
+HAL_StatusTypeDef Emm42Motor_ReadSpeed(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ReadPosition(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ReadConfig(MotorId_t id);
+HAL_StatusTypeDef Emm42Motor_ReadOriginFlags(MotorId_t id);
+HAL_StatusTypeDef Emm42Motor_ModifyOriginConfig(MotorId_t id, uint8_t save_flash, uint8_t o_mode,
+                                                uint8_t logical_dir, uint16_t o_vel, uint32_t o_tm_ms,
+                                                uint16_t sl_vel, uint16_t sl_ma, uint16_t sl_ms,
+                                                uint8_t pot_en);
+HAL_StatusTypeDef Emm42Motor_TriggerOrigin(MotorId_t id, uint8_t o_mode, uint8_t sync_flag);
+HAL_StatusTypeDef Emm42Motor_InterruptOrigin(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ClearPosition(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ClearStall(MotorId_t id);
 

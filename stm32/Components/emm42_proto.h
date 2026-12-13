@@ -19,14 +19,32 @@ extern "C" {
 #define EMM_CMD_ERROR_REPLY         0x00U
 #define EMM_CMD_CLEAR_POS           0x0AU
 #define EMM_CMD_CLEAR_STALL         0x0EU
+#define EMM_CMD_READ_ORIGIN_CFG     0x22U
+#define EMM_CMD_READ_PHASE_CUR      0x27U
+#define EMM_CMD_READ_SPEED          0x35U
 #define EMM_CMD_READ_POS            0x36U
 #define EMM_CMD_READ_FLAGS          0x3AU
+#define EMM_CMD_READ_ORIGIN_FLAGS   0x3BU
 #define EMM_CMD_READ_CONFIG         0x42U
+#define EMM_CMD_MODIFY_ORIGIN_CFG   0x4CU
+#define EMM_CMD_TRIGGER_ORIGIN      0x9AU
+#define EMM_CMD_INTERRUPT_ORIGIN    0x9CU
 #define EMM_CMD_ENABLE_CTRL         0xF3U
 #define EMM_CMD_VEL_CTRL            0xF6U
 #define EMM_CMD_POS_BYPASS_V2       0xFBU
 #define EMM_CMD_POS_CTRL            0xFDU
 #define EMM_CMD_STOP_NOW            0xFEU
+
+/* 原点回零模式与标志位（0x9A / 0x3B） */
+#define EMM_ORIGIN_MODE_NEAREST     0x00U
+#define EMM_ORIGIN_MODE_DIR         0x01U
+#define EMM_ORIGIN_MODE_SENLESS     0x02U   /* 多圈无限位碰撞回零 */
+#define EMM_ORIGIN_MODE_ENDSTOP     0x03U
+
+#define EMM_ORIGIN_FLAG_ENC_READY   0x01U
+#define EMM_ORIGIN_FLAG_CAL_READY   0x02U
+#define EMM_ORIGIN_FLAG_HOMING      0x04U
+#define EMM_ORIGIN_FLAG_FAILED      0x08U
 
 /* 应答状态码 */
 #define EMM_STATUS_OK               0x02U
@@ -35,7 +53,10 @@ extern "C" {
 #define EMM_STATUS_BAD_FORMAT       0xEEU
 
 /* 固定长度定义 */
+#define EMM_PHASE_CUR_RESP_LEN      5U
+#define EMM_SPEED_RESP_LEN          6U
 #define EMM_POS_RESP_LEN            8U
+#define EMM_ORIGIN_CFG_RESP_LEN     18U
 #define EMM_CONFIG_RESP_LEN         33U
 #define EMM_CONFIG_PARAM_COUNT      21U
 
@@ -51,8 +72,18 @@ uint16_t EmmProto_PackPosPulses(uint8_t *out_buf, Emm42_Protocol_t proto, uint8_
                                 uint8_t hw_dir, uint16_t rpm, uint8_t acc,
                                 uint32_t pulses, uint32_t ppr, uint8_t is_absolute);
 uint16_t EmmProto_PackReadFlags(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackReadPhaseCurrent(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackReadSpeed(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadPos(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadConfig(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackReadOriginConfig(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackReadOriginFlags(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackModifyOriginConfig(uint8_t *out_buf, uint8_t addr, uint8_t save_flash,
+                                         uint8_t o_mode, uint8_t hw_dir, uint16_t o_vel,
+                                         uint32_t o_tm_ms, uint16_t sl_vel, uint16_t sl_ma,
+                                         uint16_t sl_ms, uint8_t pot_en);
+uint16_t EmmProto_PackTriggerOrigin(uint8_t *out_buf, uint8_t addr, uint8_t o_mode, uint8_t sync_flag);
+uint16_t EmmProto_PackInterruptOrigin(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackClearPos(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackClearStall(uint8_t *out_buf, uint8_t addr);
 

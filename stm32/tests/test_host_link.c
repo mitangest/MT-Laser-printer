@@ -20,6 +20,19 @@ static uint8_t connect_event, disconnect_event, overflow_event, telemetry_enable
 static uint8_t fan_state, reserved_io_ready = 1;
 static uint16_t laser_duty;
 static unsigned all_off_calls, urgent_telem_calls;
+static ZCurrentConfig_t z_cfg = {
+    .home_rpm = Z_HOME_DEFAULT_RPM,
+    .home_sl_rpm = Z_HOME_DEFAULT_SL_RPM,
+    .home_sl_ma = Z_HOME_DEFAULT_SL_MA,
+    .home_sl_ms = Z_HOME_DEFAULT_SL_MS,
+    .home_timeout_ms = Z_HOME_DEFAULT_TIMEOUT_MS,
+    .home_backoff_mm = Z_HOME_DEFAULT_BACKOFF_MM,
+    .probe_rpm = Z_PROBE_DEFAULT_RPM,
+    .probe_ma = Z_PROBE_DEFAULT_MA,
+    .probe_ms = Z_PROBE_DEFAULT_MS,
+    .probe_max_mm = Z_PROBE_DEFAULT_MAX_MM,
+    .probe_retract_mm = Z_PROBE_DEFAULT_RETRACT_MM
+};
 static char input[4096], output[8192];
 static size_t input_len, input_pos, output_len;
 
@@ -60,6 +73,17 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now) {
 void Motion_MarkUserInteracted(void) {}
 void Motion_GetSnapshot(MotionSnapshot_t *out) { memset(out,0,sizeof(*out)); }
 uint8_t Motion_IsAllEnabled(void) { return 0; }
+void Motion_GetZConfig(ZCurrentConfig_t *out_cfg) { if (out_cfg) *out_cfg = z_cfg; }
+HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg) {
+    if (!cfg || cfg->home_rpm < Z_HOME_MIN_RPM || cfg->home_rpm > Z_HOME_MAX_RPM ||
+        cfg->home_sl_ma < Z_HOME_MIN_SL_MA || cfg->home_sl_ma > Z_HOME_MAX_SL_MA ||
+        cfg->probe_ma < Z_PROBE_MIN_MA || cfg->probe_ma > Z_PROBE_MAX_MA ||
+        cfg->probe_retract_mm < 0.0f || cfg->probe_retract_mm > Z_PROBE_MAX_RETRACT_MM) {
+        return HAL_ERROR;
+    }
+    z_cfg = *cfg;
+    return HAL_OK;
+}
 void Telemetry_SetEnabled(uint8_t value) { telemetry_enabled=value; }
 void Telemetry_RequestUrgent(void) { urgent_telem_calls++; }
 void Telemetry_ForceSendNow(void) {}
@@ -138,9 +162,9 @@ int main(void) {
     clear_output(); send_command(16,"SHAPE=3"); assert(strstr(output,"NAK,16,CMD,2,UNKNOWN"));
     clear_output(); send_command(17,"PRINT_BEGIN=1"); assert(strstr(output,"UNKNOWN"));
     assert(moves==previous_moves && stops==before);
-    /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP & XY HOME capability. */
+    /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1"));
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"Z_PITCH=12.0"));
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -168,21 +192,30 @@ int main(void) {
     clear_output(); send_command(38,"RGB=SOLID,256,0,0"); assert(strstr(output,"NAK,38,RGB,3,BAD_RGB_ARG"));
     clear_output(); send_command(39,"RGB=BAD"); assert(strstr(output,"NAK,39,RGB,3,BAD_RGB_ARG"));
     clear_output(); send_command(40,"LASER=300"); assert(laser_duty==300 && fan_state==1);
-    /* HOME 自动回零前强制关光，仅允许 XY/X/Y（拒绝 Z） */
-    clear_output(); send_command(41,"HOME=Z"); assert(strstr(output,"NAK,41,HOME,3,EXPECT_XY_X_Y") && laser_duty==300);
-    clear_output(); send_command(42,"HOME=XY"); assert(strstr(output,"ACK,42,HOME,AXES=XY") && laser_duty==0 && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
-    clear_output(); send_command(43,"HOME"); assert(strstr(output,"ACK,43,HOME,AXES=XY") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
-    clear_output(); send_command(44,"HOME=X"); assert(strstr(output,"ACK,44,HOME,AXES=X") && last_motion.param_u8==HOME_AXES_X);
-    clear_output(); send_command(45,"LASER=300"); assert(laser_duty==300 && fan_state==1);
+    /* HOME 自动回零前强制关光，支持 XY/X/Y/Z，拒绝非法参数 */
+    clear_output(); send_command(41,"HOME=BAD"); assert(strstr(output,"NAK,41,HOME,3,EXPECT_XY_X_Y_Z") && laser_duty==300);
+    clear_output(); send_command(42,"HOME=Z"); assert(strstr(output,"ACK,42,HOME,AXES=Z") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
+    clear_output(); send_command(43,"LASER=250"); assert(laser_duty==250);
+    clear_output(); send_command(44,"Z_HOME"); assert(strstr(output,"ACK,44,Z_HOME,RPM=40,MA=800,MS=60") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
+    clear_output(); send_command(45,"LASER=250"); assert(laser_duty==250);
+    clear_output(); send_command(46,"Z_PROBE"); assert(strstr(output,"ACK,46,Z_PROBE,RPM=25,MA=600,MS=60,RET=2.0") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_PROBE);
+    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=800,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=600,PMS=60,PMAX=180.0,PRET=2.0,PITCH=12.0"));
+    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=950,PMA=500,PRET=3.5"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=950,") && strstr(output,"PMA=500") && strstr(output,"PRET=3.5"));
+    clear_output(); send_command(49,"Z_CFG=HRPM=65576"); assert(strstr(output,"NAK,49,Z_CFG,3,Z_CFG_RANGE"));
+    clear_output(); send_command(50,"Z_CFG=BADKEY=10"); assert(strstr(output,"NAK,50,Z_CFG,3,UNKNOWN_Z_KEY"));
+    clear_output(); send_command(51,"HOME=XY"); assert(strstr(output,"ACK,51,HOME,AXES=XY") && laser_duty==0 && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
+    clear_output(); send_command(52,"HOME"); assert(strstr(output,"ACK,52,HOME,AXES=XY") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
+    clear_output(); send_command(53,"HOME=X"); assert(strstr(output,"ACK,53,HOME,AXES=X") && last_motion.param_u8==HOME_AXES_X);
+    clear_output(); send_command(54,"LASER=300"); assert(laser_duty==300 && fan_state==1);
     tick+=1000; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
     {
         AppRgbSnapshot_t rs;
         AppRgb_GetSnapshot(&rs);
         assert(rs.estop_latched==1U);
     }
-    send_command(46,"HELLO"); send_command(47,"FAN=1"); send_command(48,"LASER=150");
+    send_command(55,"HELLO"); send_command(56,"FAN=1"); send_command(57,"LASER=150");
     assert(laser_duty==150 && fan_state==1);
     disconnect_event=1; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan/rgb/home interlocks and disconnect passed");
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan/rgb/home/z-cur interlocks and disconnect passed");
     return 0;
 }

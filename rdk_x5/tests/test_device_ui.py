@@ -156,6 +156,43 @@ class UiTests(unittest.TestCase):
         self.assertIn("回零中", self.window.badge.text())
         self.assertFalse(self.window.home_button.isEnabled())
 
+    def test_control_page_z_current_homing_and_tune_dialog(self):
+        from mt_laser_device.ui import ZAxisConfigDialog
+        self.window.change_page(0)
+        self.app.processEvents()
+        self.window.refresh()
+        self.assertEqual(self.window.z_current_badge.text(), "345 mA")
+        self.assertTrue(self.window.z_home_button.isEnabled())
+        self.assertTrue(self.window.z_tune_button.isEnabled())
+        self.assertIn("12 mm/圈", self.window.z_status_label.text())
+        # 触发 Z 向上回零
+        self.window.confirm = lambda *_: True
+        self.window.home_z()
+        self.window.refresh()
+        self.assertEqual(self.controller.snapshot()["telemetry"]["ZH"], "1")
+        self.assertIn("已回零", self.window.z_status_label.text())
+        # 打开 Z 轴调试弹窗，调参并执行向下测料板高度调试
+        dialog = ZAxisConfigDialog(self.controller, self.window)
+        try:
+            dialog._nudge("HMA", 50, 200, 2800, False)
+            dialog._nudge("PMA", -50, 150, 2800, False)
+            self.assertTrue(dialog.apply_config())
+            self.assertEqual(self.controller.snapshot()["z_config"]["HMA"], 850)
+            self.assertEqual(self.controller.snapshot()["z_config"]["PMA"], 550)
+            self.assertTrue(dialog._run_probe())
+            self.window.refresh()
+            dialog._refresh_live()
+            self.assertIn("-36.4 mm", self.window.z_status_label.text())
+            self.assertIn("-36.4 mm", dialog.live_probe_label.text())
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+        # Z 回零/测高进行中徽章状态与按钮互斥
+        self.controller.state["telemetry"]["ZS"] = "PROBE"
+        self.window.refresh()
+        self.assertIn("Z 测高中", self.window.badge.text())
+        self.assertFalse(self.window.z_home_button.isEnabled())
+
     def test_sleep_covers_screen_and_wakes_on_touch(self):
         self.window.enter_sleep()
         self.app.processEvents()

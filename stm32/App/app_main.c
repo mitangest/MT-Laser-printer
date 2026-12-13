@@ -154,7 +154,7 @@ void App_TaskLed(void)
         MotionSnapshot_t snap;
         Motion_GetSnapshot(&snap);
         uint8_t motion_active = ((snap.hold_dir != COORD_HOLD_NONE) ||
-                                 (snap.z_hold_dir != Z_HOLD_NONE) ||
+                                 (snap.z_active != 0U) ||
                                  (snap.goto_active != 0U) ||
                                  (snap.homing_active != 0U)) ? 1U : 0U;
 

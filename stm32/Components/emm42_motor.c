@@ -211,10 +211,36 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                     }
                 }
             }
+            else if (obj->frame_buf[1] == EMM_CMD_READ_PHASE_CUR)
+            {
+                obj->state.phase_current_ma    = (uint16_t)(((uint16_t)obj->frame_buf[2] << 8) |
+                                                            (uint16_t)obj->frame_buf[3]);
+                obj->state.phase_current_valid = 1U;
+                obj->state.phase_current_seq++;
+                obj->state.phase_current_tick  = now;
+                obj->bad_fmt_streak            = 0U;
+            }
+            else if (obj->frame_buf[1] == EMM_CMD_READ_SPEED)
+            {
+                uint16_t mag = (uint16_t)(((uint16_t)obj->frame_buf[3] << 8) | (uint16_t)obj->frame_buf[4]);
+                int16_t  sv  = (mag > 32767U) ? 32767 : (int16_t)mag;
+                obj->state.rt_speed_rpm = (obj->frame_buf[2] != 0U) ? (int16_t)(-sv) : sv;
+                obj->bad_fmt_streak     = 0U;
+            }
+            else if (obj->frame_buf[1] == EMM_CMD_READ_ORIGIN_CFG)
+            {
+                obj->bad_fmt_streak = 0U;
+            }
             else if (obj->frame_buf[1] == EMM_CMD_READ_POS)
             {
-                obj->state.pos_valid = 1U;
-                obj->bad_fmt_streak  = 0U;
+                uint32_t mag = ((uint32_t)obj->frame_buf[3] << 24) |
+                               ((uint32_t)obj->frame_buf[4] << 16) |
+                               ((uint32_t)obj->frame_buf[5] << 8)  |
+                               (uint32_t)obj->frame_buf[6];
+                int32_t sv = (mag > 0x7FFFFFFFUL) ? (int32_t)0x7FFFFFFFL : (int32_t)mag;
+                obj->state.rt_pos_raw = (obj->frame_buf[2] != 0U) ? -sv : sv;
+                obj->state.pos_valid  = 1U;
+                obj->bad_fmt_streak   = 0U;
             }
             else
             {
@@ -222,9 +248,28 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
 
                 if (obj->frame_buf[1] == EMM_CMD_READ_FLAGS)
                 {
-                    obj->state.hw_enabled_flag  = (obj->frame_buf[2] & 0x01U) ? 1U : 0U;
-                    obj->state.in_position_flag = (obj->frame_buf[2] & 0x02U) ? 1U : 0U;
-                    obj->bad_fmt_streak         = 0U;
+                    obj->state.hw_enabled_flag    = (obj->frame_buf[2] & 0x01U) ? 1U : 0U;
+                    obj->state.in_position_flag   = (obj->frame_buf[2] & 0x02U) ? 1U : 0U;
+                    obj->state.stall_flag         = (obj->frame_buf[2] & 0x04U) ? 1U : 0U;
+                    obj->state.stall_protect_flag = (obj->frame_buf[2] & 0x08U) ? 1U : 0U;
+                    obj->bad_fmt_streak           = 0U;
+                }
+                else if (obj->frame_buf[1] == EMM_CMD_READ_ORIGIN_FLAGS)
+                {
+                    obj->state.origin_flags       = obj->frame_buf[2];
+                    obj->state.origin_flags_valid = 1U;
+                    obj->state.origin_flags_seq++;
+                    obj->state.origin_flags_tick  = now;
+                    obj->bad_fmt_streak           = 0U;
+                }
+                else if ((obj->frame_buf[1] == EMM_CMD_MODIFY_ORIGIN_CFG) ||
+                         (obj->frame_buf[1] == EMM_CMD_TRIGGER_ORIGIN) ||
+                         (obj->frame_buf[1] == EMM_CMD_INTERRUPT_ORIGIN))
+                {
+                    obj->state.origin_cmd_code   = obj->frame_buf[1];
+                    obj->state.origin_cmd_status = obj->frame_buf[2];
+                    obj->state.origin_cmd_seq++;
+                    obj->bad_fmt_streak          = 0U;
                 }
                 else if ((obj->frame_buf[1] == EMM_CMD_POS_CTRL) &&
                          (obj->frame_buf[2] == EMM_STATUS_IN_POS))
@@ -479,6 +524,22 @@ HAL_StatusTypeDef Emm42Motor_ReadStatusFlags(MotorId_t id)
     return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
 }
 
+HAL_StatusTypeDef Emm42Motor_ReadPhaseCurrent(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[4];
+    uint16_t len = EmmProto_PackReadPhaseCurrent(cmd, s_motors[id].state.addr);
+    return BspUart_SendAsyncIT(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ReadSpeed(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[4];
+    uint16_t len = EmmProto_PackReadSpeed(cmd, s_motors[id].state.addr);
+    return BspUart_SendAsyncIT(s_motors[id].uart_ch, cmd, len);
+}
+
 HAL_StatusTypeDef Emm42Motor_ReadPosition(MotorId_t id)
 {
     if (id >= MOTOR_COUNT) return HAL_ERROR;
@@ -493,6 +554,44 @@ HAL_StatusTypeDef Emm42Motor_ReadConfig(MotorId_t id)
     uint8_t cmd[6];
     uint16_t len = EmmProto_PackReadConfig(cmd, s_motors[id].state.addr);
     return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ReadOriginFlags(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[4];
+    uint16_t len = EmmProto_PackReadOriginFlags(cmd, s_motors[id].state.addr);
+    return BspUart_SendAsyncIT(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ModifyOriginConfig(MotorId_t id, uint8_t save_flash, uint8_t o_mode,
+                                                uint8_t logical_dir, uint16_t o_vel, uint32_t o_tm_ms,
+                                                uint16_t sl_vel, uint16_t sl_ma, uint16_t sl_ms,
+                                                uint8_t pot_en)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    MotorObj_t *obj = &s_motors[id];
+    uint8_t hw_dir  = MapHwDir(obj, logical_dir);
+    uint8_t cmd[24];
+    uint16_t len = EmmProto_PackModifyOriginConfig(cmd, obj->state.addr, save_flash, o_mode,
+                                                   hw_dir, o_vel, o_tm_ms, sl_vel, sl_ma, sl_ms, pot_en);
+    return BspUart_SendBlocking(obj->uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_TriggerOrigin(MotorId_t id, uint8_t o_mode, uint8_t sync_flag)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[6];
+    uint16_t len = EmmProto_PackTriggerOrigin(cmd, s_motors[id].state.addr, o_mode, sync_flag);
+    return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_InterruptOrigin(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[6];
+    uint16_t len = EmmProto_PackInterruptOrigin(cmd, s_motors[id].state.addr);
+    return BspUart_SendUrgent(s_motors[id].uart_ch, cmd, len);
 }
 
 HAL_StatusTypeDef Emm42Motor_ClearPosition(MotorId_t id)

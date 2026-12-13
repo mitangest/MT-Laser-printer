@@ -11,6 +11,61 @@ from .protocol import APP_PID, BOOT_PID, validate_image
 from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkError, Rejected, Interrupted
 
 
+DEFAULT_Z_CONFIG = {
+    "HRPM": 40,
+    "HMA": 800,
+    "HMS": 60,
+    "HSLR": 300,
+    "HTMO": 20000,
+    "HBACK": 2.0,
+    "PRPM": 25,
+    "PMA": 600,
+    "PMS": 60,
+    "PMAX": 180.0,
+    "PRET": 2.0,
+    "PITCH": 12.0,
+}
+
+Z_CFG_INT_BOUNDS = {
+    "HRPM": (10, 200),
+    "HMA": (200, 2800),
+    "HMS": (20, 500),
+    "HSLR": (10, 600),
+    "HTMO": (2000, 60000),
+    "PRPM": (8, 150),
+    "PMA": (150, 2800),
+    "PMS": (20, 500),
+}
+
+Z_CFG_FLOAT_BOUNDS = {
+    "HBACK": (0.0, 20.0),
+    "PMAX": (5.0, 300.0),
+    "PRET": (0.0, 50.0),
+}
+
+
+def parse_z_config_fields(raw, base=None):
+    """解析 STM32 ACK 中的 Z_CFG 参数字段并合并到默认值。"""
+    result = dict(DEFAULT_Z_CONFIG if base is None else base)
+    if not isinstance(raw, dict):
+        return result
+    for key in Z_CFG_INT_BOUNDS:
+        if key in raw:
+            try:
+                result[key] = int(round(float(raw[key])))
+            except (TypeError, ValueError):
+                pass
+    for key in ("HBACK", "PMAX", "PRET", "PITCH"):
+        if key in raw:
+            try:
+                val = float(raw[key])
+                if math.isfinite(val):
+                    result[key] = round(val, 1)
+            except (TypeError, ValueError):
+                pass
+    return result
+
+
 def parse_rgb_telemetry(raw):
     """解析 STM32 遥测中的 RGB=<MODE>-<RRGGBB>-<BRI>-<OVR> 字段。"""
     default = {"mode": "AUTO", "hex": "1E9E6E", "r": 30, "g": 158, "b": 110, "bri": 90, "override": "NONE"}
@@ -60,6 +115,7 @@ class DeviceController:
         self.upgrade = None
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
+                          z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=0,
                           inhibited=False, busy=False, progress=0, upgrade_done=False,
                           sleeping=False)
         self.log = deque(maxlen=300)
@@ -113,6 +169,28 @@ class DeviceController:
                 self._message(f"自动回零已中止（{detail or 'STOP'}）")
             elif code == "HARD_LIMIT":
                 self._message(f"触发硬件限位保护（{detail or 'XY'}），已停机")
+            elif code == "Z_HOME_START":
+                self._message(f"正在执行 Z 轴向上碰撞回零（{detail or '0x9A'}）…")
+            elif code == "Z_HOME_DONE":
+                kv = fields(frame[2:])
+                ma_tag = f"（峰值 {kv['MA']} mA）" if "MA" in kv else ""
+                self._message(f"Z 轴向上回零完成，已设顶部零点{ma_tag}")
+            elif code == "Z_HOME_FAIL":
+                self._message(f"Z 轴向上回零失败：{detail or '请检查电机与碰撞阈值'}")
+            elif code == "Z_HOME_ABORT":
+                self._message(f"Z 轴向上回零已中止（{detail or 'STOP'}）")
+            elif code == "Z_PROBE_START":
+                self._message(f"正在向下检测料板高度（{detail or '0x27'}）…")
+            elif code == "Z_PROBE_DONE":
+                kv = fields(frame[2:])
+                z_val = kv.get("Z", "—")
+                ma_val = kv.get("MA", "—")
+                ret_val = kv.get("RET", "0.0")
+                self._message(f"料板高度检测完成：Z={z_val} mm（峰值 {ma_val} mA，已回退 {ret_val} mm）")
+            elif code == "Z_PROBE_FAIL":
+                self._message(f"料板高度检测失败：{detail or '请检查相电流阈值与行程'}")
+            elif code == "Z_PROBE_ABORT":
+                self._message(f"料板高度检测已中止（{detail or 'STOP'}）")
             else:
                 self._message("设备事件：" + ",".join(frame[1:]))
             if code in ("LINK_TIMEOUT", "RX_OVERFLOW"):
@@ -227,6 +305,78 @@ class DeviceController:
                 self._message("当前 STM32 固件不支持限位自动回零，请先升级固件")
                 return False
         return self._submit(f"HOME={axes_up}")
+
+    def home_z(self):
+        with self.lock:
+            if self.state["info"].get("Z_CUR") != "1":
+                self._message("当前 STM32 固件不支持 Z 轴电流回零，请先升级固件")
+                return False
+        return self._submit("Z_HOME")
+
+    def probe_z(self):
+        with self.lock:
+            if self.state["info"].get("Z_CUR") != "1":
+                self._message("当前 STM32 固件不支持 Z 轴电流测高，请先升级固件")
+                return False
+        return self._submit("Z_PROBE")
+
+    def query_z_config(self):
+        with self.lock:
+            if (self.state["connection"] != "ready" or self.state["busy"] or self.state["sleeping"]
+                    or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE):
+                self._message("当前不可读取 Z 轴参数")
+                return False
+            if self.state["info"].get("Z_CUR") != "1":
+                self._message("当前 STM32 固件不支持 Z 轴电流参数调试，请先升级固件")
+                return False
+            if self.pending is not None or self.urgent is not None:
+                self._message("上一条指令尚未完成")
+                return False
+            self.pending = ("Z_CFG", self.clock())
+            return True
+
+    def set_z_config(self, **params):
+        if not params:
+            return False
+        tokens = []
+        for raw_key, val in params.items():
+            key = str(raw_key).upper()
+            if key in Z_CFG_INT_BOUNDS:
+                lo, hi = Z_CFG_INT_BOUNDS[key]
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                    self._message(f"Z 轴参数 {key} 数值无效")
+                    return False
+                iv = int(round(val))
+                if not lo <= iv <= hi:
+                    self._message(f"Z 轴参数 {key} 超出范围 ({lo}..{hi})")
+                    return False
+                tokens.append(f"{key}={iv}")
+            elif key in Z_CFG_FLOAT_BOUNDS:
+                lo, hi = Z_CFG_FLOAT_BOUNDS[key]
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                    self._message(f"Z 轴参数 {key} 数值无效")
+                    return False
+                fv = round(float(val), 1)
+                if not lo <= fv <= hi:
+                    self._message(f"Z 轴参数 {key} 超出范围 ({lo:.1f}..{hi:.1f})")
+                    return False
+                tokens.append(f"{key}={fv:.1f}")
+            else:
+                self._message(f"未知的 Z 轴参数：{key}")
+                return False
+        cmd = "Z_CFG=" + ",".join(tokens)
+        with self.lock:
+            if not self._can_control() or self.hold or self.urgent:
+                self._message("当前不可修改 Z 轴参数，或上一条指令尚未完成")
+                return False
+            if self.state["info"].get("Z_CUR") != "1":
+                self._message("当前 STM32 固件不支持 Z 轴电流参数调试，请先升级固件")
+                return False
+            if self.state["telemetry"].get("ZS") != "IDLE":
+                self._message("Z 轴运动中，无法修改参数")
+                return False
+            self.pending = (cmd, self.clock())
+            return True
 
     def enable(self, value):
         return self._submit("EN=1" if value else "EN=0")
@@ -530,8 +680,16 @@ class DeviceController:
                 if now - pending[1] > 0.5:
                     self._message("操作已过期，未发送")
                 else:
-                    self._request(pending[0])
-                    self._message("操作已应答")
+                    reply = self._request(pending[0])
+                    if pending[0] == "Z_CFG" or pending[0].startswith("Z_CFG="):
+                        parsed = parse_z_config_fields(fields(reply[3:]) if reply and len(reply) > 3 else {},
+                                                       self.state.get("z_config"))
+                        with self.lock:
+                            self.state["z_config"] = parsed
+                            self.state["z_config_seq"] = self.state.get("z_config_seq", 0) + 1
+                        self._message("Z 轴参数已读取" if pending[0] == "Z_CFG" else "Z 轴电流参数已应用")
+                    else:
+                        self._message("操作已应答")
             finally:
                 self._update(busy=False)
         elif hold and now - self.hold_sent >= 0.13:

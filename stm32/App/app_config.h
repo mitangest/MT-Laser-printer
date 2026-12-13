@@ -66,9 +66,59 @@ extern "C" {
 #define COORD_SLOW_ZONE_MM          6.0f    /* 靠近软件边界前自动平滑降速缓触区间 */
 #define COORD_SLOW_MIN_RPM          8U      /* 贴近 0.0mm 软件下限时的最低缓触转速 */
 
-/* Z 轴丝杆长按参数 */
+/* Z 轴丝杆长按、导程标定与混合电流检测参数 */
+#define Z_LEAD_MM_PER_REV           12.0f   /* Z 轴丝杆导程：12.0 mm / 圈 */
 #define Z_HOLD_DEFAULT_RPM          60U     /* 电机3 默认转速 */
 #define Z_HOLD_MAX_RPM              300U    /* 电机3 转速上限 */
+
+/* Z 轴实时相电流 (0x27) 轮询节拍 */
+#define Z_CUR_POLL_IDLE_MS          200U    /* 空闲状态 5 Hz 轮询相电流 */
+#define Z_CUR_POLL_JOG_MS           80U     /* 手动长按期间约 12 Hz 轮询相电流（便于实机观察） */
+#define Z_CUR_STALE_MS              1200U   /* 超过该时间无新采样则遥测显示 NA */
+
+/* Z 轴向上碰撞回零（Emm42 V5.0 内置 0x9A 模式 2）默认参数 */
+#define Z_HOME_DEFAULT_RPM          40U     /* 向上回零转速 (40 RPM = 8.0 mm/s) */
+#define Z_HOME_MIN_RPM              10U
+#define Z_HOME_MAX_RPM              200U
+#define Z_HOME_DEFAULT_SL_RPM       300U    /* 驱动内置碰撞检测转速阈值 O_SL_Rpm */
+#define Z_HOME_MIN_SL_RPM           10U
+#define Z_HOME_MAX_SL_RPM           600U
+#define Z_HOME_DEFAULT_SL_MA        800U    /* 驱动内置碰撞检测相电流阈值 O_SL_Ma (mA) */
+#define Z_HOME_MIN_SL_MA            200U
+#define Z_HOME_MAX_SL_MA            2800U
+#define Z_HOME_DEFAULT_SL_MS        60U     /* 驱动内置碰撞检测持续时间 O_SL_Ms (ms) */
+#define Z_HOME_MIN_SL_MS            20U
+#define Z_HOME_MAX_SL_MS            500U
+#define Z_HOME_DEFAULT_TIMEOUT_MS   20000UL /* 驱动内置回零超时时间 O_Tmo_Ms (ms) */
+#define Z_HOME_DEFAULT_BACKOFF_MM   2.0f    /* 触顶完成后向下回退释放应力距离 (mm) */
+#define Z_HOME_MAX_BACKOFF_MM       20.0f
+#define Z_HOME_BACKOFF_RPM          25U     /* 回退释放转速 (5.0 mm/s) */
+#define Z_HOME_POLL_MS              40U     /* 回零期间交替轮询 0x3B/0x27 间隔 */
+#define Z_HOME_START_GRACE_MS       100U    /* 触发 0x9A 后等待驱动置位正在回零标志 */
+#define Z_HOME_OFFLINE_MS           800U    /* 连续无 0x3B 应答判定电机离线 */
+#define Z_HOME_SETTLE_MS            100U    /* 触顶/回退后机械稳定延时 */
+
+/* Z 轴向下测料板高度（STM32 主动 0x27 相电流检测，预留打印时使用）默认参数 */
+#define Z_PROBE_DEFAULT_RPM         25U     /* 向下测高转速 (25 RPM = 5.0 mm/s) */
+#define Z_PROBE_MIN_RPM             8U
+#define Z_PROBE_MAX_RPM             150U
+#define Z_PROBE_DEFAULT_MA          600U    /* 向下轻触相电流阈值 (mA) */
+#define Z_PROBE_MIN_MA              150U
+#define Z_PROBE_MAX_MA              2800U
+#define Z_PROBE_DEFAULT_MS          60U     /* 持续超阈值确认时间 (ms) */
+#define Z_PROBE_MIN_MS              20U
+#define Z_PROBE_MAX_MS              500U
+#define Z_PROBE_BLANK_MS            220U    /* 起步加速电流屏蔽窗，防启动尖峰误触 */
+#define Z_PROBE_DEFAULT_MAX_MM      180.0f  /* 最大下探行程保护 (mm) */
+#define Z_PROBE_MIN_MAX_MM          5.0f
+#define Z_PROBE_MAX_MAX_MM          300.0f
+#define Z_PROBE_DEFAULT_RETRACT_MM  2.0f    /* 触碰料板后默认向上回退距离 (mm) */
+#define Z_PROBE_MAX_RETRACT_MM      50.0f
+#define Z_PROBE_RETRACT_RPM         30U     /* 触碰后向上回退转速 (6.0 mm/s) */
+#define Z_PROBE_STEP_DT_MS          20U     /* 下探步进与 0x27 电流采样交错周期 (各 50 Hz) */
+#define Z_PROBE_CUR_TIMEOUT_MS      300U    /* 下探期间相电流无新采样超时保护 */
+#define Z_PROBE_TIMEOUT_MS          25000UL /* 下探总超时保护 */
+#define Z_PROBE_SETTLE_MS           80U     /* 触碰急停后机械稳定延时 */
 
 /* ======================== 4. 基础定位与 XY 自动回零参数 ======================== */
 

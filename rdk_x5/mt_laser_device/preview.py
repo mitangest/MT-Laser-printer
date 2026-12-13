@@ -1,7 +1,7 @@
 """Explicit offline UI fixture. Never opens USB or changes Wi-Fi."""
 import threading
 import time
-from .controller import DeviceController
+from .controller import DeviceController, DEFAULT_Z_CONFIG, Z_CFG_INT_BOUNDS, Z_CFG_FLOAT_BOUNDS
 from .wifi import Network
 
 
@@ -67,12 +67,15 @@ class PreviewController(DeviceController):
         self._rgb_estop = False
         self._update(connection="ready", port="/dev/ttyACM0", serial="MT24001236",
                      info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
-                           "LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1"},
-                     telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.00", "ORG": "1",
+                           "LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
+                           "Z_CUR": "1", "Z_PITCH": "12.0"},
+                     telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.0", "ZM": "0.0", "ORG": "1",
                                 "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
+                                "ZH": "0", "ZC": "345", "ZP": "NA",
                                 "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE",
                                 "TEMP": "24.6"},
+                     z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=1,
                      telemetry_at=time.monotonic(), message="预览模式 · 不连接硬件")
 
     def _sync_preview_rgb(self):
@@ -117,6 +120,64 @@ class PreviewController(DeviceController):
                 self.state["telemetry"]["ORG"] = "1"
             self._sync_preview_rgb()
         self._message(f"预览操作：{axes_up} 自动回零完成，工作原点已校准")
+        return True
+
+    def home_z(self):
+        with self.lock:
+            self.state["telemetry"]["LASER"] = "0"
+            self.state["telemetry"]["ZT"] = "0.0"
+            self.state["telemetry"]["ZM"] = "0.0"
+            self.state["telemetry"]["ZH"] = "1"
+            self.state["telemetry"]["ZP"] = "NA"
+            self.state["telemetry"]["ZC"] = "340"
+            self._sync_preview_rgb()
+        self._message("预览操作：Z 轴向上回零完成，已设顶部零点（峰值 840 mA）")
+        return True
+
+    def probe_z(self):
+        with self.lock:
+            ret_mm = float(self.state["z_config"].get("PRET", 2.0))
+            probe_mm = -36.4
+            cur_mm = probe_mm + ret_mm
+            self.state["telemetry"]["LASER"] = "0"
+            self.state["telemetry"]["ZP"] = f"{probe_mm:.1f}"
+            self.state["telemetry"]["ZM"] = f"{cur_mm:.1f}"
+            self.state["telemetry"]["ZT"] = f"{cur_mm / 12.0:.1f}"
+            self.state["telemetry"]["ZC"] = "350"
+            self._sync_preview_rgb()
+        self._message(f"预览操作：料板高度检测完成：Z={probe_mm:.1f} mm（峰值 680 mA，已回退 {ret_mm:.1f} mm）")
+        return True
+
+    def query_z_config(self):
+        with self.lock:
+            self.state["z_config_seq"] = self.state.get("z_config_seq", 0) + 1
+        self._message("预览操作：已读取 Z 轴电流参数")
+        return True
+
+    def set_z_config(self, **params):
+        if not params:
+            return False
+        updated = dict(self.state["z_config"])
+        for raw_key, val in params.items():
+            key = str(raw_key).upper()
+            if key in Z_CFG_INT_BOUNDS:
+                lo, hi = Z_CFG_INT_BOUNDS[key]
+                iv = int(round(val))
+                if not lo <= iv <= hi:
+                    return False
+                updated[key] = iv
+            elif key in Z_CFG_FLOAT_BOUNDS:
+                lo, hi = Z_CFG_FLOAT_BOUNDS[key]
+                fv = round(float(val), 1)
+                if not lo <= fv <= hi:
+                    return False
+                updated[key] = fv
+            else:
+                return False
+        with self.lock:
+            self.state["z_config"] = updated
+            self.state["z_config_seq"] = self.state.get("z_config_seq", 0) + 1
+        self._message("预览操作：Z 轴电流参数已应用")
         return True
 
     def set_fan(self, enabled):

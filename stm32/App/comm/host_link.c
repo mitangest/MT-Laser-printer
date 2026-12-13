@@ -237,9 +237,10 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[240];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
+                   (double)Z_LEAD_MM_PER_REV,
                    (double)COREXY_MAX_X_MM,
                    (double)COREXY_MAX_Y_MM,
                    (unsigned long)APP_FLASH_BASE);
@@ -641,6 +642,188 @@ static void Cmd_ZZero(uint32_t seq, const char *arg, uint32_t now)
     ReplyMotionStatus(seq, "Z_ZERO", st);
 }
 
+static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg)
+{
+    (void)snprintf(buf, sz,
+                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%.1f,PRPM=%u,PMA=%u,PMS=%u,PMAX=%.1f,PRET=%.1f,PITCH=%.1f",
+                   (unsigned)cfg->home_rpm,
+                   (unsigned)cfg->home_sl_ma,
+                   (unsigned)cfg->home_sl_ms,
+                   (unsigned)cfg->home_sl_rpm,
+                   (unsigned long)cfg->home_timeout_ms,
+                   (double)cfg->home_backoff_mm,
+                   (unsigned)cfg->probe_rpm,
+                   (unsigned)cfg->probe_ma,
+                   (unsigned)cfg->probe_ms,
+                   (double)cfg->probe_max_mm,
+                   (double)cfg->probe_retract_mm,
+                   (double)Z_LEAD_MM_PER_REV);
+}
+
+static void Cmd_ZHome(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)arg;
+    /* Z 轴向上碰撞回零前强制关光，防止带光运动 */
+    (void)BspReservedIO_SetLaserDuty(0U);
+
+    MotionCmd_t cmd = { .type = MOTION_CMD_Z_HOME };
+    HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
+    if (st == HAL_OK)
+    {
+        ZCurrentConfig_t cfg;
+        Motion_GetZConfig(&cfg);
+        char extra[64];
+        (void)snprintf(extra, sizeof(extra), "RPM=%u,MA=%u,MS=%u",
+                       (unsigned)cfg.home_rpm,
+                       (unsigned)cfg.home_sl_ma,
+                       (unsigned)cfg.home_sl_ms);
+        Telemetry_RequestUrgent();
+        HostLink_SendAck(seq, "Z_HOME", extra);
+    }
+    else
+    {
+        ReplyMotionStatus(seq, "Z_HOME", st);
+    }
+}
+
+static void Cmd_ZProbe(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)arg;
+    /* Z 轴向下测料板高度前强制关光，防止带光触碰料板 */
+    (void)BspReservedIO_SetLaserDuty(0U);
+
+    MotionCmd_t cmd = { .type = MOTION_CMD_Z_PROBE };
+    HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
+    if (st == HAL_OK)
+    {
+        ZCurrentConfig_t cfg;
+        Motion_GetZConfig(&cfg);
+        char extra[72];
+        (void)snprintf(extra, sizeof(extra), "RPM=%u,MA=%u,MS=%u,RET=%.1f",
+                       (unsigned)cfg.probe_rpm,
+                       (unsigned)cfg.probe_ma,
+                       (unsigned)cfg.probe_ms,
+                       (double)cfg.probe_retract_mm);
+        Telemetry_RequestUrgent();
+        HostLink_SendAck(seq, "Z_PROBE", extra);
+    }
+    else
+    {
+        ReplyMotionStatus(seq, "Z_PROBE", st);
+    }
+}
+
+static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    ZCurrentConfig_t cfg;
+    Motion_GetZConfig(&cfg);
+
+    if ((arg != NULL) && (arg[0] != '\0'))
+    {
+        const char *p = arg;
+        while (*p != '\0')
+        {
+            const char *eq = strchr(p, '=');
+            if ((eq == NULL) || (eq == p))
+            {
+                HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "BAD_Z_CFG");
+                return;
+            }
+            size_t klen = (size_t)(eq - p);
+            const char *val_str = eq + 1;
+            const char *next = NULL;
+
+            if ((klen == 5U && strncmp(p, "HBACK", 5U) == 0) ||
+                (klen == 4U && strncmp(p, "PMAX", 4U) == 0) ||
+                (klen == 4U && strncmp(p, "PRET", 4U) == 0))
+            {
+                float fval = 0.0f;
+                if (ParseFloatStrict(val_str, &fval, &next) == 0U)
+                {
+                    HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "BAD_Z_CFG_VAL");
+                    return;
+                }
+                if (klen == 5U)                     cfg.home_backoff_mm  = fval;
+                else if (strncmp(p, "PMAX", 4U) == 0) cfg.probe_max_mm     = fval;
+                else                                cfg.probe_retract_mm = fval;
+            }
+            else
+            {
+                int32_t ival = 0;
+                if ((ParseIntStrict(val_str, &ival, &next) == 0U) ||
+                    ((next != NULL) && (*next != '\0') && (*next != ',')))
+                {
+                    HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "BAD_Z_CFG_VAL");
+                    return;
+                }
+                if (klen == 4U && strncmp(p, "HTMO", 4U) == 0)
+                {
+                    if ((ival < 0) || (ival > 60000))
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+                        return;
+                    }
+                    cfg.home_timeout_ms = (uint32_t)ival;
+                }
+                else
+                {
+                    if ((ival < 0) || (ival > 65535))
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+                        return;
+                    }
+                    if (klen == 4U && strncmp(p, "HRPM", 4U) == 0)      cfg.home_rpm    = (uint16_t)ival;
+                    else if (klen == 3U && strncmp(p, "HMA", 3U) == 0)  cfg.home_sl_ma  = (uint16_t)ival;
+                    else if (klen == 3U && strncmp(p, "HMS", 3U) == 0)  cfg.home_sl_ms  = (uint16_t)ival;
+                    else if (klen == 4U && strncmp(p, "HSLR", 4U) == 0) cfg.home_sl_rpm = (uint16_t)ival;
+                    else if (klen == 4U && strncmp(p, "PRPM", 4U) == 0) cfg.probe_rpm   = (uint16_t)ival;
+                    else if (klen == 3U && strncmp(p, "PMA", 3U) == 0)  cfg.probe_ma    = (uint16_t)ival;
+                    else if (klen == 3U && strncmp(p, "PMS", 3U) == 0)  cfg.probe_ms    = (uint16_t)ival;
+                    else
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "UNKNOWN_Z_KEY");
+                        return;
+                    }
+                }
+            }
+
+            if ((next == NULL) || (*next == '\0'))
+            {
+                break;
+            }
+            if (*next != ',')
+            {
+                HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "BAD_Z_CFG");
+                return;
+            }
+            p = next + 1;
+            if (*p == '\0')
+            {
+                HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "BAD_Z_CFG");
+                return;
+            }
+        }
+
+        HAL_StatusTypeDef st = Motion_SetZConfig(&cfg);
+        if (st == HAL_BUSY)
+        {
+            HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BUSY, "Z_BUSY");
+            return;
+        }
+        if (st != HAL_OK)
+        {
+            HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+            return;
+        }
+        Motion_GetZConfig(&cfg);
+    }
+
+    char extra[160];
+    FormatZCfgSummary(extra, sizeof(extra), &cfg);
+    HostLink_SendAck(seq, "Z_CFG", extra);
+}
+
 static void Cmd_GotoPreset(uint32_t seq, const char *cname, float x, float y, uint16_t rpm, uint32_t now)
 {
     MotionCmd_t cmd = {
@@ -738,6 +921,24 @@ static void Cmd_XyZero(uint32_t seq, const char *arg, uint32_t now)
 
 static void Cmd_Home(uint32_t seq, const char *arg, uint32_t now)
 {
+    if (strcmp(arg, "Z") == 0)
+    {
+        /* Z 轴向上碰撞回零前强制关光，防止带光寻零 */
+        (void)BspReservedIO_SetLaserDuty(0U);
+        MotionCmd_t zcmd = { .type = MOTION_CMD_Z_HOME };
+        HAL_StatusTypeDef zst = DispatchMotion(&zcmd, now);
+        if (zst == HAL_OK)
+        {
+            Telemetry_RequestUrgent();
+            HostLink_SendAck(seq, "HOME", "AXES=Z");
+        }
+        else
+        {
+            ReplyMotionStatus(seq, "HOME", zst);
+        }
+        return;
+    }
+
     HomeAxes_t axes = HOME_AXES_XY;
     const char *label = "XY";
     if ((arg[0] == '\0') || (strcmp(arg, "XY") == 0))
@@ -757,7 +958,7 @@ static void Cmd_Home(uint32_t seq, const char *arg, uint32_t now)
     }
     else
     {
-        HostLink_SendNak(seq, "HOME", HOST_ERR_BAD_ARG, "EXPECT_XY_X_Y");
+        HostLink_SendNak(seq, "HOME", HOST_ERR_BAD_ARG, "EXPECT_XY_X_Y_Z");
         return;
     }
 
@@ -845,10 +1046,14 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "LASER=",      0U, Cmd_Laser         },
     { "RGB=",        0U, Cmd_Rgb           },
 
-    /* XY 连续/摇杆移动与 Z 轴丝杆 */
+    /* XY 连续/摇杆移动与 Z 轴丝杆（含电流回零/测高与在线参数） */
     { "HOLD=",       0U, Cmd_Hold          },
     { "Z_HOLD=",     0U, Cmd_ZHold         },
     { "Z_ZERO",      1U, Cmd_ZZero         },
+    { "Z_HOME",      1U, Cmd_ZHome         },
+    { "Z_PROBE",     1U, Cmd_ZProbe        },
+    { "Z_CFG",       1U, Cmd_ZCfg          },
+    { "Z_CFG=",      0U, Cmd_ZCfg          },
 
     /* 定点、自动回零与软件设零 */
     { "HOME",        1U, Cmd_Home          },
