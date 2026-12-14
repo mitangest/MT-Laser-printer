@@ -181,10 +181,19 @@ class DeviceController:
                 else:
                     self._message(f"{detail or 'XY'} 自动回零完成，工作原点已校准")
             elif code == "HOME_FAIL":
-                if detail == "XY_OVERCURRENT":
-                    self._message("自动回零失败：XY 触发过流保护（请检查 PB1/PB0 限位开关是否失效或卡阻）")
-                else:
-                    self._message(f"自动回零失败：{detail or '请检查限位开关与电机参数'}")
+                home_fail_map = {
+                    "XY_OVERCURRENT": "XY 触发过流保护（请检查 PB1/PB0 限位开关是否失效或卡阻）",
+                    "M1_NO_ACK": "M1 电机未应答回零运动指令（请检查 USART6 串口接线与电机供电）",
+                    "M2_NO_ACK": "M2 电机未应答回零运动指令（请检查 USART3 串口接线与电机供电）",
+                    "XY_NO_ACK": "XY 电机未应答回零运动指令（请检查电机供电与串口连线）",
+                    "X_NOT_FOUND": "X 轴走满行程未触发 PB1 限位开关",
+                    "Y_NOT_FOUND": "Y 轴走满行程未触发 PB0 限位开关",
+                    "X_TIMEOUT": "X 轴回零超时",
+                    "Y_TIMEOUT": "Y 轴回零超时",
+                    "X_STUCK": "X 轴限位开关粘连未释放",
+                    "Y_STUCK": "Y 轴限位开关粘连未释放",
+                }
+                self._message(f"自动回零失败：{home_fail_map.get(detail, detail or '请检查限位开关与电机参数')}")
             elif code == "HOME_ABORT":
                 self._message(f"自动回零已中止（{detail or 'STOP'}）")
             elif code == "HARD_LIMIT":

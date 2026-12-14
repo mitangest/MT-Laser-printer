@@ -59,6 +59,8 @@ typedef struct
     uint8_t          origin_cmd_code;
     uint8_t          origin_cmd_status;
     uint32_t         origin_cmd_seq;
+    uint8_t          pos_ack_status;
+    uint32_t         pos_ack_seq;
     int32_t          rt_pos_raw;
     int16_t          rt_speed_rpm;
     uint8_t          last_cmd;

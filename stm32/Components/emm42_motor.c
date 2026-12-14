@@ -271,11 +271,20 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                     obj->state.origin_cmd_seq++;
                     obj->bad_fmt_streak          = 0U;
                 }
-                else if ((obj->frame_buf[1] == EMM_CMD_POS_CTRL) &&
-                         (obj->frame_buf[2] == EMM_STATUS_IN_POS))
+                else if ((obj->frame_buf[1] == EMM_CMD_POS_CTRL) ||
+                         (obj->frame_buf[1] == EMM_CMD_POS_BYPASS_V2))
                 {
-                    obj->state.in_position_flag = 1U;
-                    obj->bad_fmt_streak         = 0U;
+                    if (obj->frame_buf[2] == EMM_STATUS_IN_POS)
+                    {
+                        obj->state.in_position_flag = 1U;
+                    }
+                    else if ((obj->frame_buf[2] == EMM_STATUS_OK) ||
+                             (obj->frame_buf[2] == EMM_STATUS_COND_NOT_MET))
+                    {
+                        obj->state.pos_ack_status = obj->frame_buf[2];
+                        obj->state.pos_ack_seq++;
+                    }
+                    obj->bad_fmt_streak = 0U;
                 }
                 else if (obj->frame_buf[1] != EMM_CMD_ERROR_REPLY)
                 {

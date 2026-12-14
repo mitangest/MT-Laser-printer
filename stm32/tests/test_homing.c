@@ -24,10 +24,17 @@ static unsigned         move_acc220_calls;
 static char             last_event_code[32];
 static char             last_event_detail[32];
 static uint32_t         sim_tick;
+static uint32_t         enable_delay_ms;
+static uint32_t         last_sync_tick, last_tx_tick;
+static uint8_t          has_tx_ts;
 
 uint32_t HAL_GetTick(void) { return sim_tick; }
 void HAL_Delay(uint32_t ms) { sim_tick += ms; }
 HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t ms) { (void)ch; (void)ms; return HAL_OK; }
+uint8_t BspUart_IsTxReady(BspUartCh_t ch) { (void)ch; return 1U; }
+void CoreXYKin_NoteTx(uint32_t now) { last_tx_tick = now; has_tx_ts = 1U; }
+uint8_t CoreXYKin_HasTxTimestamp(void) { return has_tx_ts; }
+uint32_t CoreXYKin_GetLastTxMs(void) { return last_tx_tick; }
 
 uint8_t BspReservedIO_IsXLimitTriggered(void)
 {
@@ -48,6 +55,9 @@ uint8_t CoreXYKin_CheckCoordDispChanged(void) { return 1U; }
 void CoreXYKin_SyncZeroAnchorHere(void)
 {
     sync_calls++;
+    last_sync_tick        = sim_tick;
+    last_tx_tick          = sim_tick;
+    has_tx_ts             = 1U;
     s_kin.abs_anchor_x_mm = s_kin.cur_x_mm;
     s_kin.abs_anchor_y_mm = s_kin.cur_y_mm;
     anchor_phys_x         = phys_x;
@@ -60,6 +70,10 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
                                               uint16_t rpm, uint8_t acc, uint8_t force_send)
 {
     (void)force_send;
+    /* 严格校验：任何 0xFD 绝不可与前序 0x0A 清零帧粘包（间隔必须 >= 5 ms） */
+    assert((uint32_t)(sim_tick - last_sync_tick) >= 5U);
+    last_tx_tick = sim_tick;
+    has_tx_ts    = 1U;
     move_calls++;
     if (acc == HOME_CURVE_ACC)
     {
@@ -78,7 +92,14 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_
     return CoreXYKin_MoveToAbsTargetMM(s_kin.cur_x_mm, s_kin.cur_y_mm, rpm, acc, force_send);
 }
 
-static void on_enable(void) { enable_calls++; }
+static void on_enable(void)
+{
+    enable_calls++;
+    if (enable_delay_ms > 0U)
+    {
+        HAL_Delay(enable_delay_ms);
+    }
+}
 static void on_stop(void)
 {
     stop_calls++;
@@ -191,7 +212,20 @@ static void reset_sim(float x, float y)
     last_event_code[0]   = '\0';
     last_event_detail[0] = '\0';
     sim_tick             = 0U;
-    HomingHooks_t hooks  = { on_enable, on_stop, on_event, on_urgent, on_rpm };
+    enable_delay_ms      = 0U;
+    last_sync_tick       = 0U;
+    last_tx_tick         = 0U;
+    has_tx_ts            = 0U;
+    HomingHooks_t hooks  = {
+        .ensure_enabled_anchored = on_enable,
+        .force_reenable_xy       = on_enable,
+        .stop_xy_motors          = on_stop,
+        .snapshot_xy_pos_ack     = NULL,
+        .check_xy_pos_ack        = NULL,
+        .notify_event            = on_event,
+        .notify_urgent           = on_urgent,
+        .update_rt_rpm           = on_rpm
+    };
     Homing_Init(&hooks);
 }
 
@@ -254,6 +288,16 @@ int main(void)
     assert(strcmp(last_event_code, "HOME_ABORT") == 0 && strcmp(last_event_detail, "ESTOP") == 0);
     assert(s_kin.x_homed_ok == 0U && s_kin.y_homed_ok == 0U && s_kin.origin_valid == 0U);
 
-    puts("homing: 2-stage CoreXY XY homing, pre-pressed backoff, stuck/missing switch guards & abort passed");
+    /* 6. 复现上电首次回零使能阻塞 19 ms：确保 0x0A 清零后仍有 >= 8 ms 纯空闲间隙才发 0xFD，严禁粘包 */
+    reset_sim(35.0f, 20.0f);
+    sim_tick        = 1000U;
+    enable_delay_ms = 19U; /* 使能后 sim_tick=1019，仅 1 ms 后即到下一个 10 ms 节拍 1020 */
+    assert(Homing_Start(HOME_AXES_XY, sim_tick) == HAL_OK);
+    step_sim(8000U);
+    assert(Homing_IsActive() == 0U);
+    assert(strcmp(last_event_code, "HOME_DONE") == 0 && strcmp(last_event_detail, "XY") == 0);
+    assert(move_calls == 8U);
+
+    puts("homing: 2-stage CoreXY XY homing, pre-pressed backoff, boot-enable gap guard, stuck/missing switch guards & abort passed");
     return 0;
 }

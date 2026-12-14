@@ -51,6 +51,12 @@ static char     evt_log[1024];
 static unsigned urgent_cnt, laser_off_cnt;
 static unsigned m3_cnt_9c, m3_cnt_fe, m3_cnt_0a;
 static uint32_t m3_last_9c_tick, m3_last_fe_tick;
+static uint32_t last_0a_tick[MOTOR_COUNT];
+static uint32_t last_f3_tick[MOTOR_COUNT];
+static uint8_t  enforce_strict_xy_uart_gap;
+static uint8_t  m1_reject_fd_cnt;
+static uint8_t  m1_drop_fd_cnt;
+static uint8_t  m1_always_drop_fd;
 
 uint32_t HAL_GetTick(void) { return sim_tick; }
 void HAL_Delay(uint32_t ms) { sim_tick += ms; }
@@ -91,10 +97,17 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
     if (cmd == EMM_CMD_CLEAR_POS)
     {
         if (id == MOTOR_3) m3_cnt_0a++;
+        last_0a_tick[id]     = sim_tick;
         sim_m[id].pos_p      = 0.0;
         sim_m[id].target_p   = 0;
         sim_m[id].cur_rpm    = 0.0;
         sim_m[id].moving     = 0U;
+        uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
+        push_rx(id, r, 4U);
+    }
+    else if (cmd == EMM_CMD_ENABLE_CTRL)
+    {
+        last_f3_tick[id] = sim_tick;
         uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
         push_rx(id, r, 4U);
     }
@@ -124,6 +137,36 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
     }
     else if (cmd == EMM_CMD_POS_CTRL)
     {
+        if ((enforce_strict_xy_uart_gap != 0U) && ((id == MOTOR_1) || (id == MOTOR_2)))
+        {
+            /* 模拟真实 Emm42 V5.0 串口帧间空闲要求：0xFD 距 0x0A < 5 ms 或距 0xF3 < 15 ms 视作粘包/未就绪直接丢弃！ */
+            if (((last_0a_tick[id] != 0U) && ((uint32_t)(sim_tick - last_0a_tick[id]) < 5U)) ||
+                ((last_f3_tick[id] != 0U) && ((uint32_t)(sim_tick - last_f3_tick[id]) < 15U)))
+            {
+                uint8_t err_r[4] = { 0x01U, EMM_CMD_ERROR_REPLY, EMM_STATUS_BAD_FORMAT, 0x6BU };
+                push_rx(id, err_r, 4U);
+                return;
+            }
+        }
+        if (id == MOTOR_1)
+        {
+            if (m1_always_drop_fd != 0U)
+            {
+                return; /* 模拟 M1 断电/断线完全无应答 */
+            }
+            if (m1_reject_fd_cnt > 0U)
+            {
+                m1_reject_fd_cnt--;
+                uint8_t rej_r[4] = { 0x01U, cmd, EMM_STATUS_COND_NOT_MET, 0x6BU };
+                push_rx(id, rej_r, 4U);
+                return;
+            }
+            if (m1_drop_fd_cnt > 0U)
+            {
+                m1_drop_fd_cnt--;
+                return; /* 模拟单帧丢失无应答 */
+            }
+        }
         uint8_t  hw_dir = buf[2];
         uint16_t rpm    = (uint16_t)(((uint16_t)buf[3] << 8) | (uint16_t)buf[4]);
         uint8_t  acc    = buf[5];
@@ -332,6 +375,10 @@ static void reset_all(void)
     urgent_cnt = laser_off_cnt = 0U;
     m3_cnt_9c = m3_cnt_fe = m3_cnt_0a = 0U;
     m3_last_9c_tick = m3_last_fe_tick = 0U;
+    memset(last_0a_tick, 0, sizeof(last_0a_tick));
+    memset(last_f3_tick, 0, sizeof(last_f3_tick));
+    enforce_strict_xy_uart_gap = 0U;
+    m1_reject_fd_cnt = m1_drop_fd_cnt = m1_always_drop_fd = 0U;
     Emm42Motor_InitAll();
     MotionHooks_t hooks = { .notify_event = on_evt, .notify_urgent = on_urgent, .laser_off = on_laser_off };
     Motion_Init(&hooks);
@@ -611,6 +658,40 @@ int main(void)
     step_all(60U);
     assert(m3_cnt_0a > prev_m3_0a);
 
-    puts("origin_guard: XYZ one-click homing, smooth streaming 0xFD, HOLD dedup, STOP hardware Z-halt, origin & XY overcurrent guards passed");
+    /* 10a. 复现重启/烧录后首次回零（M1/M2 初始未使能）且开启严格 Emm42 帧间隔校验（0x0A->0xFD >=5ms, 0xF3->0xFD >=15ms）：
+     *      确认一键回零首试即一次通过，绝不因 0x0A+0xFD 粘包导致 X 不动假走坐标 */
+    reset_all();
+    enforce_strict_xy_uart_gap = 1U;
+    MotionCmd_t home_xyz_boot = { .type = MOTION_CMD_HOME, .param_u8 = (uint8_t)HOME_AXES_XYZ, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&home_xyz_boot, sim_tick) == HAL_OK);
+    step_all(9500U);
+    Motion_GetSnapshot(&snap);
+    assert(strcmp(snap.state_code, "IDLE") == 0);
+    assert(snap.origin_valid == 1U && snap.x_homed_ok == 1U && snap.y_homed_ok == 1U && snap.z_homed_ok == 1U);
+    assert(strstr(evt_log, "HOME_DONE:XYZ;") != NULL);
+
+    /* 10b. 闭环 0xFD 应答自愈：模拟 M1 首帧 0xFD 返回 0xE2（未就绪）且次帧静默丢失 -> 自动重使能并第 3 次成功回零 */
+    reset_all();
+    enforce_strict_xy_uart_gap = 1U;
+    m1_reject_fd_cnt = 1U;
+    m1_drop_fd_cnt   = 1U;
+    MotionCmd_t home_xy_retry = { .type = MOTION_CMD_HOME, .param_u8 = (uint8_t)HOME_AXES_XY, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&home_xy_retry, sim_tick) == HAL_OK);
+    step_all(7500U);
+    Motion_GetSnapshot(&snap);
+    assert(strcmp(snap.state_code, "IDLE") == 0 && snap.origin_valid == 1U);
+    assert(strstr(evt_log, "HOME_DONE:XY;") != NULL);
+
+    /* 10c. M1 彻底离线/掉线：回零应在 < 500 ms 内快速报 HOME_FAIL:M1_NO_ACK，严禁假走坐标至 -300 mm */
+    reset_all();
+    m1_always_drop_fd = 1U;
+    assert(Motion_DispatchCmd(&home_xy_retry, sim_tick) == HAL_OK);
+    step_all(500U);
+    Motion_GetSnapshot(&snap);
+    assert(strcmp(snap.state_code, "IDLE") == 0 && snap.x_homed_ok == 0U);
+    assert(fabsf(snap.x_mm) < 0.05f); /* 绝不假走 X 坐标 */
+    assert(strstr(evt_log, "HOME_FAIL:M1_NO_ACK;") != NULL);
+
+    puts("origin_guard: XYZ one-click homing, boot-first-homing gap & 0xFD ACK retry/fail-fast, smooth 0xFD, STOP hardware Z-halt & guards passed");
     return 0;
 }

@@ -13,6 +13,10 @@
 #include <math.h>
 #include <string.h>
 
+#define HOME_STAGE_TX_GUARD_MS    8U  /* 进入阶段/0x0A 清零后到单次长目标 0xFD 的最小纯空闲间隙 */
+#define HOME_POS_ACK_TIMEOUT_MS  50U  /* 等待 M1/M2 返回 01 FD 02 6B 的闭环确认窗 */
+#define HOME_POS_ACK_MAX_RETRIES  3U  /* 偶发粘包/使能未就绪自动重使能+重试上限 */
+
 typedef enum
 {
     HOME_AXIS_NONE = 0U,
@@ -51,6 +55,10 @@ typedef struct
     uint32_t     phase_start_ms;
     uint32_t     axis_start_ms;
     uint8_t      stage_cmd_sent;
+    uint8_t      stage_ack_ok;
+    uint8_t      stage_retry_cnt;
+    uint32_t     stage_m1_ack_base;
+    uint32_t     stage_m2_ack_base;
     uint32_t     stage_cmd_ms;
     uint32_t     stage_expected_ms;
     float        stage_start_x;
@@ -171,13 +179,14 @@ static void FailHoming(const char *reason)
 
 static void BeginAxis(HomeAxisId_t axis, uint32_t now)
 {
+    (void)now;
     CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
-    s_home.cur_axis       = axis;
-    s_home.axis_start_ms  = now;
-    s_home.phase_start_ms = now;
-    s_home.stage_cmd_sent = 0U;
-    s_home.traveled_mm    = 0.0f;
-    s_home.clear_mm       = 0.0f;
+    s_home.cur_axis        = axis;
+    s_home.stage_cmd_sent  = 0U;
+    s_home.stage_ack_ok    = 0U;
+    s_home.stage_retry_cnt = 0U;
+    s_home.traveled_mm     = 0.0f;
+    s_home.clear_mm        = 0.0f;
 
     /* 回零开始前先清除该轴已标定标志，避免旧坐标软限位阻挡寻零 */
     if (axis == HOME_AXIS_X)
@@ -194,6 +203,11 @@ static void BeginAxis(HomeAxisId_t axis, uint32_t now)
     (void)BspUart_FlushTx(BSP_UART_M1, 5U);
     (void)BspUart_FlushTx(BSP_UART_M2, 5U);
 
+    /* 必须在 0x0A 清零与冲刷彻底完成后再采集真实起始时间戳，严禁使用前序使能延时前的陈旧 now */
+    uint32_t ready_ms     = HAL_GetTick();
+    s_home.axis_start_ms  = ready_ms;
+    s_home.phase_start_ms = ready_ms;
+
     /* 若启动时该轴限位已压下，直接先退离释放再进行慢速精准二次寻零 */
     if (CurrentAxisLimitHit() != 0U)
     {
@@ -206,17 +220,45 @@ static void BeginAxis(HomeAxisId_t axis, uint32_t now)
     HookUrgent();
 }
 
+static uint8_t CanDispatchStageTx(uint32_t now)
+{
+    if ((uint32_t)(now - s_home.phase_start_ms) < HOME_STAGE_TX_GUARD_MS)
+    {
+        return 0U;
+    }
+    if ((CoreXYKin_HasTxTimestamp() != 0U) &&
+        ((uint32_t)(now - CoreXYKin_GetLastTxMs()) < 5U))
+    {
+        return 0U;
+    }
+    if ((BspUart_IsTxReady(BSP_UART_M1) == 0U) ||
+        (BspUart_IsTxReady(BSP_UART_M2) == 0U))
+    {
+        return 0U;
+    }
+    return 1U;
+}
+
 /* 阶段入口下发单次连续长目标 0xFD（搭配 Emm42 原生曲线加减速 HOME_CURVE_ACC=220） */
 static uint8_t DispatchStageMove(float dir_sign, float dist_mm, uint16_t rpm, uint32_t now)
 {
+    (void)now;
     CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
     float tx = kin->cur_x_mm + ((s_home.cur_axis == HOME_AXIS_X) ? (dir_sign * dist_mm) : 0.0f);
     float ty = kin->cur_y_mm + ((s_home.cur_axis == HOME_AXIS_Y) ? (dir_sign * dist_mm) : 0.0f);
 
+    s_home.stage_m1_ack_base = 0UL;
+    s_home.stage_m2_ack_base = 0UL;
+    if (s_home.hooks.snapshot_xy_pos_ack != NULL)
+    {
+        s_home.hooks.snapshot_xy_pos_ack(&s_home.stage_m1_ack_base, &s_home.stage_m2_ack_base);
+    }
+
     if (CoreXYKin_MoveToAbsTargetMM(tx, ty, rpm, HOME_CURVE_ACC, 1U) == HAL_OK)
     {
         s_home.stage_cmd_sent    = 1U;
-        s_home.stage_cmd_ms      = now;
+        s_home.stage_ack_ok      = (s_home.hooks.check_xy_pos_ack == NULL) ? 1U : 0U;
+        s_home.stage_cmd_ms      = HAL_GetTick();
         s_home.stage_start_x     = kin->cur_x_mm;
         s_home.stage_start_y     = kin->cur_y_mm;
         s_home.stage_target_mm   = dist_mm;
@@ -226,6 +268,64 @@ static uint8_t DispatchStageMove(float dir_sign, float dist_mm, uint16_t rpm, ui
         HookSetRpm(rpm);
         return 1U;
     }
+    return 0U;
+}
+
+/* 闭环确认 M1/M2 已收到并接受 0xFD（01 FD 02 6B）；若丢帧或 0xE2 拒绝则自动重使能并重试，绝不假走坐标 */
+static uint8_t VerifyStageAckOrRetry(uint32_t now)
+{
+    if (s_home.stage_ack_ok != 0U)
+    {
+        return 1U;
+    }
+    if (s_home.hooks.check_xy_pos_ack == NULL)
+    {
+        s_home.stage_ack_ok = 1U;
+        return 1U;
+    }
+
+    uint8_t rejected = 0U;
+    uint8_t mask = s_home.hooks.check_xy_pos_ack(s_home.stage_m1_ack_base,
+                                                 s_home.stage_m2_ack_base,
+                                                 &rejected);
+    if ((mask == 0x03U) && (rejected == 0U))
+    {
+        s_home.stage_ack_ok = 1U;
+        return 1U;
+    }
+
+    if ((rejected != 0U) || ((uint32_t)(now - s_home.stage_cmd_ms) >= HOME_POS_ACK_TIMEOUT_MS))
+    {
+        if (s_home.stage_retry_cnt < HOME_POS_ACK_MAX_RETRIES)
+        {
+            s_home.stage_retry_cnt++;
+            HookStopXY();
+            (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+            (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+            HAL_Delay(3U);
+            if (s_home.hooks.force_reenable_xy != NULL)
+            {
+                s_home.hooks.force_reenable_xy();
+            }
+            else
+            {
+                HookEnsureEnabled();
+            }
+            CoreXYKin_SyncZeroAnchorHere();
+            s_home.stage_cmd_sent = 0U;
+            s_home.stage_ack_ok   = 0U;
+            s_home.traveled_mm    = 0.0f;
+            s_home.clear_mm       = 0.0f;
+            s_home.phase_start_ms = HAL_GetTick();
+            return 0U;
+        }
+
+        const char *detail = (mask == 0x02U) ? "M1_NO_ACK" :
+                             (mask == 0x01U) ? "M2_NO_ACK" : "XY_NO_ACK";
+        FailHoming(detail);
+        return 0U;
+    }
+
     return 0U;
 }
 
@@ -381,11 +481,15 @@ void Homing_Update(uint32_t now)
         float max_seek = (s_home.cur_axis == HOME_AXIS_X) ? HOME_X_SEEK_MAX_MM : HOME_Y_SEEK_MAX_MM;
         if (s_home.stage_cmd_sent == 0U)
         {
-            /* 保留 >=5 ms 串口空闲间隔（紧跟 0x0A 清零后），对齐 10 ms 节拍下发单次长目标 0xFD */
-            if ((uint32_t)(now - s_home.phase_start_ms) >= 5U)
+            /* 保留 >=8 ms 串口空闲间隔（紧跟 0x0A 清零与使能之后），对齐 10 ms 节拍下发单次长目标 0xFD */
+            if (CanDispatchStageTx(now) != 0U)
             {
                 (void)DispatchStageMove(-1.0f, max_seek, HOME_FAST_RPM, now);
             }
+            return;
+        }
+        if (VerifyStageAckOrRetry(now) == 0U)
+        {
             return;
         }
         UpdateStageProgress(-1.0f, HOME_FAST_RPM, now);
@@ -403,11 +507,13 @@ void Homing_Update(uint32_t now)
             CoreXYKin_SyncZeroAnchorHere();
             (void)BspUart_FlushTx(BSP_UART_M1, 5U);
             (void)BspUart_FlushTx(BSP_UART_M2, 5U);
-            s_home.phase          = HOME_ST_BACKOFF;
-            s_home.phase_start_ms = now;
-            s_home.stage_cmd_sent = 0U;
-            s_home.traveled_mm    = 0.0f;
-            s_home.clear_mm       = 0.0f;
+            s_home.phase           = HOME_ST_BACKOFF;
+            s_home.phase_start_ms  = HAL_GetTick();
+            s_home.stage_cmd_sent  = 0U;
+            s_home.stage_ack_ok    = 0U;
+            s_home.stage_retry_cnt = 0U;
+            s_home.traveled_mm     = 0.0f;
+            s_home.clear_mm        = 0.0f;
         }
         return;
 
@@ -415,10 +521,14 @@ void Homing_Update(uint32_t now)
     {
         if (s_home.stage_cmd_sent == 0U)
         {
-            if ((uint32_t)(now - s_home.phase_start_ms) >= 5U)
+            if (CanDispatchStageTx(now) != 0U)
             {
                 (void)DispatchStageMove(+1.0f, HOME_BACKOFF_MAX_MM, HOME_BACKOFF_RPM, now);
             }
+            return;
+        }
+        if (VerifyStageAckOrRetry(now) == 0U)
+        {
             return;
         }
         UpdateStageProgress(+1.0f, HOME_BACKOFF_RPM, now);
@@ -445,10 +555,12 @@ void Homing_Update(uint32_t now)
             CoreXYKin_SyncZeroAnchorHere();
             (void)BspUart_FlushTx(BSP_UART_M1, 5U);
             (void)BspUart_FlushTx(BSP_UART_M2, 5U);
-            s_home.phase          = HOME_ST_SLOW_SEEK;
-            s_home.phase_start_ms = now;
-            s_home.stage_cmd_sent = 0U;
-            s_home.traveled_mm    = 0.0f;
+            s_home.phase           = HOME_ST_SLOW_SEEK;
+            s_home.phase_start_ms  = HAL_GetTick();
+            s_home.stage_cmd_sent  = 0U;
+            s_home.stage_ack_ok    = 0U;
+            s_home.stage_retry_cnt = 0U;
+            s_home.traveled_mm     = 0.0f;
         }
         return;
 
@@ -465,10 +577,14 @@ void Homing_Update(uint32_t now)
         }
         if (s_home.stage_cmd_sent == 0U)
         {
-            if ((uint32_t)(now - s_home.phase_start_ms) >= 5U)
+            if (CanDispatchStageTx(now) != 0U)
             {
                 (void)DispatchStageMove(-1.0f, HOME_SLOW_MAX_MM, HOME_SLOW_RPM, now);
             }
+            return;
+        }
+        if (VerifyStageAckOrRetry(now) == 0U)
+        {
             return;
         }
         UpdateStageProgress(-1.0f, HOME_SLOW_RPM, now);
@@ -486,10 +602,12 @@ void Homing_Update(uint32_t now)
             CoreXYKin_SyncZeroAnchorHere();
             (void)BspUart_FlushTx(BSP_UART_M1, 5U);
             (void)BspUart_FlushTx(BSP_UART_M2, 5U);
-            s_home.phase          = HOME_ST_PULLOFF;
-            s_home.phase_start_ms = now;
-            s_home.stage_cmd_sent = 0U;
-            s_home.traveled_mm    = 0.0f;
+            s_home.phase           = HOME_ST_PULLOFF;
+            s_home.phase_start_ms  = HAL_GetTick();
+            s_home.stage_cmd_sent  = 0U;
+            s_home.stage_ack_ok    = 0U;
+            s_home.stage_retry_cnt = 0U;
+            s_home.traveled_mm     = 0.0f;
         }
         return;
 
@@ -497,10 +615,14 @@ void Homing_Update(uint32_t now)
     {
         if (s_home.stage_cmd_sent == 0U)
         {
-            if ((uint32_t)(now - s_home.phase_start_ms) >= 5U)
+            if (CanDispatchStageTx(now) != 0U)
             {
                 (void)DispatchStageMove(+1.0f, HOME_PULLOFF_MM, HOME_BACKOFF_RPM, now);
             }
+            return;
+        }
+        if (VerifyStageAckOrRetry(now) == 0U)
+        {
             return;
         }
         UpdateStageProgress(+1.0f, HOME_BACKOFF_RPM, now);
@@ -547,6 +669,7 @@ HAL_StatusTypeDef Homing_Start(HomeAxes_t axes, uint32_t now)
     }
 
     HookEnsureEnabled();
+    now = HAL_GetTick();
 
     s_home.active   = 1U;
     s_home.req_axes = axes;

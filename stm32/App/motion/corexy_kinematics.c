@@ -7,6 +7,7 @@
 
 #include "corexy_kinematics.h"
 #include "app_config.h"
+#include "bsp_uart_bus.h"
 #include "emm42_motor.h"
 #include <math.h>
 #include <string.h>
@@ -142,15 +143,28 @@ void CoreXYKin_SyncCmdAbsPulsesToCurrent(void)
 
 void CoreXYKin_SyncZeroAnchorHere(void)
 {
-    (void)Emm42Motor_ClearPosition(MOTOR_1);
-    (void)Emm42Motor_ClearPosition(MOTOR_2);
-    s_last_tx_ms                  = HAL_GetTick();
-    s_has_tx_ts                   = 1U;
-    s_kin.abs_anchor_x_mm         = s_kin.cur_x_mm;
-    s_kin.abs_anchor_y_mm         = s_kin.cur_y_mm;
-    s_kin.last_cmd_abs_p[MOTOR_1] = 0;
-    s_kin.last_cmd_abs_p[MOTOR_2] = 0;
-    s_kin.reanchor_after_estop_ms = 0U;
+    uint32_t now = HAL_GetTick();
+    (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+    (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+    if ((s_has_tx_ts != 0U) && ((uint32_t)(now - s_last_tx_ms) < 3U))
+    {
+        /* 与前序 0x27 / 0xF3 / 0xFE 保留 >=3 ms 串口 IDLE 间隙，防止 0x0A 粘包被驱动丢弃 */
+        HAL_Delay(3U);
+    }
+    HAL_StatusTypeDef r1 = Emm42Motor_ClearPosition(MOTOR_1);
+    HAL_StatusTypeDef r2 = Emm42Motor_ClearPosition(MOTOR_2);
+    (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+    (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+    s_last_tx_ms = HAL_GetTick();
+    s_has_tx_ts  = 1U;
+    if ((r1 == HAL_OK) && (r2 == HAL_OK))
+    {
+        s_kin.abs_anchor_x_mm         = s_kin.cur_x_mm;
+        s_kin.abs_anchor_y_mm         = s_kin.cur_y_mm;
+        s_kin.last_cmd_abs_p[MOTOR_1] = 0;
+        s_kin.last_cmd_abs_p[MOTOR_2] = 0;
+        s_kin.reanchor_after_estop_ms = 0U;
+    }
 }
 
 void CoreXYKin_ScheduleReanchorAfterEstop(uint32_t now)
@@ -254,6 +268,12 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
 HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_t force_send)
 {
     return CoreXYKin_MoveToAbsTargetMM(s_kin.cur_x_mm, s_kin.cur_y_mm, rpm, acc, force_send);
+}
+
+void CoreXYKin_NoteTx(uint32_t now)
+{
+    s_last_tx_ms = now;
+    s_has_tx_ts  = 1U;
 }
 
 uint8_t CoreXYKin_HasTxTimestamp(void)

@@ -179,7 +179,7 @@ static void EnsureEnabledAndAnchored(void)
             HAL_Delay(2U);
             (void)Emm42Motor_EnableDirect(MOTOR_3, 1U);
             (void)BspUart_FlushTx(BSP_UART_M3, 5U);
-            HAL_Delay(3U);
+            HAL_Delay(12U);
         }
     }
 }

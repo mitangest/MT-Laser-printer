@@ -55,7 +55,8 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
 /* 双电机绝对脉冲闭环直达当前 (cur_x_mm, cur_y_mm) */
 HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_t force_send);
 
-/* 查询最近一次向 M1/M2 发送运动/清零串口帧的时间戳（供 0x27 中点轮询防粘包） */
+/* 记录/查询最近一次向 M1/M2 发送串口帧的时间戳（供 0x0A/0xFD/0x27 防粘包间隔判断） */
+void     CoreXYKin_NoteTx(uint32_t now);
 uint8_t  CoreXYKin_HasTxTimestamp(void);
 uint32_t CoreXYKin_GetLastTxMs(void);
 

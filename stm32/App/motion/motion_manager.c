@@ -11,6 +11,7 @@
 #include "bsp_uart_bus.h"
 #include "corexy_kinematics.h"
 #include "emm42_motor.h"
+#include "emm42_proto.h"
 #include "homing_ctrl.h"
 #include "motion_traj.h"
 #include "z_axis_ctrl.h"
@@ -276,26 +277,78 @@ static void LatchAllAbortPositions(uint32_t now)
     ZAxis_LatchAbortPosition(now);
 }
 
-/* 确保 XY 双电机已使能且完成绝对零点锚定 */
+/* 确保 XY 双电机已解除堵转、完成使能与绝对零点锚定（并留足 Emm42 上电使能稳定窗） */
 static void EnsureCoreXYEnabledAndAnchored(void)
 {
     const MotorState_t *m1 = Emm42Motor_GetState(MOTOR_1);
     const MotorState_t *m2 = Emm42Motor_GetState(MOTOR_2);
-    uint8_t was_disabled   = ((m1->enabled == 0U) || (m2->enabled == 0U)) ? 1U : 0U;
+    uint8_t has_stall      = (((m1 != NULL) && (m1->stall_protect_flag != 0U)) ||
+                              ((m2 != NULL) && (m2->stall_protect_flag != 0U))) ? 1U : 0U;
+    uint8_t was_disabled   = (((m1 == NULL) || (m1->enabled == 0U)) ||
+                              ((m2 == NULL) || (m2->enabled == 0U))) ? 1U : 0U;
+
+    if (has_stall != 0U)
+    {
+        (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+        (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+        HAL_Delay(3U);
+        if ((m1 != NULL) && (m1->stall_protect_flag != 0U)) (void)Emm42Motor_ClearStall(MOTOR_1);
+        if ((m2 != NULL) && (m2->stall_protect_flag != 0U)) (void)Emm42Motor_ClearStall(MOTOR_2);
+        (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+        (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+        CoreXYKin_NoteTx(HAL_GetTick());
+        HAL_Delay(3U);
+    }
 
     if (was_disabled != 0U)
     {
         CoreXYKin_SyncZeroAnchorHere();
-        (void)BspUart_FlushTx(BSP_UART_M1, 5U);
-        (void)BspUart_FlushTx(BSP_UART_M2, 5U);
         HAL_Delay(3U);
         (void)Emm42Motor_EnableDirect(MOTOR_1, 1U);
         (void)Emm42Motor_EnableDirect(MOTOR_2, 1U);
         (void)BspUart_FlushTx(BSP_UART_M1, 5U);
         (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+        CoreXYKin_NoteTx(HAL_GetTick());
         s_mgr.all_enabled = 1U;
-        HAL_Delay(4U);
+        /* 留足 15 ms 供 Emm42 V5.0 使能锁相并回复 01 F3 02 6B，避免后续 0x0A/0xFD 被拒 */
+        HAL_Delay(15U);
     }
+}
+
+static void ForceReenableCoreXY(void)
+{
+    Emm42Motor_ClearEnabledFlag(MOTOR_1);
+    Emm42Motor_ClearEnabledFlag(MOTOR_2);
+    EnsureCoreXYEnabledAndAnchored();
+}
+
+static void Bridge_SnapshotXYPosAck(uint32_t *m1_seq, uint32_t *m2_seq)
+{
+    const MotorState_t *m1 = Emm42Motor_GetState(MOTOR_1);
+    const MotorState_t *m2 = Emm42Motor_GetState(MOTOR_2);
+    if (m1_seq != NULL) *m1_seq = (m1 != NULL) ? m1->pos_ack_seq : 0UL;
+    if (m2_seq != NULL) *m2_seq = (m2 != NULL) ? m2->pos_ack_seq : 0UL;
+}
+
+static uint8_t Bridge_CheckXYPosAck(uint32_t m1_base, uint32_t m2_base, uint8_t *out_rejected)
+{
+    const MotorState_t *m1 = Emm42Motor_GetState(MOTOR_1);
+    const MotorState_t *m2 = Emm42Motor_GetState(MOTOR_2);
+    uint8_t mask = 0U;
+    uint8_t rej  = 0U;
+
+    if ((m1 != NULL) && (m1->pos_ack_seq != m1_base))
+    {
+        if (m1->pos_ack_status == EMM_STATUS_OK) mask |= 0x01U;
+        else rej = 1U;
+    }
+    if ((m2 != NULL) && (m2->pos_ack_seq != m2_base))
+    {
+        if (m2->pos_ack_status == EMM_STATUS_OK) mask |= 0x02U;
+        else rej = 1U;
+    }
+    if (out_rejected != NULL) *out_rejected = rej;
+    return mask;
 }
 
 /* ======================== 下属子模块回调桥接 ======================== */
@@ -309,6 +362,7 @@ static void Bridge_StopXYMotors(void)
 {
     (void)Emm42Motor_EmergencyStop(MOTOR_1);
     (void)Emm42Motor_EmergencyStop(MOTOR_2);
+    CoreXYKin_NoteTx(HAL_GetTick());
 }
 
 static void Bridge_ZEvent(const char *code, const char *detail)
@@ -758,6 +812,7 @@ static void CoordHold_Update(uint32_t now)
 
     s_mgr.user_touched_enable = 1U;
     EnsureCoreXYEnabledAndAnchored();
+    now = HAL_GetTick();
 
     s_mgr.hold_dir            = want;
     s_mgr.hold_ux             = want_ux;
@@ -835,7 +890,10 @@ void Motion_Init(const MotionHooks_t *hooks)
 
     HomingHooks_t h_hooks = {
         .ensure_enabled_anchored = EnsureCoreXYEnabledAndAnchored,
+        .force_reenable_xy       = ForceReenableCoreXY,
         .stop_xy_motors          = Bridge_StopXYMotors,
+        .snapshot_xy_pos_ack     = Bridge_SnapshotXYPosAck,
+        .check_xy_pos_ack        = Bridge_CheckXYPosAck,
         .notify_event            = Bridge_HomeEvent,
         .notify_urgent           = HookNotifyUrgent,
         .update_rt_rpm           = Bridge_UpdateRtRpm
@@ -908,6 +966,7 @@ void Motion_SafetyTick(uint32_t now)
             s_mgr.last_xy_cur_poll_ms = now;
             (void)Emm42Motor_ReadPhaseCurrent(MOTOR_1);
             (void)Emm42Motor_ReadPhaseCurrent(MOTOR_2);
+            CoreXYKin_NoteTx(now);
         }
     }
     else if ((s_mgr.home_xyz_stage == 0U) && (xy_tx_clear != 0U) &&
@@ -918,6 +977,7 @@ void Motion_SafetyTick(uint32_t now)
         s_mgr.last_xy_cur_poll_ms = now;
         (void)Emm42Motor_ReadPhaseCurrent(MOTOR_1);
         (void)Emm42Motor_ReadPhaseCurrent(MOTOR_2);
+        CoreXYKin_NoteTx(now);
     }
 
     /* 急停停稳后的编码器重锚定 */

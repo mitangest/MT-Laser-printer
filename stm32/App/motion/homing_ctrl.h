@@ -23,11 +23,14 @@ extern "C" {
 
 typedef struct
 {
-    void (*ensure_enabled_anchored)(void);
-    void (*stop_xy_motors)(void);
-    void (*notify_event)(const char *event_code, const char *detail);
-    void (*notify_urgent)(void);
-    void (*update_rt_rpm)(uint16_t rpm);
+    void    (*ensure_enabled_anchored)(void);
+    void    (*force_reenable_xy)(void);
+    void    (*stop_xy_motors)(void);
+    void    (*snapshot_xy_pos_ack)(uint32_t *m1_seq, uint32_t *m2_seq);
+    uint8_t (*check_xy_pos_ack)(uint32_t m1_base, uint32_t m2_base, uint8_t *out_rejected);
+    void    (*notify_event)(const char *event_code, const char *detail);
+    void    (*notify_urgent)(void);
+    void    (*update_rt_rpm)(uint16_t rpm);
 } HomingHooks_t;
 
 void Homing_Init(const HomingHooks_t *hooks);

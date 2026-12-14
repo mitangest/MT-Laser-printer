@@ -529,6 +529,8 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("3 次轻触确认", self.controller.snapshot()["message"])
         self.controller._frame(["EVT", "Z_PROBE_FAIL", "INCONSISTENT"])
         self.assertIn("多次轻触高度偏差过大", self.controller.snapshot()["message"])
+        self.controller._frame(["EVT", "HOME_FAIL", "M1_NO_ACK"])
+        self.assertIn("M1 电机未应答", self.controller.snapshot()["message"])
         # 原点防越界保护：X/Y=0 时禁止负向点动与长按，Z=0且ZH=1 时禁止继续上升
         self.controller.state["telemetry"].update({"X": "0.0", "Y": "0.0", "XH": "1", "YH": "1", "ZM": "0.0", "ZH": "1"})
         self.assertFalse(self.controller.step(-1, 0, 60))
