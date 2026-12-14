@@ -7,7 +7,10 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from .protocol import APP_PID, BOOT_PID, validate_image
+from .protocol import (
+    APP_PID, BOOT_PID, validate_image,
+    format_aim_command, format_z_goto_command, format_print_seg_batch,
+)
 from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkError, Rejected, Interrupted
 
 
@@ -113,6 +116,7 @@ class DeviceController:
         self.finder, self.opener, self.clock = finder, opener, clock
         self.lock = threading.RLock()
         self.quit = threading.Event()
+        self.wake_evt = threading.Event()
         self.thread = None
         self.link = None
         self.ui_seen = -math.inf
@@ -120,17 +124,19 @@ class DeviceController:
         self.hold_seen = -math.inf
         self.hold_sent = -math.inf
         self.pending = None
+        self.sync_req = None
         self.urgent = None
         self.epoch = 0
         self.last_request = 0.0
         self.connected_at = -math.inf
         self.next_connect = 0.0
         self.upgrade = None
+        self._event_listeners = []
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
                           z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=0,
                           inhibited=False, busy=False, progress=0, upgrade_done=False,
-                          sleeping=False)
+                          sleeping=False, local_maintenance_lock=False)
         self.log = deque(maxlen=300)
 
     def start(self):
@@ -157,6 +163,34 @@ class DeviceController:
         with self.lock:
             self.state["message"] = text
             self.log.append(time.strftime("%H:%M:%S ") + text)
+
+    def add_event_listener(self, callback):
+        with self.lock:
+            if callback not in self._event_listeners:
+                self._event_listeners.append(callback)
+
+    def remove_event_listener(self, callback):
+        with self.lock:
+            if callback in self._event_listeners:
+                self._event_listeners.remove(callback)
+
+    def _emit_event(self, code, detail, kv):
+        with self.lock:
+            listeners = list(self._event_listeners)
+        for cb in listeners:
+            try:
+                cb(code, detail, kv)
+            except Exception:
+                pass
+
+    def set_local_maintenance_lock(self, locked: bool):
+        with self.lock:
+            self.state["local_maintenance_lock"] = bool(locked)
+            self._message("本地维护锁定已开启（屏蔽远端打印与操控）" if locked else "本地维护锁定已解除")
+
+    def is_local_maintenance_locked(self) -> bool:
+        with self.lock:
+            return bool(self.state.get("local_maintenance_lock", False))
 
     def _frame(self, frame):
         if not frame:
@@ -255,8 +289,21 @@ class DeviceController:
                 self._message(f"料板高度检测失败：{reason_text}")
             elif code == "Z_PROBE_ABORT":
                 self._message(f"料板高度检测已中止（{detail or 'STOP'}）")
+            elif code == "PRINT_PAUSED":
+                self._message(f"打印已暂停（{detail or 'PAUSED'}）")
+            elif code == "PRINT_DONE":
+                self._message(f"打印已完成（{detail or 'DONE'}）")
+            elif code == "PRINT_UNDERRUN":
+                self._message(f"打印队列欠载，已立即关光并暂停（{detail or 'UNDERRUN'}）")
+            elif code == "PRINT_FAULT":
+                self._message(f"打印触发安全故障停机：{detail or 'FAULT'}")
+            elif code == "AIM_TIMEOUT":
+                self._message("5% 弱光瞄准静止超过 30 秒，已自动关光")
+            elif code == "OVER_TEMP":
+                self._message(f"舱内温度过高（{detail or '>55°C'}），已强制关光并全速排烟！")
             else:
                 self._message("设备事件：" + ",".join(frame[1:]))
+            self._emit_event(code, detail, fields(frame[2:]))
             if code in ("LINK_TIMEOUT", "RX_OVERFLOW"):
                 self.stop_motion(emergency=True)
 
@@ -281,10 +328,12 @@ class DeviceController:
             self.state["inhibited"] = True
             self.pending = self.hold = None
             self.epoch += 1
+            print_running = self.state["telemetry"].get("PR", "IDLE") in ("RUN", "PAUSING", "BUF")
             laser_active = (
                 self.state["connection"] == "ready"
                 and self.state["info"].get("LASER") == "1"
                 and self.state["telemetry"].get("LASER", "0") != "0"
+                and not print_running
             )
             want_rgb_off = (
                 bool(rgb_off)
@@ -575,7 +624,99 @@ class DeviceController:
             else:
                 cmd = f"RGB={mode_up},{r},{g},{b}" if brightness is None else f"RGB={mode_up},{r},{g},{b},{brightness}"
             self.pending = (cmd, self.clock())
+            self.wake_evt.set()
             return True
+
+    def execute_sync(self, command: str, timeout: float = 2.0, allow_inhibited: bool = False):
+        """经唯一 USB 工作线程同步下发命令并返回 ACK 字段字典，失败抛 Rejected/LinkError。"""
+        done = threading.Event()
+        box = [None, None]
+        with self.lock:
+            if self.state["connection"] != "ready":
+                raise LinkError("STM32 USB 未就绪")
+            if self.state["busy"] and self.upgrade is not None:
+                raise LinkError("设备正在升级固件")
+            if not allow_inhibited and self.state["inhibited"]:
+                raise Rejected("设备处于操作锁状态")
+            if self.sync_req is not None:
+                raise LinkError("已有同步命令正在执行")
+            self.sync_req = (command, done, box)
+        self.wake_evt.set()
+        if not done.wait(timeout=timeout):
+            with self.lock:
+                if self.sync_req is not None and self.sync_req[1] is done:
+                    self.sync_req = None
+            raise LinkError(f"等待命令 {command.split('=', 1)[0]} 应答超时")
+        if box[1] is not None:
+            raise box[1]
+        reply = box[0]
+        return fields(reply[3:]) if reply and len(reply) > 3 else {}
+
+    def aim(self, enabled: bool, permille: int = 50, sync: bool = False):
+        """开关 5% 激光弱光瞄准（固件硬限幅 5..50 千分比）。"""
+        cmd = format_aim_command(enabled, permille)
+        if sync:
+            return self.execute_sync(cmd, allow_inhibited=not enabled)
+        with self.lock:
+            if self.state["connection"] != "ready" or self.state["busy"]:
+                return False
+            if self.state["info"].get("AIM") != "1":
+                self._message("当前 STM32 固件不支持 5% 弱光瞄准，请先升级固件")
+                return False
+            if not enabled:
+                if self.urgent not in ("ESTOP", "STOP"):
+                    self.urgent = "AIM=OFF"
+                    self.wake_evt.set()
+                return True
+            if not self._can_control() or self.hold or self.urgent:
+                return False
+            self.pending = (cmd, self.clock())
+            self.wake_evt.set()
+            return True
+
+    def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = False):
+        """精准控制 Z 轴绝对高度（-55.5..0.0 mm，8..150 rpm）。"""
+        cmd = format_z_goto_command(z_mm, rpm)
+        if sync:
+            return self.execute_sync(cmd)
+        return self._submit(cmd)
+
+    def print_begin(self, job_id: int, total_segments: int, min_power: int = 0) -> dict:
+        cmd = f"PRINT_BEGIN={int(job_id)},{int(total_segments)},{int(min_power)}"
+        return self.execute_sync(cmd)
+
+    def print_seg_batch(self, job_id: int, seg1_id: int, segments) -> tuple[dict, int]:
+        cmd, packed = format_print_seg_batch(job_id, seg1_id, segments)
+        return self.execute_sync(cmd), packed
+
+    def print_start(self, job_id: int) -> dict:
+        return self.execute_sync(f"PRINT_START={int(job_id)}")
+
+    def print_pause(self, job_id: int) -> dict:
+        return self.execute_sync(f"PRINT_PAUSE={int(job_id)}", allow_inhibited=True)
+
+    def print_resume(self, job_id: int) -> dict:
+        return self.execute_sync(f"PRINT_RESUME={int(job_id)}")
+
+    def print_fin(self, job_id: int) -> dict:
+        return self.execute_sync(f"PRINT_FIN={int(job_id)}")
+
+    def print_abort(self) -> dict:
+        return self.execute_sync("PRINT_ABORT", allow_inhibited=True)
+
+    def print_stat(self) -> dict:
+        return self.execute_sync("PRINT_STAT", allow_inhibited=True)
+
+    def set_fan_sync(self, enabled: bool) -> dict:
+        return self.execute_sync("FAN=1" if enabled else "FAN=0", allow_inhibited=not enabled)
+
+    def goto_sync(self, x: float, y: float, rpm: int = 80) -> dict:
+        if not (0.0 <= x <= 280.0 and 0.0 <= y <= 180.0 and 8 <= rpm <= 220):
+            raise ValueError("GOTO coordinates out of bounds")
+        return self.execute_sync(f"GOTO={x:.3f},{y:.3f},{int(rpm)}")
+
+    def probe_z_sync(self) -> dict:
+        return self.execute_sync("Z_PROBE")
 
     def begin_hold(self, axis, direction, rpm):
         if (axis == "XY" and direction not in ("U", "D", "L", "R")) or (axis == "Z" and direction not in ("U", "D")):
@@ -640,6 +781,11 @@ class DeviceController:
         with self.lock:
             self.pending = None
             self.hold = None
+            if self.sync_req is not None:
+                _, done, box = self.sync_req
+                self.sync_req = None
+                box[1] = Interrupted("收到停机指令，同步请求已中止")
+                done.set()
             if self.upgrade is not None:
                 self.upgrade = None
                 self.state["busy"] = False
@@ -647,6 +793,7 @@ class DeviceController:
             self.urgent = "ESTOP" if emergency or self.urgent == "ESTOP" else "STOP"
             if emergency:
                 self.state["inhibited"] = True
+        self.wake_evt.set()
 
     def _cancelled(self, epoch):
         with self.lock:
@@ -670,6 +817,11 @@ class DeviceController:
                 pass
             self.link = None
         with self.lock:
+            if self.sync_req is not None:
+                _, done, box = self.sync_req
+                self.sync_req = None
+                box[1] = LinkError(message)
+                done.set()
             self.pending = self.hold = self.urgent = None
             self.epoch += 1
             self.state.update(connection="disconnected", busy=False, inhibited=True,
@@ -904,6 +1056,8 @@ class DeviceController:
                 self._message("急停已应答")
             elif urgent == "LASER=0":
                 self._message("激光已关闭")
+            elif urgent == "AIM=OFF":
+                self._message("弱光瞄准已关闭")
             elif urgent == "RGB=OFF":
                 self._message("灯光已关闭")
             else:
@@ -911,6 +1065,21 @@ class DeviceController:
             return
         if now - max(self.state["telemetry_at"], self.connected_at) >= self.TELEMETRY_LEASE:
             raise LinkError("设备遥测已失效")
+        with self.lock:
+            sync_req = self.sync_req
+            self.sync_req = None
+        if sync_req is not None:
+            cmd_str, done_evt, box = sync_req
+            try:
+                box[0] = self._request(cmd_str)
+            except Rejected as exc:
+                box[1] = exc
+            except Exception as exc:
+                box[1] = exc
+                done_evt.set()
+                raise
+            done_evt.set()
+            return
         with self.lock:
             pending = self.pending
             self.pending = None
@@ -956,11 +1125,13 @@ class DeviceController:
                     self._message("设备拒绝操作：" + str(exc))
                 except Exception as exc:
                     self._emergency_then_disconnect(str(exc))
-                self.quit.wait(0.01)
+                self.wake_evt.wait(0.01)
+                self.wake_evt.clear()
         finally:
             self._emergency_then_disconnect("设备面板已退出")
 
     def close(self):
         self.quit.set()
+        self.wake_evt.set()
         if self.thread:
             self.thread.join(timeout=2)

@@ -17,6 +17,7 @@ def main(argv=None):
     parser.add_argument("--no-camera", action="store_true", help="do not use the camera")
     parser.add_argument("--camera-tier", choices=("T1", "T2", "T3"), help="camera capture tier")
     parser.add_argument("--sleep-minutes", type=int, help="idle minutes before the panel sleeps (0 disables)")
+    parser.add_argument("--lan-port", type=int, default=8090, help="LAN API port (0 disables)")
     args = parser.parse_args(argv)
     if args.screenshots and not args.preview:
         parser.error("--screenshots requires --preview")
@@ -43,19 +44,41 @@ def main(argv=None):
     if args.camera_tier:
         values["camera_tier"] = args.camera_tier
     camera = None
+    gallery = None
     if args.preview:
         camera = PreviewCamera()
     elif not args.no_camera:
         from mt_laser_device.camera import CameraController
         from mt_laser_device.gallery import Gallery
+        gallery = Gallery()
         camera = CameraController(device=args.camera, tier=values["camera_tier"],
-                                  gallery=Gallery())
+                                  gallery=gallery)
         camera.start()
     lock = None
     if not args.preview:
         lock = InstanceLock()
         lock.__enter__()
     controller = PreviewController() if args.preview else DeviceController(args.serial_number, args.port)
+    lan_server = None
+    if not args.preview and args.lan_port > 0:
+        from mt_laser_device.calibration import CalibrationManager
+        from mt_laser_device.job_queue import JobQueueManager
+        from mt_laser_device.lan_api import DeviceHubService, LanApiServer
+        from mt_laser_device.print_streamer import PrintStreamer
+        from mt_laser_device.timelapse import TimelapseController
+
+        calibration = CalibrationManager()
+        timelapse = TimelapseController(camera, gallery=gallery) if camera is not None else None
+        streamer = PrintStreamer(controller, calibration=calibration, timelapse=timelapse, camera=camera)
+        job_queue = JobQueueManager(streamer, calibration=calibration, controller=controller)
+        hub = DeviceHubService(controller, calibration, job_queue, camera=camera,
+                               timelapse=timelapse, gallery=gallery)
+        try:
+            lan_server = LanApiServer(hub, port=args.lan_port, enable_mdns=True)
+            lan_server.start()
+        except Exception as exc:
+            print(f"局域网服务启动告警（不影响本地触控面板）：{exc}", file=sys.stderr)
+            lan_server = None
     window = MainWindow(controller, PreviewNetworkManager() if args.preview else None,
                         preview=args.preview, windowed=args.windowed or bool(args.screenshots),
                         camera=camera, sleep_minutes=values["sleep_minutes"],
@@ -81,6 +104,8 @@ def main(argv=None):
         return app.exec()
     finally:
         shutdown.restore()
+        if lan_server is not None:
+            lan_server.stop()
         controller.close()
         if camera is not None:
             camera.close()

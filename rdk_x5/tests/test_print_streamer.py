@@ -1,0 +1,314 @@
+"""PrintStreamer 流控推流器、JobQueueManager 自动启动与延时摄影联动测试。"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from mt_laser_device import calibration, job_queue, mt_job, print_streamer, timelapse
+from mt_laser_device.usb_link import LinkError, Rejected
+
+
+class FakeCamera:
+    def __init__(self, ready: bool = True):
+        self.ready = ready
+        self.counter = 0
+
+    def snapshot(self):
+        return {"status": "running" if self.ready else "off", "tier": "T2" if self.ready else "T0"}
+
+    def latest_full(self):
+        if not self.ready:
+            return None
+        self.counter += 1
+        return (b"\xff\xd8fakejpeg\xff\xd9", float(self.counter))
+
+
+class FakePrintController:
+    """模拟 STM32 64 段队列（支持模拟队满、丢 ACK 幂等、欠载暂停、暂停/恢复与急停中止）。"""
+
+    def __init__(self, queue_cap: int = 18, inject_queue_full: int = 0, inject_drop_ack: int = 0,
+                 inject_underrun_at: int = 0):
+        self.lock = threading.RLock()
+        self.listeners = []
+        self.local_lock = False
+        self.queue_cap = queue_cap
+        self.inject_queue_full = inject_queue_full
+        self.inject_drop_ack = inject_drop_ack
+        self.inject_underrun_at = inject_underrun_at
+        self.underrun_fired = False
+
+        self.pr_state = "IDLE"
+        self.job_id = 0
+        self.total = 0
+        self.accepted = 0
+        self.completed = 0
+        self.queued = []
+        self.input_closed = False
+        self.fan_history = []
+        self.z_goto_history = []
+        self.inhibited = False
+        self._stop_sim = threading.Event()
+        self._sim_thread = threading.Thread(target=self._sim_loop, daemon=True)
+        self._sim_thread.start()
+
+    def close(self):
+        self._stop_sim.set()
+        self._sim_thread.join(timeout=2)
+
+    def add_event_listener(self, cb):
+        with self.lock:
+            self.listeners.append(cb)
+
+    def remove_event_listener(self, cb):
+        with self.lock:
+            if cb in self.listeners:
+                self.listeners.remove(cb)
+
+    def _emit(self, code, detail="", kv=None):
+        with self.lock:
+            cbs = list(self.listeners)
+        for cb in cbs:
+            cb(code, detail, kv or {})
+
+    def is_local_maintenance_locked(self):
+        return self.local_lock
+
+    def snapshot(self):
+        with self.lock:
+            free = max(0, self.queue_cap - len(self.queued))
+            return {
+                "connection": "ready",
+                "inhibited": self.inhibited,
+                "local_maintenance_lock": self.local_lock,
+                "info": {"PRINT": "1", "PQUEUE": str(self.queue_cap), "AIM": "1", "FAN": "1", "Z_CUR": "1"},
+                "telemetry": {
+                    "X": "10.0", "Y": "10.0", "ZT": "0.0", "ZM": "-20.0",
+                    "ORG": "1", "XH": "1", "YH": "1", "ZH": "1",
+                    "STATE": "IDLE" if self.pr_state in ("IDLE", "DONE", "ABORT", "FAULT") else "PRINT",
+                    "ZS": "IDLE",
+                    "PR": self.pr_state,
+                    "PJ": str(self.job_id),
+                    "PA": str(self.accepted),
+                    "PC": str(self.completed),
+                    "PF": str(free),
+                },
+            }
+
+    def set_fan_sync(self, enabled: bool):
+        self.fan_history.append(bool(enabled))
+        return {"EN": "1" if enabled else "0"}
+
+    def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = True):
+        self.z_goto_history.append((round(z_mm, 2), rpm))
+        return {"Z": f"{z_mm:.2f}", "RPM": str(rpm)}
+
+    def aim(self, enabled: bool, permille: int = 50, sync: bool = True):
+        return {"EN": "1" if enabled else "0", "PWR": str(permille if enabled else 0)}
+
+    def print_begin(self, job_id: int, total_segments: int, min_power: int = 0):
+        with self.lock:
+            self.job_id = job_id
+            self.total = total_segments
+            self.accepted = 0
+            self.completed = 0
+            self.queued.clear()
+            self.input_closed = False
+            self.pr_state = "BUF"
+            return {"JOB": str(job_id), "CAP": str(self.queue_cap), "FREE": str(self.queue_cap), "ST": "BUF"}
+
+    def print_seg_batch(self, job_id: int, seg1_id: int, segments):
+        with self.lock:
+            if self.inject_queue_full > 0:
+                self.inject_queue_full -= 1
+                raise Rejected("NAK,1,PRINT_SEG,4,QUEUE_FULL")
+            batch = list(segments[:3])
+            new_ids = [seg1_id + i for i in range(len(batch)) if seg1_id + i > self.accepted]
+            if len(self.queued) + len(new_ids) > self.queue_cap:
+                raise Rejected("NAK,1,PRINT_SEG,4,QUEUE_FULL")
+            for sid in new_ids:
+                self.queued.append(sid)
+                self.accepted = sid
+            free = self.queue_cap - len(self.queued)
+            if self.inject_drop_ack > 0:
+                # 模拟写入成功但回 ACK 丢失 -> 推流器应幂等重发同一批而不丢段
+                self.inject_drop_ack -= 1
+                raise LinkError("simulated lost ACK")
+            return ({"JOB": str(job_id), "ACC": str(self.accepted), "FREE": str(free)}, len(batch))
+
+    def print_start(self, job_id: int):
+        with self.lock:
+            self.pr_state = "RUN"
+            return {"JOB": str(job_id), "ST": "RUN"}
+
+    def print_pause(self, job_id: int):
+        with self.lock:
+            self.pr_state = "PAUSED"
+        self._emit("PRINT_PAUSED", f"JOB={job_id},SEG={self.completed}")
+        return {"JOB": str(job_id), "ST": "PAUSED"}
+
+    def print_resume(self, job_id: int):
+        with self.lock:
+            self.pr_state = "RUN"
+            return {"JOB": str(job_id), "ST": "RUN"}
+
+    def print_fin(self, job_id: int):
+        with self.lock:
+            self.input_closed = True
+            return {"JOB": str(job_id), "CLOSED": "1"}
+
+    def print_abort(self):
+        with self.lock:
+            self.queued.clear()
+            self.pr_state = "ABORT"
+            return {"ST": "ABORTED"}
+
+    def stop_motion(self, emergency=False):
+        self.print_abort()
+        if emergency:
+            self.inhibited = True
+            self._emit("ESTOP", "REMOTE")
+
+    def print_stat(self):
+        with self.lock:
+            return {
+                "ST": self.pr_state,
+                "JOB": str(self.job_id),
+                "ACC": str(self.accepted),
+                "DONE": str(self.completed),
+                "FREE": str(max(0, self.queue_cap - len(self.queued))),
+                "CLOSED": "1" if self.input_closed else "0",
+                "FLT": "0",
+            }
+
+    def _sim_loop(self):
+        while not self._stop_sim.is_set():
+            emit_ev = None
+            with self.lock:
+                if self.pr_state == "RUN":
+                    if self.inject_underrun_at > 0 and not self.underrun_fired and self.completed >= self.inject_underrun_at:
+                        self.underrun_fired = True
+                        self.pr_state = "PAUSED"
+                        emit_ev = ("PRINT_UNDERRUN", f"JOB={self.job_id},SEG={self.completed}")
+                    elif self.queued:
+                        self.completed = self.queued.pop(0)
+                    elif self.input_closed and self.completed >= self.total:
+                        self.pr_state = "DONE"
+                        emit_ev = ("PRINT_DONE", f"JOB={self.job_id},DONE={self.completed}")
+            if emit_ev:
+                self._emit(emit_ev[0], emit_ev[1])
+            time.sleep(0.008)
+
+
+def make_job_file(path: Path, count: int = 24, timelapse_enabled: bool = False) -> Path:
+    segs = [mt_job.JobSegment(10000, 20000, 0, 50000, 0, 0, 1, 0)]
+    for i in range(2, count + 1):
+        segs.append(mt_job.JobSegment(10000 + (i - 1) * 2000, 20000, 0, 40000, 500, 80, 1, 0))
+    mt_job.write_mtjob(
+        path,
+        {
+            "name": "test_job",
+            "fan_cooldown_s": 0,
+            "timelapse": {"enabled": timelapse_enabled, "interval_s": 5},
+        },
+        segs,
+    )
+    return path
+
+
+class PrintStreamerTests(unittest.TestCase):
+    def test_queue_full_lost_ack_idempotency_and_default_timelapse_off(self):
+        ctrl = FakePrintController(queue_cap=18, inject_queue_full=2, inject_drop_ack=1)
+        cam = FakeCamera(ready=True)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tl = timelapse.TimelapseController(cam, root=Path(tmp) / "tl", binary="no-ffmpeg")
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.set_manual_direct(-22.5)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal, timelapse=tl, camera=cam)
+                pkg = make_job_file(Path(tmp) / "a.mtjob", count=25, timelapse_enabled=False)
+
+                strm.start(pkg, skip_cooldown_for_test=True)
+                strm.join(timeout=8.0)
+                snap = strm.snapshot()
+                self.assertEqual(snap["status"], "completed")
+                self.assertEqual(snap["completed_segments"], 25)
+                self.assertFalse(snap["timelapse_enabled"])
+                # 默认关闭：延时摄影未拍摄任何帧
+                self.assertEqual(tl.snapshot()["frames"], 0)
+                # Z 轴按标定焦面自动就位，风扇先开后关
+                self.assertIn((-22.5, 45), ctrl.z_goto_history)
+                self.assertEqual(ctrl.fan_history[0], True)
+                self.assertEqual(ctrl.fan_history[-1], False)
+        finally:
+            ctrl.close()
+
+    def test_underrun_pause_resume_and_timelapse_sync(self):
+        ctrl = FakePrintController(queue_cap=64, inject_underrun_at=8)
+        cam = FakeCamera(ready=True)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tl = timelapse.TimelapseController(cam, root=Path(tmp) / "tl", binary="no-ffmpeg")
+                strm = print_streamer.PrintStreamer(ctrl, timelapse=tl, camera=cam)
+                pkg = make_job_file(Path(tmp) / "b.mtjob", count=20, timelapse_enabled=True)
+                strm.start(pkg, timelapse_enabled=True, timelapse_interval_s=5, skip_cooldown_for_test=True)
+
+                # 等待触发欠载暂停，确认延时摄影同步进入 paused
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and strm.snapshot()["status"] != "paused":
+                    time.sleep(0.02)
+                self.assertEqual(strm.snapshot()["status"], "paused")
+                self.assertTrue(tl.snapshot()["paused"])
+
+                # 手动恢复后继续跑完
+                self.assertTrue(strm.resume())
+                strm.join(timeout=8.0)
+                self.assertEqual(strm.snapshot()["status"], "completed")
+                self.assertGreaterEqual(tl.snapshot()["frames"], 1)
+        finally:
+            ctrl.close()
+
+    def test_job_queue_auto_start_and_emergency_abort(self):
+        ctrl = FakePrintController(queue_cap=64)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.commit_region(points=[[5, 5], [200, 150]], kind="rect", inset_mm=0.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal)
+                jq = job_queue.JobQueueManager(strm, calibration=cal, controller=ctrl, root=Path(tmp) / "jobs")
+
+                # 1. 合法任务 auto_start=True 立即自动启动并完成
+                pkg = make_job_file(Path(tmp) / "auto.mtjob", count=18)
+                entry = jq.enqueue(pkg, auto_start=True, source="lan")
+                self.assertTrue(entry["auto_started"])
+                strm.join(timeout=8.0)
+                self.assertEqual(jq.get_job(entry["job_id"])["status"], "completed")
+
+                # 2. 越界任务严禁入队
+                bad_segs = [
+                    mt_job.JobSegment(10000, 10000, 0, 50000, 0),
+                    mt_job.JobSegment(250000, 10000, 0, 20000, 500),  # X=250 > 200 围栏
+                ]
+                bad_pkg = Path(tmp) / "oob.mtjob"
+                mt_job.write_mtjob(bad_pkg, {"name": "oob"}, bad_segs)
+                with self.assertRaises(job_queue.JobValidationError) as ctx:
+                    jq.enqueue(bad_pkg, auto_start=True, source="lan")
+                self.assertGreater(ctx.exception.details["max_oob_mm"], 40.0)
+
+                # 3. 急停中止任务
+                pkg2 = make_job_file(Path(tmp) / "abort.mtjob", count=60)
+                e2 = jq.enqueue(pkg2, auto_start=True, source="lan")
+                time.sleep(0.05)
+                jq.abort_active(emergency=True)
+                strm.join(timeout=5.0)
+                self.assertIn(strm.snapshot()["status"], ("aborted", "failed"))
+        finally:
+            ctrl.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

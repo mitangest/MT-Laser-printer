@@ -1,0 +1,906 @@
+"""RDK X5 局域网指挥服务（aiohttp :8090 HTTP + WS 10 Hz + 6 位 PIN 配对 + mDNS + MJPEG 实时流）。
+
+架构分层：
+  - `DeviceHubService`：与传输层完全解耦的设备聚合业务门面（控制器/标定/队列/摄像头/延时摄影）。
+  - `TransportAdapter`：传输层抽象接口；当前由 `LanApiServer` 实现局域网服务，
+    未来 M5 公网中继仅需实现 `CloudRelayAdapter(TransportAdapter)` 即可零重构接入。
+"""
+from __future__ import annotations
+
+import abc
+import asyncio
+import io
+import json
+import os
+import secrets
+import socket
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from aiohttp import web
+
+from .calibration import CalibrationError
+from .job_queue import JobValidationError
+from .mt_job import MtJobError
+from .usb_link import LinkError, Rejected
+
+DEFAULT_AUTH_PATH = Path.home() / ".config" / "mt-laser-device" / "lan_auth.json"
+DEFAULT_LAN_PORT = 8090
+MAX_MJPEG_CLIENTS = 2
+MDNS_SERVICE_TYPE = "_mtlaser._tcp.local."
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def get_local_ipv4() -> str:
+    """探测本机局域网出口 IPv4 地址（不发送真实数据包）。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("10.255.255.255", 1))
+        return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+class PairingStore:
+    """6 位配对码与持久化 Bearer Token 认证库。"""
+
+    def __init__(self, path: str | Path | None = None, device_id: str | None = None):
+        self.path = Path(path) if path else DEFAULT_AUTH_PATH
+        self.lock = threading.RLock()
+        self.device_id = device_id or f"mt-laser-{socket.gethostname()}"
+        self.pin = self._gen_pin()
+        self.pin_updated_at = _iso_now()
+        self.tokens: dict[str, dict] = {}
+        self.load()
+
+    @staticmethod
+    def _gen_pin() -> str:
+        return f"{secrets.randbelow(1000000):06d}"
+
+    def load(self) -> None:
+        with self.lock:
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
+            if not isinstance(raw, dict):
+                return
+            if isinstance(raw.get("device_id"), str) and raw["device_id"]:
+                self.device_id = raw["device_id"]
+            if isinstance(raw.get("tokens"), dict):
+                self.tokens = {
+                    str(k): dict(v)
+                    for k, v in raw["tokens"].items()
+                    if isinstance(k, str) and isinstance(v, dict)
+                }
+
+    def save(self) -> bool:
+        with self.lock:
+            payload = {"device_id": self.device_id, "tokens": self.tokens}
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+            return True
+        except OSError:
+            return False
+
+    def refresh_pin(self) -> str:
+        with self.lock:
+            self.pin = self._gen_pin()
+            self.pin_updated_at = _iso_now()
+            return self.pin
+
+    def get_pin(self) -> str:
+        with self.lock:
+            return self.pin
+
+    def pair(self, pin: str, client_name: str = "PC Client") -> dict:
+        clean_pin = str(pin or "").strip()
+        with self.lock:
+            if not secrets.compare_digest(clean_pin, self.pin):
+                raise PermissionError("配对码错误，请核对 RDK 屏幕上的 6 位配对码")
+            token = secrets.token_hex(24)
+            self.tokens[token] = {
+                "client_name": str(client_name or "PC Client")[:48],
+                "created_at": _iso_now(),
+                "last_seen": _iso_now(),
+            }
+            # 配对成功后自动轮换新 PIN 防止旧码复用
+            self.pin = self._gen_pin()
+            self.pin_updated_at = _iso_now()
+            dev_id = self.device_id
+        self.save()
+        return {"token": token, "device_id": dev_id, "client_name": str(client_name or "PC Client")[:48]}
+
+    def verify(self, token: str | None) -> bool:
+        if not token:
+            return False
+        with self.lock:
+            entry = self.tokens.get(str(token))
+            if entry is None:
+                return False
+            entry["last_seen"] = _iso_now()
+            return True
+
+    def revoke_all(self) -> None:
+        with self.lock:
+            self.tokens.clear()
+        self.save()
+
+    def summary(self) -> dict:
+        with self.lock:
+            return {
+                "device_id": self.device_id,
+                "pin": self.pin,
+                "pin_updated_at": self.pin_updated_at,
+                "paired_clients": len(self.tokens),
+            }
+
+
+class DeviceHubService:
+    """传输无关的 RDK X5 设备聚合服务门面（局域网 LAN 与未来公网中继共享）。"""
+
+    def __init__(
+        self,
+        controller,
+        calibration,
+        job_queue,
+        camera=None,
+        timelapse=None,
+        gallery=None,
+        pairing: PairingStore | None = None,
+    ):
+        self.controller = controller
+        self.calibration = calibration
+        self.job_queue = job_queue
+        self.camera = camera
+        self.timelapse = timelapse
+        self.gallery = gallery
+        self.pairing = pairing or PairingStore()
+        self._lan_port = DEFAULT_LAN_PORT
+
+    def set_lan_port(self, port: int) -> None:
+        self._lan_port = int(port)
+
+    def status_payload(self) -> dict:
+        dev = self.controller.snapshot() if self.controller is not None else {}
+        # 日志仅保留最近 40 条以控制 WS 10 Hz 负载
+        if "logs" in dev and isinstance(dev["logs"], list):
+            dev["logs"] = dev["logs"][-40:]
+        cam = self.camera.snapshot() if self.camera is not None else {"status": "off", "tier": "T0"}
+        tl = self.timelapse.snapshot() if self.timelapse is not None else {"active": False, "paused": False}
+        cal = self.calibration.snapshot() if self.calibration is not None else {}
+        jq = self.job_queue.snapshot() if self.job_queue is not None else {}
+        return {
+            "device": dev,
+            "calibration": cal,
+            "queue": jq,
+            "camera": cam,
+            "timelapse": tl,
+            "lan": {
+                "ip": get_local_ipv4(),
+                "port": self._lan_port,
+                "device_id": self.pairing.device_id,
+                "paired_clients": self.pairing.summary()["paired_clients"],
+                "local_maintenance_lock": bool(dev.get("local_maintenance_lock", False)),
+            },
+        }
+
+    def _require_remote_allowed(self, allow_when_locked: bool = False) -> None:
+        if allow_when_locked:
+            return
+        if self.controller is not None and self.controller.is_local_maintenance_locked():
+            raise PermissionError("设备已开启本地维护锁定，暂屏蔽远端操控")
+
+    def handle_jog(self, body: dict) -> dict:
+        action = str(body.get("action", "")).lower()
+        if action == "estop":
+            self.controller.stop_motion(emergency=True)
+            if self.job_queue is not None:
+                self.job_queue.abort_active(emergency=True)
+            return {"ok": True, "action": "estop"}
+
+        self._require_remote_allowed()
+        if action == "stop":
+            self.controller.stop_motion(emergency=False)
+            return {"ok": True, "action": "stop"}
+        if action == "unlock":
+            return {"ok": bool(self.controller.unlock_controls()), "action": "unlock"}
+        if action == "home_all":
+            return {"ok": bool(self.controller.home_all()), "action": "home_all"}
+        if action == "fan":
+            en = bool(body.get("enabled", False))
+            self.controller.set_fan_sync(en)
+            return {"ok": True, "enabled": en}
+        if action == "step":
+            dx = float(body.get("dx", 0.0))
+            dy = float(body.get("dy", 0.0))
+            rpm = int(body.get("rpm", 45))
+            ok = self.controller.step(dx, dy, rpm)
+            return {"ok": bool(ok)}
+        if action == "goto":
+            x = float(body["x"])
+            y = float(body["y"])
+            rpm = int(body.get("rpm", 60))
+            self.controller.goto_sync(x, y, rpm=rpm)
+            return {"ok": True}
+        if action == "z_goto":
+            z_mm = float(body["z_mm"])
+            rpm = int(body.get("rpm", 40))
+            self.controller.z_goto(z_mm, rpm=rpm, sync=True)
+            return {"ok": True}
+        if action == "hold":
+            axis = str(body.get("axis", "XY")).upper()
+            direction = str(body.get("direction", "")).upper()
+            rpm = int(body.get("rpm", 35))
+            ok = self.controller.begin_hold(axis, direction, rpm)
+            return {"ok": bool(ok)}
+        if action == "renew":
+            self.controller.renew_hold()
+            return {"ok": True}
+        if action == "release":
+            self.controller.release_hold()
+            return {"ok": True}
+        raise ValueError(f"不支持的操控动作：{action}")
+
+    def handle_calibration_height(self, body: dict) -> dict:
+        action = str(body.get("action", "")).lower()
+        if action in ("auto_probe", "set_manual", "latch_current", "set_bed", "set_thickness", "set_focal_offset"):
+            self._require_remote_allowed()
+        if action == "auto_probe":
+            return self.calibration.run_auto_probe(
+                self.controller,
+                probe_x_mm=body.get("probe_x_mm"),
+                probe_y_mm=body.get("probe_y_mm"),
+                move_to_focus=bool(body.get("move_to_focus", True)),
+            )
+        if action == "set_manual":
+            if "z_focus_mm" in body and body["z_focus_mm"] is not None:
+                return self.calibration.set_manual_direct(float(body["z_focus_mm"]))
+            return self.calibration.latch_current_z_as_focus(self.controller)
+        if action == "latch_current":
+            return self.calibration.latch_current_z_as_focus(self.controller)
+        if action == "set_bed":
+            if "z_bed_mm" in body and body["z_bed_mm"] is not None:
+                return self.calibration.set_bed_reference(float(body["z_bed_mm"]))
+            tel = self.controller.snapshot().get("telemetry") or {}
+            zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
+            return self.calibration.set_bed_reference(zm)
+        if action == "set_thickness":
+            return self.calibration.set_manual_thickness(float(body["thickness_mm"]))
+        if action == "set_focal_offset":
+            return self.calibration.set_focal_offset(float(body["focal_offset_mm"]))
+        raise ValueError(f"不支持的料高标定动作：{action}")
+
+    def handle_calibration_region(self, body: dict) -> dict:
+        action = str(body.get("action", "")).lower()
+        if action != "aim_off":
+            self._require_remote_allowed()
+        if action == "aim_on":
+            return self.calibration.aim_on(
+                self.controller,
+                permille=int(body.get("permille", 50)),
+                kind=body.get("kind"),
+                inset_mm=body.get("inset_mm"),
+            )
+        if action == "aim_off":
+            return self.calibration.aim_off(self.controller)
+        if action == "record_point":
+            return self.calibration.record_point(
+                self.controller,
+                x_mm=body.get("x_mm"),
+                y_mm=body.get("y_mm"),
+            )
+        if action == "undo_point":
+            return self.calibration.undo_point()
+        if action == "clear_points":
+            return self.calibration.clear_points()
+        if action == "commit":
+            return self.calibration.commit_region(
+                points=body.get("points"),
+                kind=body.get("kind"),
+                inset_mm=body.get("inset_mm"),
+                preset_name=str(body.get("preset_name", "")),
+            )
+        if action == "trace_boundary":
+            return self.calibration.trace_boundary(
+                self.controller,
+                rpm=int(body.get("rpm", 45)),
+                permille=int(body.get("permille", 50)),
+                points=body.get("points"),
+            )
+        if action == "save_preset":
+            return self.calibration.save_preset(str(body.get("name", "")))
+        if action == "load_preset":
+            return self.calibration.load_preset(str(body.get("name", "")))
+        if action == "delete_preset":
+            return self.calibration.delete_preset(str(body.get("name", "")))
+        if action == "clear_region":
+            return self.calibration.clear_region()
+        raise ValueError(f"不支持的围栏标定动作：{action}")
+
+    def encode_live_jpeg(self, quality: int = 72) -> tuple[bytes, float] | None:
+        if self.camera is None:
+            return None
+        frame = self.camera.latest_preview()
+        if frame is None:
+            return None
+        rgb_bytes, width, height, stamp = frame
+        from PIL import Image
+
+        img = Image.frombytes("RGB", (int(width), int(height)), rgb_bytes)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=False)
+        return buf.getvalue(), float(stamp)
+
+    def get_hd_jpeg(self) -> tuple[bytes, float] | None:
+        if self.camera is None:
+            return None
+        frame = self.camera.latest_full()
+        if frame is None:
+            return None
+        jpeg, stamp = frame
+        return bytes(jpeg), float(stamp)
+
+
+class TransportAdapter(abc.ABC):
+    """传输层抽象基类（LAN HTTP+WS 与未来公网 CloudRelay 共享契约）。"""
+
+    @abc.abstractmethod
+    def start(self) -> None:
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def stop(self) -> None:
+        raise NotImplementedError
+
+
+class LanApiServer(TransportAdapter):
+    """在独立后台 asyncio 线程中运行的局域网 HTTP + WebSocket + MJPEG + mDNS 服务。"""
+
+    def __init__(
+        self,
+        hub: DeviceHubService,
+        host: str = "0.0.0.0",
+        port: int = DEFAULT_LAN_PORT,
+        enable_mdns: bool = True,
+    ):
+        self.hub = hub
+        self.host = host
+        self.port = int(port)
+        self.enable_mdns = bool(enable_mdns)
+
+        self.bound_port: int = self.port
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._started = threading.Event()
+        self._start_err: Exception | None = None
+        self._runner: web.AppRunner | None = None
+        self._site: web.TCPSite | None = None
+        self._ws_clients: set[web.WebSocketResponse] = set()
+        self._mjpeg_lock = threading.Lock()
+        self._mjpeg_clients = 0
+        self._stopping = False
+        self._zeroconf = None
+        self._mdns_info = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stopping = False
+        self._started.clear()
+        self._start_err = None
+        self._thread = threading.Thread(target=self._run_loop, daemon=True, name="lan-api")
+        self._thread.start()
+        if not self._started.wait(timeout=5.0):
+            raise RuntimeError("启动局域网 API 服务超时")
+        if self._start_err is not None:
+            raise self._start_err
+        if self.hub.controller is not None:
+            self.hub.controller.add_event_listener(self._on_device_event)
+
+    def stop(self) -> None:
+        self._stopping = True
+        if self.hub.controller is not None:
+            self.hub.controller.remove_event_listener(self._on_device_event)
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(self._shutdown_async(), loop)
+            try:
+                fut.result(timeout=4.0)
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(loop.stop)
+        if self._thread is not None:
+            self._thread.join(timeout=4.0)
+            self._thread = None
+
+    def _on_device_event(self, code: str, detail: str, kv: dict) -> None:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        msg = json.dumps({"type": "event", "code": code, "detail": detail, "fields": kv}, ensure_ascii=False)
+        asyncio.run_coroutine_threadsafe(self._broadcast_ws_text(msg), loop)
+
+    async def _broadcast_ws_text(self, text: str) -> None:
+        dead = []
+        for ws in list(self._ws_clients):
+            try:
+                await ws.send_str(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._ws_clients.discard(ws)
+
+    def _register_mdns(self) -> None:
+        if not self.enable_mdns or self._stopping:
+            return
+        try:
+            from zeroconf import ServiceInfo, Zeroconf
+
+            ip = get_local_ipv4()
+            info = ServiceInfo(
+                MDNS_SERVICE_TYPE,
+                f"{self.hub.pairing.device_id}.{MDNS_SERVICE_TYPE}",
+                addresses=[socket.inet_aton(ip)],
+                port=self.bound_port,
+                properties={
+                    b"device_id": self.hub.pairing.device_id.encode("utf-8"),
+                    b"api_ver": b"1",
+                    b"hw": b"RDK-X5",
+                },
+                server=f"{self.hub.pairing.device_id}.local.",
+            )
+            zc = Zeroconf()
+            zc.register_service(info, allow_name_change=True)
+            if self._stopping:
+                zc.unregister_service(info)
+                zc.close()
+                return
+            self._zeroconf = zc
+            self._mdns_info = info
+        except Exception:
+            self._zeroconf = None
+            self._mdns_info = None
+
+    def _unregister_mdns(self) -> None:
+        if self._zeroconf is not None and self._mdns_info is not None:
+            try:
+                self._zeroconf.unregister_service(self._mdns_info)
+                self._zeroconf.close()
+            except Exception:
+                pass
+        self._zeroconf = None
+        self._mdns_info = None
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._start_async())
+        except Exception as exc:
+            self._start_err = exc
+            self._started.set()
+            return
+        self._started.set()
+        try:
+            loop.run_forever()
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+    async def _start_async(self) -> None:
+        app = web.Application(client_max_size=64 * 1024 * 1024, middlewares=[self._auth_middleware])
+        app.router.add_get("/api/v1/health", self._handle_health)
+        app.router.add_post("/api/v1/pair", self._handle_pair)
+        app.router.add_get("/api/v1/device/status", self._handle_status)
+        app.router.add_get("/api/v1/ws", self._handle_ws)
+
+        app.router.add_get("/api/v1/jobs", self._handle_jobs_list)
+        app.router.add_post("/api/v1/jobs", self._handle_jobs_upload)
+        app.router.add_get("/api/v1/jobs/{job_id}", self._handle_job_detail)
+        app.router.add_delete("/api/v1/jobs/{job_id}", self._handle_job_delete)
+        app.router.add_get("/api/v1/jobs/{job_id}/preview.png", self._handle_job_preview)
+        app.router.add_patch("/api/v1/jobs/{job_id}/order", self._handle_job_order)
+        app.router.add_post("/api/v1/jobs/{job_id}/action", self._handle_job_action)
+
+        app.router.add_get("/api/v1/calibration/height", self._handle_cal_height_get)
+        app.router.add_post("/api/v1/calibration/height", self._handle_cal_height_post)
+        app.router.add_get("/api/v1/calibration/region", self._handle_cal_region_get)
+        app.router.add_put("/api/v1/calibration/region", self._handle_cal_region_put)
+        app.router.add_post("/api/v1/calibration/region", self._handle_cal_region_post)
+
+        app.router.add_post("/api/v1/control/jog", self._handle_jog)
+
+        app.router.add_get("/api/v1/camera/stream", self._handle_camera_stream)
+        app.router.add_get("/api/v1/camera/snapshot", self._handle_camera_snapshot)
+        app.router.add_post("/api/v1/camera/tier", self._handle_camera_tier)
+        app.router.add_get("/api/v1/media/timelapse/{job_id}", self._handle_timelapse_media)
+
+        self._runner = web.AppRunner(app, access_log=None)
+        await self._runner.setup()
+        self._site = web.TCPSite(self._runner, self.host, self.port)
+        await self._site.start()
+        sockets = self._site._server.sockets if self._site._server else []
+        if sockets:
+            self.bound_port = int(sockets[0].getsockname()[1])
+        self.hub.set_lan_port(self.bound_port)
+        if self.enable_mdns:
+            threading.Thread(target=self._register_mdns, daemon=True, name="lan-mdns").start()
+
+    async def _shutdown_async(self) -> None:
+        self._unregister_mdns()
+        for ws in list(self._ws_clients):
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        self._ws_clients.clear()
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+
+    @web.middleware
+    async def _auth_middleware(self, request: web.Request, handler):
+        if request.path in ("/api/v1/health", "/api/v1/pair"):
+            return await handler(request)
+        token = None
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token:
+            token = request.query.get("token", "").strip()
+        if not self.hub.pairing.verify(token):
+            return web.json_response({"error": "未认证或配对令牌无效"}, status=401)
+        return await handler(request)
+
+    # ======================== 路由处理函数 ========================
+
+    async def _handle_health(self, request: web.Request) -> web.Response:
+        return web.json_response({
+            "ok": True,
+            "service": "mt-laser-device",
+            "api_version": 1,
+            "device_id": self.hub.pairing.device_id,
+            "port": self.bound_port,
+        })
+
+    async def _handle_pair(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求 JSON 格式无效"}, status=400)
+        try:
+            res = self.hub.pairing.pair(body.get("pin", ""), body.get("client_name", "PC Client"))
+            return web.json_response(res)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=401)
+
+    async def _handle_status(self, request: web.Request) -> web.Response:
+        return web.json_response(self.hub.status_payload())
+
+    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(heartbeat=20.0)
+        await ws.prepare(request)
+        self._ws_clients.add(ws)
+
+        async def _pusher():
+            while not self._stopping and not ws.closed:
+                payload = json.dumps({"type": "status", "data": self.hub.status_payload()}, ensure_ascii=False)
+                await ws.send_str(payload)
+                await asyncio.sleep(0.1)
+
+        push_task = asyncio.create_task(_pusher())
+        try:
+            async for msg in ws:
+                if msg.type == web.WSMsgType.TEXT and msg.data == "ping":
+                    await ws.send_str("pong")
+        except Exception:
+            pass
+        finally:
+            push_task.cancel()
+            try:
+                await push_task
+            except BaseException:
+                pass
+            self._ws_clients.discard(ws)
+        return ws
+
+    async def _handle_jobs_list(self, request: web.Request) -> web.Response:
+        return web.json_response(self.hub.job_queue.snapshot())
+
+    async def _handle_jobs_upload(self, request: web.Request) -> web.Response:
+        auto_start = request.query.get("auto_start", "false").lower() in ("1", "true", "yes")
+        tl_en_param = request.query.get("timelapse_enabled")
+        tl_en = None if tl_en_param is None else (tl_en_param.lower() in ("1", "true", "yes"))
+        tl_iv_param = request.query.get("timelapse_interval_s")
+        tl_iv = int(tl_iv_param) if tl_iv_param and tl_iv_param.isdigit() else None
+
+        raw_bytes = b""
+        if request.content_type.startswith("multipart/"):
+            reader = await request.multipart()
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.name == "file":
+                    chunks = []
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+                elif part.name == "auto_start":
+                    txt = (await part.text()).strip().lower()
+                    auto_start = txt in ("1", "true", "yes")
+                elif part.name == "timelapse_enabled":
+                    txt = (await part.text()).strip().lower()
+                    tl_en = txt in ("1", "true", "yes")
+                elif part.name == "timelapse_interval_s":
+                    txt = (await part.text()).strip()
+                    if txt.isdigit():
+                        tl_iv = int(txt)
+        else:
+            raw_bytes = await request.read()
+
+        if not raw_bytes:
+            return web.json_response({"error": "未收到 .mtjob 文件内容"}, status=400)
+
+        loop = asyncio.get_running_loop()
+        try:
+            entry = await loop.run_in_executor(
+                None,
+                lambda: self.hub.job_queue.enqueue(
+                    raw_bytes,
+                    auto_start=auto_start,
+                    source="lan",
+                    validate_region=True,
+                    timelapse_enabled=tl_en,
+                    timelapse_interval_s=tl_iv,
+                ),
+            )
+            return web.json_response(entry, status=201)
+        except JobValidationError as exc:
+            return web.json_response({"error": str(exc), "details": exc.details}, status=422)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=423)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def _handle_job_detail(self, request: web.Request) -> web.Response:
+        job = self.hub.job_queue.get_job(request.match_info["job_id"])
+        if job is None:
+            return web.json_response({"error": "未找到作业"}, status=404)
+        return web.json_response(job)
+
+    async def _handle_job_delete(self, request: web.Request) -> web.Response:
+        try:
+            ok = self.hub.job_queue.delete(request.match_info["job_id"])
+        except RuntimeError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        if not ok:
+            return web.json_response({"error": "未找到作业"}, status=404)
+        return web.json_response({"ok": True})
+
+    async def _handle_job_preview(self, request: web.Request) -> web.Response:
+        png = self.hub.job_queue.get_preview_bytes(request.match_info["job_id"])
+        if not png:
+            return web.json_response({"error": "无预览图"}, status=404)
+        return web.Response(body=png, content_type="image/png")
+
+    async def _handle_job_order(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            jobs = self.hub.job_queue.reorder(request.match_info["job_id"], int(body["index"]))
+            return web.json_response({"ok": True, "jobs": jobs})
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    async def _handle_job_action(self, request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        action = str(body.get("action", "")).lower()
+        loop = asyncio.get_running_loop()
+        try:
+            if action == "start":
+                res = await loop.run_in_executor(
+                    None,
+                    lambda: self.hub.job_queue.start_job(
+                        job_id,
+                        z_policy_override=body.get("z_policy"),
+                        timelapse_enabled=body.get("timelapse_enabled"),
+                        timelapse_interval_s=body.get("timelapse_interval_s"),
+                        remote=True,
+                    ),
+                )
+                return web.json_response(res)
+            if action == "pause":
+                return web.json_response({"ok": self.hub.job_queue.pause_active()})
+            if action == "resume":
+                return web.json_response({"ok": self.hub.job_queue.resume_active()})
+            if action == "abort":
+                return web.json_response({"ok": self.hub.job_queue.abort_active(emergency=bool(body.get("emergency", False)))})
+            if action == "requeue":
+                res = await loop.run_in_executor(None, lambda: self.hub.job_queue.requeue(job_id))
+                return web.json_response(res)
+            return web.json_response({"error": f"不支持的操作：{action}"}, status=400)
+        except JobValidationError as exc:
+            return web.json_response({"error": str(exc), "details": exc.details}, status=422)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=423)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+
+    async def _handle_cal_height_get(self, request: web.Request) -> web.Response:
+        return web.json_response(self.hub.calibration.get_height_state())
+
+    async def _handle_cal_height_post(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, lambda: self.hub.handle_calibration_height(body))
+            return web.json_response(res)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=423)
+        except (CalibrationError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except (Rejected, LinkError) as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+
+    async def _handle_cal_region_get(self, request: web.Request) -> web.Response:
+        snap = self.hub.calibration.snapshot()
+        return web.json_response({"region": snap["region"], "aim_session": snap["aim_session"]})
+
+    async def _handle_cal_region_put(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            self.hub._require_remote_allowed()
+            res = self.hub.calibration.commit_region(
+                points=body.get("points"),
+                kind=body.get("kind", "polygon"),
+                inset_mm=body.get("inset_mm", 0.0),
+                preset_name=str(body.get("preset_name", "")),
+            )
+            return web.json_response(res)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=423)
+        except (CalibrationError, MtJobError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=422)
+
+    async def _handle_cal_region_post(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, lambda: self.hub.handle_calibration_region(body))
+            return web.json_response(res)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=423)
+        except (CalibrationError, MtJobError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except (Rejected, LinkError) as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+
+    async def _handle_jog(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, lambda: self.hub.handle_jog(body))
+            return web.json_response(res)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=423)
+        except (ValueError, KeyError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except (Rejected, LinkError) as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+
+    async def _handle_camera_stream(self, request: web.Request) -> web.StreamResponse:
+        mode = request.query.get("mode", "live").lower()
+        if mode not in ("live", "hd"):
+            return web.json_response({"error": "mode 仅支持 live 或 hd"}, status=400)
+
+        if self.hub.camera is None:
+            return web.json_response({"error": "摄像头未挂载"}, status=503)
+        cam_snap = self.hub.camera.snapshot()
+        has_frame = (
+            self.hub.camera.latest_preview() is not None
+            if mode == "live"
+            else self.hub.camera.latest_full() is not None
+        )
+        if cam_snap.get("status") != "running" and not has_frame:
+            return web.json_response({"error": "摄像头未开启或画面尚未就绪"}, status=503)
+
+        with self._mjpeg_lock:
+            if self._mjpeg_clients >= MAX_MJPEG_CLIENTS:
+                return web.json_response({"error": f"摄像头并发连接已达上限（最多 {MAX_MJPEG_CLIENTS} 路）"}, status=429)
+            self._mjpeg_clients += 1
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "multipart/x-mixed-replace; boundary=frame",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+            },
+        )
+        await resp.prepare(request)
+        loop = asyncio.get_running_loop()
+        interval = 0.1 if mode == "live" else 0.5
+        last_stamp = -1.0
+        try:
+            while not self._stopping:
+                if mode == "live":
+                    result = await loop.run_in_executor(None, self.hub.encode_live_jpeg)
+                else:
+                    result = self.hub.get_hd_jpeg()
+                if result is not None:
+                    jpeg, stamp = result
+                    if stamp != last_stamp:
+                        last_stamp = stamp
+                        chunk = (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                            + jpeg
+                            + b"\r\n"
+                        )
+                        await resp.write(chunk)
+                await asyncio.sleep(interval)
+        except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
+            pass
+        finally:
+            with self._mjpeg_lock:
+                self._mjpeg_clients = max(0, self._mjpeg_clients - 1)
+        return resp
+
+    async def _handle_camera_snapshot(self, request: web.Request) -> web.Response:
+        if self.hub.camera is None:
+            return web.json_response({"error": "摄像头未挂载"}, status=503)
+        res = self.hub.get_hd_jpeg()
+        if res is None:
+            loop = asyncio.get_running_loop()
+            res = await loop.run_in_executor(None, lambda: self.hub.encode_live_jpeg(quality=85))
+        if res is None:
+            return web.json_response({"error": "摄像头画面未就绪"}, status=503)
+        return web.Response(body=res[0], content_type="image/jpeg")
+
+    async def _handle_camera_tier(self, request: web.Request) -> web.Response:
+        if self.hub.camera is None:
+            return web.json_response({"error": "摄像头未挂载"}, status=503)
+        try:
+            body = await request.json()
+            tier = str(body.get("tier", "T2")).upper()
+        except Exception:
+            return web.json_response({"error": "请求格式无效"}, status=400)
+        ok = self.hub.camera.set_tier(tier)
+        if not ok:
+            return web.json_response({"error": f"无效的摄像头档位：{tier}"}, status=400)
+        return web.json_response({"ok": True, "camera": self.hub.camera.snapshot()})
+
+    async def _handle_timelapse_media(self, request: web.Request) -> web.StreamResponse:
+        job_id = request.match_info["job_id"]
+        if self.hub.timelapse is None:
+            return web.json_response({"error": "延时摄影模块未启用"}, status=404)
+        video = self.hub.timelapse.find_video_for_job(job_id)
+        if video is None or not video.is_file():
+            return web.json_response({"error": "未找到该作业对应的延时摄影视频"}, status=404)
+        return web.FileResponse(path=video)

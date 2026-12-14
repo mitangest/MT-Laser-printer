@@ -3,3 +3,6 @@ pyserial==3.5
 # ARM64 wheel targets manylinux_2_31; Ubuntu 22.04 ships glibc 2.35.
 # 6.8+ aarch64 wheels can require glibc 2.39; validate before upgrading.
 PySide6-Essentials==6.7.3
+Pillow>=10.0.0
+aiohttp>=3.9.0
+zeroconf>=0.130.0

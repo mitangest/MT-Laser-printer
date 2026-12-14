@@ -90,3 +90,56 @@ def validate_image(image: bytes) -> None:
     if not APP_BASE <= (reset & ~1) < APP_BASE + len(image) or not reset & 1:
         raise ValueError("not an App image linked at 0x08010000; do not upload full/boot images")
 
+
+def format_aim_command(enabled: bool, permille: int = 50) -> str:
+    """构建 STM32 5% 弱光瞄准指令（硬限幅 5..50 千分比）。"""
+    if not enabled:
+        return "AIM=OFF"
+    if isinstance(permille, bool) or not isinstance(permille, int) or not 5 <= permille <= 50:
+        raise ValueError("AIM permille must be integer in 5..50")
+    return f"AIM=ON,{permille}"
+
+
+def format_z_goto_command(z_mm: float, rpm: int = 40) -> str:
+    """构建 STM32 Z_GOTO 精准毫米定位指令（-55.5..0.0 mm, 8..150 rpm）。"""
+    if not (-55.501 <= float(z_mm) <= 0.001):
+        raise ValueError("Z_GOTO target must be within [-55.5, 0.0] mm")
+    if isinstance(rpm, bool) or not isinstance(rpm, int) or not 8 <= rpm <= 150:
+        raise ValueError("Z_GOTO rpm must be integer in 8..150")
+    clamped = max(-55.5, min(0.0, float(z_mm)))
+    return f"Z_GOTO={clamped:.2f},{rpm}"
+
+
+def format_print_seg_batch(job_id: int, seg1_id: int, segments) -> tuple[str, int]:
+    """将 1..3 段打包为不超过 191 字节的 PRINT_SEG 命令，返回 (命令字符串, 实际打包段数)。"""
+    if job_id <= 0 or seg1_id <= 0:
+        raise ValueError("job_id and seg1_id must be positive integers")
+    if not segments:
+        raise ValueError("segments batch must not be empty")
+    prefix = f"PRINT_SEG={int(job_id)},{int(seg1_id)}"
+    cmd = prefix
+    packed = 0
+    for seg in segments[:3]:
+        if isinstance(seg, dict):
+            x_um = int(seg["x_um"])
+            y_um = int(seg["y_um"])
+            z_um = int(seg["z_um"])
+            feed = int(seg["feed_um_s"])
+            laser = int(seg["laser_permille"])
+            fan = int(seg.get("fan_permille", seg.get("fan_flag", 1)))
+        else:
+            x_um = int(seg.x_um)
+            y_um = int(seg.y_um)
+            z_um = int(seg.z_um)
+            feed = int(seg.feed_um_s)
+            laser = int(seg.laser_permille)
+            fan = int(getattr(seg, "fan_permille", getattr(seg, "fan_flag", 1)))
+        part = f",{x_um},{y_um},{z_um},{feed},{laser},{fan}"
+        if len(cmd) + len(part) > MAX_COMMAND:
+            if packed == 0:
+                raise ValueError("single PRINT_SEG exceeds MAX_COMMAND=191")
+            break
+        cmd += part
+        packed += 1
+    return cmd, packed
+
