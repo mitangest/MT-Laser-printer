@@ -28,6 +28,7 @@ from pc_client.slicer import (
     parse_svg_string,
     resolve_process,
     slice_raster_image,
+    slice_raster_rows,
 )
 
 
@@ -221,6 +222,68 @@ class SlicerTests(unittest.TestCase):
         self.assertEqual(len(grid), 3 * 2 * 4)
         self.assertEqual({p.power_permille for p in grid}, {100, 200, 400})
         self.assertEqual({p.speed_mm_s for p in grid}, {20.0, 50.0})
+
+        # 验证牛皮纸/卡纸（P_cap=220‰）默认测试网格：5 列功率互不相同且严格 <= 220‰，绝不坍缩同值
+        paper_grid = generate_power_speed_test_grid(material_name="牛皮纸 / 卡纸")
+        paper_pwrs = sorted({p.power_permille for p in paper_grid})
+        self.assertEqual(len(paper_pwrs), 5)
+        self.assertEqual(paper_pwrs[-1], 220)
+        self.assertLessEqual(paper_pwrs[0], 60)
+
+    def test_native_16_level_grayscale_raster_rows_and_mtjob_export(self):
+        mt_job = ensure_shared_mt_job()
+        # 构造从黑到白横向渐变 + 四周白边的 40x20 灰度图
+        arr = np.full((20, 40), 255, dtype=np.uint8)
+        grad = np.linspace(0, 220, 28, dtype=np.uint8)
+        arr[4:16, 6:34] = grad[None, :]
+        img = Image.fromarray(arr, mode="L")
+
+        rows, rcfg = slice_raster_rows(
+            img,
+            origin_x_mm=20.0,
+            origin_y_mm=20.0,
+            width_mm=40.0,
+            height_mm=20.0,
+            line_interval_mm=0.5,
+            dither_mode="grayscale_16",
+            overscan_mm=4.0,
+            backlash_mm=0.25,
+            power_permille=200,
+            speed_mm_s=60.0,
+        )
+        self.assertGreater(len(rows), 10)
+        self.assertEqual(rcfg["rpm"], 90)
+        self.assertEqual(rcfg["max_permille"], 200)
+        self.assertAlmostEqual(rcfg["backlash_mm"], 0.25, places=3)
+        # 验证图像中部行包含中间灰度级 (1..14) 与满功率 (15)，且首尾白边被裁除、奇偶行双向扫描
+        mid_row = rows[len(rows) // 2]
+        levels_seen = {mid_row.pixel_level(i) for i in range(mid_row.npix)}
+        self.assertTrue(any(1 <= lv <= 14 for lv in levels_seen))
+        self.assertIn(15, levels_seen)
+        self.assertEqual([r.direction for r in rows[:4]], [0, 1, 0, 1])
+        self.assertGreater(mid_row.x0_mm, 24.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "gray_hybrid.mtjob"
+            cut = SliceLayerSpec(
+                layer_id="frame",
+                content_type="through_cut",
+                paths=[VectorPath(points=[(18, 18), (62, 18), (62, 42), (18, 42), (18, 18)], closed=True)],
+            )
+            meta, val = export_mtjob_file(
+                out,
+                name="gray_with_frame",
+                layers=[cut],
+                material_name="牛皮纸 / 卡纸",
+                region_polygon=[[10, 10], [100, 10], [100, 80], [10, 80]],
+                raster_rows=rows,
+                raster_cfg=rcfg,
+            )
+            self.assertTrue(val.ok)
+            self.assertEqual(meta["total_raster_rows"], len(rows))
+            self.assertGreater(meta["total_segments"], 0)
+            loaded_rows = list(mt_job.iter_mtjob_raster_rows(out))
+            self.assertEqual(len(loaded_rows), len(rows))
 
     def test_path_opt_filter_merge_inner_holes_and_tsp(self):
         # 1. 微段过滤 (<0.05mm) + 共线合并

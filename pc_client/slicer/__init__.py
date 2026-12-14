@@ -9,7 +9,7 @@ from .material_presets import (
 )
 from .svg_parser import VectorPath, parse_svg_file, parse_svg_string
 from .gcode_parser import parse_gcode_file, parse_gcode_string
-from .raster_slicer import slice_raster_image
+from .raster_slicer import slice_raster_image, slice_raster_rows
 from .path_opt import filter_and_merge_points, optimize_vector_paths
 from .exporter import SliceLayerSpec, build_segments_from_layers, export_mtjob_file
 
@@ -27,6 +27,7 @@ __all__ = [
     "parse_gcode_file",
     "parse_gcode_string",
     "slice_raster_image",
+    "slice_raster_rows",
     "filter_and_merge_points",
     "optimize_vector_paths",
     "build_segments_from_layers",

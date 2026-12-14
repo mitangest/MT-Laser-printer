@@ -1,9 +1,11 @@
 """PC 端 2D 交互式排版画布（280×180 mm 工作台、绿色异形围栏、摄像头底图与实时越界精确标红）。"""
 from __future__ import annotations
 
+import io
 import math
 from typing import Sequence
 
+from PIL import Image
 from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
@@ -39,6 +41,10 @@ class WorkspaceCanvas(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
 
         self.raw_paths: list[VectorPath] = []
+        self.raw_raster_image: Image.Image | None = None
+        self.raster_base_w_mm: float = 60.0
+        self.raster_base_h_mm: float = 60.0
+        self.raster_item: QGraphicsPixmapItem | None = None
         self.region_polygon: list[list[float]] | None = None
         self.bg_pixmap_item: QGraphicsPixmapItem | None = None
         self.fence_item: QGraphicsPolygonItem | None = None
@@ -136,8 +142,13 @@ class WorkspaceCanvas(QGraphicsView):
         item.setZValue(30)
         self.head_marker = item
 
-    def set_design_paths(self, paths: list[VectorPath], reset_transform: bool = True) -> None:
+    def set_design_paths(self, paths: list[VectorPath], reset_transform: bool = True, keep_raster: bool = False) -> None:
         self.raw_paths = list(paths)
+        if not keep_raster:
+            self.raw_raster_image = None
+            if self.raster_item is not None:
+                self.scene.removeItem(self.raster_item)
+                self.raster_item = None
         if reset_transform and self.raw_paths:
             # 归一化原始图稿左上角到 (0, 0) 并放到围栏重心或 (20, 20)
             xs = [pt[0] for vp in self.raw_paths for pt in vp.points]
@@ -158,6 +169,73 @@ class WorkspaceCanvas(QGraphicsView):
                     self.offset_x_mm = 20.0
                     self.offset_y_mm = 20.0
         self.rebuild_and_validate()
+
+    def set_raster_image(
+        self,
+        image_source: str | object,
+        width_mm: float = 60.0,
+        keep_vectors: bool = False,
+    ) -> None:
+        """加载原生位图至画布（支持交互拖拽/缩放/旋转、实时凹多边形越界标红与原生 16 级灰度导出）。"""
+        img = image_source.convert("L") if isinstance(image_source, Image.Image) else Image.open(image_source).convert("L")
+        src_w, src_h = img.size
+        if src_w <= 0 or src_h <= 0:
+            raise ValueError("位图尺寸无效")
+        if not keep_vectors:
+            self.raw_paths = []
+        self.raw_raster_image = img
+        self.raster_base_w_mm = max(2.0, float(width_mm))
+        self.raster_base_h_mm = max(2.0, self.raster_base_w_mm * src_h / src_w)
+        self.scale_factor = 1.0
+        self.rotation_deg = 0.0
+        if self.region_polygon:
+            cx, cy = self.mt_job.polygon_centroid(self.region_polygon)
+            self.offset_x_mm = round(max(0.0, cx - self.raster_base_w_mm * 0.5), 2)
+            self.offset_y_mm = round(max(0.0, cy - self.raster_base_h_mm * 0.5), 2)
+        else:
+            self.offset_x_mm = 20.0
+            self.offset_y_mm = 20.0
+        self.rebuild_and_validate()
+
+    def has_raster_image(self) -> bool:
+        return self.raw_raster_image is not None
+
+    def get_raster_effective_size_mm(self) -> tuple[float, float]:
+        w = self.raster_base_w_mm * self.scale_factor
+        h = self.raster_base_h_mm * self.scale_factor
+        rad = math.radians(self.rotation_deg)
+        co, si = abs(math.cos(rad)), abs(math.sin(rad))
+        return (max(1.0, w * co + h * si), max(1.0, w * si + h * co))
+
+    def get_transformed_raster_rows(
+        self,
+        line_interval_mm: float = 0.15,
+        dither_mode: str = "grayscale_16",
+        overscan_mm: float = 4.0,
+        backlash_mm: float = 0.0,
+        power_permille: int = 140,
+        speed_mm_s: float = 70.0,
+    ) -> tuple[list, dict]:
+        """按当前画布排版位置、缩放与旋转实时切片生成原生 RasterRow 列表与 raster_cfg。"""
+        if self.raw_raster_image is None:
+            return [], {}
+        from pc_client.slicer.raster_slicer import slice_raster_rows
+
+        eff_w, eff_h = self.get_raster_effective_size_mm()
+        return slice_raster_rows(
+            self.raw_raster_image,
+            origin_x_mm=self.offset_x_mm,
+            origin_y_mm=self.offset_y_mm,
+            width_mm=eff_w,
+            height_mm=eff_h,
+            line_interval_mm=line_interval_mm,
+            dither_mode=dither_mode,
+            overscan_mm=overscan_mm,
+            backlash_mm=backlash_mm,
+            power_permille=power_permille,
+            speed_mm_s=speed_mm_s,
+            rotation_deg=self.rotation_deg,
+        )
 
     def set_transform(self, offset_x: float, offset_y: float, scale_factor: float, rotation_deg: float) -> None:
         self.offset_x_mm = float(offset_x)
@@ -223,16 +301,20 @@ class WorkspaceCanvas(QGraphicsView):
         return out
 
     def rebuild_and_validate(self):
-        """重绘全部轨迹、实时执行多边形包含+边相交校验，并将所有越界子段精确加粗标红。"""
+        """重绘全部轨迹与原生位图、实时执行多边形包含+边相交校验，并将所有越界子段精确加粗标红。"""
         for it in self.path_items:
             self.scene.removeItem(it)
         for it in self.oob_items:
             self.scene.removeItem(it)
+        if self.raster_item is not None:
+            self.scene.removeItem(self.raster_item)
+            self.raster_item = None
         self.path_items.clear()
         self.oob_items.clear()
 
         transformed = self.get_transformed_paths()
-        if not transformed:
+        has_raster = self.raw_raster_image is not None
+        if not transformed and not has_raster:
             val = self.mt_job.ValidationResult(
                 ok=False,
                 violations=(),
@@ -244,14 +326,57 @@ class WorkspaceCanvas(QGraphicsView):
             self.validationChanged.emit(False, val)
             return val
 
-        # 计算边界并通知外层属性栏
+        # 收集边界并通知外层属性栏
         all_x = [p[0] for vp in transformed for p in vp.points]
         all_y = [p[1] for vp in transformed for p in vp.points]
+        check_segs = []
+        JobSegment = self.mt_job.JobSegment
+
+        # 若加载了原生位图，绘制灰度图预览并采样扫描线纳入实时围栏校验
+        if has_raster and self.raw_raster_image is not None:
+            eff_w, eff_h = self.get_raster_effective_size_mm()
+            rx0, ry0 = self.offset_x_mm, self.offset_y_mm
+            rx1, ry1 = rx0 + eff_w, ry0 + eff_h
+            all_x.extend((rx0, rx1))
+            all_y.extend((ry0, ry1))
+
+            disp_img = self.raw_raster_image
+            if abs(self.rotation_deg) > 1e-3:
+                disp_img = disp_img.rotate(-self.rotation_deg, resample=Image.Resampling.BILINEAR, expand=True, fillcolor=255)
+            buf = io.BytesIO()
+            disp_img.save(buf, format="PNG")
+            pm = QPixmap()
+            if pm.loadFromData(buf.getvalue()):
+                sw = max(2, int(round(eff_w * SCENE_SCALE)))
+                sh = max(2, int(round(eff_h * SCENE_SCALE)))
+                item = QGraphicsPixmapItem(pm.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+                item.setOffset(rx0 * SCENE_SCALE, ry0 * SCENE_SCALE)
+                item.setOpacity(0.88)
+                item.setZValue(8)
+                self.scene.addItem(item)
+                self.raster_item = item
+
+            border_qp = QPainterPath()
+            border_qp.addRect(rx0 * SCENE_SCALE, ry0 * SCENE_SCALE, eff_w * SCENE_SCALE, eff_h * SCENE_SCALE)
+            b_item = self.scene.addPath(border_qp, QPen(QColor("#fb923c"), 1.2, Qt.DashLine))
+            b_item.setZValue(9)
+            self.path_items.append(b_item)
+
+            n_scan = max(4, min(32, int(round(eff_h / 2.0)) + 1))
+            for k in range(n_scan):
+                yy = ry0 + eff_h * (k / max(1, n_scan - 1))
+                sx_um = int(round(rx0 * 1000.0))
+                ex_um = int(round(rx1 * 1000.0))
+                yy_um = int(round(yy * 1000.0))
+                check_segs.append(JobSegment(sx_um, yy_um, 0, 50000, 0))
+                if ex_um != sx_um:
+                    check_segs.append(JobSegment(ex_um, yy_um, 0, 40000, 300))
+
         w_mm = max(all_x) - min(all_x)
         h_mm = max(all_y) - min(all_y)
         self.transformChanged.emit(min(all_x), min(all_y), w_mm, h_mm, self.rotation_deg)
 
-        # 绘制正常轨迹（按内容类型着色）
+        # 绘制正常矢量轨迹（按内容类型着色）
         color_map = {
             "through_cut": QColor("#38bdf8"),
             "score_halfcut": QColor("#a855f7"),
@@ -259,9 +384,6 @@ class WorkspaceCanvas(QGraphicsView):
             "fill_engrave": QColor("#fb923c"),
             "raster_engrave": QColor("#94a3b8"),
         }
-        # 转换为轻量 JobSegment 以与 RDK 后端 100% 同构执行校验
-        check_segs = []
-        JobSegment = self.mt_job.JobSegment
         for vp in transformed:
             if len(vp.points) < 2:
                 continue
@@ -310,7 +432,7 @@ class WorkspaceCanvas(QGraphicsView):
         self.scale(factor, factor)
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.raw_paths:
+        if event.button() == Qt.LeftButton and (self.raw_paths or self.raw_raster_image is not None):
             sp = self.mapToScene(event.position().toPoint())
             self._dragging_design = True
             self._drag_last_mm = (sp.x() / SCENE_SCALE, sp.y() / SCENE_SCALE)

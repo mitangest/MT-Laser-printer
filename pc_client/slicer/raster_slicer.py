@@ -6,9 +6,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from pc_client import ensure_shared_mt_job
 from .svg_parser import VectorPath
 
-DEFAULT_OVERSCAN_MM = 6.0
+DEFAULT_OVERSCAN_MM = 4.0
 DEFAULT_LINE_INTERVAL_MM = 0.15
 
 
@@ -154,3 +155,102 @@ def slice_raster_image(
                 )
             )
     return paths
+
+
+def slice_raster_rows(
+    image_source: str | Path | Image.Image,
+    origin_x_mm: float,
+    origin_y_mm: float,
+    width_mm: float,
+    height_mm: float | None = None,
+    line_interval_mm: float = DEFAULT_LINE_INTERVAL_MM,
+    dither_mode: str = "grayscale_16",
+    threshold: int = 128,
+    invert: bool = False,
+    overscan_mm: float = DEFAULT_OVERSCAN_MM,
+    backlash_mm: float = 0.0,
+    power_permille: int = 140,
+    speed_mm_s: float = 70.0,
+    sweep_mode: int = 0,
+    rotation_deg: float = 0.0,
+) -> tuple[list, dict]:
+    """将位图切片为 STM32 硬件光栅引擎原生 `RasterRow` 列表与 `raster_cfg` 参数。
+
+    支持：
+      - `grayscale_16`：4-bit 16级真灰度（0=不烧，15=满功率，配合 TIM6 1 kHz 亚像素实时 PWM）
+      - `floyd_steinberg` / `atkinson` / `threshold`：1-bit 紧凑二值抖动
+      - 自动裁除每行首尾全白空区，生成双向 Zigzag 扫描行，严格受限于工作台尺寸与单行 2240 像素上限
+    """
+    mt_job = ensure_shared_mt_job()
+    img = image_source.convert("L") if isinstance(image_source, Image.Image) else Image.open(image_source).convert("L")
+    if abs(float(rotation_deg)) > 1e-3:
+        # 围绕中心旋转（白底填充，与 Qt 顺时针正角约定一致 -> PIL rotate 取负角）
+        img = img.rotate(-float(rotation_deg), resample=Image.Resampling.BILINEAR, expand=True, fillcolor=255)
+    src_w, src_h = img.size
+    if src_w <= 0 or src_h <= 0:
+        return [], {}
+
+    w_mm = max(1.0, float(width_mm))
+    h_mm = (w_mm * src_h / src_w) if height_mm is None else max(1.0, float(height_mm))
+    step_mm = max(0.05, min(1.0, float(line_interval_mm)))
+
+    cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(w_mm / step_mm))))
+    rows_n = max(2, int(round(h_mm / step_mm)))
+    pw_um = max(mt_job.RASTER_MIN_PW_UM, min(mt_job.RASTER_MAX_PW_UM, int(round((w_mm / cols) * 1000.0))))
+    dy_mm = h_mm / rows_n
+
+    resized = img.resize((cols, rows_n), Image.Resampling.BILINEAR)
+    gray = np.asarray(resized, dtype=np.uint8)
+    if invert:
+        gray = 255 - gray
+
+    mode = str(dither_mode or "grayscale_16").lower()
+    if mode == "grayscale_16":
+        # 255(纯白)->0, 0(纯黑)->15；浅灰高光(>246)截断为 0 避免背景发黄
+        darkness = (255 - gray).astype(np.int32)
+        levels_2d = ((darkness * 15 + 127) // 255).astype(np.uint8)
+        levels_2d[gray >= 246] = 0
+        fmt = mt_job.RASTER_FMT_GRAY4
+    elif mode == "threshold":
+        levels_2d = np.where(gray < int(threshold), 15, 0).astype(np.uint8)
+        fmt = mt_job.RASTER_FMT_BINARY
+    elif mode == "atkinson":
+        levels_2d = (_dither_atkinson(gray) * 15).astype(np.uint8)
+        fmt = mt_job.RASTER_FMT_BINARY
+    else:
+        levels_2d = (_dither_floyd_steinberg(gray) * 15).astype(np.uint8)
+        fmt = mt_job.RASTER_FMT_BINARY
+
+    out_rows = []
+    scan_idx = 0
+    for r in range(rows_n):
+        line = levels_2d[r]
+        nz = np.nonzero(line)[0]
+        if nz.size == 0:
+            continue
+        c0 = int(nz[0])
+        c1 = int(nz[-1]) + 1
+        y_um = int(round((origin_y_mm + (r + 0.5) * dy_mm) * 1000.0))
+        x0_um = int(round(origin_x_mm * 1000.0)) + c0 * pw_um
+        row_levels = line[c0:c1].tolist()
+        out_rows.append(
+            mt_job.RasterRow.from_levels(
+                y_um=y_um,
+                x0_um=x0_um,
+                pw_um=pw_um,
+                levels=row_levels,
+                direction=(scan_idx & 1),
+                fmt=fmt,
+            )
+        )
+        scan_idx += 1
+
+    rpm = max(15, min(220, int(round(float(speed_mm_s) * 60.0 / 40.0))))
+    raster_cfg = {
+        "rpm": rpm,
+        "max_permille": max(1, min(1000, int(power_permille))),
+        "overscan_mm": round(max(1.0, min(15.0, float(overscan_mm))), 2),
+        "backlash_mm": round(max(0.0, min(3.0, float(backlash_mm))), 3),
+        "sweep_mode": 1 if int(sweep_mode) == 1 else 0,
+    }
+    return out_rows, raster_cfg

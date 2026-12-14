@@ -145,7 +145,7 @@ def build_segments_from_layers(
 def export_mtjob_file(
     output_path: str | Path,
     name: str,
-    layers: Sequence[SliceLayerSpec],
+    layers: Sequence[SliceLayerSpec] = (),
     material_name: str = "3mm 椴木板",
     region_polygon: Sequence[Sequence[float]] | None = None,
     z_policy: dict | None = None,
@@ -153,12 +153,25 @@ def export_mtjob_file(
     timelapse_interval_s: int = 5,
     z_focus_mm: float = 0.0,
     fan_cooldown_s_override: int | None = None,
+    raster_rows: Sequence | None = None,
+    raster_cfg: dict | None = None,
 ) -> tuple[dict, object]:
-    """完整切片、严格围栏越界校验（绝不静默裁剪）并打包输出 `.mtjob` 文件。"""
+    """完整切片、严格围栏越界校验（同时覆盖光栅行与矢量段，绝不静默裁剪）并打包输出 `.mtjob` 文件。"""
     mt_job = ensure_shared_mt_job()
     segments, summary = build_segments_from_layers(layers, material_name=material_name, z_focus_mm=z_focus_mm)
-    val = mt_job.validate_segments_against_region(
+    r_list = list(raster_rows) if raster_rows else []
+    if not segments and r_list:
+        proc = resolve_process(material_name=material_name, content_type="raster_engrave")
+        summary = {
+            "material": {"name": material_name, "thickness_mm": proc.thickness_mm},
+            "fan_cooldown_s": proc.fan_cooldown_s,
+            "passes": 1,
+            "min_power_permille": proc.min_power_permille,
+        }
+
+    val = mt_job.validate_job_content(
         segments,
+        r_list,
         region_polygon=region_polygon,
         start_pos_mm=(0.0, 0.0, max(mt_job.WORK_Z_MIN_MM, min(0.0, float(z_focus_mm)))),
     )
@@ -179,5 +192,7 @@ def export_mtjob_file(
         meta,
         segments,
         region_polygon=region_polygon,
+        raster_rows=r_list if r_list else None,
+        raster_cfg=raster_cfg,
     )
     return full_meta, val

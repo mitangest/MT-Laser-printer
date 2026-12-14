@@ -229,6 +229,25 @@ class PcClientEndToEndTests(unittest.TestCase):
             self._app.processEvents()
             self.assertIn("26.4", win.conn_badge.text())
             self.assertIsNotNone(win.canvas.head_marker)
+
+            # 5. 原生位图在画布上的凹 L 型围栏越界标红拦截与合法区内解锁导出原生 RasterRow
+            import numpy as np
+            from PIL import Image
+            bmp = Image.fromarray(np.full((30, 30), 60, dtype=np.uint8), mode="L")
+            win.canvas.set_raster_image(bmp, width_mm=40.0)
+            win.canvas.set_transform(offset_x=40.0, offset_y=40.0, scale_factor=1.0, rotation_deg=0.0)
+            self._app.processEvents()
+            self.assertFalse(win.canvas.last_validation.ok)
+            self.assertGreater(len(win.canvas.oob_items), 0)
+            self.assertFalse(win.auto_print_btn.isEnabled())
+
+            win.canvas.set_transform(offset_x=15.0, offset_y=15.0, scale_factor=0.5, rotation_deg=0.0)
+            self._app.processEvents()
+            self.assertTrue(win.canvas.last_validation.ok)
+            self.assertTrue(win.auto_print_btn.isEnabled())
+            r_rows, r_cfg = win._build_current_raster()
+            self.assertGreater(len(r_rows), 20)
+            self.assertGreaterEqual(r_cfg["rpm"], 15)
         finally:
             win.close()
             self._app.processEvents()

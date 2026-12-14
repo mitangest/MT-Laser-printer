@@ -127,13 +127,33 @@ def generate_power_speed_test_grid(
     speeds_mm_s: list[float] | None = None,
     material_name: str = "3mm 椴木板",
 ):
-    """生成 40W 功率 × 速度实测网格（每格附带独立功率与速度，用于新材料首试定标）。"""
+    """生成 40W 功率 × 速度实测网格（按材料安全上限 P_cap 自动等分 5 档有效功率，防高档坍缩同值）。"""
     from .svg_parser import VectorPath
 
-    powers = powers_permille or [100, 250, 450, 650, 800]
-    speeds = speeds_mm_s or [15.0, 30.0, 50.0, 75.0]
     mat_map = MATERIAL_PRESETS.get(material_name) or MATERIAL_PRESETS["3mm 椴木板"]
     p_cap = max(p.p_cap_permille for p in mat_map.values())
+
+    if powers_permille is not None:
+        powers = [max(10, min(p_cap, int(p))) for p in powers_permille]
+    else:
+        # 在 [max(20, 20% * P_cap), P_cap] 区间内等分 5 个互异档位（如牛皮纸 220‰ -> 45/90/130/175/220）
+        p_lo = max(20, int(round((p_cap * 0.20) / 5.0) * 5))
+        if p_lo >= p_cap:
+            p_lo = max(10, p_cap // 5)
+        powers = [
+            max(10, min(p_cap, int(round((p_lo + (p_cap - p_lo) * (i / 4.0)) / 5.0) * 5)))
+            for i in range(5)
+        ]
+        powers[-1] = p_cap
+
+    if speeds_mm_s is not None:
+        speeds = [float(s) for s in speeds_mm_s]
+    else:
+        cut_v = mat_map["through_cut"].speed_mm_s
+        eng_v = mat_map["vector_engrave"].speed_mm_s
+        s_lo = max(10.0, round(min(cut_v, eng_v) * 0.65 / 5.0) * 5.0)
+        s_hi = min(95.0, max(s_lo + 30.0, round(max(cut_v, eng_v) * 1.15 / 5.0) * 5.0))
+        speeds = [round(s_lo + (s_hi - s_lo) * (i / 3.0), 1) for i in range(4)]
 
     paths: list[VectorPath] = []
     for row, spd in enumerate(speeds):

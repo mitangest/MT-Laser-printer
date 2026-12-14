@@ -235,6 +235,44 @@ class PcMainWindow(QMainWindow):
         form.addRow("逐遍下沉:", self.z_step_spin)
         lay.addWidget(mat_box)
 
+        # 1.5 原生硬件光栅参数（位图 16 级真灰度 / 抖动 / 行距 / 过冲 / 双向回差补偿）
+        ras_box = QGroupBox("位图硬件光栅参数 (1 kHz 亚像素扫描)")
+        rform = QFormLayout(ras_box)
+        self.raster_mode_combo = QComboBox()
+        self.raster_mode_combo.addItem("16 级真灰度 (推荐)", "grayscale_16")
+        self.raster_mode_combo.addItem("Floyd-Steinberg 抖动", "floyd_steinberg")
+        self.raster_mode_combo.addItem("Atkinson 抖动", "atkinson")
+        self.raster_mode_combo.addItem("二值阈值", "threshold")
+        rform.addRow("灰度/抖动:", self.raster_mode_combo)
+
+        ras_row = QHBoxLayout()
+        self.line_interval_spin = QDoubleSpinBox()
+        self.line_interval_spin.setRange(0.05, 0.50)
+        self.line_interval_spin.setSingleStep(0.05)
+        self.line_interval_spin.setValue(0.15)
+        self.line_interval_spin.setPrefix("行距 ")
+        self.line_interval_spin.setSuffix(" mm")
+
+        self.overscan_spin = QDoubleSpinBox()
+        self.overscan_spin.setRange(1.0, 15.0)
+        self.overscan_spin.setSingleStep(0.5)
+        self.overscan_spin.setValue(4.0)
+        self.overscan_spin.setPrefix("过冲 ")
+        self.overscan_spin.setSuffix(" mm")
+
+        self.backlash_spin = QDoubleSpinBox()
+        self.backlash_spin.setRange(0.0, 3.0)
+        self.backlash_spin.setSingleStep(0.05)
+        self.backlash_spin.setDecimals(2)
+        self.backlash_spin.setValue(0.00)
+        self.backlash_spin.setPrefix("回差 ")
+        self.backlash_spin.setSuffix(" mm")
+
+        for sp in (self.line_interval_spin, self.overscan_spin, self.backlash_spin):
+            ras_row.addWidget(sp)
+        rform.addRow(ras_row)
+        lay.addWidget(ras_box)
+
         # 2. 打印前选项：料高模式 + 本次延时摄影开关（严格默认关闭）
         opt_box = QGroupBox("打印前选项（料高 & 延时摄影）")
         oform = QFormLayout(opt_box)
@@ -384,21 +422,13 @@ class PcMainWindow(QMainWindow):
         if not path:
             return
         try:
-            paths = slice_raster_image(
-                path,
-                origin_x_mm=20.0,
-                origin_y_mm=20.0,
-                width_mm=60.0,
-                line_interval_mm=0.2,
-                dither_mode="floyd_steinberg",
-                power_permille=self.pwr_spin.value(),
-                speed_mm_s=self.spd_spin.value(),
-                min_power_permille=self.min_pwr_spin.value(),
-            )
             self.design_name = Path(path).stem
-            self.content_combo.setCurrentIndex(0)
-            self.canvas.set_design_paths(paths, reset_transform=True)
-            self._set_status_msg(f"已导入位图 RLE：{self.design_name}（{len(paths)} 段扫描）")
+            self.content_combo.setCurrentIndex(0)  # 切换至位图浅雕预设
+            self.canvas.set_raster_image(path, width_mm=60.0, keep_vectors=False)
+            eff_w, eff_h = self.canvas.get_raster_effective_size_mm()
+            self._set_status_msg(
+                f"已导入原生硬件光栅位图：{self.design_name}（{eff_w:.1f}×{eff_h:.1f} mm，支持拖拽缩放与 16 级真灰度）"
+            )
         except Exception as exc:
             QMessageBox.warning(self, "位图导入失败", str(exc))
 
@@ -455,6 +485,18 @@ class PcMainWindow(QMainWindow):
             "z_step_mm": round(self.z_step_spin.value(), 2),
         }
 
+    def _build_current_raster(self) -> tuple[list, dict]:
+        if not self.canvas.has_raster_image():
+            return [], {}
+        return self.canvas.get_transformed_raster_rows(
+            line_interval_mm=self.line_interval_spin.value(),
+            dither_mode=self.raster_mode_combo.currentData() or "grayscale_16",
+            overscan_mm=self.overscan_spin.value(),
+            backlash_mm=self.backlash_spin.value(),
+            power_permille=self.pwr_spin.value(),
+            speed_mm_s=self.spd_spin.value(),
+        )
+
     def _export_local_mtjob(self) -> None:
         if not self._validation_ok:
             return
@@ -462,6 +504,7 @@ class PcMainWindow(QMainWindow):
         if not out:
             return
         try:
+            raster_rows, raster_cfg = self._build_current_raster()
             meta, _ = export_mtjob_file(
                 out,
                 name=self.design_name,
@@ -471,8 +514,12 @@ class PcMainWindow(QMainWindow):
                 z_policy=self._build_z_policy(),
                 timelapse_enabled=self.timelapse_chk.isChecked(),
                 timelapse_interval_s=int(self.timelapse_iv_combo.currentData() or 5),
+                raster_rows=raster_rows,
+                raster_cfg=raster_cfg,
             )
-            self._set_status_msg(f"已导出 {Path(out).name}（{meta['total_segments']} 段，预估 {meta['est_seconds']} s）")
+            r_cnt = int(meta.get("total_raster_rows", 0))
+            v_cnt = int(meta.get("total_segments", 0))
+            self._set_status_msg(f"已导出 {Path(out).name}（光栅 {r_cnt} 行 / 矢量 {v_cnt} 段，预估 {meta['est_seconds']} s）")
         except Exception as exc:
             QMessageBox.warning(self, "切片导出被拦截", str(exc))
 
@@ -498,6 +545,7 @@ class PcMainWindow(QMainWindow):
         self._set_status_msg("正在切片校验并上传至 RDK X5…")
 
         layers = self._build_current_layers()
+        raster_rows, raster_cfg = self._build_current_raster()
         mat = self.mat_combo.currentText()
         poly = self.canvas.region_polygon
         z_pol = self._build_z_policy()
@@ -518,6 +566,8 @@ class PcMainWindow(QMainWindow):
                         z_policy=z_pol,
                         timelapse_enabled=tl_en,
                         timelapse_interval_s=tl_iv,
+                        raster_rows=raster_rows,
+                        raster_cfg=raster_cfg,
                     )
                     res = self.client.upload_job(
                         pkg,
@@ -639,7 +689,10 @@ class PcMainWindow(QMainWindow):
         self.queue_list.clear()
         for grp_name, items in (("待打", jq.get("queued") or []), ("历史", jq.get("history") or [])):
             for j in items:
-                it = QListWidgetItem(f"[{grp_name}/{j.get('status')}] {j.get('name')} ({j.get('total_segments', 0)}段)")
+                r_rows = int(j.get("total_raster_rows", 0) or 0)
+                v_segs = int(j.get("total_segments", 0) or 0)
+                cnt_txt = f"{r_rows}行+{v_segs}段" if (r_rows and v_segs) else (f"光栅{r_rows}行" if r_rows else f"{v_segs}段")
+                it = QListWidgetItem(f"[{grp_name}/{j.get('status')}] {j.get('name')} ({cnt_txt})")
                 it.setData(Qt.UserRole, j.get("job_id"))
                 self.queue_list.addItem(it)
 
