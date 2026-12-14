@@ -100,31 +100,43 @@ extern "C" {
 #define Z_HOME_DEFAULT_BACKOFF_MM   2.0f    /* 触顶完成后向下回退释放应力距离 (mm) */
 #define Z_HOME_MAX_BACKOFF_MM       20.0f
 #define Z_HOME_BACKOFF_RPM          25U     /* 回退释放转速 (5.0 mm/s) */
+#define Z_HOME_FINE_RPM             12U     /* 二次轻触精校顶零转速 (12 RPM = 2.4 mm/s) */
+#define Z_HOME_FINE_MAX_MS          30U     /* 二次轻触精校确认时间上限 (<=30 ms，极低过冲) */
+#define Z_HOME_RETOUCH_MM           3.0f    /* 首触后微退重测距离 (mm)，释放顶部机械应力 */
+#define Z_HOME_RETOUCH_EXCESS_MS    1000U   /* 二次触顶耗时远超预期时判定首触半空误触并补测 */
+#define Z_HOME_MAX_TOUCHES          3U      /* Z 向上回零最多触碰轮次（正常 2 轮，首触误触自动补至 3 轮） */
 #define Z_HOME_POLL_MS              40U     /* 回零期间交替轮询 0x3B/0x27 间隔 */
 #define Z_HOME_START_GRACE_MS       100U    /* 触发 0x9A 后等待驱动置位正在回零标志 */
 #define Z_HOME_OFFLINE_MS           800U    /* 连续无 0x3B 应答判定电机离线 */
 #define Z_HOME_SETTLE_MS            100U    /* 触顶/回退后机械稳定延时 */
 
-/* Z 轴向下测料板高度（STM32 主动 0x27 相电流检测，预留打印时使用）默认参数 */
-#define Z_PROBE_DEFAULT_RPM         25U     /* 向下测高转速 (25 RPM = 5.0 mm/s) */
+/* Z 轴向下测料板高度（STM32 主动 0x27 相电流检测，支持低阈值轻触 + 多次高度一致性确认） */
+#define Z_PROBE_DEFAULT_RPM         25U     /* 向下粗寻转速 (25 RPM = 5.0 mm/s) */
 #define Z_PROBE_MIN_RPM             8U
 #define Z_PROBE_MAX_RPM             150U
+#define Z_PROBE_FINE_RPM            10U     /* 复测轻触超慢转速 (10 RPM = 2.0 mm/s，防压变形) */
+#define Z_PROBE_FINE_POLL_MS        10U     /* 复测轻触 100 Hz (10 ms) 高频采样 0x27，大幅降低过冲 */
+#define Z_PROBE_FINE_MAX_MS         25U     /* 复测轻触确认时间上限 (<=25 ms，2.0 mm/s 下最大下压仅 0.05 mm) */
+#define Z_PROBE_FINE_BLANK_MS       100U    /* 复测慢速起步加速电流屏蔽窗 (10 RPM 仅 18 ms 加速) */
+#define Z_PROBE_RETOUCH_MM          2.5f    /* 触碰后向上微退距离 (mm)，让料板完全回弹再慢速复测 */
+#define Z_PROBE_CONFIRM_TOL_MM      0.35f   /* 连续两次轻触高度一致性确认容差 (mm) */
+#define Z_PROBE_MAX_TOUCHES         5U      /* 单次测高最多触碰尝试次数（支持空中误触自动恢复） */
 #define Z_PROBE_DEFAULT_MA          250U    /* 向下轻触相电流阈值 (mA) */
 #define Z_PROBE_MIN_MA              50U
 #define Z_PROBE_MAX_MA              1000U
 #define Z_PROBE_DEFAULT_MS          60U     /* 持续超阈值确认时间 (ms) */
 #define Z_PROBE_MIN_MS              1U
 #define Z_PROBE_MAX_MS              200U
-#define Z_PROBE_BLANK_MS            220U    /* 起步加速电流屏蔽窗，防启动尖峰误触 */
+#define Z_PROBE_BLANK_MS            220U    /* 首触起步加速电流屏蔽窗，防启动尖峰误触 */
 #define Z_PROBE_DEFAULT_MAX_MM      180.0f  /* 最大下探行程保护 (mm) */
 #define Z_PROBE_MIN_MAX_MM          5.0f
 #define Z_PROBE_MAX_MAX_MM          300.0f
-#define Z_PROBE_DEFAULT_RETRACT_MM  2.0f    /* 触碰料板后默认向上回退距离 (mm) */
+#define Z_PROBE_DEFAULT_RETRACT_MM  2.0f    /* 触碰确认后向上回退距离 (mm) */
 #define Z_PROBE_MAX_RETRACT_MM      50.0f
 #define Z_PROBE_RETRACT_RPM         30U     /* 触碰后向上回退转速 (6.0 mm/s) */
-#define Z_PROBE_STEP_DT_MS          20U     /* 下探步进与 0x27 电流采样交错周期 (各 50 Hz) */
+#define Z_PROBE_STEP_DT_MS          20U     /* 首触阶段 0x27 电流采样周期 (50 Hz) */
 #define Z_PROBE_CUR_TIMEOUT_MS      300U    /* 下探期间相电流无新采样超时保护 */
-#define Z_PROBE_TIMEOUT_MS          25000UL /* 下探总超时保护 */
+#define Z_PROBE_TIMEOUT_MS          45000UL /* 多触下探总超时保护 */
 #define Z_PROBE_SETTLE_MS           80U     /* 触碰急停后机械稳定延时 */
 
 /* ======================== 4. 基础定位与 XY 自动回零参数 ======================== */

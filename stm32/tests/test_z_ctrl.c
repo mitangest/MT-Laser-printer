@@ -23,12 +23,16 @@ static uint8_t  drv_home_fail;
 static uint8_t  drv_stall_prot;
 static uint8_t  drv_homing_active;
 static uint32_t drv_homing_done_tick;
+static uint32_t drv_homing_dur_ms;
+static uint32_t drv_homing_dur_round2_ms;
 static uint16_t drv_cur_ma;
 
 /* 记录发给 M3 的协议命令与时间戳，验证字节准确性、0 丢拍与 >=4 ms 间隔 */
 static uint8_t  last_4c_frame[24];
 static uint16_t last_4c_len;
-static unsigned cnt_9a, cnt_9c, cnt_fe, cnt_0a, cnt_27, cnt_3b, cnt_fd;
+static uint16_t round_4c_rpm[8];
+static uint16_t round_4c_ms[8];
+static unsigned cnt_4c, cnt_9a, cnt_9c, cnt_fe, cnt_0a, cnt_27, cnt_3b, cnt_fd;
 
 #define Z_MAX_TX_LOG 512U
 typedef struct
@@ -49,7 +53,11 @@ static unsigned urgent_calls;
 /* 物理料板位置与 1 ms 增量电机仿真状态：当物理 z_mm <= board_z_mm 时触碰料板，相电流跃升 */
 static float    phys_z_mm;
 static float    board_z_mm;
+static float    board_shift_per_hit_mm;
 static uint8_t  enable_board_contact;
+static uint8_t  snag_once_armed;
+static float    snag_z_mm;
+static uint32_t snag_end_tick;
 static uint16_t board_contact_ma;
 static uint16_t transient_spike_ma;
 static uint32_t spike_start_ms, spike_end_ms;
@@ -176,6 +184,12 @@ static void handle_m3_tx(const uint8_t *buf, uint16_t len)
         assert(len == 20U);
         memcpy(last_4c_frame, buf, len);
         last_4c_len = len;
+        if (cnt_4c < 8U)
+        {
+            round_4c_rpm[cnt_4c] = (uint16_t)(((uint16_t)buf[6] << 8) | (uint16_t)buf[7]);
+            round_4c_ms[cnt_4c]  = (uint16_t)(((uint16_t)buf[16] << 8) | (uint16_t)buf[17]);
+        }
+        cnt_4c++;
         if (!drv_offline)
         {
             uint8_t r[4] = { 0x01U, EMM_CMD_MODIFY_ORIGIN_CFG, EMM_STATUS_OK, 0x6BU };
@@ -194,8 +208,11 @@ static void handle_m3_tx(const uint8_t *buf, uint16_t len)
             push_rx(r, 4U);
             if (!drv_trig_reject)
             {
+                uint32_t dur = ((cnt_9a == 2U) && (drv_homing_dur_round2_ms > 0U))
+                                   ? drv_homing_dur_round2_ms
+                                   : drv_homing_dur_ms;
                 drv_homing_active    = 1U;
-                drv_homing_done_tick = sim_tick + 300U;
+                drv_homing_done_tick = sim_tick + dur;
             }
         }
     }
@@ -216,6 +233,10 @@ static void handle_m3_tx(const uint8_t *buf, uint16_t len)
         drv_target_p = (int32_t)llround(drv_pos_p);
         drv_cur_rpm  = 0.0;
         drv_moving   = 0U;
+        if (board_shift_per_hit_mm != 0.0f)
+        {
+            board_z_mm += board_shift_per_hit_mm;
+        }
         if (!drv_offline)
         {
             uint8_t r[4] = { 0x01U, EMM_CMD_STOP_NOW, EMM_STATUS_OK, 0x6BU };
@@ -272,6 +293,15 @@ static void handle_m3_tx(const uint8_t *buf, uint16_t len)
             if ((transient_spike_ma > 0U) && (sim_tick >= spike_start_ms) && (sim_tick < spike_end_ms))
             {
                 ma = transient_spike_ma;
+            }
+            if ((snag_once_armed != 0U) && (phys_z_mm <= snag_z_mm))
+            {
+                snag_once_armed = 0U;
+                snag_end_tick   = sim_tick + 120U;
+            }
+            if ((snag_end_tick > 0U) && (sim_tick < snag_end_tick))
+            {
+                ma = board_contact_ma;
             }
             if (enable_board_contact && (phys_z_mm <= board_z_mm))
             {
@@ -378,16 +408,24 @@ static void reset_env(void)
     drv_offline = drv_drop_cur = drv_trig_reject = drv_home_fail = drv_stall_prot = 0U;
     drv_homing_active = 0U;
     drv_homing_done_tick = 0U;
+    drv_homing_dur_ms = 300U;
+    drv_homing_dur_round2_ms = 0U;
     drv_cur_ma = 140U;
     memset(last_4c_frame, 0, sizeof(last_4c_frame));
+    memset(round_4c_rpm, 0, sizeof(round_4c_rpm));
+    memset(round_4c_ms, 0, sizeof(round_4c_ms));
     last_4c_len = 0U;
-    cnt_9a = cnt_9c = cnt_fe = cnt_0a = cnt_27 = cnt_3b = cnt_fd = 0U;
+    cnt_4c = cnt_9a = cnt_9c = cnt_fe = cnt_0a = cnt_27 = cnt_3b = cnt_fd = 0U;
     z_clear_tx_log();
     last_evt_code[0] = last_evt_detail[0] = '\0';
     urgent_calls = 0U;
     phys_z_mm = -25.0f;
     board_z_mm = -12.0f;
+    board_shift_per_hit_mm = 0.0f;
     enable_board_contact = 0U;
+    snag_once_armed = 0U;
+    snag_z_mm = 0.0f;
+    snag_end_tick = 0U;
     board_contact_ma = 320U;
     transient_spike_ma = 0U;
     spike_start_ms = spike_end_ms = 0U;
@@ -424,7 +462,7 @@ int main(void)
         assert(EmmProto_ExpectedRespLen(EMM_CMD_READ_ORIGIN_FLAGS) == 4U);
     }
 
-    /* 2. 向上碰撞回零（Emm42 内置 0x9A 模式 2）正常闭环 + 向下回退 2.0 mm + 设零 */
+    /* 2. 向上碰撞回零（Emm42 内置 0x9A 模式 2）：粗触顶 -> 微退 3mm -> 慢速二次轻触精校 -> 下退 2mm 设零 */
     reset_env();
     drv_cur_ma = 210U;
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
@@ -433,14 +471,28 @@ int main(void)
     assert(last_4c_frame[3] == 0x00U); /* svF=0 不擦写 Flash */
     assert(last_4c_frame[4] == EMM_ORIGIN_MODE_SENLESS);
     assert(last_4c_frame[5] == 0x00U); /* MOTOR3_DIR_INVERT=1 -> 向上(logical=1)映射为 hw_dir=0(CW) */
-    step_sim(1500U);
+    step_sim(3500U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
     assert(ZAxis_IsHomed() == 1U);
     assert(fabsf(ZAxis_GetCurrentMm()) < 0.05f);
-    assert(fabsf(phys_z_mm - (-2.0f)) < 0.2f); /* 触顶后单次连续 0xFD 向下回退 2.0 mm 释放应力 */
+    assert(fabsf(phys_z_mm - (-2.0f)) < 0.2f); /* 终触顶后单次连续 0xFD 向下回退 2.0 mm 释放应力 */
     assert(strcmp(last_evt_code, "Z_HOME_DONE") == 0);
-    assert(cnt_9a == 1U && cnt_3b >= 2U && cnt_27 >= 1U && cnt_fd == 1U);
+    assert(strstr(last_evt_detail, "N=2") != NULL);
+    /* 验证 2 轮碰撞回零：第 1 轮 40 RPM / 60 ms，第 2 轮自动降为 12 RPM / 30 ms 轻触精校，2 次单帧曲线回退 */
+    assert(cnt_4c == 2U && cnt_9a == 2U && cnt_3b >= 4U && cnt_27 >= 2U && cnt_fd == 2U);
+    assert(round_4c_rpm[0] == Z_HOME_DEFAULT_RPM && round_4c_ms[0] == Z_HOME_DEFAULT_SL_MS);
+    assert(round_4c_rpm[1] == Z_HOME_FINE_RPM && round_4c_ms[1] == Z_HOME_FINE_MAX_MS);
     assert_z_min_fd_27_gap(4U);
+
+    /* 2b. Z 回零首触半空卡滞自动补测第 3 轮确认：第 2 轮耗时远超 3mm 预期时自动下退再轻触确认 */
+    reset_env();
+    drv_homing_dur_round2_ms = 2600U; /* 12 RPM 走 3mm 预期 1250ms，2600ms > 1250+1000ms -> 判定首触误触 */
+    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
+    step_sim(7000U);
+    assert(ZAxis_GetOpMode() == Z_OP_IDLE && ZAxis_IsHomed() == 1U);
+    assert(strcmp(last_evt_code, "Z_HOME_DONE") == 0 && strstr(last_evt_detail, "N=3") != NULL);
+    assert(cnt_4c == 3U && cnt_9a == 3U && cnt_fd == 3U);
+    assert(round_4c_rpm[2] == Z_HOME_FINE_RPM && round_4c_ms[2] == Z_HOME_FINE_MAX_MS);
 
     /* 3. 向上回零中断：必须发送 0x9C + 0xFE 并发出 Z_HOME_ABORT */
     reset_env();
@@ -471,18 +523,19 @@ int main(void)
     step_sim(1100U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE && strcmp(last_evt_code, "Z_HOME_FAIL") == 0 && strcmp(last_evt_detail, "OFFLINE") == 0);
 
-    /* 5. 向下测料板高度（STM32 主动 0x27 相电流监测）：屏蔽窗抗干扰 + 短尖峰滤除 + 持续超阈值急停 + 记录高度 + 回退 2mm */
+    /* 5. 向下测料板高度（STM32 主动 0x27 多触轻触确认）：屏蔽窗抗干扰 + 短尖峰滤除 +
+     *    首触微退 2.5mm + 超慢速(10 RPM / 100Hz / <=25ms)复测一致性确认 + 回退 2mm */
     reset_env();
     /* 先回零建立顶部零点，再在 -12.0 mm 放置虚拟料板 */
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(1500U);
+    step_sim(3500U);
     assert(ZAxis_IsHomed() == 1U);
     phys_z_mm = 0.0f;
     board_z_mm = -12.0f;
     enable_board_contact = 1U;
     board_contact_ma = 320U;
     drv_cur_ma = 140U;
-    /* 构造一个启动屏蔽窗内尖峰（sim_tick+80..+180）及运行期 25ms 短干扰（<60ms 阈值），均不应误触 */
+    /* 构造一个启动屏蔽窗内尖峰（sim_tick+60..+170）及运行期 25ms 短干扰（<60ms 首触阈值），均不应误触 */
     transient_spike_ma = 420U;
     spike_start_ms = sim_tick + 60U;
     spike_end_ms   = sim_tick + 170U;
@@ -497,28 +550,74 @@ int main(void)
     spike_end_ms   = sim_tick + 45U; /* 仅 25 ms < 60 ms */
     step_sim(120U);
     assert(ZAxis_GetOpMode() == Z_OP_PROBE); /* 短尖峰被消抖滤除 */
-    /* 继续下行直至触碰 -12.0 mm 料板（5 mm/s -> 约 2.45 s）并回退 2.0 mm */
-    step_sim(4000U);
+    /* 继续下行直至首触 -12.0 mm -> 微退 2.5mm -> 10 RPM 复测确认 -> 回退 2.0 mm */
+    step_sim(6500U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
     assert(strcmp(last_evt_code, "Z_PROBE_DONE") == 0);
+    assert(strstr(last_evt_detail, "N=2") != NULL);
     float probed_mm = 0.0f, probed_turns = 0.0f;
     assert(ZAxis_GetLastProbeMm(&probed_mm, &probed_turns) == 1U);
-    assert(fabsf(probed_mm - (-12.0f)) < 0.4f);
-    assert(fabsf(probed_turns - (-1.0f)) < 0.04f);
-    /* 触碰后应向上回退约 2.0 mm（停在约 -10.0 mm） */
-    assert(fabsf(ZAxis_GetCurrentMm() - (-10.0f)) < 0.45f);
-    assert(fabsf(phys_z_mm - (-10.0f)) < 0.45f);
-    assert(cnt_fe >= 1U);
-    /* 验证整个测高过程仅发 2 次 0xFD（1 次长目标下探 + 1 次曲线回退），且均采用 acc=220、与 0x27 间隔 >= 4 ms */
-    assert((cnt_fd - fd_probe_start) == 2U);
-    for (unsigned i = 0U; i < z_tx_cnt; i++)
+    assert(fabsf(probed_mm - (-12.0f)) < 0.35f);
+    assert(fabsf(probed_turns - (-1.0f)) < 0.03f);
+    /* 确认后应向上回退约 2.0 mm（停在约 -10.0 mm） */
+    assert(fabsf(ZAxis_GetCurrentMm() - (-10.0f)) < 0.40f);
+    assert(fabsf(phys_z_mm - (-10.0f)) < 0.40f);
+    assert(cnt_fe >= 2U);
+    /* 2 触完整流程共 4 帧单次曲线 0xFD：首触下探(25 RPM) + 微退(30 RPM) + 复测轻触(10 RPM) + 最终回退(30 RPM) */
+    assert((cnt_fd - fd_probe_start) == 4U);
     {
-        if (z_tx_log[i].cmd == EMM_CMD_POS_CTRL)
+        uint16_t probe_rpms[4] = { 0 };
+        unsigned idx = 0U;
+        for (unsigned i = 0U; i < z_tx_cnt; i++)
         {
-            assert(z_tx_log[i].acc == HOME_CURVE_ACC);
+            if (z_tx_log[i].cmd == EMM_CMD_POS_CTRL)
+            {
+                assert(z_tx_log[i].acc == HOME_CURVE_ACC);
+                if (idx < 4U) probe_rpms[idx++] = z_tx_log[i].rpm;
+            }
         }
+        assert(idx == 4U);
+        assert(probe_rpms[0] == Z_PROBE_DEFAULT_RPM);
+        assert(probe_rpms[1] == Z_PROBE_RETRACT_RPM);
+        assert(probe_rpms[2] == Z_PROBE_FINE_RPM);
+        assert(probe_rpms[3] == Z_PROBE_RETRACT_RPM);
     }
     assert_z_min_fd_27_gap(4U);
+
+    /* 5b. 向下测高空中误触自动恢复：在 -4.5 mm 注入一次性丝杆卡滞误触，复测穿过 -4.5 mm 继续下探至真实料板 -12.0 mm 并第 3 触确认 */
+    reset_env();
+    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
+    step_sim(3500U);
+    phys_z_mm = 0.0f;
+    board_z_mm = -12.0f;
+    enable_board_contact = 1U;
+    board_contact_ma = 320U;
+    drv_cur_ma = 140U;
+    snag_once_armed = 1U;
+    snag_z_mm = -4.5f;
+    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
+    step_sim(11000U);
+    assert(ZAxis_GetOpMode() == Z_OP_IDLE);
+    assert(strcmp(last_evt_code, "Z_PROBE_DONE") == 0);
+    assert(strstr(last_evt_detail, "N=3") != NULL);
+    assert(ZAxis_GetLastProbeMm(&probed_mm, &probed_turns) == 1U);
+    assert(fabsf(probed_mm - (-12.0f)) < 0.45f);
+    assert_z_min_fd_27_gap(4U);
+
+    /* 5c. 向下测高连续高度不一致保护：每次触碰料板下沉 1.5 mm（超过 0.35 mm 容差），满 5 次安全报错 INCONSISTENT */
+    reset_env();
+    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
+    step_sim(3500U);
+    phys_z_mm = 0.0f;
+    board_z_mm = -6.0f;
+    board_shift_per_hit_mm = -1.5f;
+    enable_board_contact = 1U;
+    board_contact_ma = 320U;
+    drv_cur_ma = 140U;
+    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
+    step_sim(15000U);
+    assert(ZAxis_GetOpMode() == Z_OP_IDLE);
+    assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "INCONSISTENT") == 0);
 
     /* 6. 向下测高异常：启动离线拒绝盲行 / 行进中丢电流超时 / 超过最大下探行程 / 堵转保护 */
     reset_env();
@@ -575,7 +674,7 @@ int main(void)
     /* 8. Z 轴顶部校准原点防越界保护（禁止 Z > 0.0 mm） */
     reset_env();
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(1500U);
+    step_sim(3500U);
     assert(ZAxis_IsHomed() == 1U && fabsf(ZAxis_GetCurrentMm()) < 0.05f);
     unsigned fd_before = cnt_fd;
     last_evt_code[0] = last_evt_detail[0] = '\0';
@@ -612,7 +711,7 @@ int main(void)
      *    25 ms 前瞻缓冲、松手零回抽零漂移收口、回顶绝不越过 Z=0.0 mm */
     reset_env();
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(1500U);
+    step_sim(3500U);
     assert(ZAxis_IsHomed() == 1U);
     phys_z_mm = 0.0f;
     z_clear_tx_log();

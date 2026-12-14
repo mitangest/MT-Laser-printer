@@ -328,13 +328,13 @@ int main(void)
     /* Z 回零期间 XY 绝不提前启动 */
     step_all(100U);
     assert(fabsf(phys_x - 18.0f) < 0.01f && fabsf(phys_y - 12.0f) < 0.01f);
-    /* 等待 Z + X + Y 全部完成 */
-    step_all(8000U);
+    /* 等待 Z(2 轮轻触确认) + X + Y 全部完成 */
+    step_all(9500U);
     Motion_GetSnapshot(&snap);
     assert(strcmp(snap.state_code, "IDLE") == 0 && snap.z_op_mode == Z_OP_IDLE);
     assert(snap.origin_valid == 1U && snap.x_homed_ok == 1U && snap.y_homed_ok == 1U && snap.z_homed_ok == 1U);
     assert(strstr(evt_log, "HOME_START:XYZ;") != NULL);
-    assert(strstr(evt_log, "Z_HOME_DONE:") != NULL);
+    assert(strstr(evt_log, "Z_HOME_DONE:") != NULL && strstr(evt_log, "N=2") != NULL);
     assert(strstr(evt_log, "HOME_DONE:XYZ;") != NULL);
 
     /* 2. 原点防越界保护：禁止越过已校准原点（X<0 / Y<0 / Z>0） */

@@ -1496,7 +1496,7 @@ class MainWindow(QMainWindow):
         if self.confirm(
             "确认一键回零校准",
             f"设备将先关闭激光，按安全顺序：\n"
-            f"1. 先将 Z 轴向上碰撞回零（{int(cfg.get('HRPM', 40))} RPM / {int(cfg.get('HMA', 300))} mA）并下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设顶零；\n"
+            f"1. 先将 Z 轴向上多次轻触回零（粗触 {int(cfg.get('HRPM', 40))} RPM → 微退 3 mm → 慢速 12 RPM 精校，阈值 {int(cfg.get('HMA', 300))} mA）并下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设顶零；\n"
             f"2. 再顺序向左(X−)与向上(Y−)回零至左上角限位设零。\n"
             f"校准后将自动禁止越过已校准原点，确认开始？",
         ):
@@ -1561,7 +1561,7 @@ class MainWindow(QMainWindow):
         cfg = self.z_cfg_values
         if self.confirm(
             "确认单测 Z 轴向上回零",
-            f"设备将先关闭激光，调用 Emm42 内置碰撞回零向上触顶（{int(cfg.get('HRPM', 40))} RPM / {int(cfg.get('HMA', 300))} mA），触顶后下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设零。\n确认开始？",
+            f"设备将先关闭激光，执行 Z 轴向上多次轻触回零（粗触 {int(cfg.get('HRPM', 40))} RPM → 微退 3.0 mm → 慢速 12 RPM 二次精校，阈值 {int(cfg.get('HMA', 300))} mA），触顶确认后下退 {float(cfg.get('HBACK', 2.0)):.1f} mm 设零。\n确认开始？",
         ):
             return self.controller.home_z()
         return False
@@ -1573,7 +1573,7 @@ class MainWindow(QMainWindow):
         cfg = self.z_cfg_values
         if self.confirm(
             "确认向下测料板高度（调试）",
-            f"将关闭激光并以 {int(cfg.get('PRPM', 25))} RPM 向下探高，相电流持续达到 {int(cfg.get('PMA', 250))} mA（{int(cfg.get('PMS', 60))} ms）即停并向上回退 {float(cfg.get('PRET', 2.0)):.1f} mm。\n请确认下方已放置测试料板，确认开始？",
+            f"将关闭激光并执行多触轻测防压变形：首触 {int(cfg.get('PRPM', 25))} RPM 找面 → 微退 2.5 mm → 超慢速 10 RPM 复测，连续 2 次高度偏差 ≤0.35 mm 即确认（阈值 {int(cfg.get('PMA', 250))} mA），完成后上退 {float(cfg.get('PRET', 2.0)):.1f} mm。\n请确认下方已放置测试料板，确认开始？",
         ):
             return self.controller.probe_z()
         return False

@@ -207,22 +207,37 @@ class DeviceController:
                 self._message(f"正在执行 Z 轴向上碰撞回零（{detail or '0x9A'}）…")
             elif code == "Z_HOME_DONE":
                 kv = fields(frame[2:])
-                ma_tag = f"（峰值 {kv['MA']} mA）" if "MA" in kv else ""
-                self._message(f"Z 轴向上回零完成，已设顶部零点{ma_tag}")
+                parts = []
+                if "N" in kv:
+                    parts.append(f"{kv['N']} 次轻触确认")
+                if "MA" in kv:
+                    parts.append(f"峰值 {kv['MA']} mA")
+                tag = f"（{'，'.join(parts)}）" if parts else ""
+                self._message(f"Z 轴向上回零完成，已设顶部零点{tag}")
             elif code == "Z_HOME_FAIL":
                 self._message(f"Z 轴向上回零失败：{detail or '请检查电机与碰撞阈值'}")
             elif code == "Z_HOME_ABORT":
                 self._message(f"Z 轴向上回零已中止（{detail or 'STOP'}）")
             elif code == "Z_PROBE_START":
-                self._message(f"正在向下检测料板高度（{detail or '0x27'}）…")
+                self._message(f"正在向下多触轻测料板高度（{detail or '0x27'}）…")
             elif code == "Z_PROBE_DONE":
                 kv = fields(frame[2:])
                 z_val = kv.get("Z", "—")
                 ma_val = kv.get("MA", "—")
                 ret_val = kv.get("RET", "0.0")
-                self._message(f"料板高度检测完成：Z={z_val} mm（峰值 {ma_val} mA，已回退 {ret_val} mm）")
+                n_prefix = f"{kv['N']} 次轻触确认，" if "N" in kv else ""
+                self._message(f"料板高度检测完成：Z={z_val} mm（{n_prefix}峰值 {ma_val} mA，已回退 {ret_val} mm）")
             elif code == "Z_PROBE_FAIL":
-                self._message(f"料板高度检测失败：{detail or '请检查相电流阈值与行程'}")
+                reason_map = {
+                    "INCONSISTENT": "多次轻触高度偏差过大，请检查料板稳定性或微调电流阈值",
+                    "NO_CLEARANCE": "距离顶部原点过近，无法微退复测",
+                    "MAX_TRAVEL": "达到最大下探行程仍未触碰料板",
+                    "CUR_TIMEOUT": "相电流采样超时，请检查 Z 轴电机连线",
+                    "OFFLINE": "Z 轴电机离线或无应答",
+                    "STALL_PROT": "Z 轴触发堵转保护",
+                }
+                reason_text = reason_map.get(detail, detail or "请检查相电流阈值与行程")
+                self._message(f"料板高度检测失败：{reason_text}")
             elif code == "Z_PROBE_ABORT":
                 self._message(f"料板高度检测已中止（{detail or 'STOP'}）")
             else:

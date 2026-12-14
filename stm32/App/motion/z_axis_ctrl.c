@@ -18,15 +18,20 @@
 typedef enum
 {
     Z_PH_IDLE = 0U,
-    /* 向上碰撞回零（Emm42 内置 0x9A 模式 2） */
+    /* 向上碰撞回零（Emm42 内置 0x9A 模式 2：粗触顶 -> 微退 -> 慢速二次轻触精校 -> 释放设零） */
     Z_PH_HOME_CFG_WAIT,
     Z_PH_HOME_WAIT,
     Z_PH_HOME_SETTLE,
+    Z_PH_HOME_RETOUCH_BACKOFF,
+    Z_PH_HOME_RETOUCH_SETTLE,
     Z_PH_HOME_BACKOFF,
     Z_PH_HOME_FINAL_SETTLE,
-    /* 向下测料板高度（STM32 主动 0x27 相电流检测） */
+    /* 向下测料板高度（STM32 主动 0x27 相电流检测：轻触 -> 微退 2.5mm -> 慢速复测一致性确认 -> 回退） */
     Z_PH_PROBE_PREP,
     Z_PH_PROBE_SEEK,
+    Z_PH_PROBE_RETOUCH_SETTLE,
+    Z_PH_PROBE_RETOUCH_UP,
+    Z_PH_PROBE_RETOUCH_PAUSE,
     Z_PH_PROBE_SETTLE,
     Z_PH_PROBE_RETRACT,
     Z_PH_PROBE_FINAL_SETTLE
@@ -79,20 +84,32 @@ typedef struct
     float      stage_start_turns;
     float      stage_target_mm;
 
-    /* 0x9A 回零追踪 */
+    /* 0x9A 多触回零追踪 */
     uint32_t   base_cmd_seq;
     uint32_t   last_org_seq;
     uint32_t   last_org_rx_ms;
     uint16_t   org_rx_cnt;
     uint8_t    seen_homing_busy;
+    uint8_t    home_round;
+    uint32_t   home_seek_start_ms;
+    uint32_t   home_last_seek_ms;
 
-    /* 0x27 下探与回退追踪 */
+    /* 0x27 多触轻触测高与高度一致性确认追踪 */
     uint32_t   last_cur_seq;
     uint32_t   last_cur_rx_ms;
     uint8_t    over_active;
     uint32_t   over_since_ms;
     float      first_hit_turns;
     float      traveled_mm;
+    uint8_t    probe_touch_cnt;
+    uint8_t    probe_has_prev_hit;
+    uint8_t    probe_prev_was_fine;
+    float      probe_start_turns;
+    float      probe_prev_hit_turns;
+    uint16_t   probe_cur_rpm;
+    uint16_t   probe_cur_confirm_ms;
+    uint16_t   probe_cur_blank_ms;
+    uint16_t   probe_cur_poll_ms;
 } ZAxisCtx_t;
 
 static ZAxisCtx_t s_z;
@@ -411,6 +428,24 @@ static void FailProbe(const char *reason)
     NotifyUrgent();
 }
 
+static uint16_t GetHomeRoundRpm(uint8_t round)
+{
+    if (round >= 2U)
+    {
+        return (s_z.cfg.home_rpm < Z_HOME_FINE_RPM) ? s_z.cfg.home_rpm : Z_HOME_FINE_RPM;
+    }
+    return s_z.cfg.home_rpm;
+}
+
+static uint16_t GetHomeRoundSlMs(uint8_t round)
+{
+    if (round >= 2U)
+    {
+        return (s_z.cfg.home_sl_ms < Z_HOME_FINE_MAX_MS) ? s_z.cfg.home_sl_ms : Z_HOME_FINE_MAX_MS;
+    }
+    return s_z.cfg.home_sl_ms;
+}
+
 static void UpdateProbeSeekProgress(uint32_t now)
 {
     if (s_z.stage_cmd_sent == 0U)
@@ -418,7 +453,7 @@ static void UpdateProbeSeekProgress(uint32_t now)
         return;
     }
     float elapsed_ms = (float)(uint32_t)(now - s_z.stage_cmd_ms);
-    float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, s_z.cfg.probe_rpm, HOME_CURVE_ACC);
+    float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, s_z.probe_cur_rpm, HOME_CURVE_ACC);
     if (traveled > s_z.stage_target_mm)
     {
         traveled = s_z.stage_target_mm;
@@ -427,7 +462,7 @@ static void UpdateProbeSeekProgress(uint32_t now)
     s_z.cur_turns   = s_z.stage_start_turns - (traveled / Z_LEAD_MM_PER_REV);
 }
 
-/* 检查 0x27 下探相电流（同时在 1 ms SafetyTick 与 10 ms ControlTick 调用，实现毫秒级触碰急停） */
+/* 检查 0x27 下探相电流（同时在 1 ms SafetyTick 与 10 ms ControlTick 调用，实现毫秒级轻触急停与多次高度一致性确认） */
 static uint8_t EvaluateProbeCurrent(uint32_t now)
 {
     if (s_z.phase != Z_PH_PROBE_SEEK)
@@ -455,7 +490,8 @@ static uint8_t EvaluateProbeCurrent(uint32_t now)
         s_z.last_cur_rx_ms = now;
 
         uint16_t ma = st->phase_current_ma;
-        if ((s_z.stage_cmd_sent != 0U) && ((uint32_t)(now - s_z.stage_cmd_ms) >= Z_PROBE_BLANK_MS))
+        if ((s_z.stage_cmd_sent != 0U) &&
+            ((uint32_t)(now - s_z.stage_cmd_ms) >= (uint32_t)s_z.probe_cur_blank_ms))
         {
             if (ma > s_z.peak_ma)
             {
@@ -469,17 +505,50 @@ static uint8_t EvaluateProbeCurrent(uint32_t now)
                     s_z.over_since_ms   = now;
                     s_z.first_hit_turns = s_z.cur_turns;
                 }
-                if ((uint32_t)(now - s_z.over_since_ms) >= (uint32_t)s_z.cfg.probe_ms)
+                if ((uint32_t)(now - s_z.over_since_ms) >= (uint32_t)s_z.probe_cur_confirm_ms)
                 {
-                    /* 确认触碰料板：立即急停并锁存首触位置，进入稳定与安全回退阶段 */
+                    /* 轻触急停：立刻刹停并锁存首触位置，再根据历史触碰结果执行一致性确认 */
                     (void)Emm42Motor_EmergencyStop(MOTOR_3);
-                    s_z.cur_turns        = s_z.first_hit_turns;
-                    s_z.last_probe_turns = s_z.first_hit_turns;
-                    s_z.last_probe_mm    = s_z.first_hit_turns * Z_LEAD_MM_PER_REV;
-                    s_z.probe_valid      = 1U;
-                    s_z.stage_cmd_sent   = 0U;
-                    s_z.phase            = Z_PH_PROBE_SETTLE;
-                    s_z.phase_start_ms   = now;
+                    s_z.cur_turns      = s_z.first_hit_turns;
+                    s_z.over_active    = 0U;
+                    s_z.stage_cmd_sent = 0U;
+                    s_z.probe_touch_cnt++;
+
+                    float hit_mm = s_z.first_hit_turns * Z_LEAD_MM_PER_REV;
+                    uint8_t cur_is_fine = (s_z.probe_touch_cnt >= 2U) ? 1U : 0U;
+
+                    if (s_z.probe_has_prev_hit != 0U)
+                    {
+                        float prev_mm = s_z.probe_prev_hit_turns * Z_LEAD_MM_PER_REV;
+                        if (fabsf(hit_mm - prev_mm) <= Z_PROBE_CONFIRM_TOL_MM)
+                        {
+                            /* 连续 2 次触碰高度在容差内一致：
+                             *   - 若两次均为慢速轻触则取均值；
+                             *   - 若前一次为粗寻首触则采信慢速轻触值（消除粗触惯性偏差） */
+                            float final_turns = (s_z.probe_prev_was_fine != 0U)
+                                                    ? (0.5f * (s_z.probe_prev_hit_turns + s_z.first_hit_turns))
+                                                    : s_z.first_hit_turns;
+                            s_z.last_probe_turns = final_turns;
+                            s_z.last_probe_mm    = final_turns * Z_LEAD_MM_PER_REV;
+                            s_z.probe_valid      = 1U;
+                            s_z.phase            = Z_PH_PROBE_SETTLE;
+                            s_z.phase_start_ms   = now;
+                            NotifyUrgent();
+                            return 1U;
+                        }
+                    }
+
+                    /* 首次触碰或与前次偏差超容差（如首触压弯回弹或空中误触）：微退 2.5 mm 后超慢速复测 */
+                    if (s_z.probe_touch_cnt >= Z_PROBE_MAX_TOUCHES)
+                    {
+                        FailProbe("INCONSISTENT");
+                        return 1U;
+                    }
+                    s_z.probe_prev_hit_turns = s_z.first_hit_turns;
+                    s_z.probe_prev_was_fine  = cur_is_fine;
+                    s_z.probe_has_prev_hit   = 1U;
+                    s_z.phase                = Z_PH_PROBE_RETOUCH_SETTLE;
+                    s_z.phase_start_ms       = now;
                     NotifyUrgent();
                     return 1U;
                 }
@@ -503,8 +572,9 @@ static void CompleteHome(void)
     (void)BspUart_FlushTx(BSP_UART_M3, 5U);
     s_z.phase = Z_PH_IDLE;
 
-    char detail[48];
-    (void)snprintf(detail, sizeof(detail), "Z=0.0,MA=%u", (unsigned)s_z.peak_ma);
+    char detail[56];
+    (void)snprintf(detail, sizeof(detail), "Z=0.0,MA=%u,N=%u",
+                   (unsigned)s_z.peak_ma, (unsigned)s_z.home_round);
     NotifyEvent("Z_HOME_DONE", detail);
     NotifyUrgent();
 }
@@ -515,12 +585,13 @@ static void CompleteProbe(void)
     (void)BspUart_FlushTx(BSP_UART_M3, 5U);
     s_z.phase = Z_PH_IDLE;
 
-    char sz[16], st[16], sret[16], detail[80];
+    char sz[16], st[16], sret[16], detail[96];
     FormatFixed1(sz,   sizeof(sz),   s_z.last_probe_mm);
     FormatFixed1(st,   sizeof(st),   s_z.last_probe_turns);
     FormatFixed1(sret, sizeof(sret), s_z.cfg.probe_retract_mm);
-    (void)snprintf(detail, sizeof(detail), "Z=%s,T=%s,MA=%u,RET=%s,ZH=%u",
-                   sz, st, (unsigned)s_z.peak_ma, sret, (unsigned)s_z.z_homed_ok);
+    (void)snprintf(detail, sizeof(detail), "Z=%s,T=%s,MA=%u,RET=%s,ZH=%u,N=%u",
+                   sz, st, (unsigned)s_z.peak_ma, sret,
+                   (unsigned)s_z.z_homed_ok, (unsigned)s_z.probe_touch_cnt);
     NotifyEvent("Z_PROBE_DONE", detail);
     NotifyUrgent();
 }
@@ -534,7 +605,7 @@ static void UpdateHomeStateMachine(uint32_t now)
         return;
     }
 
-    if ((uint32_t)(now - s_z.op_start_ms) >= (s_z.cfg.home_timeout_ms + 1500UL))
+    if ((uint32_t)(now - s_z.op_start_ms) >= ((s_z.cfg.home_timeout_ms * 2UL) + 4000UL))
     {
         FailHome("TIMEOUT");
         return;
@@ -559,14 +630,15 @@ static void UpdateHomeStateMachine(uint32_t now)
                              (st->origin_cmd_status == EMM_STATUS_OK)) ? 1U : 0U;
         if ((cfg_acked != 0U) || ((uint32_t)(now - s_z.phase_start_ms) >= 40U))
         {
-            s_z.base_cmd_seq     = st->origin_cmd_seq;
-            s_z.last_org_seq     = st->origin_flags_seq;
-            s_z.last_org_rx_ms   = now;
-            s_z.org_rx_cnt       = 0U;
-            s_z.seen_homing_busy = 0U;
-            s_z.poll_toggle      = 0U;
-            s_z.last_poll_ms     = now;
-            s_z.phase_start_ms   = now;
+            s_z.base_cmd_seq       = st->origin_cmd_seq;
+            s_z.last_org_seq       = st->origin_flags_seq;
+            s_z.last_org_rx_ms     = now;
+            s_z.org_rx_cnt         = 0U;
+            s_z.seen_homing_busy   = 0U;
+            s_z.poll_toggle        = 0U;
+            s_z.last_poll_ms       = now;
+            s_z.phase_start_ms     = now;
+            s_z.home_seek_start_ms = now;
             if (Emm42Motor_TriggerOrigin(MOTOR_3, EMM_ORIGIN_MODE_SENLESS, 0U) != HAL_OK)
             {
                 FailHome("TX_ERR");
@@ -614,8 +686,9 @@ static void UpdateHomeStateMachine(uint32_t now)
                      (((uint32_t)(now - s_z.phase_start_ms) >= Z_HOME_START_GRACE_MS) &&
                       (s_z.org_rx_cnt >= 2U)))
             {
-                s_z.phase          = Z_PH_HOME_SETTLE;
-                s_z.phase_start_ms = now;
+                s_z.home_last_seek_ms = (uint32_t)(now - s_z.home_seek_start_ms);
+                s_z.phase             = Z_PH_HOME_SETTLE;
+                s_z.phase_start_ms    = now;
                 NotifyUrgent();
                 return;
             }
@@ -651,7 +724,37 @@ static void UpdateHomeStateMachine(uint32_t now)
             ZAxis_SyncZeroAnchorHere();
             (void)BspUart_FlushTx(BSP_UART_M3, 5U);
 
-            if (s_z.cfg.home_backoff_mm > 0.05f)
+            /* 粗触顶后必须下退 3.0 mm 进行慢速二次轻触精校；
+             * 若二次触顶耗时远超预期（说明首触半空卡滞误触），自动再补测 1 轮确认真顶零 */
+            uint8_t need_retouch = 0U;
+            if (s_z.home_round < 2U)
+            {
+                need_retouch = 1U;
+            }
+            else if (s_z.home_round < Z_HOME_MAX_TOUCHES)
+            {
+                uint16_t fine_rpm = GetHomeRoundRpm(s_z.home_round);
+                float v_mm_ms     = ((float)fine_rpm * Z_LEAD_MM_PER_REV) / 60000.0f;
+                uint32_t exp_ms   = (v_mm_ms > 1e-5f) ? (uint32_t)((Z_HOME_RETOUCH_MM / v_mm_ms) + 0.5f) : 1500U;
+                if (s_z.home_last_seek_ms > (exp_ms + Z_HOME_RETOUCH_EXCESS_MS))
+                {
+                    need_retouch = 1U;
+                }
+            }
+
+            if (need_retouch != 0U)
+            {
+                s_z.phase             = Z_PH_HOME_RETOUCH_BACKOFF;
+                s_z.phase_start_ms    = now;
+                s_z.stage_cmd_sent    = 0U;
+                s_z.stage_start_turns = 0.0f;
+                s_z.stage_target_mm   = Z_HOME_RETOUCH_MM;
+                s_z.stage_expected_ms = CalcZCurveMoveTimeMs(Z_HOME_RETOUCH_MM,
+                                                             Z_HOME_BACKOFF_RPM,
+                                                             HOME_CURVE_ACC);
+                s_z.traveled_mm       = 0.0f;
+            }
+            else if (s_z.cfg.home_backoff_mm > 0.05f)
             {
                 s_z.phase             = Z_PH_HOME_BACKOFF;
                 s_z.phase_start_ms    = now;
@@ -667,6 +770,61 @@ static void UpdateHomeStateMachine(uint32_t now)
             {
                 CompleteHome();
             }
+        }
+        return;
+
+    case Z_PH_HOME_RETOUCH_BACKOFF:
+    {
+        if (s_z.stage_cmd_sent == 0U)
+        {
+            if ((uint32_t)(now - s_z.phase_start_ms) >= 5U)
+            {
+                float target_turns = -(s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+                if (MoveToAbsTargetTurns(target_turns, Z_HOME_BACKOFF_RPM, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                {
+                    s_z.stage_cmd_sent = 1U;
+                    s_z.stage_cmd_ms   = now;
+                }
+            }
+            return;
+        }
+        float elapsed_ms = (float)(uint32_t)(now - s_z.stage_cmd_ms);
+        float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, Z_HOME_BACKOFF_RPM, HOME_CURVE_ACC);
+        if (traveled > s_z.stage_target_mm)
+        {
+            traveled = s_z.stage_target_mm;
+        }
+        s_z.traveled_mm = traveled;
+        s_z.cur_turns   = s_z.stage_start_turns - (traveled / Z_LEAD_MM_PER_REV);
+
+        if ((uint32_t)(now - s_z.stage_cmd_ms) >= s_z.stage_expected_ms)
+        {
+            s_z.cur_turns      = s_z.stage_start_turns - (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+            s_z.stage_cmd_sent = 0U;
+            s_z.phase          = Z_PH_HOME_RETOUCH_SETTLE;
+            s_z.phase_start_ms = now;
+        }
+        return;
+    }
+
+    case Z_PH_HOME_RETOUCH_SETTLE:
+        if ((uint32_t)(now - s_z.phase_start_ms) >= Z_HOME_SETTLE_MS)
+        {
+            s_z.home_round++;
+            uint16_t fine_rpm = GetHomeRoundRpm(s_z.home_round);
+            uint16_t fine_ms  = GetHomeRoundSlMs(s_z.home_round);
+            s_z.base_cmd_seq   = st->origin_cmd_seq;
+            s_z.phase_start_ms = now;
+            if (Emm42Motor_ModifyOriginConfig(MOTOR_3, 0U, EMM_ORIGIN_MODE_SENLESS, 1U,
+                                              fine_rpm, s_z.cfg.home_timeout_ms,
+                                              s_z.cfg.home_sl_rpm, s_z.cfg.home_sl_ma,
+                                              fine_ms, 0U) != HAL_OK)
+            {
+                FailHome("TX_ERR");
+                return;
+            }
+            s_z.phase = Z_PH_HOME_CFG_WAIT;
+            NotifyUrgent();
         }
         return;
 
@@ -743,22 +901,26 @@ static void UpdateProbeStateMachine(uint32_t now)
         if (st->phase_current_seq != s_z.last_cur_seq)
         {
             /* 首帧 0x27 电流有效返回：确认电机在线后再进入单次长目标 0xFD 向下探高，防盲撞 */
-            s_z.last_cur_seq      = st->phase_current_seq;
-            s_z.last_cur_rx_ms    = now;
-            s_z.phase             = Z_PH_PROBE_SEEK;
-            s_z.phase_start_ms    = now;
-            s_z.stage_cmd_sent    = 0U;
-            s_z.stage_start_turns = s_z.cur_turns;
-            s_z.stage_target_mm   = s_z.cfg.probe_max_mm;
-            s_z.over_active       = 0U;
-            s_z.peak_ma           = 0U;
-            s_z.first_hit_turns   = s_z.cur_turns;
-            s_z.traveled_mm       = 0.0f;
+            s_z.last_cur_seq         = st->phase_current_seq;
+            s_z.last_cur_rx_ms       = now;
+            s_z.phase                = Z_PH_PROBE_SEEK;
+            s_z.phase_start_ms       = now;
+            s_z.stage_cmd_sent       = 0U;
+            s_z.stage_start_turns    = s_z.cur_turns;
+            s_z.stage_target_mm      = s_z.cfg.probe_max_mm;
+            s_z.probe_cur_rpm        = s_z.cfg.probe_rpm;
+            s_z.probe_cur_confirm_ms = s_z.cfg.probe_ms;
+            s_z.probe_cur_blank_ms   = Z_PROBE_BLANK_MS;
+            s_z.probe_cur_poll_ms    = Z_PROBE_STEP_DT_MS;
+            s_z.over_active          = 0U;
+            s_z.peak_ma              = 0U;
+            s_z.first_hit_turns      = s_z.cur_turns;
+            s_z.traveled_mm          = 0.0f;
             if (((uint32_t)(now - s_z.last_poll_ms) >= 4U) &&
                 (BspUart_IsTxReady(BSP_UART_M3) != 0U))
             {
                 float target_turns = s_z.stage_start_turns - (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
-                if (MoveToAbsTargetTurns(target_turns, s_z.cfg.probe_rpm, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                if (MoveToAbsTargetTurns(target_turns, s_z.probe_cur_rpm, HOME_CURVE_ACC, 1U, now) == HAL_OK)
                 {
                     s_z.stage_cmd_sent = 1U;
                     s_z.stage_cmd_ms   = now;
@@ -788,12 +950,13 @@ static void UpdateProbeStateMachine(uint32_t now)
                 (BspUart_IsTxReady(BSP_UART_M3) != 0U))
             {
                 float target_turns = s_z.stage_start_turns - (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
-                if (MoveToAbsTargetTurns(target_turns, s_z.cfg.probe_rpm, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                if (MoveToAbsTargetTurns(target_turns, s_z.probe_cur_rpm, HOME_CURVE_ACC, 1U, now) == HAL_OK)
                 {
                     s_z.stage_cmd_sent = 1U;
                     s_z.stage_cmd_ms   = now;
                     s_z.phase_start_ms = now;
                     s_z.last_poll_ms   = now;
+                    s_z.last_cur_rx_ms = now;
                 }
             }
             return;
@@ -808,14 +971,15 @@ static void UpdateProbeStateMachine(uint32_t now)
             FailProbe("CUR_TIMEOUT");
             return;
         }
-        if (s_z.traveled_mm >= s_z.cfg.probe_max_mm)
+        float total_down_mm = (s_z.probe_start_turns - s_z.cur_turns) * Z_LEAD_MM_PER_REV;
+        if ((total_down_mm >= s_z.cfg.probe_max_mm) || (s_z.traveled_mm >= s_z.stage_target_mm))
         {
             FailProbe("MAX_TRAVEL");
             return;
         }
 
-        /* 下探全程单次 0xFD 已在阶段入口发出，串口 100% 留给 50 Hz (20 ms) 0x27 读相电流 */
-        if (((uint32_t)(now - s_z.last_poll_ms) >= Z_PROBE_STEP_DT_MS) &&
+        /* 下探全程单次 0xFD 已在阶段入口发出，串口 100% 留给 50/100 Hz 0x27 读相电流 */
+        if (((uint32_t)(now - s_z.last_poll_ms) >= (uint32_t)s_z.probe_cur_poll_ms) &&
             ((uint32_t)(now - s_z.last_motion_tx_ms) >= 4U) &&
             (BspUart_IsTxReady(BSP_UART_M3) != 0U))
         {
@@ -824,6 +988,117 @@ static void UpdateProbeStateMachine(uint32_t now)
         }
         return;
     }
+
+    case Z_PH_PROBE_RETOUCH_SETTLE:
+        if ((uint32_t)(now - s_z.phase_start_ms) >= Z_PROBE_SETTLE_MS)
+        {
+            ZAxis_SyncZeroAnchorHere();
+            (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+
+            float retouch_mm = Z_PROBE_RETOUCH_MM;
+            if (s_z.z_homed_ok != 0U)
+            {
+                float max_up_mm = -s_z.cur_turns * Z_LEAD_MM_PER_REV;
+                if (max_up_mm < 0.0f) max_up_mm = 0.0f;
+                if (retouch_mm > max_up_mm) retouch_mm = max_up_mm;
+            }
+            if (retouch_mm < 0.2f)
+            {
+                FailProbe("NO_CLEARANCE");
+                return;
+            }
+
+            s_z.phase             = Z_PH_PROBE_RETOUCH_UP;
+            s_z.phase_start_ms    = now;
+            s_z.stage_cmd_sent    = 0U;
+            s_z.stage_start_turns = s_z.cur_turns;
+            s_z.stage_target_mm   = retouch_mm;
+            s_z.stage_expected_ms = CalcZCurveMoveTimeMs(retouch_mm,
+                                                         Z_PROBE_RETRACT_RPM,
+                                                         HOME_CURVE_ACC);
+            s_z.traveled_mm       = 0.0f;
+        }
+        return;
+
+    case Z_PH_PROBE_RETOUCH_UP:
+    {
+        if (s_z.stage_cmd_sent == 0U)
+        {
+            if ((uint32_t)(now - s_z.phase_start_ms) >= 5U)
+            {
+                float target_turns = s_z.stage_start_turns + (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+                if ((s_z.z_homed_ok != 0U) && (target_turns > 0.0f))
+                {
+                    target_turns = 0.0f;
+                }
+                if (MoveToAbsTargetTurns(target_turns, Z_PROBE_RETRACT_RPM, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                {
+                    s_z.stage_cmd_sent = 1U;
+                    s_z.stage_cmd_ms   = now;
+                }
+            }
+            return;
+        }
+        float elapsed_ms = (float)(uint32_t)(now - s_z.stage_cmd_ms);
+        float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, Z_PROBE_RETRACT_RPM, HOME_CURVE_ACC);
+        if (traveled > s_z.stage_target_mm)
+        {
+            traveled = s_z.stage_target_mm;
+        }
+        s_z.traveled_mm = traveled;
+        s_z.cur_turns   = s_z.stage_start_turns + (traveled / Z_LEAD_MM_PER_REV);
+        if ((s_z.z_homed_ok != 0U) && (s_z.cur_turns > 0.0f))
+        {
+            s_z.cur_turns = 0.0f;
+        }
+
+        if ((uint32_t)(now - s_z.stage_cmd_ms) >= s_z.stage_expected_ms)
+        {
+            s_z.cur_turns = s_z.stage_start_turns + (s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
+            if ((s_z.z_homed_ok != 0U) && (s_z.cur_turns > 0.0f))
+            {
+                s_z.cur_turns = 0.0f;
+            }
+            s_z.stage_cmd_sent = 0U;
+            s_z.phase          = Z_PH_PROBE_RETOUCH_PAUSE;
+            s_z.phase_start_ms = now;
+        }
+        return;
+    }
+
+    case Z_PH_PROBE_RETOUCH_PAUSE:
+        if ((uint32_t)(now - s_z.phase_start_ms) >= Z_PROBE_SETTLE_MS)
+        {
+            ZAxis_SyncZeroAnchorHere();
+            (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+
+            float cur_down_mm = (s_z.probe_start_turns - s_z.cur_turns) * Z_LEAD_MM_PER_REV;
+            if (cur_down_mm < 0.0f) cur_down_mm = 0.0f;
+            float rem_budget_mm = s_z.cfg.probe_max_mm - cur_down_mm;
+            if (rem_budget_mm < 0.5f)
+            {
+                FailProbe("MAX_TRAVEL");
+                return;
+            }
+
+            /* 复测轻触：超慢速 10 RPM (2.0 mm/s) + 100 Hz 采样 + 短确认窗 <=25 ms（近零下压变形） */
+            s_z.last_cur_seq         = st->phase_current_seq;
+            s_z.last_cur_rx_ms       = now;
+            s_z.last_poll_ms         = now;
+            s_z.probe_cur_rpm        = (s_z.cfg.probe_rpm < Z_PROBE_FINE_RPM) ? s_z.cfg.probe_rpm : Z_PROBE_FINE_RPM;
+            s_z.probe_cur_confirm_ms = (s_z.cfg.probe_ms < Z_PROBE_FINE_MAX_MS) ? s_z.cfg.probe_ms : Z_PROBE_FINE_MAX_MS;
+            s_z.probe_cur_blank_ms   = (s_z.stage_target_mm < 1.0f) ? 50U : Z_PROBE_FINE_BLANK_MS;
+            s_z.probe_cur_poll_ms    = Z_PROBE_FINE_POLL_MS;
+            s_z.stage_cmd_sent       = 0U;
+            s_z.stage_start_turns    = s_z.cur_turns;
+            s_z.stage_target_mm      = rem_budget_mm;
+            s_z.first_hit_turns      = s_z.cur_turns;
+            s_z.over_active          = 0U;
+            s_z.traveled_mm          = 0.0f;
+            s_z.phase                = Z_PH_PROBE_SEEK;
+            s_z.phase_start_ms       = now;
+        }
+        return;
 
     case Z_PH_PROBE_SETTLE:
         if ((uint32_t)(now - s_z.phase_start_ms) >= Z_PROBE_SETTLE_MS)
@@ -1006,16 +1281,19 @@ HAL_StatusTypeDef ZAxis_StartHome(uint32_t now)
     EnsureEnabledAndAnchored();
 
     const MotorState_t *st = Emm42Motor_GetState(MOTOR_3);
-    s_z.base_cmd_seq   = (st != NULL) ? st->origin_cmd_seq : 0UL;
-    s_z.op_start_ms    = now;
-    s_z.phase_start_ms = now;
-    s_z.peak_ma        = 0U;
+    s_z.base_cmd_seq       = (st != NULL) ? st->origin_cmd_seq : 0UL;
+    s_z.op_start_ms        = now;
+    s_z.phase_start_ms     = now;
+    s_z.peak_ma            = 0U;
+    s_z.home_round         = 1U;
+    s_z.home_seek_start_ms = now;
+    s_z.home_last_seek_ms  = 0U;
 
-    /* 写入驱动 RAM 回零参数 (svF=0 不擦写 Flash)：多圈无限位碰撞回零、向上方向 (logical_dir=1) */
+    /* 写入驱动 RAM 回零参数 (svF=0 不擦写 Flash)：第 1 轮粗触顶（向上 logical_dir=1） */
     if (Emm42Motor_ModifyOriginConfig(MOTOR_3, 0U, EMM_ORIGIN_MODE_SENLESS, 1U,
-                                      s_z.cfg.home_rpm, s_z.cfg.home_timeout_ms,
+                                      GetHomeRoundRpm(1U), s_z.cfg.home_timeout_ms,
                                       s_z.cfg.home_sl_rpm, s_z.cfg.home_sl_ma,
-                                      s_z.cfg.home_sl_ms, 0U) != HAL_OK)
+                                      GetHomeRoundSlMs(1U), 0U) != HAL_OK)
     {
         return HAL_ERROR;
     }
@@ -1043,14 +1321,18 @@ HAL_StatusTypeDef ZAxis_StartProbe(uint32_t now)
     EnsureEnabledAndAnchored();
 
     const MotorState_t *st = Emm42Motor_GetState(MOTOR_3);
-    s_z.last_cur_seq   = (st != NULL) ? st->phase_current_seq : 0UL;
-    s_z.op_start_ms    = now;
-    s_z.phase_start_ms = now;
-    s_z.last_poll_ms   = now;
-    s_z.peak_ma        = 0U;
-    s_z.over_active    = 0U;
-    s_z.traveled_mm    = 0.0f;
-    s_z.phase          = Z_PH_PROBE_PREP;
+    s_z.last_cur_seq        = (st != NULL) ? st->phase_current_seq : 0UL;
+    s_z.op_start_ms         = now;
+    s_z.phase_start_ms      = now;
+    s_z.last_poll_ms        = now;
+    s_z.peak_ma             = 0U;
+    s_z.over_active         = 0U;
+    s_z.traveled_mm         = 0.0f;
+    s_z.probe_touch_cnt     = 0U;
+    s_z.probe_has_prev_hit  = 0U;
+    s_z.probe_prev_was_fine = 0U;
+    s_z.probe_start_turns   = s_z.cur_turns;
+    s_z.phase               = Z_PH_PROBE_PREP;
 
     /* 立即发出首帧 0x27 相电流查询，确认在线后再开始下探 */
     (void)Emm42Motor_ReadPhaseCurrent(MOTOR_3);

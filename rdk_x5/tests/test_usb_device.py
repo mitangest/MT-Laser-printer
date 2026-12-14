@@ -408,9 +408,15 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.controller.set_z_config(HMS=0))
         self.assertFalse(self.controller.set_z_config(PMS=201))
         self.assertFalse(self.controller.set_z_config(UNKNOWN=1))
-        # 验证过流事件播报
+        # 验证过流事件与 Z 多触轻测确认事件播报
         self.controller._frame(["EVT", "OVERCURRENT", "XY", "MA=1150", "M1=1150", "M2=1120"])
         self.assertIn("XY 过流防撞保护", self.controller.snapshot()["message"])
+        self.controller._frame(["EVT", "Z_HOME_DONE", "Z=0.0", "MA=260", "N=2"])
+        self.assertIn("2 次轻触确认", self.controller.snapshot()["message"])
+        self.controller._frame(["EVT", "Z_PROBE_DONE", "Z=-12.0", "T=-1.0", "MA=220", "RET=2.0", "ZH=1", "N=3"])
+        self.assertIn("3 次轻触确认", self.controller.snapshot()["message"])
+        self.controller._frame(["EVT", "Z_PROBE_FAIL", "INCONSISTENT"])
+        self.assertIn("多次轻触高度偏差过大", self.controller.snapshot()["message"])
         # 原点防越界保护：X/Y=0 时禁止负向点动与长按，Z=0且ZH=1 时禁止继续上升
         self.controller.state["telemetry"].update({"X": "0.0", "Y": "0.0", "XH": "1", "YH": "1", "ZM": "0.0", "ZH": "1"})
         self.assertFalse(self.controller.step(-1, 0, 60))
