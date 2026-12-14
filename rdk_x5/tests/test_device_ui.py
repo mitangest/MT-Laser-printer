@@ -35,25 +35,31 @@ class UiTests(unittest.TestCase):
         self.window.deleteLater()
         self.app.processEvents()
 
-    def test_three_pages_and_screen_size(self):
-        self.assertEqual(self.window.pages.count(), 3)
+    def test_four_pages_and_screen_size(self):
+        self.assertEqual(self.window.pages.count(), 4)
         self.assertEqual((self.window.width(), self.window.height()), (1024, 600))
-        for index in range(3):
+        self.assertEqual([self.window.nav_group.button(i).text() for i in range(4)],
+                         ["打印", "控制", "设备", "设置"])
+        for i in range(4):
+            self.assertGreaterEqual(self.window.nav_group.button(i).minimumHeight(), 52)
+        for index in range(4):
             self.window.change_page(index)
             self.app.processEvents()
             self.assertEqual(self.window.pages.currentIndex(), index)
+            self.assertLessEqual(self.window.pages.sizeHint().width(), 1024)
+            self.assertLessEqual(self.window.height(), 600)
         for b in self.window.findChildren(HoldButton):
             self.assertGreaterEqual(b.height(), 50)
 
     def test_settings_page_has_four_tabs(self):
-        self.window.change_page(2)
+        self.window.change_page(3)
         self.app.processEvents()
         self.assertEqual(self.window.tabs.count(), 4)
         self.assertEqual([self.window.tabs.tabText(i) for i in range(4)],
                          ["无线网络", "设备与维护", "显示与电源", "回零与阈值"])
 
     def test_device_page_camera_cell_and_buttons(self):
-        self.window.change_page(1)
+        self.window.change_page(2)
         self.app.processEvents()
         view = self.window.camera_view
         self.assertEqual(view.width(), 410)
@@ -63,7 +69,7 @@ class UiTests(unittest.TestCase):
         self.assertTrue(view.bar.isVisible())
 
     def test_device_page_fan_and_laser_controls(self):
-        self.window.change_page(1)
+        self.window.change_page(2)
         self.app.processEvents()
         self.assertEqual(self.window.fan_button.text(), "风扇：关")
         self.assertFalse(self.window.fan_button.isChecked())
@@ -115,7 +121,7 @@ class UiTests(unittest.TestCase):
             dialog.deleteLater()
 
     def test_header_temp_badge_left_of_rgb_pill(self):
-        self.window.change_page(1)
+        self.window.change_page(2)
         self.app.processEvents()
         self.window.refresh()
         self.assertEqual(self.window.temp_badge.text(), "24.6°C")
@@ -135,7 +141,7 @@ class UiTests(unittest.TestCase):
         self.assertEqual(self.window.temp_badge.text(), "--.-°C")
 
     def test_device_page_one_click_xyz_homing_and_origin_guard(self):
-        self.window.change_page(1)
+        self.window.change_page(2)
         self.app.processEvents()
         self.window.refresh()
         self.assertEqual(self.window.home_button.text(), "一键回零校准")
@@ -172,7 +178,7 @@ class UiTests(unittest.TestCase):
     def test_settings_threshold_tab_and_z_probe(self):
         import tempfile
         from mt_laser_device import settings as device_settings
-        self.window.change_page(0)
+        self.window.change_page(1)
         self.app.processEvents()
         self.window.refresh()
         self.assertEqual(self.window.z_current_badge.text(), "185 mA")
@@ -182,7 +188,7 @@ class UiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             from mt_laser_device.ui import ThresholdInputDialog
             self.window.settings_path = Path(d) / "settings.json"
-            self.window.change_page(2)
+            self.window.change_page(3)
             self.window.tabs.setCurrentIndex(3)
             self.app.processEvents()
             self.window.refresh()
@@ -288,7 +294,7 @@ class UiTests(unittest.TestCase):
             dialog.deleteLater()
 
     def test_timelapse_button_opens_dialog_without_crashing(self):
-        self.window.change_page(1)
+        self.window.change_page(2)
         self.app.processEvents()
         # The interval picker must build without raising (regression: the
         # option tuples were in the wrong order and crashed QPushButton).
@@ -298,6 +304,7 @@ class UiTests(unittest.TestCase):
         dialog.deleteLater()
 
     def test_hold_release_page_change_and_touch_cancel(self):
+        self.window.change_page(1)
         self.window.set_mode("hold")
         b = self.window.findChildren(HoldButton)[0]
         QTest.mousePress(b, Qt.LeftButton)
@@ -305,9 +312,9 @@ class UiTests(unittest.TestCase):
         QTest.mouseRelease(b, Qt.LeftButton)
         self.assertIsNone(self.controller.hold)
         QTest.mousePress(b, Qt.LeftButton)
-        self.window.change_page(1)
+        self.window.change_page(2)
         self.assertIsNone(self.controller.hold)
-        self.window.change_page(0)
+        self.window.change_page(1)
         QTest.mouseRelease(b, Qt.LeftButton)
         QTest.mousePress(b, Qt.LeftButton)
         self.app.sendEvent(b, QEvent(QEvent.TouchCancel))
@@ -374,6 +381,92 @@ class UiTests(unittest.TestCase):
             self.controller.close.assert_called_once()
         finally:
             shutdown.restore()
+
+    def test_print_page_timelapse_default_off_and_dialogs(self):
+        from mt_laser_device.print_ui import MaterialHeightDialog, RegionCalibDialog
+        self.window.change_page(0)
+        self.app.processEvents()
+        self.window.refresh()
+        pp = self.window.print_page
+        # 预置样例任务加载，且延时摄影严格默认关闭
+        self.assertEqual(pp.mode_stack.currentIndex(), 0)
+        self.assertGreaterEqual(pp.job_list.count(), 1)
+        self.assertFalse(pp.timelapse_enabled)
+        self.assertFalse(pp.tl_toggle_btn.isChecked())
+        self.assertIn("关", pp.tl_toggle_btn.text())
+        self.assertTrue(all(not b.isEnabled() for b in pp.tl_iv_buttons.values()))
+        # 勾选开启延时摄影后间隔按钮解锁
+        pp.tl_toggle_btn.click()
+        self.assertTrue(pp.timelapse_enabled)
+        self.assertIn("开", pp.tl_toggle_btn.text())
+        self.assertTrue(all(b.isEnabled() for b in pp.tl_iv_buttons.values()))
+
+        # 双模料高弹窗：厚度推算与当前 Z 锁存
+        hdlg = MaterialHeightDialog(self.controller, self.window.hub.calibration, self.window)
+        try:
+            self.assertLessEqual(hdlg.width(), 1024)
+            self.assertLessEqual(hdlg.height(), 600)
+            hdlg.apply_thickness(4.0)
+            self.assertAlmostEqual(self.window.hub.calibration.get_height_state()["z_focus_mm"], -51.5, places=1)
+            self.controller.state["telemetry"]["ZM"] = "-28.5"
+            hdlg.latch_current()
+            self.assertAlmostEqual(self.window.hub.calibration.get_height_state()["z_focus_mm"], -28.5, places=1)
+        finally:
+            hdlg.close()
+            hdlg.deleteLater()
+
+        # 5% 标点围栏弹窗：开光/采点/自相交拦截/合法闭合与关闭自动关光
+        rdlg = RegionCalibDialog(self.controller, self.window.hub.calibration, self.window)
+        try:
+            self.assertLessEqual(rdlg.width(), 1024)
+            self.assertLessEqual(rdlg.height(), 600)
+            rdlg.aim_btn.click()
+            self.assertEqual(self.controller.snapshot()["telemetry"]["AIM"], "1")
+            rdlg.set_kind("polygon")
+            # 构造自相交蝴蝶结 -> 必须拦截失败
+            rdlg.draft_points = [[20, 20], [100, 100], [100, 20], [20, 100]]
+            self.assertFalse(rdlg.commit_region())
+            # 合法 L 形异形多边形 -> 必须成功保存
+            rdlg.draft_points = [[10, 10], [80, 10], [80, 50], [140, 50], [140, 110], [10, 110]]
+            self.assertTrue(rdlg.commit_region())
+            self.assertEqual(len(self.window.hub.calibration.get_active_polygon()), 6)
+        finally:
+            rdlg.reject()
+            rdlg.deleteLater()
+        self.assertEqual(self.controller.snapshot()["telemetry"]["AIM"], "0")
+
+        # 模拟打印态切换：进度条与实况/轨迹切换
+        self.window.hub.job_queue.streamer._set_state(
+            status="running", job_name="测试打印", total_segments=20, completed_segments=10, progress_pct=50.0
+        )
+        self.window.refresh()
+        self.assertEqual(pp.mode_stack.currentIndex(), 1)
+        self.assertEqual(pp.run_progress.value(), 50)
+        pp._toggle_run_visual()
+        self.assertTrue(pp._show_camera_in_run)
+        self.window.hub.job_queue.streamer._set_state(status="idle")
+        self.window.refresh()
+        self.assertEqual(pp.mode_stack.currentIndex(), 0)
+
+    def test_settings_lan_pin_and_local_maintenance_lock(self):
+        self.window.change_page(3)
+        self.window.tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.window.refresh()
+        old_pin = self.window.hub.pairing.get_pin()
+        self.assertIn(old_pin, self.window.lan_pin_lbl.text())
+        self.window.lan_refresh_pin_btn.click()
+        new_pin = self.window.hub.pairing.get_pin()
+        self.assertEqual(len(new_pin), 6)
+        self.assertIn(new_pin, self.window.lan_pin_lbl.text())
+        # 本地维护锁切换联动 controller
+        self.assertFalse(self.controller.is_local_maintenance_locked())
+        self.window.local_lock_btn.click()
+        self.assertTrue(self.controller.is_local_maintenance_locked())
+        self.window.refresh()
+        self.assertIn("开", self.window.local_lock_btn.text())
+        self.window.local_lock_btn.click()
+        self.assertFalse(self.controller.is_local_maintenance_locked())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Explicit offline UI fixture. Never opens USB or changes Wi-Fi."""
+import tempfile
 import threading
 import time
+from pathlib import Path
 from .controller import DeviceController, DEFAULT_Z_CONFIG, Z_CFG_INT_BOUNDS, Z_CFG_FLOAT_BOUNDS
 from .wifi import Network
 
@@ -68,14 +70,15 @@ class PreviewController(DeviceController):
         self._update(connection="ready", port="/dev/ttyACM0", serial="MT24001236",
                      info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
                            "LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
-                           "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0"},
+                           "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0",
+                           "PRINT": "1", "PQUEUE": "64", "PVER": "1", "AIM": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.0", "ZM": "0.0", "ORG": "1",
                                 "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
                                 "ZH": "0", "ZC": "185", "ZP": "NA",
                                 "M1C": "120", "M2C": "115",
                                 "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE",
-                                "TEMP": "24.6"},
+                                "TEMP": "24.6", "PR": "IDLE", "AIM": "0"},
                      z_config={**DEFAULT_Z_CONFIG, "NVM": 1}, z_config_seq=1,
                      telemetry_at=time.monotonic(), message="预览模式 · 不连接硬件")
 
@@ -284,8 +287,124 @@ class PreviewController(DeviceController):
         self._message("预览模式不执行升级")
         return False
 
+    def aim(self, enabled: bool, permille: int = 50, sync: bool = False):
+        with self.lock:
+            self.state["telemetry"]["AIM"] = "1" if enabled else "0"
+            self.state["telemetry"]["LASER"] = str(permille if enabled else 0)
+            self._sync_preview_rgb()
+        self._message(f"预览操作：5% 弱光瞄准{'开启' if enabled else '关闭'}")
+        return {"EN": "1" if enabled else "0", "PWR": str(permille if enabled else 0)} if sync else True
+
+    def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = False):
+        clamped = max(-55.5, min(0.0, float(z_mm)))
+        with self.lock:
+            self.state["telemetry"]["ZM"] = f"{clamped:.2f}"
+            self.state["telemetry"]["ZT"] = f"{clamped / 12.0:.2f}"
+        self._message(f"预览操作：Z 定位至 {clamped:.2f} mm")
+        return {"Z": f"{clamped:.2f}", "RPM": str(rpm)} if sync else True
+
+    def goto_sync(self, x: float, y: float, rpm: int = 80):
+        with self.lock:
+            self.state["telemetry"]["X"] = f"{float(x):.1f}"
+            self.state["telemetry"]["Y"] = f"{float(y):.1f}"
+        return {"X": f"{float(x):.1f}", "Y": f"{float(y):.1f}"}
+
+    def set_fan_sync(self, enabled: bool):
+        self.set_fan(enabled)
+        return {"EN": "1" if enabled else "0"}
+
+    def probe_z_sync(self):
+        self.probe_z()
+        self._emit_event("Z_PROBE_DONE", "Z=-36.4,MA=290,RET=2.0", {"Z": "-36.4", "MA": "290", "RET": "2.0"})
+        return {"RPM": "25"}
+
+    def print_begin(self, job_id: int, total_segments: int, min_power: int = 0):
+        self._p_total = total_segments
+        self._p_acc = 0
+        with self.lock:
+            self.state["telemetry"]["PR"] = "BUF"
+        return {"JOB": str(job_id), "CAP": "64", "FREE": "64", "ST": "BUF"}
+
+    def print_seg_batch(self, job_id: int, seg1_id: int, segments):
+        cnt = min(3, len(segments))
+        self._p_acc = max(getattr(self, "_p_acc", 0), seg1_id + cnt - 1)
+        return ({"JOB": str(job_id), "ACC": str(self._p_acc), "FREE": "48"}, cnt)
+
+    def print_start(self, job_id: int):
+        with self.lock:
+            self.state["telemetry"]["PR"] = "RUN"
+        return {"JOB": str(job_id), "ST": "RUN"}
+
+    def print_pause(self, job_id: int):
+        with self.lock:
+            self.state["telemetry"]["PR"] = "PAUSED"
+        return {"JOB": str(job_id), "ST": "PAUSED"}
+
+    def print_resume(self, job_id: int):
+        with self.lock:
+            self.state["telemetry"]["PR"] = "RUN"
+        return {"JOB": str(job_id), "ST": "RUN"}
+
+    def print_fin(self, job_id: int):
+        with self.lock:
+            self.state["telemetry"]["PR"] = "DONE"
+        self._emit_event("PRINT_DONE", f"JOB={job_id},DONE={getattr(self, '_p_total', 1)}", {"JOB": str(job_id)})
+        return {"JOB": str(job_id), "CLOSED": "1"}
+
+    def print_abort(self):
+        with self.lock:
+            self.state["telemetry"]["PR"] = "ABORT"
+            self.state["telemetry"]["LASER"] = "0"
+        return {"ST": "ABORTED"}
+
+    def print_stat(self):
+        pr = self.state["telemetry"].get("PR", "IDLE")
+        return {"ST": pr, "DONE": str(getattr(self, "_p_acc", 0)), "FREE": "48", "FLT": "0"}
+
     def close(self):
         pass
+
+
+def create_preview_hub(controller, camera=None):
+    """构建离线预览模式用的标定、持久化样例队列与局域网状态门面。"""
+    from .calibration import CalibrationManager
+    from .job_queue import JobQueueManager
+    from .lan_api import DeviceHubService, PairingStore
+    from .mt_job import JobSegment, write_mtjob
+    from .print_streamer import PrintStreamer
+    from .timelapse import TimelapseController
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="mt-preview-hub-"))
+    cal = CalibrationManager(path=tmp_dir / "calibration.json")
+    cal.set_manual_direct(-24.0)
+    cal.commit_region(points=[[20.0, 15.0], [220.0, 145.0]], kind="rect", inset_mm=1.0)
+    tl = TimelapseController(camera, root=tmp_dir / "timelapse") if camera is not None else None
+    strm = PrintStreamer(controller, calibration=cal, timelapse=tl, camera=camera)
+    jq = JobQueueManager(strm, calibration=cal, controller=controller, root=tmp_dir / "jobs")
+    pairing = PairingStore(path=tmp_dir / "auth.json", device_id="mt-laser-preview")
+
+    # 预置 1 个标准 3mm 椴木板样例任务，便于离线直览与 UI 验收
+    sample_path = tmp_dir / "logo_3mm_basswood.mtjob"
+    segs = [
+        JobSegment(40000, 30000, 0, 50000, 0, 0, 1, 0),
+        JobSegment(140000, 30000, 0, 20000, 700, 140, 1, 0),
+        JobSegment(140000, 100000, 0, 20000, 700, 140, 1, 0),
+        JobSegment(40000, 100000, 0, 20000, 700, 140, 1, 0),
+        JobSegment(40000, 30000, 0, 20000, 700, 140, 1, 0),
+    ]
+    write_mtjob(
+        sample_path,
+        {
+            "name": "3mm椴木牌_样例",
+            "material": {"name": "3mm 椴木板", "thickness_mm": 3.0},
+            "timelapse": {"enabled": False, "interval_s": 5},
+            "fan_cooldown_s": 0,
+        },
+        segs,
+        region_polygon=cal.get_active_polygon(),
+    )
+    jq.enqueue(sample_path, auto_start=False, source="local")
+    return DeviceHubService(controller, cal, jq, camera=camera, timelapse=tl, pairing=pairing)
 
 
 class PreviewNetworkManager:

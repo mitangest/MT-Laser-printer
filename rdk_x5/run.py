@@ -60,6 +60,7 @@ def main(argv=None):
         lock.__enter__()
     controller = PreviewController() if args.preview else DeviceController(args.serial_number, args.port)
     lan_server = None
+    hub = None
     if not args.preview and args.lan_port > 0:
         from mt_laser_device.calibration import CalibrationManager
         from mt_laser_device.job_queue import JobQueueManager
@@ -83,12 +84,13 @@ def main(argv=None):
                         preview=args.preview, windowed=args.windowed or bool(args.screenshots),
                         camera=camera, sleep_minutes=values["sleep_minutes"],
                         rgb_sleep_off=values.get("rgb_sleep_off", True),
-                        saved_thresholds=values.get("thresholds"))
+                        saved_thresholds=values.get("thresholds"),
+                        hub=hub, lan_server=lan_server)
     window.show()
     shutdown = SignalShutdown(app, window)
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
-        names = ["control", "device", "settings"]
+        names = ["print", "control", "device", "settings"]
         def capture(index=0):
             window.change_page(index)
             def save():

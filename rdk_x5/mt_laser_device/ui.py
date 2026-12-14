@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 from .camera_view import CameraView
 from .controller import parse_rgb_telemetry, DEFAULT_Z_CONFIG
+from .print_ui import MaterialHeightDialog, PrintPageWidget, RegionCalibDialog
 from .timelapse import TimelapseController
 from .wifi import NetworkManager
 from . import settings as device_settings
@@ -125,8 +126,8 @@ QPushButton#numPadBtn {
 #zHintBox { background: #f4f8f9; border: 1px solid #dce5e7; border-radius: 8px; padding: 6px 8px; font-size: 12px; color: #526870; }
 """
 
-PAGE_TITLES = ("基础控制", "设备设置", "系统设置")
-PAGE_SUBTITLES = ("手动调整位置，保护已校准原点", "监控、一键回零、电机与激光风扇", "网络、维护、电源与回零阈值")
+PAGE_TITLES = ("打印", "控制", "设备", "设置")
+PAGE_SUBTITLES = ("作业队列、料高与 5% 围栏标定", "手动调整位置，保护已校准原点", "监控、一键回零、电机与激光风扇", "网络、维护、电源与回零阈值")
 CELL_CAMERA = (410, 231)
 CELL_TOP = (414, 231)
 CELL_BOTTOM = (410, 176)
@@ -845,13 +846,31 @@ class HoldButton(QPushButton):
 
 class MainWindow(QMainWindow):
     def __init__(self, controller, wifi=None, preview=False, windowed=False,
-                 camera=None, sleep_minutes=5, rgb_sleep_off=True, saved_thresholds=None):
+                 camera=None, sleep_minutes=5, rgb_sleep_off=True, saved_thresholds=None,
+                 hub=None, lan_server=None):
         super().__init__()
         self.controller = controller
         self.wifi = wifi or NetworkManager()
         self.preview = preview
         self.camera = camera
-        self.timelapse = TimelapseController(camera) if camera is not None else None
+        self.lan_server = lan_server
+        if hub is not None:
+            self.hub = hub
+            self.timelapse = hub.timelapse or (TimelapseController(camera) if camera is not None else None)
+        elif preview:
+            from .preview import create_preview_hub
+            self.hub = create_preview_hub(controller, camera=camera)
+            self.timelapse = self.hub.timelapse or (TimelapseController(camera) if camera is not None else None)
+        else:
+            from .calibration import CalibrationManager
+            from .job_queue import JobQueueManager
+            from .lan_api import DeviceHubService
+            from .print_streamer import PrintStreamer
+            self.timelapse = TimelapseController(camera) if camera is not None else None
+            cal = CalibrationManager()
+            strm = PrintStreamer(controller, calibration=cal, timelapse=self.timelapse, camera=camera)
+            jq = JobQueueManager(strm, calibration=cal, controller=controller)
+            self.hub = DeviceHubService(controller, cal, jq, camera=camera, timelapse=self.timelapse)
         self.sleep_minutes = sleep_minutes
         self.rgb_sleep_off = bool(rgb_sleep_off)
         self.camera_tier = "T1"
@@ -910,15 +929,16 @@ class MainWindow(QMainWindow):
         side.setObjectName("sidebar")
         side.setFixedWidth(148)
         nav = QVBoxLayout(side)
-        nav.setContentsMargins(14, 25, 14, 18)
-        nav.setSpacing(12)
+        nav.setContentsMargins(14, 20, 14, 14)
+        nav.setSpacing(10)
         nav.addWidget(label("MT LASER", "brand"))
         nav.addWidget(label("设备控制终端", "brandSub"))
-        nav.addSpacing(30)
+        nav.addSpacing(18)
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         for i, title in enumerate(PAGE_TITLES):
             b = button(title, lambda checked=False, page=i: self.change_page(page))
+            b.setMinimumHeight(55)
             b.setCheckable(True)
             self.nav_group.addButton(b, i)
             nav.addWidget(b)
@@ -959,6 +979,8 @@ class MainWindow(QMainWindow):
         content.addWidget(header)
         self.pages = QStackedWidget()
         content.addWidget(self.pages, 1)
+        self.print_page = PrintPageWidget(self.hub, self.controller, camera=self.camera)
+        self.pages.addWidget(self.print_page)
         self.pages.addWidget(self.control_page())
         self.pages.addWidget(self.device_page())
         self.pages.addWidget(self.settings_page())
@@ -1350,12 +1372,36 @@ class MainWindow(QMainWindow):
     def maintenance_panel(self):
         panel = QWidget()
         outer = QVBoxLayout(panel)
-        outer.setContentsMargins(14, 14, 14, 14)
-        outer.setSpacing(12)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(10)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
         info, items = card()
+        items.setContentsMargins(12, 8, 12, 8)
         self.device_info = label("等待 USB 设备连接", "cardTitle", True)
         items.addWidget(self.device_info)
-        outer.addWidget(info)
+        top_row.addWidget(info, 3)
+
+        lan_card, lan_items = card()
+        lan_items.setContentsMargins(12, 8, 12, 8)
+        lan_items.setSpacing(6)
+        self.lan_info_lbl = label("局域网服务：就绪", "zCardTitle", True)
+        lan_items.addWidget(self.lan_info_lbl)
+        lan_ops = QHBoxLayout()
+        lan_ops.setSpacing(8)
+        self.lan_pin_lbl = label("配对码：------", "zCurPill")
+        self.lan_refresh_pin_btn = button("刷新配对码", self._refresh_lan_pin)
+        self.lan_refresh_pin_btn.setMinimumHeight(34)
+        self.local_lock_btn = button("本地维护锁：关", self._toggle_local_lock)
+        self.local_lock_btn.setCheckable(True)
+        self.local_lock_btn.setMinimumHeight(34)
+        lan_ops.addWidget(self.lan_pin_lbl)
+        lan_ops.addWidget(self.lan_refresh_pin_btn)
+        lan_ops.addWidget(self.local_lock_btn)
+        lan_items.addLayout(lan_ops)
+        top_row.addWidget(lan_card, 4)
+        outer.addLayout(top_row)
+
         row = QHBoxLayout()
         row.setSpacing(12)
         upgrade, items = card()
@@ -1382,6 +1428,15 @@ class MainWindow(QMainWindow):
         row.addWidget(logs, 3)
         outer.addLayout(row, 1)
         return panel
+
+    def _refresh_lan_pin(self):
+        pin = self.hub.pairing.refresh_pin()
+        self.lan_pin_lbl.setText(f"配对码：{pin}")
+
+    def _toggle_local_lock(self):
+        locked = bool(self.local_lock_btn.isChecked())
+        self.controller.set_local_maintenance_lock(locked)
+        self.local_lock_btn.setText("本地维护锁：开" if locked else "本地维护锁：关")
 
     def power_panel(self):
         panel = QWidget()
@@ -1432,9 +1487,9 @@ class MainWindow(QMainWindow):
         self.nav_group.button(index).setChecked(True)
         self.title.setText(PAGE_TITLES[index])
         self.subtitle.setText(PAGE_SUBTITLES[index])
-        if index == 2 and self.tabs.currentIndex() == 0:
+        if index == 3 and self.tabs.currentIndex() == 0:
             self.wifi_scan()
-        elif index == 2 and self.tabs.currentIndex() == 3 and not self.z_cfg_dirty:
+        elif index == 3 and self.tabs.currentIndex() == 3 and not self.z_cfg_dirty:
             self.controller.query_z_config()
 
     def tab_changed(self, index):
@@ -1929,7 +1984,13 @@ class MainWindow(QMainWindow):
         allowed = ready and not state["inhibited"] and not state["busy"]
         connection = {"disconnected": "未连接", "connecting": "正在连接", "ready": "USB 已连接",
                       "bootloader": "引导模式", "upgrading": "正在升级"}[state["connection"]]
-        if tel.get("STATE") == "HOMING" and tel.get("ZS") == "HOME":
+        if tel.get("PR") in ("RUN", "BUF", "PAUSING"):
+            motion = "打印中"
+        elif tel.get("PR") == "PAUSED":
+            motion = "打印暂停"
+        elif tel.get("AIM") == "1":
+            motion = "5% 瞄准"
+        elif tel.get("STATE") == "HOMING" and tel.get("ZS") == "HOME":
             motion = "一键回零(Z)"
         elif tel.get("STATE") == "HOMING":
             motion = "回零中"
@@ -2210,6 +2271,22 @@ class MainWindow(QMainWindow):
         self.progress.setValue(state["progress"])
         self.choose_button.setEnabled(not state["busy"])
         self.upgrade_button.setEnabled(bool(self.file_path) and not state["busy"] and state["connection"] in ("ready", "bootloader"))
+        # 刷新局域网状态、6 位配对码、本地维护锁与打印主页
+        if hasattr(self, "lan_info_lbl"):
+            from .lan_api import get_local_ipv4
+            p_sum = self.hub.pairing.summary()
+            lan_on = self.lan_server is not None or self.preview
+            lan_st = "运行中" if lan_on else "未启动"
+            port = self.lan_server.bound_port if self.lan_server is not None else self.hub._lan_port
+            self.lan_info_lbl.setText(f"局域网 {lan_st} · {get_local_ipv4()}:{port} · 已配对 {p_sum['paired_clients']} 台")
+            self.lan_pin_lbl.setText(f"配对码：{p_sum['pin']}")
+            locked = self.controller.is_local_maintenance_locked()
+            self.local_lock_btn.blockSignals(True)
+            self.local_lock_btn.setChecked(locked)
+            self.local_lock_btn.setText("本地维护锁：开" if locked else "本地维护锁：关")
+            self.local_lock_btn.blockSignals(False)
+        if hasattr(self, "print_page"):
+            self.print_page.refresh()
         self._wifi_poll()
         self._camera_poll()
 
