@@ -1,0 +1,8 @@
+# MT-Laser Studio PC 桌面切片与远程监控客户端依赖
+PySide6>=6.7.0
+Pillow>=10.0.0
+numpy>=1.26.0
+aiohttp>=3.9.0
+zeroconf>=0.130.0
+# 可选：用于 Windows 一键打包独立可执行程序
+# pyinstaller>=6.0.0

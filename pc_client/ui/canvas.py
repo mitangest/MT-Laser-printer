@@ -1,0 +1,343 @@
+"""PC 端 2D 交互式排版画布（280×180 mm 工作台、绿色异形围栏、摄像头底图与实时越界精确标红）。"""
+from __future__ import annotations
+
+import math
+from typing import Sequence
+
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
+from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (
+    QGraphicsItem,
+    QGraphicsPathItem,
+    QGraphicsPixmapItem,
+    QGraphicsPolygonItem,
+    QGraphicsRectItem,
+    QGraphicsScene,
+    QGraphicsView,
+)
+
+from pc_client import ensure_shared_mt_job
+from pc_client.slicer.svg_parser import VectorPath
+
+SCENE_SCALE = 3.0  # 1 mm = 3 scene px
+
+
+class WorkspaceCanvas(QGraphicsView):
+    """支持缩放、拖拽平移图稿、显示绿色围栏及精确加粗标红越界线段的 2D 排版画布。"""
+
+    validationChanged = Signal(bool, object)  # (is_valid, ValidationResult)
+    transformChanged = Signal(float, float, float, float, float)  # (x, y, w, h, angle_deg)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.mt_job = ensure_shared_mt_job()
+        self.scene = QGraphicsScene(self)
+        self.setScene(self.scene)
+        self.setRenderHint(QPainter.Antialiasing, True)
+        self.setBackgroundBrush(QBrush(QColor("#0f172a")))
+        self.setDragMode(QGraphicsView.NoDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+
+        self.raw_paths: list[VectorPath] = []
+        self.region_polygon: list[list[float]] | None = None
+        self.bg_pixmap_item: QGraphicsPixmapItem | None = None
+        self.fence_item: QGraphicsPolygonItem | None = None
+        self.path_items: list[QGraphicsPathItem] = []
+        self.oob_items: list[QGraphicsPathItem] = []
+        self.head_marker: QGraphicsPathItem | None = None
+
+        # 当前图稿整体排版变换参数（毫米）
+        self.offset_x_mm: float = 20.0
+        self.offset_y_mm: float = 20.0
+        self.scale_factor: float = 1.0
+        self.rotation_deg: float = 0.0
+        self._dragging_design = False
+        self._drag_last_mm: tuple[float, float] | None = None
+        self.last_validation = None
+
+        self._draw_bed()
+        self.fit_bed()
+
+    def _draw_bed(self) -> None:
+        w = self.mt_job.WORK_X_MAX_MM * SCENE_SCALE
+        h = self.mt_job.WORK_Y_MAX_MM * SCENE_SCALE
+        self.scene.setSceneRect(-40, -40, w + 80, h + 80)
+
+        bed = QGraphicsRectItem(0, 0, w, h)
+        bed.setBrush(QBrush(QColor("#16202c")))
+        bed.setPen(QPen(QColor("#64748b"), 1.5))
+        bed.setZValue(0)
+        self.scene.addItem(bed)
+
+        grid_pen = QPen(QColor("#233245"), 0.8)
+        for x in range(10, int(self.mt_job.WORK_X_MAX_MM), 10):
+            p = QPainterPath()
+            p.moveTo(x * SCENE_SCALE, 0)
+            p.lineTo(x * SCENE_SCALE, h)
+            item = self.scene.addPath(p, grid_pen)
+            item.setZValue(1)
+        for y in range(10, int(self.mt_job.WORK_Y_MAX_MM), 10):
+            p = QPainterPath()
+            p.moveTo(0, y * SCENE_SCALE)
+            p.lineTo(w, y * SCENE_SCALE)
+            item = self.scene.addPath(p, grid_pen)
+            item.setZValue(1)
+
+    def fit_bed(self) -> None:
+        w = self.mt_job.WORK_X_MAX_MM * SCENE_SCALE
+        h = self.mt_job.WORK_Y_MAX_MM * SCENE_SCALE
+        self.fitInView(QRectF(-20, -20, w + 40, h + 40), Qt.KeepAspectRatio)
+
+    def set_background_image(self, jpeg_bytes: bytes | None) -> None:
+        if self.bg_pixmap_item is not None:
+            self.scene.removeItem(self.bg_pixmap_item)
+            self.bg_pixmap_item = None
+        if not jpeg_bytes:
+            return
+        pm = QPixmap()
+        if not pm.loadFromData(jpeg_bytes):
+            return
+        w = self.mt_job.WORK_X_MAX_MM * SCENE_SCALE
+        h = self.mt_job.WORK_Y_MAX_MM * SCENE_SCALE
+        scaled = pm.scaled(int(w), int(h), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        item = QGraphicsPixmapItem(scaled)
+        item.setOpacity(0.42)
+        item.setZValue(2)
+        self.scene.addItem(item)
+        self.bg_pixmap_item = item
+
+    def set_region_polygon(self, polygon: Sequence[Sequence[float]] | None) -> None:
+        self.region_polygon = [[float(p[0]), float(p[1])] for p in polygon] if polygon and len(polygon) >= 3 else None
+        if self.fence_item is not None:
+            self.scene.removeItem(self.fence_item)
+            self.fence_item = None
+        if self.region_polygon:
+            qpoly = QPolygonF([QPointF(p[0] * SCENE_SCALE, p[1] * SCENE_SCALE) for p in self.region_polygon])
+            item = QGraphicsPolygonItem(qpoly)
+            item.setBrush(QBrush(QColor(34, 197, 94, 24)))
+            item.setPen(QPen(QColor("#22c55e"), 2.2))
+            item.setZValue(5)
+            self.scene.addItem(item)
+            self.fence_item = item
+        self.rebuild_and_validate()
+
+    def set_head_position(self, x_mm: float, y_mm: float, laser_on: bool = False) -> None:
+        if self.head_marker is not None:
+            self.scene.removeItem(self.head_marker)
+            self.head_marker = None
+        sx, sy = x_mm * SCENE_SCALE, y_mm * SCENE_SCALE
+        path = QPainterPath()
+        path.moveTo(sx - 9, sy)
+        path.lineTo(sx + 9, sy)
+        path.moveTo(sx, sy - 9)
+        path.lineTo(sx, sy + 9)
+        pen = QPen(QColor("#f97316") if laser_on else QColor("#eab308"), 2.0)
+        item = self.scene.addPath(path, pen)
+        item.setZValue(30)
+        self.head_marker = item
+
+    def set_design_paths(self, paths: list[VectorPath], reset_transform: bool = True) -> None:
+        self.raw_paths = list(paths)
+        if reset_transform and self.raw_paths:
+            # 归一化原始图稿左上角到 (0, 0) 并放到围栏重心或 (20, 20)
+            xs = [pt[0] for vp in self.raw_paths for pt in vp.points]
+            ys = [pt[1] for vp in self.raw_paths for pt in vp.points]
+            if xs and ys:
+                min_x, min_y = min(xs), min(ys)
+                max_x, max_y = max(xs), max(ys)
+                for vp in self.raw_paths:
+                    vp.points = [(p[0] - min_x, p[1] - min_y) for p in vp.points]
+                w, h = max(1.0, max_x - min_x), max(1.0, max_y - min_y)
+                self.scale_factor = 1.0
+                self.rotation_deg = 0.0
+                if self.region_polygon:
+                    cx, cy = self.mt_job.polygon_centroid(self.region_polygon)
+                    self.offset_x_mm = round(max(0.0, cx - w * 0.5), 2)
+                    self.offset_y_mm = round(max(0.0, cy - h * 0.5), 2)
+                else:
+                    self.offset_x_mm = 20.0
+                    self.offset_y_mm = 20.0
+        self.rebuild_and_validate()
+
+    def set_transform(self, offset_x: float, offset_y: float, scale_factor: float, rotation_deg: float) -> None:
+        self.offset_x_mm = float(offset_x)
+        self.offset_y_mm = float(offset_y)
+        self.scale_factor = max(0.05, min(20.0, float(scale_factor)))
+        self.rotation_deg = float(rotation_deg)
+        self.rebuild_and_validate()
+
+    def get_transformed_paths(self) -> list[VectorPath]:
+        """返回应用当前平移、缩放、旋转后的毫米级轨迹副本。"""
+        if not self.raw_paths:
+            return []
+        xs = [pt[0] for vp in self.raw_paths for pt in vp.points]
+        ys = [pt[1] for vp in self.raw_paths for pt in vp.points]
+        if not xs or not ys:
+            return []
+        cx = 0.5 * (min(xs) + max(xs))
+        cy = 0.5 * (min(ys) + max(ys))
+        rad = math.radians(self.rotation_deg)
+        co, si = math.cos(rad), math.sin(rad)
+        sc = self.scale_factor
+
+        # 计算旋转缩放后的左上角以保证 offset_x/offset_y 为准确左上基准
+        def _rot_scale(px: float, py: float) -> tuple[float, float]:
+            dx = (px - cx) * sc
+            dy = (py - cy) * sc
+            return (dx * co - dy * si, dx * si + dy * co)
+
+        rs_all = [_rot_scale(x, y) for x, y in zip(xs, ys)]
+        min_rx = min(p[0] for p in rs_all)
+        min_ry = min(p[1] for p in rs_all)
+
+        out: list[VectorPath] = []
+        for vp in self.raw_paths:
+            new_pts = []
+            for px, py in vp.points:
+                rx, ry = _rot_scale(px, py)
+                new_pts.append((rx - min_rx + self.offset_x_mm, ry - min_ry + self.offset_y_mm))
+            meta = dict(vp.meta)
+            # 同步更新光栅 Overscan X 偏移
+            if vp.is_raster and len(new_pts) >= 2:
+                over = 6.0
+                rev = bool(meta.get("reverse", False))
+                if "overscan_in_x" in meta:
+                    sx = new_pts[0][0]
+                    meta["overscan_in_x"] = max(0.0, min(280.0, sx + over if rev else sx - over))
+                if "overscan_out_x" in meta:
+                    ex = new_pts[-1][0]
+                    meta["overscan_out_x"] = max(0.0, min(280.0, ex - over if rev else ex + over))
+            out.append(
+                VectorPath(
+                    points=new_pts,
+                    closed=vp.closed,
+                    layer_id=vp.layer_id,
+                    content_type=vp.content_type,
+                    power_permille=vp.power_permille,
+                    speed_mm_s=vp.speed_mm_s,
+                    min_power_permille=vp.min_power_permille,
+                    is_raster=vp.is_raster,
+                    meta=meta,
+                )
+            )
+        return out
+
+    def rebuild_and_validate(self):
+        """重绘全部轨迹、实时执行多边形包含+边相交校验，并将所有越界子段精确加粗标红。"""
+        for it in self.path_items:
+            self.scene.removeItem(it)
+        for it in self.oob_items:
+            self.scene.removeItem(it)
+        self.path_items.clear()
+        self.oob_items.clear()
+
+        transformed = self.get_transformed_paths()
+        if not transformed:
+            val = self.mt_job.ValidationResult(
+                ok=False,
+                violations=(),
+                machine_errors=("尚未导入图稿",),
+                max_oob_mm=0.0,
+                summary="尚未导入图稿",
+            )
+            self.last_validation = val
+            self.validationChanged.emit(False, val)
+            return val
+
+        # 计算边界并通知外层属性栏
+        all_x = [p[0] for vp in transformed for p in vp.points]
+        all_y = [p[1] for vp in transformed for p in vp.points]
+        w_mm = max(all_x) - min(all_x)
+        h_mm = max(all_y) - min(all_y)
+        self.transformChanged.emit(min(all_x), min(all_y), w_mm, h_mm, self.rotation_deg)
+
+        # 绘制正常轨迹（按内容类型着色）
+        color_map = {
+            "through_cut": QColor("#38bdf8"),
+            "score_halfcut": QColor("#a855f7"),
+            "vector_engrave": QColor("#f59e0b"),
+            "fill_engrave": QColor("#fb923c"),
+            "raster_engrave": QColor("#94a3b8"),
+        }
+        # 转换为轻量 JobSegment 以与 RDK 后端 100% 同构执行校验
+        check_segs = []
+        JobSegment = self.mt_job.JobSegment
+        for vp in transformed:
+            if len(vp.points) < 2:
+                continue
+            qp = QPainterPath()
+            qp.moveTo(vp.points[0][0] * SCENE_SCALE, vp.points[0][1] * SCENE_SCALE)
+            for px, py in vp.points[1:]:
+                qp.lineTo(px * SCENE_SCALE, py * SCENE_SCALE)
+            pen = QPen(color_map.get(vp.content_type, QColor("#38bdf8")), 1.6)
+            item = self.scene.addPath(qp, pen)
+            item.setZValue(10)
+            self.path_items.append(item)
+
+            sx_um = int(round(vp.points[0][0] * 1000.0))
+            sy_um = int(round(vp.points[0][1] * 1000.0))
+            if not check_segs or (check_segs[-1].x_um != sx_um or check_segs[-1].y_um != sy_um):
+                check_segs.append(JobSegment(sx_um, sy_um, 0, 50000, 0))
+            for px, py in vp.points[1:]:
+                ex_um = int(round(px * 1000.0))
+                ey_um = int(round(py * 1000.0))
+                if ex_um != check_segs[-1].x_um or ey_um != check_segs[-1].y_um:
+                    check_segs.append(JobSegment(ex_um, ey_um, 0, 30000, vp.power_permille or 500))
+
+        val = self.mt_job.validate_segments_against_region(check_segs, region_polygon=self.region_polygon)
+        self.last_validation = val
+
+        # 精确加粗标红所有越界子线段！
+        if val.violations:
+            red_path = QPainterPath()
+            for v in val.violations:
+                for p0, p1 in v.oob_subsegments:
+                    red_path.moveTo(p0[0] * SCENE_SCALE, p0[1] * SCENE_SCALE)
+                    red_path.lineTo(p1[0] * SCENE_SCALE, p1[1] * SCENE_SCALE)
+            red_pen = QPen(QColor("#ef4444"), 3.6)
+            red_pen.setCapStyle(Qt.RoundCap)
+            red_item = self.scene.addPath(red_path, red_pen)
+            red_item.setZValue(25)
+            self.oob_items.append(red_item)
+
+        self.validationChanged.emit(val.ok, val)
+        return val
+
+    # ======================== 鼠标滚轮缩放与拖拽排版 ========================
+
+    def wheelEvent(self, event) -> None:
+        factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
+        self.scale(factor, factor)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.raw_paths:
+            sp = self.mapToScene(event.position().toPoint())
+            self._dragging_design = True
+            self._drag_last_mm = (sp.x() / SCENE_SCALE, sp.y() / SCENE_SCALE)
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging_design and self._drag_last_mm is not None:
+            sp = self.mapToScene(event.position().toPoint())
+            cur_mm = (sp.x() / SCENE_SCALE, sp.y() / SCENE_SCALE)
+            dx = cur_mm[0] - self._drag_last_mm[0]
+            dy = cur_mm[1] - self._drag_last_mm[1]
+            self._drag_last_mm = cur_mm
+            self.offset_x_mm += dx
+            self.offset_y_mm += dy
+            self.rebuild_and_validate()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._dragging_design:
+            self._dragging_design = False
+            self._drag_last_mm = None
+            self.setCursor(Qt.ArrowCursor)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)

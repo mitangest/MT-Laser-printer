@@ -60,13 +60,15 @@ esp32/dependencies.lock
 esp32/managed_components/
 esp32/.vscode/settings.json
 
-# 5. Python / RDK X5 缓存与运行期用户配置文件
+# 5. Python / RDK X5 / PC 客户端缓存与运行期用户配置文件
 __pycache__/
 *.py[cod]
 *$py.class
 .venv/
 venv/
 .pytest_cache/
+dist/
+*.spec
 rdk_x5/config.json
 rdk_x5/presets.json
 

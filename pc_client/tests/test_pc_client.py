@@ -1,0 +1,238 @@
+"""PC 客户端端到端测试：局域网配对/上传/越界 422/MJPEG 断线重连/延时下载 + 离屏 UI 越界标红拦截。"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RDK_DIR = REPO_ROOT / "rdk_x5"
+RDK_TESTS_DIR = RDK_DIR / "tests"
+for p in (str(REPO_ROOT), str(RDK_DIR), str(RDK_TESTS_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from PySide6.QtWidgets import QApplication
+
+from mt_laser_device import calibration, job_queue, lan_api, mt_job, print_streamer, timelapse
+from test_lan_api import FakeMjpegCamera
+from test_print_streamer import FakePrintController
+
+from pc_client.net import LanClient, TransportError
+from pc_client.slicer import SliceLayerSpec, VectorPath, export_mtjob_file
+from pc_client.ui.main_window import PcMainWindow
+
+
+class PcClientEndToEndTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.ctrl = FakePrintController(queue_cap=64)
+        self.cam = FakeMjpegCamera(running=True)
+        self.cal = calibration.CalibrationManager(path=self.root / "cal.json")
+        # 凹 L 型围栏：允许 (10..110, 10..50) 与 (10..50, 50..110)，拒绝 (50..110, 50..110) 凹口
+        self.l_poly = [[10, 10], [110, 10], [110, 50], [50, 50], [50, 110], [10, 110]]
+        self.cal.commit_region(points=self.l_poly, kind="polygon", inset_mm=0.0)
+        self.tl = timelapse.TimelapseController(self.cam, root=self.root / "timelapse")
+        self.strm = print_streamer.PrintStreamer(self.ctrl, calibration=self.cal, camera=self.cam, timelapse=self.tl)
+        self.jq = job_queue.JobQueueManager(self.strm, calibration=self.cal, controller=self.ctrl, root=self.root / "jobs")
+        self.pairing = lan_api.PairingStore(path=self.root / "auth.json", device_id="mt-test-pc-rdk")
+        self.hub = lan_api.DeviceHubService(
+            self.ctrl, self.cal, self.jq, camera=self.cam, timelapse=self.tl, pairing=self.pairing
+        )
+        self.server = lan_api.LanApiServer(self.hub, host="127.0.0.1", port=0, enable_mdns=False)
+        self.server.start()
+        self.port = self.server.bound_port
+        self.cfg_path = self.root / "pc_client.json"
+
+    def tearDown(self):
+        self.server.stop()
+        self.ctrl.close()
+        self.tmpdir.cleanup()
+
+    def test_lan_client_pair_persist_upload_autostart_oob_ws_and_timelapse(self):
+        client = LanClient(host="127.0.0.1", port=self.port, config_path=self.cfg_path)
+
+        # 1. 健康检查 + 6 位 PIN 配对 + 令牌持久化免密重连
+        health = client.check_health()
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["device_id"], "mt-test-pc-rdk")
+
+        pin = self.pairing.get_pin()
+        pair_res = client.pair(pin, client_name="PcUnitTest")
+        self.assertTrue(len(pair_res["token"]) >= 32)
+        self.assertTrue(self.cfg_path.exists())
+
+        # 新实例自动加载本地持久化令牌，无需再次输入 PIN
+        client2 = LanClient(host="127.0.0.1", port=self.port, config_path=self.cfg_path)
+        self.assertEqual(client2.token, client.token)
+        status = client2.get_status()
+        self.assertEqual(status["device"]["connection"], "ready")
+        self.assertEqual(status["calibration"]["region"]["polygon"], self.l_poly)
+
+        # 2. 越界 .mtjob 上传必须被 RDK 严格拒收 (HTTP 422 + violations 详情)
+        oob_pkg = self.root / "oob.mtjob"
+        mt_job.write_mtjob(
+            oob_pkg,
+            {"name": "oob_job"},
+            [
+                mt_job.JobSegment(20000, 70000, 0, 50000, 0),
+                mt_job.JobSegment(90000, 70000, 0, 25000, 400),  # 穿越凹口越界
+            ],
+        )
+        with self.assertRaises(TransportError) as ctx:
+            client2.upload_job(oob_pkg, auto_start=False)
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertTrue(ctx.exception.details.get("violations"))
+
+        # 3. 启动 WS 10 Hz 订阅并上传合法 .mtjob（自动打印、延时摄影默认关闭）
+        ws_statuses: list[dict] = []
+        client2.start_ws(on_status=lambda d: ws_statuses.append(d))
+        try:
+            ok_pkg = self.root / "valid.mtjob"
+            ok_layer = SliceLayerSpec(
+                layer_id="v1",
+                content_type="vector_engrave",
+                paths=[VectorPath(points=[(20, 20), (40, 20), (40, 40), (20, 40), (20, 20)], closed=True)],
+            )
+            export_mtjob_file(
+                ok_pkg,
+                name="valid_pc_job",
+                layers=[ok_layer],
+                region_polygon=self.l_poly,
+                fan_cooldown_s_override=0,
+            )
+            res = client2.upload_job(ok_pkg, auto_start=True, timelapse_enabled=False)
+            self.assertTrue(res["auto_started"])
+            jid = res["job_id"]
+
+            # 等待打印完成并收到 WS 推送
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                snap = self.jq.snapshot()
+                if snap["active"] is None and any(h["job_id"] == jid for h in snap["history"]):
+                    break
+                time.sleep(0.05)
+            snap = self.jq.snapshot()
+            hist = [h for h in snap["history"] if h["job_id"] == jid]
+            self.assertEqual(len(hist), 1)
+            self.assertEqual(hist[0]["status"], "completed")
+            self.assertGreaterEqual(len(ws_statuses), 1)
+
+            # 4. 模拟存在历史延时 MP4 并验证 PC 客户端下载
+            safe_id = "".join(c for c in str(jid) if c.isalnum() or c in ("-", "_"))[:24]
+            tl_folder = self.root / "timelapse" / f"20261214-120000_{safe_id}"
+            tl_folder.mkdir(parents=True, exist_ok=True)
+            fake_mp4 = tl_folder / "timelapse.mp4"
+            fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42FAKE_TIMELAPSE")
+            dl_dest = self.root / "downloaded.mp4"
+            saved = client2.download_timelapse(jid, dl_dest)
+            self.assertEqual(saved.read_bytes(), b"\x00\x00\x00\x18ftypmp42FAKE_TIMELAPSE")
+        finally:
+            client2.stop_ws()
+
+    def test_mjpeg_stream_worker_live_hd_and_reconnect_recovery(self):
+        client = LanClient(host="127.0.0.1", port=self.port, config_path=self.cfg_path)
+        client.pair(self.pairing.get_pin())
+
+        frames: list[bytes] = []
+        statuses: list[str] = []
+        worker = client.create_mjpeg_worker(
+            on_frame=lambda f: frames.append(f),
+            on_status=lambda s: statuses.append(s),
+            mode="live",
+        )
+        worker.start()
+        try:
+            # 1. 收到流畅模式 JPEG 帧
+            deadline = time.monotonic() + 4.0
+            while len(frames) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(frames), 2)
+            self.assertTrue(frames[0].startswith(b"\xff\xd8") and frames[0].endswith(b"\xff\xd9"))
+
+            # 2. 切换高清 2fps 模式收到 HD JPEG
+            frames.clear()
+            worker.set_mode("hd")
+            deadline = time.monotonic() + 4.0
+            while not any(b"FAKEHDJPEG" in f for f in frames) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(any(b"FAKEHDJPEG" in f for f in frames))
+
+            # 3. 模拟摄像头断流 (T0 -> 503)，再恢复 (T2)，验证自动退避重连恢复拉流
+            self.cam.set_tier("T0")
+            deadline = time.monotonic() + 4.0
+            while worker.reconnect_count < 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreaterEqual(worker.reconnect_count, 1)
+
+            frames.clear()
+            self.cam.set_tier("T2")
+            deadline = time.monotonic() + 5.0
+            while len(frames) < 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(frames), 1)
+        finally:
+            worker.stop()
+
+    def test_pc_main_window_oob_red_highlight_lock_and_unlock(self):
+        client = LanClient(host="127.0.0.1", port=self.port, config_path=self.cfg_path)
+        win = PcMainWindow(host="127.0.0.1", port=self.port, client=client)
+        try:
+            self._app.processEvents()
+            # 1. 本次延时摄影开关严格默认关闭
+            self.assertFalse(win.timelapse_chk.isChecked())
+            self.assertFalse(win.timelapse_iv_combo.isEnabled())
+
+            # 2. 加载凹 L 型围栏与跨越凹口的图形 -> 必须精确标红且全面锁定三个下发/导出按钮
+            win.canvas.set_region_polygon(self.l_poly)
+            sq = [VectorPath(points=[(0, 0), (40, 0), (40, 40), (0, 40), (0, 0)], closed=True, content_type="vector_engrave")]
+            win.canvas.set_design_paths(sq, reset_transform=False)
+            win.canvas.set_transform(offset_x=40.0, offset_y=40.0, scale_factor=1.0, rotation_deg=0.0)
+            self._app.processEvents()
+
+            self.assertIsNotNone(win.canvas.last_validation)
+            self.assertFalse(win.canvas.last_validation.ok)
+            self.assertGreater(len(win.canvas.oob_items), 0, "越界子段必须在画布上生成加粗标红图元")
+            self.assertIn("加粗标红", win.oob_banner.text())
+            self.assertFalse(win.export_btn.isEnabled())
+            self.assertFalse(win.queue_only_btn.isEnabled())
+            self.assertFalse(win.auto_print_btn.isEnabled())
+
+            # 3. 缩放并移入 L 型围栏左上合法区内 (15..35, 15..35) -> 红线清除且按钮立即解锁
+            win.canvas.set_transform(offset_x=15.0, offset_y=15.0, scale_factor=0.5, rotation_deg=0.0)
+            self._app.processEvents()
+
+            self.assertTrue(win.canvas.last_validation.ok)
+            self.assertEqual(len(win.canvas.oob_items), 0)
+            self.assertTrue(win.export_btn.isEnabled())
+            self.assertTrue(win.queue_only_btn.isEnabled())
+            self.assertTrue(win.auto_print_btn.isEnabled())
+
+            # 4. 测试 WS 状态同步刷新围栏、光头标记与队列显示
+            win._on_ws_status(
+                {
+                    "device": {"connection": "ready", "telemetry": {"X": "25.0", "Y": "30.0", "TEMP": "26.4", "LASER": "0"}},
+                    "calibration": {"region": {"enabled": True, "polygon": self.l_poly}},
+                    "queue": {"streamer": {"status": "idle"}, "queued": [], "history": []},
+                }
+            )
+            self._app.processEvents()
+            self.assertIn("26.4", win.conn_badge.text())
+            self.assertIsNotNone(win.canvas.head_marker)
+        finally:
+            win.close()
+            self._app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main()
