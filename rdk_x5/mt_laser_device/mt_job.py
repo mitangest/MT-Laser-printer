@@ -45,6 +45,14 @@ SEG_FLAG_DYNAMIC_PWM = 1 << 0
 SEG_FLAG_Z_ONLY = 1 << 1
 SEG_FLAG_RASTER_RLE = 1 << 2
 
+# 硬件光栅行二进制结构 (raster_rows.bin)：16 字节小端头 + 紧凑像素字节载荷
+RASTER_ROW_HDR = struct.Struct("<iiIHBBH")
+RASTER_FMT_BINARY = 0  # 1-bit MSB-first 打包（1 hex = 4 px）
+RASTER_FMT_GRAY4 = 1   # 4-bit 灰度打包（高半字节=偶像素，低半字节=奇像素，0..15）
+RASTER_MAX_ROW_PX = 2240
+RASTER_MIN_PW_UM = 50
+RASTER_MAX_PW_UM = 1000
+
 
 class MtJobError(ValueError):
     """`.mtjob` 格式、校验和或几何非法异常。"""
@@ -95,6 +103,126 @@ class JobSegment:
     @property
     def z_mm(self) -> float:
         return self.z_um * 0.001
+
+
+@dataclass(frozen=True)
+class RasterRow:
+    """单行硬件光栅扫描数据（与 STM32 RasterEngine ENG_ROW/ENG_CONT 协议严格对齐）。"""
+
+    y_um: int
+    x0_um: int
+    pw_um: int
+    npix: int
+    direction: int = 0   # 0=L->R (+X), 1=R->L (-X)
+    fmt: int = RASTER_FMT_GRAY4
+    pixels: bytes = b""
+
+    def expected_payload_len(self) -> int:
+        if self.fmt == RASTER_FMT_BINARY:
+            return (int(self.npix) + 7) // 8
+        return (int(self.npix) + 1) // 2
+
+    def pack(self) -> bytes:
+        data = bytes(self.pixels)
+        if len(data) != self.expected_payload_len():
+            raise MtJobError(
+                f"光栅行像素载荷长度不匹配（实际 {len(data)} B，期望 {self.expected_payload_len()} B）"
+            )
+        hdr = RASTER_ROW_HDR.pack(
+            int(self.y_um),
+            int(self.x0_um),
+            int(self.pw_um),
+            int(self.npix),
+            int(self.direction),
+            int(self.fmt),
+            len(data),
+        )
+        return hdr + data
+
+    @classmethod
+    def unpack_from_stream(cls, stream) -> "RasterRow | None":
+        hdr_bytes = stream.read(RASTER_ROW_HDR.size)
+        if not hdr_bytes:
+            return None
+        if len(hdr_bytes) != RASTER_ROW_HDR.size:
+            raise MtJobError("raster_rows.bin 末尾存在不完整行头")
+        y_um, x0_um, pw_um, npix, direction, fmt, data_len = RASTER_ROW_HDR.unpack(hdr_bytes)
+        payload = stream.read(data_len)
+        if len(payload) != data_len:
+            raise MtJobError("raster_rows.bin 末尾存在截断像素载荷")
+        row = cls(
+            y_um=y_um,
+            x0_um=x0_um,
+            pw_um=pw_um,
+            npix=npix,
+            direction=direction,
+            fmt=fmt,
+            pixels=payload,
+        )
+        if len(payload) != row.expected_payload_len():
+            raise MtJobError("raster_rows.bin 像素长度与 npix/fmt 不一致")
+        return row
+
+    @classmethod
+    def from_levels(
+        cls,
+        y_um: int,
+        x0_um: int,
+        pw_um: int,
+        levels: Sequence[int],
+        direction: int = 0,
+        fmt: int = RASTER_FMT_GRAY4,
+    ) -> "RasterRow":
+        """从 0..15 级像素序列打包生成 RasterRow（fmt=BINARY 时 >0 记为 1）。"""
+        npix = len(levels)
+        if npix <= 0 or npix > RASTER_MAX_ROW_PX:
+            raise MtJobError(f"光栅行像素数 {npix} 超出 1..{RASTER_MAX_ROW_PX}")
+        if fmt == RASTER_FMT_BINARY:
+            out = bytearray((npix + 7) // 8)
+            for i, lv in enumerate(levels):
+                if int(lv) > 0:
+                    out[i >> 3] |= 0x80 >> (i & 7)
+            return cls(int(y_um), int(x0_um), int(pw_um), npix, int(direction), RASTER_FMT_BINARY, bytes(out))
+        out = bytearray((npix + 1) // 2)
+        for i, lv in enumerate(levels):
+            nib = max(0, min(15, int(lv)))
+            if (i & 1) == 0:
+                out[i >> 1] |= nib << 4
+            else:
+                out[i >> 1] |= nib
+        return cls(int(y_um), int(x0_um), int(pw_um), npix, int(direction), RASTER_FMT_GRAY4, bytes(out))
+
+    def pixel_level(self, idx: int) -> int:
+        if idx < 0 or idx >= self.npix:
+            return 0
+        if self.fmt == RASTER_FMT_BINARY:
+            return 15 if ((self.pixels[idx >> 3] >> (7 - (idx & 7))) & 1) else 0
+        b = self.pixels[idx >> 1]
+        return (b >> 4) if ((idx & 1) == 0) else (b & 0x0F)
+
+    def to_hex_string(self) -> str:
+        """导出供 STM32 ENG_ROW/ENG_CONT 使用的大写 HEX 字符串。"""
+        full_hex = self.pixels.hex().upper()
+        if self.fmt == RASTER_FMT_BINARY:
+            need = (self.npix + 3) // 4
+            return full_hex[:need]
+        return full_hex[:self.npix]
+
+    @property
+    def y_mm(self) -> float:
+        return self.y_um * 0.001
+
+    @property
+    def x0_mm(self) -> float:
+        return self.x0_um * 0.001
+
+    @property
+    def x1_mm(self) -> float:
+        return (self.x0_um + self.npix * self.pw_um) * 0.001
+
+    @property
+    def pw_mm(self) -> float:
+        return self.pw_um * 0.001
 
 
 @dataclass(frozen=True)
@@ -655,6 +783,152 @@ def validate_segments_against_region(
     )
 
 
+def validate_raster_rows_against_region(
+    raster_rows: Iterable[RasterRow],
+    region_polygon: Sequence[Sequence[float]] | None = None,
+) -> ValidationResult:
+    """对硬件光栅行执行工作台硬行程校验与多边形围栏严格校验（含凹多边形弦越界识别）。"""
+    machine_errors: list[str] = []
+    violations: list[OobViolation] = []
+    max_oob = 0.0
+
+    poly_box = [
+        [WORK_X_MIN_MM, WORK_Y_MIN_MM],
+        [WORK_X_MAX_MM, WORK_Y_MIN_MM],
+        [WORK_X_MAX_MM, WORK_Y_MAX_MM],
+        [WORK_X_MIN_MM, WORK_Y_MAX_MM],
+    ]
+    if region_polygon is not None:
+        ok_poly, reason = is_simple_polygon(region_polygon)
+        if not ok_poly:
+            return ValidationResult(
+                ok=False,
+                violations=(),
+                machine_errors=(f"当前围栏无效：{reason}",),
+                max_oob_mm=0.0,
+                summary=f"当前围栏无效：{reason}",
+            )
+
+    target_poly = region_polygon if region_polygon is not None else poly_box
+    rect_bounds: tuple[float, float, float, float] | None = None
+    if len(target_poly) == 4:
+        rxs = [float(p[0]) for p in target_poly]
+        rys = [float(p[1]) for p in target_poly]
+        rx_min, rx_max = min(rxs), max(rxs)
+        ry_min, ry_max = min(rys), max(rys)
+        if rx_max > rx_min + 1e-3 and ry_max > ry_min + 1e-3:
+            if all((abs(x - rx_min) <= 1e-4 or abs(x - rx_max) <= 1e-4) for x in rxs) and all(
+                (abs(y - ry_min) <= 1e-4 or abs(y - ry_max) <= 1e-4) for y in rys
+            ):
+                rect_bounds = (rx_min - 1e-3, rx_max + 1e-3, ry_min - 1e-3, ry_max + 1e-3)
+
+    max_x_um = int(round(WORK_X_MAX_MM * 1000.0))
+    max_y_um = int(round(WORK_Y_MAX_MM * 1000.0))
+    count = 0
+    for idx, row in enumerate(raster_rows, start=1):
+        count += 1
+        if (count & 0x3FF) == 0:
+            time.sleep(0)
+        x1_um = int(row.x0_um) + int(row.npix) * int(row.pw_um)
+        if row.npix <= 0 or row.npix > RASTER_MAX_ROW_PX:
+            machine_errors.append(f"光栅行 #{idx} 像素数 {row.npix} 超出 1..{RASTER_MAX_ROW_PX}")
+        if row.pw_um < RASTER_MIN_PW_UM or row.pw_um > RASTER_MAX_PW_UM:
+            machine_errors.append(f"光栅行 #{idx} 像素步距 {row.pw_um} µm 超出范围")
+        if row.direction not in (0, 1) or row.fmt not in (RASTER_FMT_BINARY, RASTER_FMT_GRAY4):
+            machine_errors.append(f"光栅行 #{idx} 方向或像素格式非法")
+        if row.y_um < 0 or row.y_um > max_y_um or row.x0_um < 0 or x1_um > max_x_um:
+            machine_errors.append(f"光栅行 #{idx} 烧录范围超出工作台 [0..280]×[0..180] mm")
+
+        sx, ex, sy = row.x0_mm, row.x1_mm, row.y_mm
+        if rect_bounds is not None and (
+            rect_bounds[0] <= sx <= rect_bounds[1]
+            and rect_bounds[0] <= ex <= rect_bounds[1]
+            and rect_bounds[2] <= sy <= rect_bounds[3]
+        ):
+            continue
+
+        ok_seg, subs, dist, direction = check_segment_in_polygon((sx, sy), (ex, sy), target_poly)
+        if not ok_seg:
+            if dist > max_oob:
+                max_oob = dist
+            violations.append(
+                OobViolation(
+                    segment_index=idx,
+                    start_mm=(sx, sy),
+                    end_mm=(ex, sy),
+                    oob_subsegments=tuple(subs),
+                    oob_mm=dist,
+                    direction=direction,
+                )
+            )
+
+    ok = (len(machine_errors) == 0) and (len(violations) == 0)
+    if ok:
+        summary = f"校验通过（共 {count} 行光栅，100% 位于可打印范围内）"
+    elif violations:
+        dirs = sorted({v.direction for v in violations if v.direction})
+        dir_text = "、".join(dirs[:3])
+        summary = f"检测到 {len(violations)} 行光栅扫描越界（{dir_text}，最大超出 {max_oob:.2f} mm），严禁打印"
+    else:
+        summary = machine_errors[0]
+
+    return ValidationResult(
+        ok=ok,
+        violations=tuple(violations),
+        machine_errors=tuple(machine_errors),
+        max_oob_mm=max_oob,
+        summary=summary,
+    )
+
+
+def validate_job_content(
+    segments: Sequence[JobSegment],
+    raster_rows: Sequence[RasterRow] = (),
+    region_polygon: Sequence[Sequence[float]] | None = None,
+    start_pos_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> ValidationResult:
+    """联合校验纯矢量、纯光栅或光栅+矢量混合任务的物理行程与多边形围栏。"""
+    if not segments and not raster_rows:
+        return ValidationResult(
+            ok=False,
+            violations=(),
+            machine_errors=("切片任务不包含任何光栅行或矢量段",),
+            max_oob_mm=0.0,
+            summary="切片任务不包含任何光栅行或矢量段",
+        )
+    all_errors: list[str] = []
+    all_violations: list[OobViolation] = []
+    max_oob = 0.0
+
+    if raster_rows:
+        r_res = validate_raster_rows_against_region(raster_rows, region_polygon=region_polygon)
+        all_errors.extend(r_res.machine_errors)
+        all_violations.extend(r_res.violations)
+        max_oob = max(max_oob, r_res.max_oob_mm)
+    if segments:
+        v_res = validate_segments_against_region(segments, region_polygon=region_polygon, start_pos_mm=start_pos_mm)
+        all_errors.extend(v_res.machine_errors)
+        all_violations.extend(v_res.violations)
+        max_oob = max(max_oob, v_res.max_oob_mm)
+
+    ok = (len(all_errors) == 0) and (len(all_violations) == 0)
+    if ok:
+        summary = f"校验通过（光栅 {len(raster_rows)} 行，矢量 {len(segments)} 段，100% 位于可打印范围内）"
+    elif all_violations:
+        dirs = sorted({v.direction for v in all_violations if v.direction})
+        dir_text = "、".join(dirs[:3])
+        summary = f"检测到 {len(all_violations)} 处加工路径越界（{dir_text}，最大超出 {max_oob:.2f} mm），严禁打印"
+    else:
+        summary = all_errors[0]
+    return ValidationResult(
+        ok=ok,
+        violations=tuple(all_violations),
+        machine_errors=tuple(all_errors),
+        max_oob_mm=max_oob,
+        summary=summary,
+    )
+
+
 # ======================== 预览图渲染与 `.mtjob` 读写 ========================
 
 
@@ -663,8 +937,9 @@ def render_preview_png(
     region_polygon: Sequence[Sequence[float]] | None = None,
     width: int = 480,
     height: int = 310,
+    raster_rows: Sequence[RasterRow] | None = None,
 ) -> bytes:
-    """渲染 480×310 轨迹预览图（红=加工路径，灰虚线=空移，绿=标定围栏）。"""
+    """渲染 480×310 轨迹预览图（橙红渐变=光栅灰度，红=矢量路径，灰虚线=空移，绿=标定围栏）。"""
     from PIL import Image, ImageDraw
 
     img = Image.new("RGB", (width, height), (18, 22, 28))
@@ -696,6 +971,31 @@ def render_preview_png(
         draw.polygon(poly_px, outline=(46, 204, 113))
         for i in range(len(poly_px)):
             draw.line([poly_px[i], poly_px[(i + 1) % len(poly_px)]], fill=(46, 204, 113), width=2)
+
+    # 原生光栅行渲染（16级灰度暖橙色阶，抽稀行步距保证快速生成）
+    if raster_rows:
+        row_step = max(1, len(raster_rows) // 260)
+        for r_idx in range(0, len(raster_rows), row_step):
+            row = raster_rows[r_idx]
+            py = to_px(row.x0_mm, row.y_mm)[1]
+            px_step = max(1, row.npix // 240)
+            i = 0
+            while i < row.npix:
+                lv = row.pixel_level(i)
+                if lv > 0:
+                    j = i + px_step
+                    while j < row.npix and row.pixel_level(j) == lv:
+                        j += px_step
+                    x_a = row.x0_mm + i * row.pw_mm
+                    x_b = row.x0_mm + min(row.npix, j) * row.pw_mm
+                    p0 = to_px(x_a, row.y_mm)
+                    p1 = to_px(x_b, row.y_mm)
+                    t = lv / 15.0
+                    col = (int(80 + 175 * t), int(50 + 115 * t), int(24 + 26 * t))
+                    draw.line([(p0[0], py), (max(p0[0] + 1.0, p1[0]), py)], fill=col, width=1)
+                    i = j
+                else:
+                    i += px_step
 
     # 轨迹线（抽稀超大光栅避免慢速渲染，但完整覆盖外形）
     px_prev, py_prev = 0.0, 0.0
@@ -762,17 +1062,48 @@ def compute_segments_stats(segments: Sequence[JobSegment]) -> tuple[dict, float]
     return bounds, max(1.0, est_s)
 
 
+def compute_raster_stats(
+    raster_rows: Sequence[RasterRow],
+    raster_cfg: dict | None = None,
+) -> tuple[dict, float]:
+    """计算光栅行加工包围盒与预估扫描耗时（秒）。"""
+    if not raster_rows:
+        return {"min_x": 0.0, "max_x": 0.0, "min_y": 0.0, "max_y": 0.0}, 0.0
+    cfg = raster_cfg or {}
+    rpm = max(15.0, float(cfg.get("rpm", 90)))
+    v_mms = (rpm * 40.0) / 60.0
+    ov = max(1.0, float(cfg.get("overscan_mm", 4.0)))
+    min_x = min(r.x0_mm for r in raster_rows)
+    max_x = max(r.x1_mm for r in raster_rows)
+    min_y = min(r.y_mm for r in raster_rows)
+    max_y = max(r.y_mm for r in raster_rows)
+    est_s = 0.0
+    for r in raster_rows:
+        span = (r.x1_mm - r.x0_mm) + 2.0 * ov
+        est_s += (span / v_mms) + 0.08  # 含加减速与 25 ms 行稳态窗
+    return {
+        "min_x": round(min_x, 3),
+        "max_x": round(max_x, 3),
+        "min_y": round(min_y, 3),
+        "max_y": round(max_y, 3),
+    }, max(1.0, est_s)
+
+
 def write_mtjob(
     path: str | Path,
     meta: dict,
-    segments: Sequence[JobSegment],
+    segments: Sequence[JobSegment] = (),
     preview_png: bytes | None = None,
     region_polygon: Sequence[Sequence[float]] | None = None,
+    raster_rows: Sequence[RasterRow] | None = None,
+    raster_cfg: dict | None = None,
 ) -> dict:
-    """将元数据与轨迹段原子打包为标准 `.mtjob` ZIP 文件，返回完整 `meta.json` 字典。"""
-    if not segments:
-        raise MtJobError("无法打包空轨迹任务")
-    seg_list = list(segments)
+    """将元数据、可选光栅行与矢量轨迹段原子打包为标准 `.mtjob` ZIP 文件，返回完整 `meta.json` 字典。"""
+    seg_list = list(segments) if segments else []
+    row_list = list(raster_rows) if raster_rows else []
+    if not seg_list and not row_list:
+        raise MtJobError("无法打包空轨迹任务（光栅行与矢量段均为空）")
+
     buf = bytearray(len(seg_list) * SEG_SIZE_BYTES)
     for i, seg in enumerate(seg_list):
         SEG_STRUCT.pack_into(
@@ -791,7 +1122,28 @@ def write_mtjob(
         )
     seg_bytes = bytes(buf)
     sha256 = hashlib.sha256(seg_bytes).hexdigest()
-    bounds, est_s = compute_segments_stats(seg_list)
+
+    raster_bytes = b""
+    raster_sha = ""
+    if row_list:
+        rbuf = bytearray()
+        for r in row_list:
+            rbuf.extend(r.pack())
+        raster_bytes = bytes(rbuf)
+        raster_sha = hashlib.sha256(raster_bytes).hexdigest()
+
+    v_bounds, v_est = compute_segments_stats(seg_list) if seg_list else (None, 0.0)
+    r_bounds, r_est = compute_raster_stats(row_list, raster_cfg) if row_list else (None, 0.0)
+    if v_bounds and r_bounds:
+        bounds = {
+            "min_x": min(v_bounds["min_x"], r_bounds["min_x"]),
+            "max_x": max(v_bounds["max_x"], r_bounds["max_x"]),
+            "min_y": min(v_bounds["min_y"], r_bounds["min_y"]),
+            "max_y": max(v_bounds["max_y"], r_bounds["max_y"]),
+        }
+    else:
+        bounds = r_bounds or v_bounds or {"min_x": 0.0, "max_x": 0.0, "min_y": 0.0, "max_y": 0.0}
+    est_s = max(1.0, v_est + r_est)
 
     full_meta = dict(meta)
     full_meta["schema_version"] = SCHEMA_VERSION
@@ -818,11 +1170,22 @@ def write_mtjob(
     full_meta.setdefault("min_power_permille", 40)
     full_meta.setdefault("passes", 1)
     full_meta["total_segments"] = len(seg_list)
+    full_meta["total_raster_rows"] = len(row_list)
     full_meta["est_seconds"] = int(round(est_s))
     full_meta["segments_sha256"] = sha256
+    if row_list:
+        rcfg = dict(raster_cfg or {})
+        full_meta["raster_sha256"] = raster_sha
+        full_meta["raster_cfg"] = {
+            "rpm": int(rcfg.get("rpm", 90)),
+            "max_permille": int(rcfg.get("max_permille", 300)),
+            "overscan_mm": round(float(rcfg.get("overscan_mm", 4.0)), 2),
+            "backlash_mm": round(float(rcfg.get("backlash_mm", 0.0)), 3),
+            "sweep_mode": int(rcfg.get("sweep_mode", 0)),
+        }
 
     if preview_png is None:
-        preview_png = render_preview_png(seg_list, region_polygon=region_polygon)
+        preview_png = render_preview_png(seg_list, region_polygon=region_polygon, raster_rows=row_list)
 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -830,6 +1193,8 @@ def write_mtjob(
     with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("meta.json", json.dumps(full_meta, ensure_ascii=False, indent=2).encode("utf-8"))
         zf.writestr("segments.bin", seg_bytes)
+        if row_list:
+            zf.writestr("raster_rows.bin", raster_bytes)
         if preview_png:
             zf.writestr("preview.png", preview_png)
     os.replace(tmp, target)
@@ -837,7 +1202,7 @@ def write_mtjob(
 
 
 def read_mtjob_meta(path: str | Path, verify_sha256: bool = True) -> dict:
-    """读取并强校验 `.mtjob` 包内 `meta.json` 与 `segments.bin` 完整性。"""
+    """读取并强校验 `.mtjob` 包内 `meta.json`、`segments.bin` 及可选 `raster_rows.bin` 完整性。"""
     target = Path(path)
     try:
         zf = zipfile.ZipFile(target, "r")
@@ -858,8 +1223,11 @@ def read_mtjob_meta(path: str | Path, verify_sha256: bool = True) -> dict:
             raise MtJobError(f"不支持的 .mtjob 版本：{meta.get('schema_version')}")
 
         total_segments = meta.get("total_segments")
-        if not isinstance(total_segments, int) or total_segments <= 0:
+        total_raster_rows = int(meta.get("total_raster_rows", 0) or 0)
+        if not isinstance(total_segments, int) or total_segments < 0:
             raise MtJobError("meta.json 中的 total_segments 非法")
+        if total_raster_rows < 0 or (total_segments == 0 and total_raster_rows == 0):
+            raise MtJobError("meta.json 不包含任何矢量段或光栅行")
         expected_sha = str(meta.get("segments_sha256", "")).lower()
         if len(expected_sha) != 64:
             raise MtJobError("meta.json 缺少合法的 segments_sha256")
@@ -881,12 +1249,45 @@ def read_mtjob_meta(path: str | Path, verify_sha256: bool = True) -> dict:
             if hasher.hexdigest() != expected_sha:
                 raise MtJobError("segments.bin SHA256 校验失败，文件可能已损坏或被篡改")
 
+        if total_raster_rows > 0:
+            if "raster_rows.bin" not in names:
+                raise MtJobError(".mtjob 声明了光栅行但缺少 raster_rows.bin")
+            expected_rsha = str(meta.get("raster_sha256", "")).lower()
+            if len(expected_rsha) != 64:
+                raise MtJobError("meta.json 缺少合法的 raster_sha256")
+            if verify_sha256:
+                rhasher = hashlib.sha256()
+                with zf.open("raster_rows.bin", "r") as rstream:
+                    while True:
+                        chunk = rstream.read(65536)
+                        if not chunk:
+                            break
+                        rhasher.update(chunk)
+                if rhasher.hexdigest() != expected_rsha:
+                    raise MtJobError("raster_rows.bin SHA256 校验失败，文件可能已损坏或被篡改")
+
+        meta["total_raster_rows"] = total_raster_rows
         # 兜底确保 timelapse 默认关闭语义
         tl = dict(meta.get("timelapse") or {})
         tl["enabled"] = bool(tl.get("enabled", False))
         tl["interval_s"] = int(tl.get("interval_s", 5))
         meta["timelapse"] = tl
         return meta
+
+
+def iter_mtjob_raster_rows(path: str | Path) -> Iterator[tuple[int, RasterRow]]:
+    """流式迭代 `.mtjob` 中的所有原生光栅行（row_id 为 1-based；无光栅数据时为空迭代）。"""
+    with zipfile.ZipFile(Path(path), "r") as zf:
+        if "raster_rows.bin" not in zf.namelist():
+            return
+        with zf.open("raster_rows.bin", "r") as stream:
+            row_id = 1
+            while True:
+                row = RasterRow.unpack_from_stream(stream)
+                if row is None:
+                    break
+                yield row_id, row
+                row_id += 1
 
 
 def iter_mtjob_segments(path: str | Path, start_index: int = 1) -> Iterator[tuple[int, JobSegment]]:

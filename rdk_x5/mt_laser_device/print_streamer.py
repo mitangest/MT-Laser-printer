@@ -1,11 +1,12 @@
-"""STM32 实时打印队列流式推流器与自动启动编排引擎。
+"""STM32 双模（硬件光栅 ENG_* + 精准闭环矢量 PRINT_*）流式推流器与自动启动编排引擎。
 
 职责：
-  - 启动前二次校验 `.mtjob` SHA256、物理行程与已标定多边形围栏（绝不静默裁剪）。
+  - 启动前二次校验 `.mtjob` SHA256、物理行程与已标定多边形围栏（同时覆盖光栅行与矢量段，绝不静默裁剪）。
   - 自动编排：按 `z_policy` 执行自动测高或 Z_GOTO 焦面就位 → 开排烟风扇 →
     按次启动延时摄影（严格默认关闭；摄像头不可用时告警但不阻断打印）→
-    预填充 16 段并下发 `PRINT_START` → 3 段批推流维持队列水位 → `PRINT_FIN` →
-    等待 `EVT,PRINT_DONE` → 延时排烟冷却 → 后台收尾延时摄影。
+    若包含原生光栅行则执行引擎 A（16 行滑动窗口 `ENG_BEGIN/ENG_ROW/ENG_CONT/ENG_FIN`）→
+    若包含矢量轨迹段则执行引擎 B（64 段队列 `PRINT_BEGIN/PRINT_SEG/PRINT_START/PRINT_FIN`）→
+    统一汇总进度 0%→100% → 延时排烟冷却 → 后台收尾延时摄影。
   - 处理队满退避、丢失 ACK 幂等重试、欠载暂停/手动恢复、暂停/恢复联动延时摄影及急停/故障中止。
 """
 from __future__ import annotations
@@ -21,14 +22,17 @@ from .mt_job import (
     MtJobError,
     SEG_FLAG_Z_ONLY,
     WORK_Z_MIN_MM,
+    iter_mtjob_raster_rows,
     iter_mtjob_segments,
     read_mtjob_meta,
-    validate_segments_against_region,
+    validate_job_content,
 )
+from .protocol import format_eng_row_packets
 from .usb_link import Interrupted, LinkError, Rejected
 
 PREFILL_TARGET = 16
-LOW_WATERMARK_FREE = 6  # 队列剩余空位 >= 6 时继续下发 1..3 段批
+LOW_WATERMARK_FREE = 6  # 矢量 64 段队列剩余空位 >= 6 时继续下发 1..3 段批
+RASTER_LOW_WATERMARK_FREE = 3  # 光栅 16 行队列剩余空位 >= 3 时继续下发下一整行
 
 
 class PrintStreamer:
@@ -110,6 +114,11 @@ class PrintStreamer:
             except Exception:
                 pass
 
+    def _next_stm_job_id(self) -> int:
+        with self.lock:
+            self._stm_job_seq += 1
+            return self._stm_job_seq
+
     def start(
         self,
         mtjob_path: str | Path,
@@ -127,10 +136,13 @@ class PrintStreamer:
 
         path = Path(mtjob_path)
         meta = read_mtjob_meta(path, verify_sha256=True)
+        total_raster_rows = int(meta.get("total_raster_rows", 0) or 0)
+        total_vector_segs = int(meta.get("total_segments", 0) or 0)
 
-        # 1. 启动前互锁检查
+        # 1. 启动前互锁与固件能力检查
         c_snap = self.controller.snapshot()
         tel = c_snap.get("telemetry") or {}
+        info = c_snap.get("info") or {}
         if c_snap.get("connection") != "ready":
             raise RuntimeError("STM32 USB 未连接就绪，无法启动打印")
         if c_snap.get("inhibited"):
@@ -139,12 +151,15 @@ class PrintStreamer:
             raise RuntimeError("设备尚未完成 XYZ 一键回零校准，严禁出光打印")
         if tel.get("STATE") not in ("IDLE", None) or tel.get("ZS") not in ("IDLE", None):
             raise RuntimeError("设备当前正在运动，请等待空闲后再打印")
+        if total_raster_rows > 0 and info.get("RASTER") != "1":
+            raise RuntimeError("当前 STM32 固件不支持硬件光栅扫描（RASTER=1），请先升级至最新固件")
 
-        # 2. 二次硬校验：所有轨迹段必须 100% 满足物理行程与当前有效多边形围栏
+        # 2. 二次硬校验：所有光栅行与矢量段必须 100% 满足物理行程与当前有效多边形围栏
         if not skip_revalidation:
             region_poly = self.calibration.get_active_polygon() if self.calibration is not None else None
             segs_for_check = [seg for _, seg in iter_mtjob_segments(path)]
-            val = validate_segments_against_region(segs_for_check, region_polygon=region_poly)
+            rows_for_check = [row for _, row in iter_mtjob_raster_rows(path)]
+            val = validate_job_content(segs_for_check, rows_for_check, region_polygon=region_poly)
             if not val.ok:
                 raise MtJobError(val.summary)
 
@@ -157,9 +172,8 @@ class PrintStreamer:
         if isinstance(z_policy_override, dict):
             z_policy.update(z_policy_override)
 
+        stm_job_id = self._next_stm_job_id()
         with self.lock:
-            self._stm_job_seq += 1
-            stm_job_id = self._stm_job_seq
             self._pause_req = False
             self._resume_req = False
             self._abort_req = False
@@ -172,10 +186,10 @@ class PrintStreamer:
                 job_uuid=str(job_uuid or meta.get("job_uuid", "")),
                 job_name=str(meta.get("name", path.stem)),
                 stm_job_id=stm_job_id,
-                total_segments=int(meta["total_segments"]),
+                total_segments=total_raster_rows + total_vector_segs,
                 submitted_segments=0,
                 completed_segments=0,
-                queue_free=64,
+                queue_free=16 if total_raster_rows > 0 else 64,
                 progress_pct=0.0,
                 started_at=self.clock(),
                 elapsed_s=0.0,
@@ -281,7 +295,6 @@ class PrintStreamer:
                     self.calibration.wait_motion_idle(self.controller, timeout=20.0, after_telemetry_at=after_z_ts)
                     return int(round(z_cmd * 1000.0))
 
-        # 未配置焦面时：以当前物理 Z 位置为准；若当前非零则发一次 Z_GOTO 对齐微米网格，避免遥测 0.1 mm 舍入差触发 3D 拒绝
         tel = self.controller.snapshot().get("telemetry") or {}
         try:
             cur_z = max(WORK_Z_MIN_MM, min(0.0, float(tel.get("ZM", 0.0))))
@@ -306,7 +319,6 @@ class PrintStreamer:
         if not raw_segs:
             return []
 
-        # PC 切片默认相对焦面 Z=0 导出（多遍切割 pass 1 为 -z_step）；当实机已位于焦面 base_z_um < 0 时整体平移
         z_offset_um = int(base_z_um) if (raw_segs[0].z_um == 0 and int(base_z_um) < 0) else 0
         min_z_um = int(round(WORK_Z_MIN_MM * 1000.0))
 
@@ -384,34 +396,380 @@ class PrintStreamer:
                     continue
                 raise
             except LinkError:
-                # 若上一帧在回 ACK 时丢失，STM32 16 段幂等表允许安全重发同一段
                 retries_on_link += 1
                 if retries_on_link > 2:
                     raise
                 self.sleep_fn(0.05)
 
-    def _sync_progress_from_tel(self) -> tuple[str, int, int]:
+    def _send_eng_packet_with_retry(self, cmd: str) -> dict:
+        """向 STM32 提交一条 ENG_ROW / ENG_CONT 帧，自动处理队满退避与丢 ACK 幂等重试。"""
+        retries_on_link = 0
+        while True:
+            if self._abort_req:
+                raise Interrupted("打印已被用户中止")
+            with self._events_lock:
+                if self._fault_reason:
+                    raise RuntimeError(self._fault_reason)
+            try:
+                return self.controller.eng_row_packet(cmd)
+            except Rejected as exc:
+                if "QUEUE_FULL" in str(exc):
+                    self.sleep_fn(0.025)
+                    continue
+                raise
+            except LinkError:
+                retries_on_link += 1
+                if retries_on_link > 2:
+                    raise
+                self.sleep_fn(0.05)
+
+    def _sync_progress_from_tel(self, progress_offset: int = 0) -> tuple[str, int, int]:
         tel = self.controller.snapshot().get("telemetry") or {}
         pr = str(tel.get("PR", "IDLE"))
         try:
-            pc = int(tel.get("PC", self.state["completed_segments"]))
+            pc = int(tel.get("PC", 0))
         except (TypeError, ValueError):
-            pc = self.state["completed_segments"]
+            pc = max(0, self.state["completed_segments"] - progress_offset)
         try:
             pf = int(tel.get("PF", self.state["queue_free"]))
         except (TypeError, ValueError):
             pf = self.state["queue_free"]
-        self._set_state(completed_segments=max(self.state["completed_segments"], pc), queue_free=pf)
+        self._set_state(
+            completed_segments=max(self.state["completed_segments"], progress_offset + pc),
+            queue_free=pf,
+        )
         return pr, pc, pf
 
     def _stop_timelapse_safe(self, use_tl: bool) -> None:
         if not use_tl or self.timelapse is None:
             return
         try:
-            # 停止抓帧并后台合成，避免阻塞状态切回
             threading.Thread(target=self.timelapse.stop, daemon=True, name="timelapse-finish").start()
         except Exception:
             pass
+
+    def _run_raster_phase(
+        self,
+        path: Path,
+        meta: dict,
+        stm_job_id: int,
+        tl_started: bool,
+        progress_offset: int,
+    ) -> int:
+        """执行硬件光栅扫描阶段（ENG_BEGIN -> 16 行滑动窗口 ENG_ROW/ENG_CONT -> ENG_FIN -> PRINT_DONE）。"""
+        rows = [row for _, row in iter_mtjob_raster_rows(path)]
+        total_rows = len(rows)
+        if total_rows == 0:
+            return 0
+
+        rcfg = dict(meta.get("raster_cfg") or {})
+        rpm = max(15, min(220, int(rcfg.get("rpm", 90))))
+        max_pm = max(1, min(1000, int(rcfg.get("max_permille", 300))))
+        overscan_um = max(1000, min(15000, int(round(float(rcfg.get("overscan_mm", 4.0)) * 1000.0))))
+        backlash_um = max(0, min(3000, int(round(float(rcfg.get("backlash_mm", 0.0)) * 1000.0))))
+        sweep_mode = 1 if int(rcfg.get("sweep_mode", 0)) == 1 else 0
+
+        self._done_evt.clear()
+        self._set_state(
+            stm_job_id=stm_job_id,
+            status="prefilling",
+            message=f"正在启动硬件光栅扫描（共 {total_rows} 行，{rpm} RPM）…",
+        )
+
+        ack_begin = None
+        for attempt in range(5):
+            try:
+                ack_begin = self.controller.eng_begin(
+                    stm_job_id, total_rows, rpm, max_pm, overscan_um, backlash_um, sweep_mode
+                )
+                break
+            except Rejected as exc:
+                if "INTERLOCK" in str(exc) and attempt < 4:
+                    t_chk = self.controller.snapshot().get("telemetry") or {}
+                    if t_chk.get("XH") == "1" and t_chk.get("YH") == "1" and t_chk.get("ZH") == "1":
+                        self.sleep_fn(0.12)
+                        continue
+                raise
+        assert ack_begin is not None
+        queue_free = int(ack_begin.get("FREE", 16))
+        self._set_state(status="running", queue_free=queue_free, message=f"正在硬件光栅雕刻（0/{total_rows} 行）…")
+
+        submitted = 0
+        fin_sent = False
+        last_stat_check = self.clock()
+
+        while True:
+            if self._abort_req:
+                raise Interrupted("打印已被用户中止")
+            with self._events_lock:
+                fault = self._fault_reason
+            if fault:
+                raise RuntimeError(fault)
+
+            if self._pause_req and self.state["status"] == "running":
+                self._pause_req = False
+                self._set_state(status="pausing", message="正在关光并暂停光栅扫描…")
+                self.controller.print_pause(stm_job_id)
+                if tl_started and self.timelapse is not None:
+                    self.timelapse.pause()
+                self._set_state(status="paused", message="光栅雕刻已暂停（激光已关）")
+
+            if self._resume_req and self.state["status"] in ("paused", "pausing"):
+                self._resume_req = False
+                self.controller.print_resume(stm_job_id)
+                if tl_started and self.timelapse is not None:
+                    self.timelapse.resume()
+                self._set_state(status="running", message="已恢复硬件光栅雕刻…")
+
+            if submitted < total_rows and queue_free >= RASTER_LOW_WATERMARK_FREE and self.state["status"] == "running":
+                row_id = submitted + 1
+                packets = format_eng_row_packets(stm_job_id, row_id, rows[submitted])
+                ack_row = {}
+                for pkt in packets:
+                    ack_row = self._send_eng_packet_with_retry(pkt)
+                submitted = int(ack_row.get("ACC", row_id))
+                queue_free = int(ack_row.get("FREE", max(0, queue_free - 1)))
+                self._set_state(
+                    submitted_segments=progress_offset + submitted,
+                    queue_free=queue_free,
+                    message=f"正在硬件光栅雕刻（{self.state['completed_segments'] - progress_offset}/{total_rows} 行）…",
+                )
+                continue
+
+            if submitted >= total_rows and not fin_sent:
+                self.controller.eng_fin(stm_job_id)
+                fin_sent = True
+
+            pr, _, tel_free = self._sync_progress_from_tel(progress_offset=progress_offset)
+            if tel_free > queue_free:
+                queue_free = tel_free
+
+            if self._done_evt.is_set():
+                with self._events_lock:
+                    if self._fault_reason:
+                        raise RuntimeError(self._fault_reason)
+                break
+
+            if fin_sent and pr == "DONE":
+                break
+
+            if self.clock() - last_stat_check >= 0.35:
+                last_stat_check = self.clock()
+                stat = self.controller.print_stat()
+                st_name = stat.get("ST", "")
+                if "DONE" in stat:
+                    try:
+                        self._set_state(
+                            completed_segments=max(self.state["completed_segments"], progress_offset + int(stat["DONE"]))
+                        )
+                    except ValueError:
+                        pass
+                if "FREE" in stat:
+                    try:
+                        queue_free = int(stat["FREE"])
+                        self._set_state(queue_free=queue_free)
+                    except ValueError:
+                        pass
+                if st_name == "DONE":
+                    break
+                if st_name == "FAULT":
+                    raise RuntimeError(f"STM32 报告故障 FLT={stat.get('FLT', '?')}")
+                if st_name == "ABORT":
+                    raise Interrupted("STM32 打印已中止")
+                if st_name == "PAUSED" and self.state["status"] == "running":
+                    if tl_started and self.timelapse is not None:
+                        self.timelapse.pause()
+                    self._set_state(status="paused", message="设备已暂停光栅雕刻")
+
+            self.sleep_fn(0.015)
+
+        self._set_state(completed_segments=progress_offset + total_rows)
+        return total_rows
+
+    def _run_vector_phase(
+        self,
+        path: Path,
+        meta: dict,
+        stm_job_id: int,
+        base_z_um: int,
+        tl_started: bool,
+        progress_offset: int,
+    ) -> int:
+        """执行精准闭环矢量打印阶段（PRINT_BEGIN -> 预填充 16 段 -> PRINT_START -> 3 段批推流 -> PRINT_FIN）。"""
+        tel_now = self.controller.snapshot().get("telemetry") or {}
+        try:
+            cur_x_um = int(round(float(tel_now.get("X", 0.0)) * 1000.0))
+            cur_y_um = int(round(float(tel_now.get("Y", 0.0)) * 1000.0))
+        except (TypeError, ValueError):
+            cur_x_um, cur_y_um = 0, 0
+
+        mapped_segs = self._build_mapped_segments(path, cur_x_um, cur_y_um, base_z_um)
+        if not mapped_segs:
+            return 0
+        total_vec = len(mapped_segs)
+        min_power = int(meta.get("min_power_permille", 0))
+
+        self._done_evt.clear()
+        self._set_state(
+            stm_job_id=stm_job_id,
+            total_segments=progress_offset + total_vec,
+            status="prefilling",
+            message="正在预填充 STM32 矢量打印规划队列…",
+        )
+
+        ack_begin = None
+        for attempt in range(5):
+            try:
+                ack_begin = self.controller.print_begin(stm_job_id, total_vec, min_power=min_power)
+                break
+            except Rejected as exc:
+                if "INTERLOCK" in str(exc) and attempt < 4:
+                    t_chk = self.controller.snapshot().get("telemetry") or {}
+                    if t_chk.get("XH") == "1" and t_chk.get("YH") == "1" and t_chk.get("ZH") == "1":
+                        self.sleep_fn(0.12)
+                        continue
+                raise
+        assert ack_begin is not None
+        queue_free = int(ack_begin.get("FREE", 64))
+        self._set_state(queue_free=queue_free)
+
+        seg_iter = iter(enumerate(mapped_segs, start=1))
+        pending_buf: list[tuple[int, object]] = []
+
+        def fill_pending(want: int = 3):
+            while len(pending_buf) < want:
+                try:
+                    pending_buf.append(next(seg_iter))
+                except StopIteration:
+                    break
+
+        prefill_need = min(PREFILL_TARGET, total_vec)
+        submitted = 0
+        while submitted < prefill_need:
+            fill_pending(3)
+            if not pending_buf:
+                break
+            seg1_id = pending_buf[0][0]
+            batch = [item[1] for item in pending_buf[:3]]
+            ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
+            del pending_buf[:packed]
+            submitted = int(ack_seg.get("ACC", submitted + packed))
+            queue_free = int(ack_seg.get("FREE", max(0, queue_free - packed)))
+            self._set_state(submitted_segments=progress_offset + submitted, queue_free=queue_free)
+
+        if self._abort_req:
+            raise Interrupted("打印在预填充阶段被中止")
+
+        self.controller.print_start(stm_job_id)
+        self._set_state(status="running", message="正在打印…")
+
+        fin_sent = False
+        last_stat_check = self.clock()
+
+        while True:
+            if self._abort_req:
+                raise Interrupted("打印已被用户中止")
+
+            with self._events_lock:
+                fault = self._fault_reason
+                underrun = self._underrun_seen
+                self._underrun_seen = False
+
+            if fault:
+                raise RuntimeError(fault)
+
+            if underrun and self.state["status"] == "running":
+                if tl_started and self.timelapse is not None:
+                    self.timelapse.pause()
+                self._set_state(status="paused", message="队列欠载已瞬时关光暂停，请确认后点击继续")
+
+            if self._pause_req and self.state["status"] == "running":
+                self._pause_req = False
+                self._set_state(status="pausing", message="正在关光并受控减速暂停…")
+                self.controller.print_pause(stm_job_id)
+                if tl_started and self.timelapse is not None:
+                    self.timelapse.pause()
+                self._set_state(status="paused", message="打印已暂停（激光已关）")
+
+            if self._resume_req and self.state["status"] in ("paused", "pausing"):
+                self._resume_req = False
+                while submitted < total_vec and queue_free >= LOW_WATERMARK_FREE:
+                    fill_pending(3)
+                    if not pending_buf:
+                        break
+                    seg1_id = pending_buf[0][0]
+                    batch = [item[1] for item in pending_buf[:3]]
+                    ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
+                    del pending_buf[:packed]
+                    submitted = int(ack_seg.get("ACC", submitted + packed))
+                    queue_free = int(ack_seg.get("FREE", queue_free))
+                    self._set_state(submitted_segments=progress_offset + submitted, queue_free=queue_free)
+                self.controller.print_resume(stm_job_id)
+                if tl_started and self.timelapse is not None:
+                    self.timelapse.resume()
+                self._set_state(status="running", message="已恢复打印…")
+
+            if submitted < total_vec and queue_free >= LOW_WATERMARK_FREE and self.state["status"] == "running":
+                fill_pending(3)
+                if pending_buf:
+                    seg1_id = pending_buf[0][0]
+                    batch = [item[1] for item in pending_buf[:3]]
+                    ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
+                    del pending_buf[:packed]
+                    submitted = int(ack_seg.get("ACC", submitted + packed))
+                    queue_free = int(ack_seg.get("FREE", queue_free))
+                    self._set_state(submitted_segments=progress_offset + submitted, queue_free=queue_free)
+                    continue
+
+            if submitted >= total_vec and not fin_sent:
+                self.controller.print_fin(stm_job_id)
+                fin_sent = True
+
+            pr, _, tel_free = self._sync_progress_from_tel(progress_offset=progress_offset)
+            if tel_free > queue_free:
+                queue_free = tel_free
+
+            if self._done_evt.is_set():
+                with self._events_lock:
+                    if self._fault_reason:
+                        raise RuntimeError(self._fault_reason)
+                break
+
+            if fin_sent and pr == "DONE":
+                break
+
+            if self.clock() - last_stat_check >= 0.35:
+                last_stat_check = self.clock()
+                stat = self.controller.print_stat()
+                st_name = stat.get("ST", "")
+                if "DONE" in stat:
+                    try:
+                        self._set_state(
+                            completed_segments=max(self.state["completed_segments"], progress_offset + int(stat["DONE"]))
+                        )
+                    except ValueError:
+                        pass
+                if "FREE" in stat:
+                    try:
+                        queue_free = int(stat["FREE"])
+                        self._set_state(queue_free=queue_free)
+                    except ValueError:
+                        pass
+                if st_name == "DONE":
+                    break
+                if st_name == "FAULT":
+                    raise RuntimeError(f"STM32 报告故障 FLT={stat.get('FLT', '?')}")
+                if st_name == "ABORT":
+                    raise Interrupted("STM32 打印已中止")
+                if st_name == "PAUSED" and self.state["status"] == "running":
+                    if tl_started and self.timelapse is not None:
+                        self.timelapse.pause()
+                    self._set_state(status="paused", message="设备已暂停打印")
+
+            self.sleep_fn(0.015)
+
+        self._set_state(completed_segments=progress_offset + total_vec)
+        return total_vec
 
     def _worker(
         self,
@@ -426,8 +784,8 @@ class PrintStreamer:
         tl_started = False
         fan_on = False
         job_uuid = self.state["job_uuid"]
-        total_segments = int(meta["total_segments"])
-        min_power = int(meta.get("min_power_permille", 0))
+        total_raster_rows = int(meta.get("total_raster_rows", 0) or 0)
+        total_vector_segs = int(meta.get("total_segments", 0) or 0)
         cooldown_s = 0 if skip_cooldown_for_test else max(0, int(meta.get("fan_cooldown_s", 25)))
 
         self.controller.add_event_listener(self._on_device_event)
@@ -436,20 +794,6 @@ class PrintStreamer:
             base_z_um = self._prepare_z_height(z_policy)
             if self._abort_req:
                 raise Interrupted("打印在准备阶段被中止")
-
-            # 读取就位后的当前 XY 坐标并构建焦面对齐 + 零长去重后的段流
-            tel_now = self.controller.snapshot().get("telemetry") or {}
-            try:
-                cur_x_um = int(round(float(tel_now.get("X", 0.0)) * 1000.0))
-                cur_y_um = int(round(float(tel_now.get("Y", 0.0)) * 1000.0))
-            except (TypeError, ValueError):
-                cur_x_um, cur_y_um = 0, 0
-
-            mapped_segs = self._build_mapped_segments(path, cur_x_um, cur_y_um, base_z_um)
-            if not mapped_segs:
-                raise RuntimeError("作业不包含任何有效可执行轨迹段")
-            total_segments = len(mapped_segs)
-            self._set_state(total_segments=total_segments)
 
             # 2. 开启排烟风扇（40W 打印强制排烟）
             self.controller.set_fan_sync(True)
@@ -465,168 +809,30 @@ class PrintStreamer:
                 else:
                     self._set_state(timelapse_warning="摄像头未就绪，已跳过本次延时摄影并继续打印")
 
-            # 4. PRINT_BEGIN（若 Z/XY 恰好处于最后 30 ms 机械稳定窗内，容错等待重试）+ 预填充 16 段
-            self._set_state(status="prefilling", message="正在预填充 STM32 打印规划队列…")
-            ack_begin = None
-            for attempt in range(5):
-                try:
-                    ack_begin = self.controller.print_begin(stm_job_id, total_segments, min_power=min_power)
-                    break
-                except Rejected as exc:
-                    if "INTERLOCK" in str(exc) and attempt < 4:
-                        t_chk = self.controller.snapshot().get("telemetry") or {}
-                        if t_chk.get("XH") == "1" and t_chk.get("YH") == "1" and t_chk.get("ZH") == "1":
-                            self.sleep_fn(0.12)
-                            continue
-                    raise
-            assert ack_begin is not None
-            queue_free = int(ack_begin.get("FREE", 64))
-            self._set_state(queue_free=queue_free)
+            done_units = 0
+            # 4. 阶段 A：若包含硬件光栅行，先执行原生光栅扫描引擎 (ENG_*)
+            if total_raster_rows > 0:
+                done_units += self._run_raster_phase(
+                    path, meta, stm_job_id, tl_started=tl_started, progress_offset=0
+                )
 
-            seg_iter = iter(enumerate(mapped_segs, start=1))
-            pending_buf: list[tuple[int, object]] = []
+            # 5. 阶段 B：若包含矢量段，继续执行精准闭环矢量引擎 (PRINT_*)
+            if total_vector_segs > 0:
+                vec_job_id = self._next_stm_job_id() if total_raster_rows > 0 else stm_job_id
+                done_units += self._run_vector_phase(
+                    path,
+                    meta,
+                    vec_job_id,
+                    base_z_um=base_z_um,
+                    tl_started=tl_started,
+                    progress_offset=done_units,
+                )
 
-            def fill_pending(want: int = 3):
-                while len(pending_buf) < want:
-                    try:
-                        pending_buf.append(next(seg_iter))
-                    except StopIteration:
-                        break
+            if done_units == 0:
+                raise RuntimeError("作业不包含任何有效可执行光栅行或矢量段")
 
-            prefill_need = min(PREFILL_TARGET, total_segments)
-            submitted = 0
-            while submitted < prefill_need:
-                fill_pending(3)
-                if not pending_buf:
-                    break
-                seg1_id = pending_buf[0][0]
-                batch = [item[1] for item in pending_buf[:3]]
-                ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
-                del pending_buf[:packed]
-                submitted = int(ack_seg.get("ACC", submitted + packed))
-                queue_free = int(ack_seg.get("FREE", max(0, queue_free - packed)))
-                self._set_state(submitted_segments=submitted, queue_free=queue_free)
-
-            if self._abort_req:
-                raise Interrupted("打印在预填充阶段被中止")
-
-            # 5. PRINT_START 正式启动出光打印
-            self.controller.print_start(stm_job_id)
-            self._set_state(status="running", message="正在打印…")
-
-            # 6. 稳态流式推流 + 暂停/恢复/欠载处理
-            fin_sent = False
-            last_stat_check = self.clock()
-
-            while True:
-                if self._abort_req:
-                    raise Interrupted("打印已被用户中止")
-
-                with self._events_lock:
-                    fault = self._fault_reason
-                    underrun = self._underrun_seen
-                    self._underrun_seen = False
-
-                if fault:
-                    raise RuntimeError(fault)
-
-                if underrun and self.state["status"] == "running":
-                    if tl_started and self.timelapse is not None:
-                        self.timelapse.pause()
-                    self._set_state(status="paused", message="队列欠载已瞬时关光暂停，请确认后点击继续")
-
-                # 处理暂停请求
-                if self._pause_req and self.state["status"] == "running":
-                    self._pause_req = False
-                    self._set_state(status="pausing", message="正在关光并受控减速暂停…")
-                    self.controller.print_pause(stm_job_id)
-                    if tl_started and self.timelapse is not None:
-                        self.timelapse.pause()
-                    self._set_state(status="paused", message="打印已暂停（激光已关）")
-
-                # 处理恢复请求
-                if self._resume_req and self.state["status"] in ("paused", "pausing"):
-                    self._resume_req = False
-                    # 若因欠载暂停且还有剩余段，先补满一波再恢复
-                    while submitted < total_segments and queue_free >= LOW_WATERMARK_FREE:
-                        fill_pending(3)
-                        if not pending_buf:
-                            break
-                        seg1_id = pending_buf[0][0]
-                        batch = [item[1] for item in pending_buf[:3]]
-                        ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
-                        del pending_buf[:packed]
-                        submitted = int(ack_seg.get("ACC", submitted + packed))
-                        queue_free = int(ack_seg.get("FREE", queue_free))
-                        self._set_state(submitted_segments=submitted, queue_free=queue_free)
-                    self.controller.print_resume(stm_job_id)
-                    if tl_started and self.timelapse is not None:
-                        self.timelapse.resume()
-                    self._set_state(status="running", message="已恢复打印…")
-
-                # 在运行或暂停补段期间按队列水位推流
-                if submitted < total_segments and queue_free >= LOW_WATERMARK_FREE and self.state["status"] == "running":
-                    fill_pending(3)
-                    if pending_buf:
-                        seg1_id = pending_buf[0][0]
-                        batch = [item[1] for item in pending_buf[:3]]
-                        ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
-                        del pending_buf[:packed]
-                        submitted = int(ack_seg.get("ACC", submitted + packed))
-                        queue_free = int(ack_seg.get("FREE", queue_free))
-                        self._set_state(submitted_segments=submitted, queue_free=queue_free)
-                        continue
-
-                # 所有段已提交 -> 发送 PRINT_FIN
-                if submitted >= total_segments and not fin_sent:
-                    self.controller.print_fin(stm_job_id)
-                    fin_sent = True
-
-                # 同步遥测进度与检查完成
-                pr, _, tel_free = self._sync_progress_from_tel()
-                if tel_free > queue_free:
-                    queue_free = tel_free
-
-                if self._done_evt.is_set():
-                    with self._events_lock:
-                        if self._fault_reason:
-                            raise RuntimeError(self._fault_reason)
-                    break
-
-                if fin_sent and pr == "DONE":
-                    break
-
-                # 定期兜底查询 PRINT_STAT（防异步 EVT 丢包）
-                if self.clock() - last_stat_check >= 0.35:
-                    last_stat_check = self.clock()
-                    stat = self.controller.print_stat()
-                    st_name = stat.get("ST", "")
-                    if "DONE" in stat:
-                        try:
-                            self._set_state(completed_segments=int(stat["DONE"]))
-                        except ValueError:
-                            pass
-                    if "FREE" in stat:
-                        try:
-                            queue_free = int(stat["FREE"])
-                            self._set_state(queue_free=queue_free)
-                        except ValueError:
-                            pass
-                    if st_name == "DONE":
-                        break
-                    if st_name == "FAULT":
-                        raise RuntimeError(f"STM32 报告故障 FLT={stat.get('FLT', '?')}")
-                    if st_name == "ABORT":
-                        raise Interrupted("STM32 打印已中止")
-                    if st_name == "PAUSED" and self.state["status"] == "running":
-                        if tl_started and self.timelapse is not None:
-                            self.timelapse.pause()
-                        self._set_state(status="paused", message="设备已暂停打印")
-
-                self.sleep_fn(0.015)
-
-            # 7. 打印完成：结束延时摄影 + 延时排烟冷却
-            self._set_state(completed_segments=total_segments, progress_pct=100.0)
+            # 6. 打印完成：结束延时摄影 + 延时排烟冷却
+            self._set_state(total_segments=done_units, completed_segments=done_units, progress_pct=100.0)
             self._stop_timelapse_safe(tl_started)
             tl_started = False
 
@@ -673,7 +879,6 @@ class PrintStreamer:
                 self.controller.print_abort()
             except Exception:
                 pass
-            # 若因过温故障停机，保留排烟风扇常开散热
             if fan_on and "OVER_TEMP" not in str(exc):
                 try:
                     self.controller.set_fan_sync(False)

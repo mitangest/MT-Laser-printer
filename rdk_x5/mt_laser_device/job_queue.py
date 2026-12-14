@@ -22,10 +22,11 @@ from typing import Callable
 
 from .mt_job import (
     MtJobError,
+    iter_mtjob_raster_rows,
     iter_mtjob_segments,
     read_mtjob_meta,
     read_mtjob_preview,
-    validate_segments_against_region,
+    validate_job_content,
 )
 
 DEFAULT_JOBS_ROOT = Path.home() / ".local" / "share" / "mt-laser-device" / "jobs"
@@ -195,7 +196,8 @@ class JobQueueManager:
                 else None
             )
             segs = [seg for _, seg in iter_mtjob_segments(tmp_file)]
-            val = validate_segments_against_region(segs, region_polygon=region_poly)
+            rows = [row for _, row in iter_mtjob_raster_rows(tmp_file)]
+            val = validate_job_content(segs, rows, region_polygon=region_poly)
             if not val.ok:
                 raise JobValidationError(val.summary, details=val.to_dict())
 
@@ -230,6 +232,7 @@ class JobQueueManager:
                 "min_power_permille": int(meta.get("min_power_permille", 40)),
                 "passes": int(meta.get("passes", 1)),
                 "total_segments": int(meta["total_segments"]),
+                "total_raster_rows": int(meta.get("total_raster_rows", 0)),
                 "completed_segments": 0,
                 "progress_pct": 0.0,
                 "est_seconds": int(meta.get("est_seconds", 0)),

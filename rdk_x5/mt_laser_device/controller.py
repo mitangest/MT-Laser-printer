@@ -10,6 +10,7 @@ from pathlib import Path
 from .protocol import (
     APP_PID, BOOT_PID, validate_image,
     format_aim_command, format_z_goto_command, format_print_seg_batch,
+    format_eng_begin, format_eng_fin,
 )
 from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkError, Rejected, Interrupted
 
@@ -707,6 +708,25 @@ class DeviceController:
 
     def print_stat(self) -> dict:
         return self.execute_sync("PRINT_STAT", allow_inhibited=True)
+
+    def eng_begin(
+        self,
+        job_id: int,
+        total_rows: int,
+        rpm: int,
+        max_permille: int,
+        overscan_um: int,
+        backlash_um: int = 0,
+        sweep_mode: int = 0,
+    ) -> dict:
+        cmd = format_eng_begin(job_id, total_rows, rpm, max_permille, overscan_um, backlash_um, sweep_mode)
+        return self.execute_sync(cmd)
+
+    def eng_row_packet(self, cmd: str) -> dict:
+        return self.execute_sync(cmd)
+
+    def eng_fin(self, job_id: int) -> dict:
+        return self.execute_sync(format_eng_fin(job_id))
 
     def set_fan_sync(self, enabled: bool) -> dict:
         return self.execute_sync("FAN=1" if enabled else "FAN=0", allow_inhibited=not enabled)

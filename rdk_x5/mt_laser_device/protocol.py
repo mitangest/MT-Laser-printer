@@ -143,3 +143,76 @@ def format_print_seg_batch(job_id: int, seg1_id: int, segments) -> tuple[str, in
         packed += 1
     return cmd, packed
 
+
+def format_eng_begin(
+    job_id: int,
+    total_rows: int,
+    rpm: int,
+    max_permille: int,
+    overscan_um: int,
+    backlash_um: int = 0,
+    sweep_mode: int = 0,
+) -> str:
+    """构建 STM32 硬件光栅引擎 ENG_BEGIN 会话启动命令。"""
+    if job_id <= 0 or total_rows <= 0:
+        raise ValueError("job_id and total_rows must be positive")
+    if not 15 <= int(rpm) <= 220:
+        raise ValueError("raster rpm must be in 15..220")
+    if not 1 <= int(max_permille) <= 1000:
+        raise ValueError("raster max_permille must be in 1..1000")
+    if not 1000 <= int(overscan_um) <= 15000:
+        raise ValueError("overscan_um must be in 1000..15000")
+    if not 0 <= int(backlash_um) <= 3000:
+        raise ValueError("backlash_um must be in 0..3000")
+    if int(sweep_mode) not in (0, 1):
+        raise ValueError("sweep_mode must be 0 or 1")
+    cmd = (
+        f"ENG_BEGIN={int(job_id)},{int(total_rows)},{int(rpm)},{int(max_permille)},"
+        f"{int(overscan_um)},{int(backlash_um)},{int(sweep_mode)}"
+    )
+    if len(cmd) > MAX_COMMAND:
+        raise ValueError("ENG_BEGIN exceeds MAX_COMMAND=191")
+    return cmd
+
+
+def format_eng_row_packets(job_id: int, row_id: int, row) -> list[str]:
+    """将单行 RasterRow 自动拆包为 1 条 ENG_ROW + 0..N 条 ENG_CONT（每帧严格 <= 191 字节）。"""
+    if job_id <= 0 or row_id <= 0:
+        raise ValueError("job_id and row_id must be positive")
+    fmt_char = "B" if int(row.fmt) == 0 else "G"
+    hex_str = row.to_hex_string()
+    if not hex_str:
+        raise ValueError("raster row hex payload must not be empty")
+    px_per_hex = 4 if fmt_char == "B" else 1
+
+    hdr = (
+        f"ENG_ROW={int(job_id)},{int(row_id)},{int(row.y_um)},{int(row.x0_um)},"
+        f"{int(row.pw_um)},{int(row.npix)},{int(row.direction)},{fmt_char},"
+    )
+    avail = MAX_COMMAND - len(hdr)
+    if avail < 4:
+        raise ValueError("ENG_ROW header exceeds MAX_COMMAND")
+
+    first_hex = hex_str[:avail]
+    packets = [hdr + first_hex]
+    pos_hex = len(first_hex)
+    pos_px = min(int(row.npix), pos_hex * px_per_hex)
+
+    while pos_hex < len(hex_str):
+        cont_hdr = f"ENG_CONT={int(job_id)},{int(row_id)},{int(pos_px)},"
+        c_avail = MAX_COMMAND - len(cont_hdr)
+        if c_avail < 4:
+            raise ValueError("ENG_CONT header exceeds MAX_COMMAND")
+        chunk = hex_str[pos_hex : pos_hex + c_avail]
+        packets.append(cont_hdr + chunk)
+        pos_hex += len(chunk)
+        pos_px = min(int(row.npix), pos_hex * px_per_hex)
+    return packets
+
+
+def format_eng_fin(job_id: int) -> str:
+    """构建 STM32 硬件光栅引擎 ENG_FIN 输入结束命令。"""
+    if job_id <= 0:
+        raise ValueError("job_id must be positive")
+    return f"ENG_FIN={int(job_id)}"
+

@@ -85,7 +85,7 @@ class FakePrintController:
                 "connection": "ready",
                 "inhibited": self.inhibited,
                 "local_maintenance_lock": self.local_lock,
-                "info": {"PRINT": "1", "PQUEUE": str(self.queue_cap), "AIM": "1", "FAN": "1", "Z_CUR": "1"},
+                "info": {"PRINT": "1", "PQUEUE": str(self.queue_cap), "AIM": "1", "FAN": "1", "Z_CUR": "1", "RASTER": "1", "RQUEUE": "16"},
                 "telemetry": {
                     "X": "10.0", "Y": "10.0", "ZT": "0.0", "ZM": "-20.0",
                     "ORG": "1", "XH": "1", "YH": "1", "ZH": "1",
@@ -184,6 +184,52 @@ class FakePrintController:
                 "CLOSED": "1" if self.input_closed else "0",
                 "FLT": "0",
             }
+
+    def eng_begin(self, job_id: int, total_rows: int, rpm: int, max_permille: int,
+                  overscan_um: int, backlash_um: int = 0, sweep_mode: int = 0):
+        with self.lock:
+            self.job_id = job_id
+            self.total = total_rows
+            self.accepted = 0
+            self.completed = 0
+            self.queued.clear()
+            self.input_closed = False
+            self.pr_state = "RUN"
+            self.eng_packets = []
+            return {"JOB": str(job_id), "CAP": "16", "FREE": "16", "ST": "BUF"}
+
+    def eng_row_packet(self, cmd: str):
+        with self.lock:
+            self.eng_packets.append(cmd)
+            parts = cmd.split("=", 1)[1].split(",")
+            row_id = int(parts[1])
+            if cmd.startswith("ENG_ROW="):
+                # 简化仿真：每当整行完结即入队（测多包时仅末包计一次）
+                npix = int(parts[5])
+                fmt = parts[7]
+                hex_part = parts[8]
+                rx_px = len(hex_part) * (4 if fmt == "B" else 1)
+                self._cur_row_npix = npix
+                self._cur_row_fmt = fmt
+                done_row = rx_px >= npix
+            else:
+                off = int(parts[2])
+                hex_part = parts[3]
+                rx_px = off + len(hex_part) * (4 if self._cur_row_fmt == "B" else 1)
+                done_row = rx_px >= self._cur_row_npix
+            if done_row and row_id > self.accepted:
+                if len(self.queued) >= 16:
+                    raise Rejected("NAK,1,ENG_ROW,4,QUEUE_FULL")
+                self.queued.append(row_id)
+                self.accepted = row_id
+            free = max(0, 16 - len(self.queued))
+            return {"JOB": str(self.job_id), "ROW": str(row_id), "DONE_ROW": "1" if done_row else "0",
+                    "ACC": str(self.accepted), "FREE": str(free)}
+
+    def eng_fin(self, job_id: int):
+        with self.lock:
+            self.input_closed = True
+            return {"JOB": str(job_id), "CLOSED": "1"}
 
     def _sim_loop(self):
         while not self._stop_sim.is_set():
@@ -401,6 +447,55 @@ class PrintStreamerTests(unittest.TestCase):
                 self.assertEqual(ctrl.submitted_segs[1].z_um, -50100)
                 self.assertEqual(ctrl.submitted_segs[1].laser_permille, 0)
                 self.assertEqual(ctrl.submitted_segs[2].z_um, -50100)
+        finally:
+            ctrl.close()
+
+    def test_hybrid_raster_plus_vector_streaming_and_oob_rejection(self):
+        """验证纯光栅 + 矢量混合 .mtjob 顺序无缝推流（ENG_* -> PRINT_*）与围栏越界拦截。"""
+        ctrl = FakePrintController(queue_cap=64)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.commit_region(points=[[5, 5], [150, 120]], kind="rect", inset_mm=0.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal)
+                jq = job_queue.JobQueueManager(strm, calibration=cal, controller=ctrl, root=Path(tmp) / "jobs")
+
+                # 6 行 200 像素灰度（每行拆分为 ENG_ROW + ENG_CONT） + 4 段矢量外框切割
+                rows = [
+                    mt_job.RasterRow.from_levels(20000 + i * 200, 20000, 150, [(j % 16) for j in range(200)], direction=i & 1)
+                    for i in range(6)
+                ]
+                segs = [
+                    mt_job.JobSegment(20000, 20000, 0, 50000, 0, 0, 1, 0),
+                    mt_job.JobSegment(50000, 20000, 0, 25000, 600, 80, 1, 0),
+                    mt_job.JobSegment(50000, 22000, 0, 25000, 600, 80, 1, 0),
+                    mt_job.JobSegment(20000, 22000, 0, 25000, 600, 80, 1, 0),
+                ]
+                hybrid_pkg = Path(tmp) / "hybrid.mtjob"
+                mt_job.write_mtjob(
+                    hybrid_pkg,
+                    {"name": "photo_and_cut", "fan_cooldown_s": 0},
+                    segments=segs,
+                    raster_rows=rows,
+                    raster_cfg={"rpm": 90, "max_permille": 300, "overscan_mm": 4.0, "backlash_mm": 0.2},
+                )
+                entry = jq.enqueue(hybrid_pkg, auto_start=True, source="lan")
+                self.assertTrue(entry["auto_started"])
+                self.assertEqual(entry["total_raster_rows"], 6)
+                self.assertEqual(entry["total_segments"], 4)
+                strm.join(timeout=8.0)
+                snap = strm.snapshot()
+                self.assertEqual(snap["status"], "completed", snap.get("error"))
+                self.assertEqual(snap["progress_pct"], 100.0)
+                self.assertGreaterEqual(len(ctrl.eng_packets), 12)  # 6 行 * >=2 包
+
+                # 越界光栅行必须被队列拒绝
+                oob_row = mt_job.RasterRow.from_levels(20000, 140000, 200, [15] * 100, direction=0)  # x=140..160 > 150
+                oob_pkg = Path(tmp) / "oob_raster.mtjob"
+                mt_job.write_mtjob(oob_pkg, {"name": "oob_r"}, segments=(), raster_rows=[oob_row])
+                with self.assertRaises(job_queue.JobValidationError) as ctx:
+                    jq.enqueue(oob_pkg, auto_start=False, source="lan")
+                self.assertGreater(ctx.exception.details["max_oob_mm"], 9.0)
         finally:
             ctrl.close()
 

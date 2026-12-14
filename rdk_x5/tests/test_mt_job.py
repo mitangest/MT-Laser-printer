@@ -147,6 +147,63 @@ class MtJobAndGeometryTests(unittest.TestCase):
             self.assertEqual(cal2.get_region_hash(), reg["region_hash"])
             self.assertIn("3mm治具", cal2.snapshot()["region"]["presets"])
 
+    def test_raster_mtjob_pack_tamper_and_concave_oob(self):
+        from mt_laser_device import protocol
+
+        # 构造 1 行 4-bit 灰度（200 像素，必须触发 ENG_ROW + ENG_CONT 拆包）与 1 行 1-bit 二值
+        gray_levels = [(i % 16) for i in range(200)]
+        r1 = mt_job.RasterRow.from_levels(20000, 15000, 150, gray_levels, direction=0, fmt=mt_job.RASTER_FMT_GRAY4)
+        r2 = mt_job.RasterRow.from_levels(20150, 15000, 150, [15, 0, 15, 15, 0, 0, 15, 0], direction=1, fmt=mt_job.RASTER_FMT_BINARY)
+        pkts_gray = protocol.format_eng_row_packets(3, 1, r1)
+        self.assertGreaterEqual(len(pkts_gray), 2)
+        for p in pkts_gray:
+            self.assertLessEqual(len(p), protocol.MAX_COMMAND)
+            self.assertTrue(protocol.encode_command(1, p).startswith(b"@3,CMD,1,"))
+        pkts_bin = protocol.format_eng_row_packets(3, 2, r2)
+        self.assertEqual(len(pkts_bin), 1)
+        self.assertIn(",B,B2", pkts_bin[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "raster_only.mtjob"
+            meta = mt_job.write_mtjob(
+                pkg,
+                {"name": "gray_photo"},
+                segments=(),
+                raster_rows=[r1, r2],
+                raster_cfg={"rpm": 95, "max_permille": 280, "overscan_mm": 4.0, "backlash_mm": 0.25},
+            )
+            self.assertEqual(meta["total_segments"], 0)
+            self.assertEqual(meta["total_raster_rows"], 2)
+            self.assertEqual(meta["raster_cfg"]["rpm"], 95)
+            loaded = mt_job.read_mtjob_meta(pkg, verify_sha256=True)
+            self.assertEqual(loaded["raster_sha256"], meta["raster_sha256"])
+            rows_back = list(mt_job.iter_mtjob_raster_rows(pkg))
+            self.assertEqual(len(rows_back), 2)
+            self.assertEqual(rows_back[0][1], r1)
+            self.assertEqual(rows_back[1][1], r2)
+            self.assertTrue(mt_job.read_mtjob_preview(pkg).startswith(b"\x89PNG"))
+
+            # 篡改 raster_rows.bin 任意 1 字节必须触发 SHA256 拒绝
+            tampered = Path(tmp) / "tampered_r.mtjob"
+            with zipfile.ZipFile(pkg, "r") as zin, zipfile.ZipFile(tampered, "w") as zout:
+                for name in zin.namelist():
+                    raw = bytearray(zin.read(name))
+                    if name == "raster_rows.bin":
+                        raw[-1] ^= 0x0F
+                    zout.writestr(name, bytes(raw))
+            with self.assertRaises(mt_job.MtJobError):
+                mt_job.read_mtjob_meta(tampered, verify_sha256=True)
+
+        # 凹 L 形围栏必须拦截穿过凹口的光栅行
+        l_poly = [[10.0, 10.0], [60.0, 10.0], [60.0, 60.0], [120.0, 60.0], [120.0, 120.0], [10.0, 120.0]]
+        oob_row = mt_job.RasterRow.from_levels(30000, 40000, 1000, [15] * 40, direction=0, fmt=mt_job.RASTER_FMT_GRAY4)  # x=40..80 @ y=30 穿出凹口
+        val_bad = mt_job.validate_raster_rows_against_region([oob_row], region_polygon=l_poly)
+        self.assertFalse(val_bad.ok)
+        self.assertGreater(val_bad.max_oob_mm, 15.0)
+        ok_row = mt_job.RasterRow.from_levels(80000, 20000, 1000, [15] * 80, direction=0, fmt=mt_job.RASTER_FMT_GRAY4)  # x=20..100 @ y=80 全在 L 内
+        val_ok = mt_job.validate_raster_rows_against_region([ok_row], region_polygon=l_poly)
+        self.assertTrue(val_ok.ok)
+
 
 if __name__ == "__main__":
     unittest.main()
