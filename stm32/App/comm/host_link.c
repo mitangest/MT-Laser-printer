@@ -236,16 +236,17 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
     (void)now;
-    char extra[256];
+    char extra[272];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=1,AIM=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)Z_LEAD_MM_PER_REV,
                    (double)COREXY_MAX_X_MM,
                    (double)COREXY_MAX_Y_MM,
                    (unsigned long)APP_FLASH_BASE,
-                   (unsigned)PRINT_QUEUE_CAPACITY);
+                   (unsigned)PRINT_QUEUE_CAPACITY,
+                   (unsigned)RASTER_QUEUE_CAP);
     HostLink_SendAck(seq, "INFO", extra);
 }
 
@@ -1316,10 +1317,16 @@ static void Cmd_PrintBegin(uint32_t seq, const char *arg, uint32_t now)
     AppRgb_ClearEstop();
     PrintStatus_t pst;
     Motion_PrintGetStatus(&pst);
-    char extra[72];
-    (void)snprintf(extra, sizeof(extra), "JOB=%lu,CAP=%u,FREE=%lu,ST=%s",
+    MotionSnapshot_t snap;
+    Motion_GetSnapshot(&snap);
+    int32_t cx_um = (int32_t)lroundf(snap.x_mm * 1000.0f);
+    int32_t cy_um = (int32_t)lroundf(snap.y_mm * 1000.0f);
+    int32_t cz_um = (int32_t)lroundf(snap.z_mm * 1000.0f);
+    char extra[112];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,CAP=%u,FREE=%lu,ST=%s,X=%ld,Y=%ld,Z=%ld",
                    (unsigned long)pst.job_id, (unsigned)PRINT_QUEUE_CAPACITY,
-                   (unsigned long)pst.queue_free, PrintControl_StateName(pst.state));
+                   (unsigned long)pst.queue_free, PrintControl_StateName(pst.state),
+                   (long)cx_um, (long)cy_um, (long)cz_um);
     Telemetry_RequestUrgent();
     HostLink_SendAck(seq, "PRINT_BEGIN", extra);
 }
@@ -1549,6 +1556,199 @@ static void Cmd_PrintStat(uint32_t seq, const char *arg, uint32_t now)
     HostLink_SendAck(seq, "PRINT_STAT", extra);
 }
 
+/* ======================== 硬件光栅扫描引擎命令 (ENG_BEGIN/ROW/CONT/FIN) ======================== */
+
+static void Cmd_EngBegin(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL, total_rows = 0UL, rpm = 0UL, max_pm = 0UL;
+    uint32_t overscan_um = 0UL, backlash_um = 0UL, sweep_mode = 0UL;
+
+    if ((ParseU32Field(&p, &job_id, 1U) == 0U) ||
+        (ParseU32Field(&p, &total_rows, 1U) == 0U) ||
+        (ParseU32Field(&p, &rpm, 1U) == 0U) ||
+        (ParseU32Field(&p, &max_pm, 1U) == 0U) ||
+        (ParseU32Field(&p, &overscan_um, 1U) == 0U) ||
+        (ParseU32Field(&p, &backlash_um, 0U) == 0U))
+    {
+        HostLink_SendNak(seq, "ENG_BEGIN", HOST_ERR_BAD_ARG, "BAD_ENG_ARG");
+        return;
+    }
+    if (*p == ',')
+    {
+        p++;
+        if ((ParseU32Field(&p, &sweep_mode, 0U) == 0U) || (*p != '\0') || (sweep_mode > 1UL))
+        {
+            HostLink_SendNak(seq, "ENG_BEGIN", HOST_ERR_BAD_ARG, "BAD_ENG_MODE");
+            return;
+        }
+    }
+    else if (*p != '\0')
+    {
+        HostLink_SendNak(seq, "ENG_BEGIN", HOST_ERR_BAD_ARG, "BAD_ENG_ARG");
+        return;
+    }
+
+    RasterSessionCfg_t cfg = {
+        .job_id       = job_id,
+        .total_rows   = total_rows,
+        .rpm          = (uint16_t)rpm,
+        .max_permille = (uint16_t)max_pm,
+        .overscan_um  = overscan_um,
+        .backlash_um  = backlash_um,
+        .sweep_mode   = (uint8_t)sweep_mode
+    };
+    PrintResult_t res = Motion_RasterBegin(&cfg);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "ENG_BEGIN", res);
+        return;
+    }
+
+    AppRgb_ClearEstop();
+    PrintStatus_t pst;
+    Motion_PrintGetStatus(&pst);
+    MotionSnapshot_t snap;
+    Motion_GetSnapshot(&snap);
+    int32_t cx_um = (int32_t)lroundf(snap.x_mm * 1000.0f);
+    int32_t cy_um = (int32_t)lroundf(snap.y_mm * 1000.0f);
+    int32_t cz_um = (int32_t)lroundf(snap.z_mm * 1000.0f);
+    char extra[112];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,CAP=%u,FREE=%lu,ST=%s,X=%ld,Y=%ld,Z=%ld",
+                   (unsigned long)pst.job_id, (unsigned)RASTER_QUEUE_CAP,
+                   (unsigned long)pst.queue_free, PrintControl_StateName(pst.state),
+                   (long)cx_um, (long)cy_um, (long)cz_um);
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "ENG_BEGIN", extra);
+}
+
+static void Cmd_EngRow(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL, row_id = 0UL, pw_um = 0UL, npix = 0UL, dir = 0UL;
+    int32_t y_um = 0, x0_um = 0;
+
+    if ((ParseU32Field(&p, &job_id, 1U) == 0U) ||
+        (ParseU32Field(&p, &row_id, 1U) == 0U) ||
+        (ParseI32Field(&p, &y_um, 1U) == 0U) ||
+        (ParseI32Field(&p, &x0_um, 1U) == 0U) ||
+        (ParseU32Field(&p, &pw_um, 1U) == 0U) ||
+        (ParseU32Field(&p, &npix, 1U) == 0U) ||
+        (ParseU32Field(&p, &dir, 1U) == 0U) ||
+        (npix > (uint32_t)RASTER_MAX_ROW_PX) ||
+        (dir > 1UL))
+    {
+        HostLink_SendNak(seq, "ENG_ROW", HOST_ERR_BAD_ARG, "BAD_ROW_ARG");
+        return;
+    }
+
+    uint8_t fmt = 0U;
+    if ((p[0] == 'B') && (p[1] == ','))
+    {
+        fmt = (uint8_t)RASTER_FMT_BINARY_1BIT;
+        p += 2;
+    }
+    else if ((p[0] == 'G') && (p[1] == ','))
+    {
+        fmt = (uint8_t)RASTER_FMT_GRAY_4BIT;
+        p += 2;
+    }
+    else
+    {
+        HostLink_SendNak(seq, "ENG_ROW", HOST_ERR_BAD_ARG, "BAD_ROW_FMT");
+        return;
+    }
+
+    RasterRowHeader_t hdr = {
+        .job_id = job_id,
+        .row_id = row_id,
+        .y_um   = y_um,
+        .x0_um  = x0_um,
+        .pw_um  = pw_um,
+        .npix   = (uint16_t)npix,
+        .dir    = (uint8_t)dir,
+        .fmt    = fmt
+    };
+    uint8_t row_done = 0U;
+    uint16_t rx_px   = 0U;
+    PrintResult_t res = Motion_RasterSubmitRow(&hdr, p, &row_done, &rx_px);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "ENG_ROW", res);
+        return;
+    }
+
+    PrintStatus_t pst;
+    Motion_PrintGetStatus(&pst);
+    char extra[80];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,ROW=%lu,DONE_ROW=%u,RCV=%u,ACC=%lu,FREE=%lu",
+                   (unsigned long)job_id, (unsigned long)row_id,
+                   (unsigned)row_done, (unsigned)rx_px,
+                   (unsigned long)pst.accepted_segment_id,
+                   (unsigned long)pst.queue_free);
+    HostLink_SendAck(seq, "ENG_ROW", extra);
+}
+
+static void Cmd_EngCont(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL, row_id = 0UL, off_px = 0UL;
+
+    if ((ParseU32Field(&p, &job_id, 1U) == 0U) ||
+        (ParseU32Field(&p, &row_id, 1U) == 0U) ||
+        (ParseU32Field(&p, &off_px, 1U) == 0U) ||
+        (off_px >= (uint32_t)RASTER_MAX_ROW_PX) ||
+        (*p == '\0'))
+    {
+        HostLink_SendNak(seq, "ENG_CONT", HOST_ERR_BAD_ARG, "BAD_CONT_ARG");
+        return;
+    }
+
+    uint8_t row_done = 0U;
+    uint16_t rx_px   = 0U;
+    PrintResult_t res = Motion_RasterSubmitRowCont(job_id, row_id, (uint16_t)off_px, p, &row_done, &rx_px);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "ENG_CONT", res);
+        return;
+    }
+
+    PrintStatus_t pst;
+    Motion_PrintGetStatus(&pst);
+    char extra[80];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,ROW=%lu,DONE_ROW=%u,RCV=%u,ACC=%lu,FREE=%lu",
+                   (unsigned long)job_id, (unsigned long)row_id,
+                   (unsigned)row_done, (unsigned)rx_px,
+                   (unsigned long)pst.accepted_segment_id,
+                   (unsigned long)pst.queue_free);
+    HostLink_SendAck(seq, "ENG_CONT", extra);
+}
+
+static void Cmd_EngFin(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL;
+    if ((ParseU32Field(&p, &job_id, 0U) == 0U) || (*p != '\0') || (job_id == 0UL))
+    {
+        HostLink_SendNak(seq, "ENG_FIN", HOST_ERR_BAD_ARG, "BAD_JOB_ID");
+        return;
+    }
+
+    PrintResult_t res = Motion_RasterFinishInput(job_id);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "ENG_FIN", res);
+        return;
+    }
+    char extra[40];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,CLOSED=1", (unsigned long)job_id);
+    HostLink_SendAck(seq, "ENG_FIN", extra);
+}
+
 /* ======================== 命令路由表 ======================== */
 
 static const HostCmdRoute_t s_cmd_routes[] = {
@@ -1589,6 +1789,12 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "PRINT_FIN=",    0U, Cmd_PrintFin    },
     { "PRINT_ABORT",   1U, Cmd_PrintAbort  },
     { "PRINT_STAT",    1U, Cmd_PrintStat   },
+
+    /* 硬件光栅扫描引擎命令（16 行静态缓冲 + 1 kHz 亚像素调光） */
+    { "ENG_BEGIN=",    0U, Cmd_EngBegin    },
+    { "ENG_ROW=",      0U, Cmd_EngRow      },
+    { "ENG_CONT=",     0U, Cmd_EngCont     },
+    { "ENG_FIN=",      0U, Cmd_EngFin      },
 
     /* 定点、自动回零与软件设零 */
     { "HOME",        1U, Cmd_Home          },

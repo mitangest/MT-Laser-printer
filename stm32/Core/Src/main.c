@@ -30,6 +30,8 @@
 #include "app_main.h"
 #include "boot_shared.h"
 #include "bsp_usb_cdc.h"
+#include "print_control.h"
+#include "raster_engine.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -201,7 +203,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     HAL_IncTick();
   }
   /* USER CODE BEGIN Callback 1 */
-
+  if (htim->Instance == TIM6)
+  {
+    /* 1.000 kHz 硬件节拍：实时光栅亚像素调光与矢量单次曲线动态 PWM（仅在武装态直写 TIM2->CCR4） */
+    PrintControl_Isr1kHz();
+    RasterEngine_Isr1kHz();
+  }
   /* USER CODE END Callback 1 */
 }
 

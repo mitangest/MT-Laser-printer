@@ -377,6 +377,12 @@ HAL_StatusTypeDef BspUart_SendAsyncIT(BspUartCh_t ch, const uint8_t *buf, uint16
     if (ch == BSP_UART_M3) handle_m3_tx(buf, len);
     return HAL_OK;
 }
+HAL_StatusTypeDef BspUart_EnqueueOnly(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
+{
+    if (ch == BSP_UART_M3) handle_m3_tx(buf, len);
+    return HAL_OK;
+}
+void BspUart_KickDualTx(BspUartCh_t ch1, BspUartCh_t ch2) { (void)ch1; (void)ch2; }
 HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t ms) { (void)ch; (void)ms; return HAL_OK; }
 uint8_t BspUart_IsTxReady(BspUartCh_t ch) { (void)ch; return 1U; }
 void BspUart_EnsureRxArmed(BspUartCh_t ch) { (void)ch; }

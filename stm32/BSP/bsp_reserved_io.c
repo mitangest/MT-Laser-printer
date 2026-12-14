@@ -1,9 +1,9 @@
 #include "bsp_reserved_io.h"
 #include "tim.h"
 
-static uint8_t s_ready;
-static uint8_t s_fan_enabled;
-static uint16_t s_laser_permille;
+static volatile uint8_t s_ready;
+static volatile uint8_t s_fan_enabled;
+static volatile uint16_t s_laser_permille;
 
 void BspReservedIO_AllOff(void)
 {
@@ -50,10 +50,9 @@ uint8_t BspReservedIO_IsYLimitTriggered(void)
 HAL_StatusTypeDef BspReservedIO_SetLaserDuty(uint16_t permille)
 {
     if (!s_ready || permille > BSP_RESERVED_DUTY_MAX) return HAL_ERROR;
-    /* ARR=8399 gives 8400 timer ticks per period. ARR+1 is deliberately
-     * allowed at 100% duty; ARR would leave a one-tick low pulse. */
-    uint64_t period = (uint64_t)__HAL_TIM_GET_AUTORELOAD(&htim2) + 1U;
-    uint32_t compare = (uint32_t)((period * permille) / BSP_RESERVED_DUTY_MAX);
+    /* ARR=8399 对应 8400 计数/周期，32 位无锁运算保证 TIM6 1 kHz ISR 内直接安全写入 CCR4 */
+    uint32_t period = (uint32_t)__HAL_TIM_GET_AUTORELOAD(&htim2) + 1UL;
+    uint32_t compare = (period * (uint32_t)permille) / (uint32_t)BSP_RESERVED_DUTY_MAX;
     __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, compare);
     s_laser_permille = permille;
     return HAL_OK;

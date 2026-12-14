@@ -328,6 +328,132 @@ HAL_StatusTypeDef BspUart_SendAsyncIT(BspUartCh_t ch, const uint8_t *buf, uint16
     return HAL_OK;
 }
 
+/* 准备待发射 DMA 工作块（调用者需已关中断），返回本次拟发射字节数 */
+static uint16_t PrepareTxChunkLocked(BspUartCtx_t *ctx)
+{
+    if ((ctx == NULL) || (ctx->huart == NULL))
+    {
+        return 0U;
+    }
+    if ((ctx->tx_busy != 0U) || (ctx->huart->gState != HAL_UART_STATE_READY))
+    {
+        return 0U;
+    }
+    if (ctx->tx_dma_pending_len > 0U)
+    {
+        ctx->tx_busy = 1U;
+        return ctx->tx_dma_pending_len;
+    }
+    if (ctx->tx_tail == ctx->tx_head)
+    {
+        return 0U;
+    }
+
+    uint16_t chunk     = 0U;
+    uint16_t tail      = ctx->tx_tail;
+    uint16_t head      = ctx->tx_head;
+    uint16_t size      = ctx->tx_ring_size;
+    uint16_t max_chunk = ctx->tx_dma_size;
+
+    while ((tail != head) && (chunk < max_chunk))
+    {
+        ctx->tx_dma_buf[chunk++] = ctx->tx_ring_buf[tail];
+        tail++;
+        if (tail >= size)
+        {
+            tail = 0U;
+        }
+    }
+
+    if (chunk > 0U)
+    {
+        ctx->tx_tail            = tail;
+        ctx->tx_dma_pending_len = chunk;
+        ctx->tx_busy            = 1U;
+    }
+    return chunk;
+}
+
+HAL_StatusTypeDef BspUart_EnqueueOnly(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
+{
+    if ((ch >= BSP_UART_COUNT) || (buf == NULL) || (len == 0U))
+    {
+        return HAL_ERROR;
+    }
+
+    BspUartCtx_t *ctx = &s_uarts[ch];
+    if ((ctx->huart == NULL) || (len >= ctx->tx_ring_size))
+    {
+        return HAL_ERROR;
+    }
+
+    uint32_t start_ms = HAL_GetTick();
+    while (EnqueueTxBytes(ctx, buf, len) == 0U)
+    {
+        KickTxDma(ctx);
+        if ((HAL_GetTick() - start_ms) >= MOTOR_UART_TX_TIMEOUT_MS)
+        {
+            ctx->diag.tx_drop_cnt++;
+            return HAL_TIMEOUT;
+        }
+    }
+    return HAL_OK;
+}
+
+void BspUart_KickDualTx(BspUartCh_t ch1, BspUartCh_t ch2)
+{
+    BspUartCtx_t *c1 = (ch1 < BSP_UART_COUNT) ? &s_uarts[ch1] : NULL;
+    BspUartCtx_t *c2 = ((ch2 < BSP_UART_COUNT) && (ch2 != ch1)) ? &s_uarts[ch2] : NULL;
+
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    uint16_t n1 = PrepareTxChunkLocked(c1);
+    uint16_t n2 = PrepareTxChunkLocked(c2);
+
+    /* 在同一极短临界区内背靠背使能两路独立 DMA+UART，避免任务切换引入 0.1~1 ms 相位抖动 */
+    HAL_StatusTypeDef r1 = HAL_OK;
+    HAL_StatusTypeDef r2 = HAL_OK;
+    if (n1 > 0U)
+    {
+        r1 = HAL_UART_Transmit_DMA(c1->huart, c1->tx_dma_buf, n1);
+    }
+    if (n2 > 0U)
+    {
+        r2 = HAL_UART_Transmit_DMA(c2->huart, c2->tx_dma_buf, n2);
+    }
+
+    if (n1 > 0U)
+    {
+        if (r1 == HAL_OK)
+        {
+            c1->diag.tx_bytes += n1;
+        }
+        else
+        {
+            c1->tx_busy = 0U;
+            c1->diag.dma_err_cnt++;
+        }
+    }
+    if (n2 > 0U)
+    {
+        if (r2 == HAL_OK)
+        {
+            c2->diag.tx_bytes += n2;
+        }
+        else
+        {
+            c2->tx_busy = 0U;
+            c2->diag.dma_err_cnt++;
+        }
+    }
+
+    if (primask == 0U)
+    {
+        __enable_irq();
+    }
+}
+
 HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t timeout_ms)
 {
     if (ch >= BSP_UART_COUNT)

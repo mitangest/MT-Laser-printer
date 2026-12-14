@@ -1,0 +1,325 @@
+/* STM32 硬件光栅扫描引擎全路径宿主机单测（16行缓冲、16级灰度/二值多包拼装、1kHz亚像素调光、回差对齐、暂停不重烧与故障保护） */
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "app_config.h"
+#include "raster_engine.h"
+
+static uint8_t  g_interlock_ok = 1U;
+static float    g_cur_x_mm = 0.0f, g_cur_y_mm = 0.0f;
+static uint16_t g_laser_pm = 0U;
+static uint8_t  g_fan_en = 0U;
+static uint16_t g_rt_rpm = 0U;
+static uint8_t  g_in_pos = 1U;
+static unsigned g_move_calls = 0U;
+static unsigned g_stop_calls = 0U;
+static unsigned g_poll_calls = 0U;
+static char     g_evt_log[512];
+
+/* 记录 1 kHz ISR 烧录采样 */
+#define MAX_BURN_LOG 4096U
+typedef struct {
+    uint32_t t_ms;
+    float    x_mm;
+    uint16_t pm;
+} BurnSample_t;
+
+static BurnSample_t g_burn_log[MAX_BURN_LOG];
+static unsigned     g_burn_cnt = 0U;
+static uint32_t     g_now_ms = 0U;
+
+static uint8_t stub_interlock(void) { return g_interlock_ok; }
+static void stub_get_pos(int32_t *x, int32_t *y, int32_t *z)
+{
+    if (x) *x = (int32_t)lroundf(g_cur_x_mm * 1000.0f);
+    if (y) *y = (int32_t)lroundf(g_cur_y_mm * 1000.0f);
+    if (z) *z = 0;
+}
+static void stub_sync_pos(float x, float y) { g_cur_x_mm = x; g_cur_y_mm = y; }
+static uint8_t stub_move_curve(float tx, float ty, uint16_t rpm, uint8_t acc, uint8_t force_send)
+{
+    (void)tx; (void)ty; (void)rpm; (void)acc; (void)force_send;
+    g_move_calls++;
+    return 1U;
+}
+static uint8_t stub_in_pos(void) { return g_in_pos; }
+static void stub_poll_flags(void) { g_poll_calls++; g_in_pos = 1U; }
+static void stub_stop_all(uint32_t now_ms) { (void)now_ms; g_stop_calls++; }
+static void stub_set_laser(uint16_t pm) { g_laser_pm = pm; }
+static void stub_set_laser_isr(uint16_t pm)
+{
+    g_laser_pm = pm;
+    if (g_burn_cnt < MAX_BURN_LOG)
+    {
+        g_burn_log[g_burn_cnt].t_ms = g_now_ms;
+        g_burn_log[g_burn_cnt].x_mm = g_cur_x_mm;
+        g_burn_log[g_burn_cnt].pm   = pm;
+        g_burn_cnt++;
+    }
+}
+static void stub_set_fan(uint8_t en) { g_fan_en = en; }
+static void stub_rt_rpm(uint16_t rpm) { g_rt_rpm = rpm; }
+static void stub_event(const char *code, const char *detail)
+{
+    size_t len = strlen(g_evt_log);
+    if (len + 64U < sizeof(g_evt_log))
+    {
+        snprintf(g_evt_log + len, sizeof(g_evt_log) - len, "%s:%s;",
+                 code ? code : "", detail ? detail : "");
+    }
+}
+static void stub_urgent(void) {}
+
+static void reset_env(void)
+{
+    g_interlock_ok = 1U;
+    g_cur_x_mm     = 0.0f;
+    g_cur_y_mm     = 0.0f;
+    g_laser_pm     = 0U;
+    g_fan_en       = 0U;
+    g_rt_rpm       = 0U;
+    g_in_pos       = 1U;
+    g_move_calls   = 0U;
+    g_stop_calls   = 0U;
+    g_poll_calls   = 0U;
+    g_evt_log[0]   = '\0';
+    g_burn_cnt     = 0U;
+    g_now_ms       = 1000U;
+
+    RasterHooks_t hooks = {
+        .check_interlock    = stub_interlock,
+        .get_current_pos_um = stub_get_pos,
+        .sync_pos_mm        = stub_sync_pos,
+        .move_xy_curve      = stub_move_curve,
+        .is_xy_in_position  = stub_in_pos,
+        .poll_xy_flags      = stub_poll_flags,
+        .stop_all_motors    = stub_stop_all,
+        .set_laser          = stub_set_laser,
+        .set_laser_isr      = stub_set_laser_isr,
+        .set_fan            = stub_set_fan,
+        .update_rt_rpm      = stub_rt_rpm,
+        .notify_event       = stub_event,
+        .notify_urgent      = stub_urgent
+    };
+    RasterEngine_SetHooks(&hooks);
+    RasterEngine_Init();
+}
+
+static void step_10ms(unsigned ticks)
+{
+    for (unsigned k = 0U; k < ticks; k++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            g_now_ms++;
+            RasterEngine_Isr1kHz();
+        }
+        RasterEngine_Tick(g_now_ms);
+    }
+}
+
+int main(void)
+{
+    PrintStatus_t st;
+    uint8_t row_done = 0U;
+    uint16_t rx_px = 0U;
+
+    /* 1. 未回零联锁拦截与非法参数拒绝 */
+    reset_env();
+    g_interlock_ok = 0U;
+    RasterSessionCfg_t cfg = {
+        .job_id = 1U, .total_rows = 2U, .rpm = 90U, .max_permille = 300U,
+        .overscan_um = 4000UL, .backlash_um = 0UL, .sweep_mode = RASTER_SWEEP_SINGLE_SHOT
+    };
+    assert(RasterEngine_Begin(&cfg) == PRINT_RESULT_INTERLOCK);
+
+    g_interlock_ok = 1U;
+    RasterSessionCfg_t bad_cfg = cfg;
+    bad_cfg.rpm = 5U;
+    assert(RasterEngine_Begin(&bad_cfg) == PRINT_RESULT_BAD_ARGUMENT);
+    assert(RasterEngine_Begin(&cfg) == PRINT_RESULT_OK);
+    assert(RasterEngine_Begin(&cfg) == PRINT_RESULT_OK); /* 幂等 */
+
+    /* 2. 16级灰度 ('G') 多包拼装 (ENG_ROW + ENG_CONT) + 二值 ('B') 行 + 越界拒绝 */
+    RasterRowHeader_t bad_row = {
+        .job_id = 1U, .row_id = 1U, .y_um = 180001, .x0_um = 10000,
+        .pw_um = 200UL, .npix = 10U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    assert(RasterEngine_SubmitRow(&bad_row, "0123456789", &row_done, &rx_px) == PRINT_RESULT_BAD_ARGUMENT);
+
+    /* 行 1：20 像素 4-bit 灰度（4 mm 宽），分两包提交：前 10 像素全 8 (约 53%)，后 10 像素全 F (100%) */
+    RasterRowHeader_t r1 = {
+        .job_id = 1U, .row_id = 1U, .y_um = 20000, .x0_um = 40000,
+        .pw_um = 200UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    assert(RasterEngine_SubmitRow(&r1, "8888888888", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(row_done == 0U && rx_px == 10U);
+    assert(RasterEngine_SubmitRowCont(1U, 1U, 10U, "FFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(row_done == 1U && rx_px == 20U);
+
+    /* 行 2：20 像素二值 ('B')，R->L 扫描，前 8 像素亮、中间 4 像素灭、后 8 像素亮 (FF0FF) */
+    RasterRowHeader_t r2 = {
+        .job_id = 1U, .row_id = 2U, .y_um = 20200, .x0_um = 40000,
+        .pw_um = 200UL, .npix = 20U, .dir = 1U, .fmt = RASTER_FMT_BINARY_1BIT
+    };
+    assert(RasterEngine_SubmitRow(&r2, "FF0FF", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(row_done == 1U && rx_px == 20U);
+    assert(RasterEngine_FinishInput(1U) == PRINT_RESULT_OK);
+
+    /* 执行完整 2 行并断言 16 级灰度中间功率 (~160‰) 与满功率 (300‰) 均真实输出 */
+    uint8_t saw_mid_gray = 0U;
+    uint8_t saw_full_pwr = 0U;
+    for (unsigned step = 0U; step < 300U; step++)
+    {
+        step_10ms(1U);
+        RasterEngine_GetPrintStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    RasterEngine_GetPrintStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 2U);
+    assert(g_laser_pm == 0U && g_fan_en == 1U);
+    /* 每行仅 2 次单次 0xFD（1 次空移 + 1 次曲线扫描），2 行共 4 次，彻底告别 100 Hz 碎步颤振 */
+    assert(g_move_calls == 4U);
+    for (unsigned i = 0U; i < g_burn_cnt; i++)
+    {
+        if ((g_burn_log[i].pm >= 150U) && (g_burn_log[i].pm <= 170U)) saw_mid_gray = 1U;
+        if (g_burn_log[i].pm == 300U) saw_full_pwr = 1U;
+    }
+    assert(saw_mid_gray == 1U && saw_full_pwr == 1U);
+    assert(strstr(g_evt_log, "PRINT_DONE:JOB=1,DONE=2;") != NULL);
+
+    /* 3. 双向回差补偿 (backlash_um = 500 -> 0.5 mm) 1 kHz 精确时序验证：
+     *    60 RPM = 40 mm/s = 0.04 mm/ms，R->L 扫描有 0.5 mm 回差时首次开光时刻必须比无回差延迟 12~13 ms */
+    uint32_t t_fire_no_bl = 0U;
+    uint32_t t_fire_bl500 = 0U;
+    for (unsigned mode = 0U; mode < 2U; mode++)
+    {
+        reset_env();
+        g_cur_x_mm = 57.0f; g_cur_y_mm = 30.0f;
+        RasterSessionCfg_t bl_cfg = {
+            .job_id = 2U + mode, .total_rows = 1U, .rpm = 60U, .max_permille = 500U,
+            .overscan_um = 5000UL, .backlash_um = (mode == 0U) ? 0UL : 500UL,
+            .sweep_mode = RASTER_SWEEP_SINGLE_SHOT
+        };
+        assert(RasterEngine_Begin(&bl_cfg) == PRINT_RESULT_OK);
+        RasterRowHeader_t bl_row = {
+            .job_id = 2U + mode, .row_id = 1U, .y_um = 30000, .x0_um = 50000,
+            .pw_um = 200UL, .npix = 10U, .dir = 1U, .fmt = RASTER_FMT_GRAY_4BIT
+        };
+        assert(RasterEngine_SubmitRow(&bl_row, "FFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+        assert(RasterEngine_FinishInput(2U + mode) == PRINT_RESULT_OK);
+        uint32_t t0 = g_now_ms;
+        for (unsigned step = 0U; step < 150U; step++)
+        {
+            step_10ms(1U);
+            RasterEngine_GetPrintStatus(&st);
+            if (st.state == PRINT_STATE_COMPLETED) break;
+        }
+        assert(st.state == PRINT_STATE_COMPLETED);
+        uint32_t dt_first = 0U;
+        for (unsigned i = 0U; i < g_burn_cnt; i++)
+        {
+            if (g_burn_log[i].pm > 0U)
+            {
+                dt_first = g_burn_log[i].t_ms - t0;
+                break;
+            }
+        }
+        assert(dt_first > 0U);
+        if (mode == 0U) t_fire_no_bl = dt_first;
+        else            t_fire_bl500 = dt_first;
+    }
+    /* 0.50 mm / 0.04 mm/ms = 12.5 ms -> 精确延迟 12 或 13 ms */
+    assert((t_fire_bl500 >= t_fire_no_bl + 12U) && (t_fire_bl500 <= t_fire_no_bl + 13U));
+
+    /* 4. 10 ms 线性流回退模式 (sweep_mode = 1) 验证 */
+    reset_env();
+    RasterSessionCfg_t lin_cfg = {
+        .job_id = 3U, .total_rows = 1U, .rpm = 60U, .max_permille = 400U,
+        .overscan_um = 3000UL, .backlash_um = 0UL, .sweep_mode = RASTER_SWEEP_LINEAR_10MS
+    };
+    assert(RasterEngine_Begin(&lin_cfg) == PRINT_RESULT_OK);
+    RasterRowHeader_t lin_row = {
+        .job_id = 3U, .row_id = 1U, .y_um = 10000, .x0_um = 10000,
+        .pw_um = 200UL, .npix = 16U, .dir = 0U, .fmt = RASTER_FMT_BINARY_1BIT
+    };
+    assert(RasterEngine_SubmitRow(&lin_row, "FFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(RasterEngine_FinishInput(3U) == PRINT_RESULT_OK);
+    for (unsigned step = 0U; step < 150U; step++)
+    {
+        step_10ms(1U);
+        RasterEngine_GetPrintStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED && g_laser_pm == 0U && g_move_calls > 10U);
+
+    /* 5. 行中暂停与恢复（绝不重烧已曝光像素）与硬故障瞬时灭光 */
+    reset_env();
+    g_cur_x_mm = 17.0f; g_cur_y_mm = 40.0f;
+    RasterSessionCfg_t pr_cfg = {
+        .job_id = 4U, .total_rows = 1U, .rpm = 60U, .max_permille = 600U,
+        .overscan_um = 3000UL, .backlash_um = 0UL, .sweep_mode = RASTER_SWEEP_SINGLE_SHOT
+    };
+    assert(RasterEngine_Begin(&pr_cfg) == PRINT_RESULT_OK);
+    /* 100 px * 0.4 mm = 40 mm 宽行，L->R 扫描 [20, 60] mm */
+    char wide_hex[101];
+    memset(wide_hex, 'F', 100U);
+    wide_hex[100] = '\0';
+    RasterRowHeader_t pr_row = {
+        .job_id = 4U, .row_id = 1U, .y_um = 40000, .x0_um = 20000,
+        .pw_um = 400UL, .npix = 100U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    assert(RasterEngine_SubmitRow(&pr_row, wide_hex, &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(RasterEngine_FinishInput(4U) == PRINT_RESULT_OK);
+    /* 跳过 25 ms settle + 走 500 ms 到 x ~= 37 mm 处暂停 */
+    step_10ms(55U);
+    assert(g_cur_x_mm > 30.0f && g_cur_x_mm < 50.0f && g_laser_pm > 0U);
+    assert(RasterEngine_Pause(4U) == PRINT_RESULT_OK);
+    assert(g_laser_pm == 0U);
+    float paused_x = g_cur_x_mm;
+    step_10ms(15U);
+    RasterEngine_GetPrintStatus(&st);
+    assert(st.state == PRINT_STATE_PAUSED);
+    unsigned log_after_pause = g_burn_cnt;
+
+    assert(RasterEngine_Resume(4U) == PRINT_RESULT_OK);
+    for (unsigned step = 0U; step < 300U; step++)
+    {
+        step_10ms(1U);
+        RasterEngine_GetPrintStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED);
+    /* 恢复后重新过冲加速扫过 [20, paused_x] 期间激光必须被屏蔽为 0，仅在 paused_x 之后重新出光 */
+    uint8_t saw_resume_burn = 0U;
+    for (unsigned i = log_after_pause; i < g_burn_cnt; i++)
+    {
+        if (g_burn_log[i].pm > 0U)
+        {
+            assert(g_burn_log[i].x_mm >= paused_x - 0.6f);
+            saw_resume_burn = 1U;
+        }
+    }
+    assert(saw_resume_burn == 1U);
+
+    /* 硬故障立即关 ISR 灭光、永不复活 */
+    reset_env();
+    pr_cfg.job_id = 5U;
+    pr_row.job_id = 5U;
+    g_cur_x_mm = 17.0f; g_cur_y_mm = 40.0f;
+    assert(RasterEngine_Begin(&pr_cfg) == PRINT_RESULT_OK);
+    assert(RasterEngine_SubmitRow(&pr_row, wide_hex, &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(RasterEngine_FinishInput(5U) == PRINT_RESULT_OK);
+    step_10ms(30U);
+    assert(g_laser_pm > 0U);
+    RasterEngine_NotifyFault(PRINT_FAULT_OVER_TEMP, "OVER_TEMP");
+    assert(g_laser_pm == 0U && g_stop_calls == 1U);
+    step_10ms(30U);
+    assert(g_laser_pm == 0U);
+    RasterEngine_GetPrintStatus(&st);
+    assert(st.state == PRINT_STATE_FAULT && st.fault_code == (uint32_t)PRINT_FAULT_OVER_TEMP);
+
+    puts("raster_engine: 16-row ring, binary/16-level gray multi-chunk, 1kHz sub-pixel PWM, backlash align, linear fallback, pause mask & faults passed");
+    return 0;
+}

@@ -383,8 +383,8 @@ HAL_StatusTypeDef Emm42Motor_Enable(MotorId_t id, uint8_t enable)
     return Emm42Motor_EnableDirect(id, enable);
 }
 
-HAL_StatusTypeDef Emm42Motor_MovePulses(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc,
-                                        uint32_t pulses, uint8_t is_absolute)
+static HAL_StatusTypeDef MovePulsesInternal(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc,
+                                            uint32_t pulses, uint8_t is_absolute, uint8_t queue_only)
 {
     if (id >= MOTOR_COUNT)
     {
@@ -417,7 +417,23 @@ HAL_StatusTypeDef Emm42Motor_MovePulses(MotorId_t id, uint8_t dir, uint16_t rpm,
     uint16_t len = EmmProto_PackPosPulses(cmd, obj->state.protocol, obj->state.addr,
                                           hw_dir, rpm, acc, pulses,
                                           obj->state.pulses_per_rev, is_absolute);
+    if (queue_only != 0U)
+    {
+        return BspUart_EnqueueOnly(obj->uart_ch, cmd, len);
+    }
     return BspUart_SendBlocking(obj->uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_MovePulses(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc,
+                                        uint32_t pulses, uint8_t is_absolute)
+{
+    return MovePulsesInternal(id, dir, rpm, acc, pulses, is_absolute, 0U);
+}
+
+HAL_StatusTypeDef Emm42Motor_QueueMovePulses(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc,
+                                             uint32_t pulses, uint8_t is_absolute)
+{
+    return MovePulsesInternal(id, dir, rpm, acc, pulses, is_absolute, 1U);
 }
 
 HAL_StatusTypeDef Emm42Motor_MoveAngleDeg(MotorId_t id, uint8_t dir, float angle_deg,
@@ -531,6 +547,20 @@ HAL_StatusTypeDef Emm42Motor_ReadStatusFlags(MotorId_t id)
     uint8_t cmd[4];
     uint16_t len = EmmProto_PackReadFlags(cmd, s_motors[id].state.addr);
     return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ReadStatusFlagsAsync(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[4];
+    uint16_t len = EmmProto_PackReadFlags(cmd, s_motors[id].state.addr);
+    return BspUart_SendAsyncIT(s_motors[id].uart_ch, cmd, len);
+}
+
+uint8_t Emm42Motor_IsInPosition(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT) return 1U;
+    return s_motors[id].state.in_position_flag;
 }
 
 HAL_StatusTypeDef Emm42Motor_ReadPhaseCurrent(MotorId_t id)

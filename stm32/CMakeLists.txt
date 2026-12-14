@@ -58,6 +58,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 
     # 实时打印队列与执行器层 (App/print)
     App/print/print_control.c
+    App/print/raster_engine.c
 
     # 通信与遥测层 (App/comm)
     App/comm/host_link.c

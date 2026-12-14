@@ -39,6 +39,13 @@ int32_t CoreXYKin_RoundToInt32(float val);
 CoordHoldDir_t CoreXYKin_NearestOctant(float ux, float uy);
 void CoreXYKin_DirToUnitVec(CoordHoldDir_t dir, float rem_ux, float rem_uy,
                             float *out_ux, float *out_uy);
+float CoreXYKin_MotorSpeedScale(float ux, float uy);
+
+/* Emm42 V5.0 原生加减速曲线时间与实时位移/速度正演（供光栅/矢量单次长目标 0xFD 共用） */
+uint32_t CoreXYKin_CalcCurveMoveTimeMs(float motor_dist_mm, uint16_t dom_rpm, uint8_t acc);
+void     CoreXYKin_EvalCurveState(float elapsed_ms, float total_dist_mm, float total_ms,
+                                  float cruise_v_mms, float t_acc_ms,
+                                  float *out_dist_mm, float *out_vel_mms);
 
 /* 编码器绝对零点同步与位置变动通知（返回 1 表示 0.1mm 显示值变化） */
 uint8_t CoreXYKin_CheckCoordDispChanged(void);

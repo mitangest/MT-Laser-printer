@@ -100,6 +100,124 @@ void CoreXYKin_DirToUnitVec(CoordHoldDir_t dir, float rem_ux, float rem_uy,
     }
 }
 
+float CoreXYKin_MotorSpeedScale(float ux, float uy)
+{
+    float s1 = fabsf(ux - uy);
+    float s2 = fabsf(ux + uy);
+    float s  = (s1 > s2) ? s1 : s2;
+    return (s > 0.01f) ? s : 1.0f;
+}
+
+uint32_t CoreXYKin_CalcCurveMoveTimeMs(float motor_dist_mm, uint16_t dom_rpm, uint8_t acc)
+{
+    if ((motor_dist_mm <= 0.0f) || (dom_rpm == 0U))
+    {
+        return 0U;
+    }
+    float v_mm_ms = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    float total_ms;
+    if (acc == 0U)
+    {
+        total_ms = motor_dist_mm / v_mm_ms;
+    }
+    else
+    {
+        float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)dom_rpm;
+        if (motor_dist_mm >= (v_mm_ms * t_acc_ms))
+        {
+            total_ms = (motor_dist_mm / v_mm_ms) + t_acc_ms;
+        }
+        else
+        {
+            total_ms = 2.0f * sqrtf((motor_dist_mm * t_acc_ms) / v_mm_ms);
+        }
+    }
+    return (uint32_t)(total_ms + 0.999f);
+}
+
+void CoreXYKin_EvalCurveState(float elapsed_ms, float total_dist_mm, float total_ms,
+                              float cruise_v_mms, float t_acc_ms,
+                              float *out_dist_mm, float *out_vel_mms)
+{
+    if ((total_dist_mm <= 0.0f) || (total_ms <= 0.0f) || (cruise_v_mms <= 0.0f))
+    {
+        if (out_dist_mm != NULL) *out_dist_mm = total_dist_mm;
+        if (out_vel_mms != NULL) *out_vel_mms = 0.0f;
+        return;
+    }
+    if (elapsed_ms <= 0.0f)
+    {
+        if (out_dist_mm != NULL) *out_dist_mm = 0.0f;
+        if (out_vel_mms != NULL) *out_vel_mms = (t_acc_ms <= 0.01f) ? cruise_v_mms : 0.0f;
+        return;
+    }
+    if (elapsed_ms >= total_ms)
+    {
+        if (out_dist_mm != NULL) *out_dist_mm = total_dist_mm;
+        if (out_vel_mms != NULL) *out_vel_mms = 0.0f;
+        return;
+    }
+
+    float v_mm_ms = cruise_v_mms * 0.001f;
+    float dist    = 0.0f;
+    float vel_mms = 0.0f;
+
+    if (t_acc_ms <= 0.01f)
+    {
+        dist    = v_mm_ms * elapsed_ms;
+        vel_mms = cruise_v_mms;
+    }
+    else
+    {
+        float half_t = 0.5f * total_ms;
+        float a_mm_ms2 = v_mm_ms / t_acc_ms; /* mm / ms^2 */
+        if (t_acc_ms >= half_t)
+        {
+            /* 三角加减速剖面（短段未达巡航即减速） */
+            if (elapsed_ms <= half_t)
+            {
+                dist    = 0.5f * a_mm_ms2 * elapsed_ms * elapsed_ms;
+                vel_mms = (a_mm_ms2 * elapsed_ms) * 1000.0f;
+            }
+            else
+            {
+                float tr = total_ms - elapsed_ms;
+                dist    = total_dist_mm - (0.5f * a_mm_ms2 * tr * tr);
+                vel_mms = (a_mm_ms2 * tr) * 1000.0f;
+            }
+        }
+        else
+        {
+            /* 标准梯形加减速剖面：匀加速 -> 恒速巡航 -> 匀减速 */
+            if (elapsed_ms <= t_acc_ms)
+            {
+                dist    = 0.5f * a_mm_ms2 * elapsed_ms * elapsed_ms;
+                vel_mms = (a_mm_ms2 * elapsed_ms) * 1000.0f;
+            }
+            else if (elapsed_ms >= (total_ms - t_acc_ms))
+            {
+                float tr = total_ms - elapsed_ms;
+                dist    = total_dist_mm - (0.5f * a_mm_ms2 * tr * tr);
+                vel_mms = (a_mm_ms2 * tr) * 1000.0f;
+            }
+            else
+            {
+                float d_acc = 0.5f * v_mm_ms * t_acc_ms;
+                dist    = d_acc + (v_mm_ms * (elapsed_ms - t_acc_ms));
+                vel_mms = cruise_v_mms;
+            }
+        }
+    }
+
+    if (dist < 0.0f) dist = 0.0f;
+    if (dist > total_dist_mm) dist = total_dist_mm;
+    if (vel_mms < 0.0f) vel_mms = 0.0f;
+    if (vel_mms > cruise_v_mms) vel_mms = cruise_v_mms;
+
+    if (out_dist_mm != NULL) *out_dist_mm = dist;
+    if (out_vel_mms != NULL) *out_vel_mms = vel_mms;
+}
+
 uint8_t CoreXYKin_CheckCoordDispChanged(void)
 {
     int32_t disp_x10 = CoreXYKin_RoundToInt32(s_kin.cur_x_mm * 10.0f);
@@ -213,17 +331,36 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
 
     uint16_t rpm1 = rpm;
     uint16_t rpm2 = rpm;
+    uint8_t  acc1 = acc;
+    uint8_t  acc2 = acc;
     if ((abs_dp1 > 0U) && (abs_dp2 > 0U))
     {
         if (abs_dp1 > abs_dp2)
         {
             rpm2 = (uint16_t)((((float)rpm * (float)abs_dp2) / (float)abs_dp1) + 0.5f);
             if (rpm2 == 0U) rpm2 = 1U;
+            if (acc > 0U)
+            {
+                /* 同步从电机加速斜率使 (256-acc2)*rpm2 == (256-acc1)*rpm1，保证任意斜角直线在加减速段不弯弧 */
+                float delta2 = ((float)(256U - (uint32_t)acc) * (float)rpm1) / (float)rpm2;
+                int32_t a2   = 256 - (int32_t)(delta2 + 0.5f);
+                if (a2 < 1)   a2 = 1;
+                if (a2 > 255) a2 = 255;
+                acc2 = (uint8_t)a2;
+            }
         }
         else if (abs_dp2 > abs_dp1)
         {
             rpm1 = (uint16_t)((((float)rpm * (float)abs_dp1) / (float)abs_dp2) + 0.5f);
             if (rpm1 == 0U) rpm1 = 1U;
+            if (acc > 0U)
+            {
+                float delta1 = ((float)(256U - (uint32_t)acc) * (float)rpm2) / (float)rpm1;
+                int32_t a1   = 256 - (int32_t)(delta1 + 0.5f);
+                if (a1 < 1)   a1 = 1;
+                if (a1 > 255) a1 = 255;
+                acc1 = (uint8_t)a1;
+            }
         }
     }
 
@@ -234,30 +371,35 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
 
     HAL_StatusTypeDef r1 = HAL_OK;
     HAL_StatusTypeDef r2 = HAL_OK;
-    uint8_t sent_any     = 0U;
+    uint8_t send1 = ((force_send != 0U) || (abs_dp1 > 0U)) ? 1U : 0U;
+    uint8_t send2 = ((force_send != 0U) || (abs_dp2 > 0U)) ? 1U : 0U;
+    uint8_t queued1 = 0U;
+    uint8_t queued2 = 0U;
 
-    if ((force_send != 0U) || (abs_dp1 > 0U))
+    /* 先将双电机 0xFD 帧装入各自串口环，再由 BspUart_KickDualTx 亚微秒级同时发射，消除 CoreXY 双轴相位差 */
+    if (send1 != 0U)
     {
-        r1 = Emm42Motor_MovePulses(MOTOR_1, dir1, rpm1, acc, mag1, 1U);
+        r1 = Emm42Motor_QueueMovePulses(MOTOR_1, dir1, rpm1, acc1, mag1, 1U);
         if (r1 == HAL_OK)
         {
             s_kin.last_cmd_abs_p[MOTOR_1] = target_p1;
-            sent_any                      = 1U;
+            queued1                       = 1U;
         }
     }
 
-    if ((force_send != 0U) || (abs_dp2 > 0U))
+    if (send2 != 0U)
     {
-        r2 = Emm42Motor_MovePulses(MOTOR_2, dir2, rpm2, acc, mag2, 1U);
+        r2 = Emm42Motor_QueueMovePulses(MOTOR_2, dir2, rpm2, acc2, mag2, 1U);
         if (r2 == HAL_OK)
         {
             s_kin.last_cmd_abs_p[MOTOR_2] = target_p2;
-            sent_any                      = 1U;
+            queued2                       = 1U;
         }
     }
 
-    if (sent_any != 0U)
+    if ((queued1 != 0U) || (queued2 != 0U))
     {
+        BspUart_KickDualTx(BSP_UART_M1, BSP_UART_M2);
         s_last_tx_ms = HAL_GetTick();
         s_has_tx_ts  = 1U;
     }

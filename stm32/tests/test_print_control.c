@@ -1,4 +1,4 @@
-/* STM32 实时打印队列、前瞻规划、40W 速度联动动态 PWM、暂停续打、欠载与硬故障全路径宿主机单测 */
+/* STM32 精准闭环矢量打印引擎全路径宿主机单测（含单次 0xFD 曲线、到位闭环、阻尼稳态窗、1 kHz ISR 与零前瞻微曲线） */
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -15,13 +15,19 @@ static uint16_t g_rt_rpm = 0U;
 static uint8_t  g_z_busy = 0U;
 static uint32_t g_z_done_at_ms = 0U;
 static float    g_z_target_mm = 0.0f;
+static uint8_t  g_xy_in_pos = 1U;
+static uint8_t  g_xy_delay_inpos_ticks = 0U;
 static unsigned g_stop_calls = 0U;
 static unsigned g_move_xy_calls = 0U;
+static unsigned g_move_curve_calls = 0U;
+static unsigned g_poll_flags_calls = 0U;
 static unsigned g_z_goto_calls = 0U;
+static unsigned g_isr_laser_writes = 0U;
+static uint8_t  g_last_curve_acc = 0U;
 static char     g_evt_log[1024];
 
-/* 记录轨迹采样用于断言动态 PWM 与暂停续打不重放 */
-#define MAX_SAMPLES 2048U
+/* 记录轨迹采样用于断言动态 PWM、零前瞻与暂停续打不重放 */
+#define MAX_SAMPLES 4096U
 typedef struct {
     uint32_t t_ms;
     float    x_mm;
@@ -41,6 +47,23 @@ static void stub_get_pos_um(int32_t *x, int32_t *y, int32_t *z)
     if (x) *x = g_pos_x_um;
     if (y) *y = g_pos_y_um;
     if (z) *z = g_pos_z_um;
+}
+static void stub_sync_pos_mm(float cx, float cy)
+{
+    g_cur_x_mm = cx;
+    g_cur_y_mm = cy;
+    g_pos_x_um = (int32_t)lroundf(cx * 1000.0f);
+    g_pos_y_um = (int32_t)lroundf(cy * 1000.0f);
+    if (g_sample_cnt < MAX_SAMPLES)
+    {
+        g_samples[g_sample_cnt].x_mm      = cx;
+        g_samples[g_sample_cnt].y_mm      = cy;
+        g_samples[g_sample_cnt].look_x_mm = cx;
+        g_samples[g_sample_cnt].look_y_mm = cy;
+        g_samples[g_sample_cnt].rpm       = g_rt_rpm;
+        g_samples[g_sample_cnt].laser     = g_laser_permille;
+        g_sample_cnt++;
+    }
 }
 static uint8_t stub_move_xy(float cx, float cy, float lx, float ly, uint16_t rpm, uint8_t force_send)
 {
@@ -62,6 +85,28 @@ static uint8_t stub_move_xy(float cx, float cy, float lx, float ly, uint16_t rpm
     }
     return 1U;
 }
+static uint8_t stub_move_xy_curve(float tx, float ty, uint16_t rpm, uint8_t acc, uint8_t force_send)
+{
+    (void)tx; (void)ty; (void)rpm; (void)force_send;
+    g_move_curve_calls++;
+    g_last_curve_acc = acc;
+    g_xy_in_pos = (g_xy_delay_inpos_ticks == 0U) ? 1U : 0U;
+    return 1U;
+}
+static uint8_t stub_is_xy_in_pos(void) { return g_xy_in_pos; }
+static void stub_poll_xy_flags(void)
+{
+    g_poll_flags_calls++;
+    if (g_xy_delay_inpos_ticks > 0U)
+    {
+        g_xy_delay_inpos_ticks--;
+        if (g_xy_delay_inpos_ticks == 0U) g_xy_in_pos = 1U;
+    }
+    else
+    {
+        g_xy_in_pos = 1U;
+    }
+}
 static uint8_t stub_start_z_goto(float z_mm, uint16_t rpm, uint32_t now_ms)
 {
     (void)rpm;
@@ -76,7 +121,8 @@ static void stub_stop_all(uint32_t now_ms)
 {
     (void)now_ms;
     g_stop_calls++;
-    g_z_busy = 0U;
+    g_z_busy    = 0U;
+    g_xy_in_pos = 1U;
 }
 static void stub_set_laser(uint16_t permille)
 {
@@ -85,6 +131,11 @@ static void stub_set_laser(uint16_t permille)
     {
         g_samples[g_sample_cnt - 1U].laser = permille;
     }
+}
+static void stub_set_laser_isr(uint16_t permille)
+{
+    g_isr_laser_writes++;
+    g_laser_permille = permille;
 }
 static void stub_set_fan(uint8_t enabled) { g_fan_en = enabled; }
 static void stub_update_rpm(uint16_t rpm) { g_rt_rpm = rpm; }
@@ -101,24 +152,30 @@ static void stub_notify_urgent(void) {}
 
 static void reset_env(void)
 {
-    g_interlock_ok   = 1U;
-    g_pos_x_um       = 0;
-    g_pos_y_um       = 0;
-    g_pos_z_um       = 0;
-    g_cur_x_mm       = 0.0f;
-    g_cur_y_mm       = 0.0f;
-    g_cur_z_mm       = 0.0f;
-    g_laser_permille = 0U;
-    g_fan_en         = 0U;
-    g_rt_rpm         = 0U;
-    g_z_busy         = 0U;
-    g_z_done_at_ms   = 0U;
-    g_z_target_mm    = 0.0f;
-    g_stop_calls     = 0U;
-    g_move_xy_calls  = 0U;
-    g_z_goto_calls   = 0U;
-    g_evt_log[0]     = '\0';
-    g_sample_cnt     = 0U;
+    g_interlock_ok         = 1U;
+    g_pos_x_um             = 0;
+    g_pos_y_um             = 0;
+    g_pos_z_um             = 0;
+    g_cur_x_mm             = 0.0f;
+    g_cur_y_mm             = 0.0f;
+    g_cur_z_mm             = 0.0f;
+    g_laser_permille       = 0U;
+    g_fan_en               = 0U;
+    g_rt_rpm               = 0U;
+    g_z_busy               = 0U;
+    g_z_done_at_ms         = 0U;
+    g_z_target_mm          = 0.0f;
+    g_xy_in_pos            = 1U;
+    g_xy_delay_inpos_ticks = 0U;
+    g_stop_calls           = 0U;
+    g_move_xy_calls        = 0U;
+    g_move_curve_calls     = 0U;
+    g_poll_flags_calls     = 0U;
+    g_z_goto_calls         = 0U;
+    g_isr_laser_writes     = 0U;
+    g_last_curve_acc       = 0U;
+    g_evt_log[0]           = '\0';
+    g_sample_cnt           = 0U;
 
     PrintControlHooks_t hooks = {
         .check_interlock    = stub_check_interlock,
@@ -131,7 +188,12 @@ static void reset_env(void)
         .set_fan            = stub_set_fan,
         .update_rt_rpm      = stub_update_rpm,
         .notify_event       = stub_notify_event,
-        .notify_urgent      = stub_notify_urgent
+        .notify_urgent      = stub_notify_urgent,
+        .sync_pos_mm        = stub_sync_pos_mm,
+        .move_xy_curve      = stub_move_xy_curve,
+        .is_xy_in_position  = stub_is_xy_in_pos,
+        .poll_xy_flags      = stub_poll_xy_flags,
+        .set_laser_isr      = stub_set_laser_isr
     };
     PrintControl_SetHooks(&hooks);
     PrintControl_Init();
@@ -142,6 +204,25 @@ static void tick_10ms(uint32_t *t_ms, unsigned count)
     for (unsigned i = 0U; i < count; i++)
     {
         *t_ms += 10U;
+        if (g_z_busy && (*t_ms >= g_z_done_at_ms))
+        {
+            g_z_busy   = 0U;
+            g_cur_z_mm = g_z_target_mm;
+            g_pos_z_um = (int32_t)lroundf(g_cur_z_mm * 1000.0f);
+        }
+        PrintControl_Tick(*t_ms);
+    }
+}
+
+static void tick_10ms_with_isr(uint32_t *t_ms, unsigned count)
+{
+    for (unsigned i = 0U; i < count; i++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            *t_ms += 1U;
+            PrintControl_Isr1kHz();
+        }
         if (g_z_busy && (*t_ms >= g_z_done_at_ms))
         {
             g_z_busy   = 0U;
@@ -173,12 +254,12 @@ int main(void)
     g_interlock_ok = 0U;
     PrintJob_t job = { .job_id = 1U, .total_segments = 4U };
     assert(PrintControl_Begin(&job) == PRINT_RESULT_INTERLOCK);
-    assert(g_move_xy_calls == 0U && g_laser_permille == 0U);
+    assert(g_move_xy_calls == 0U && g_move_curve_calls == 0U && g_laser_permille == 0U);
 
     /* 2. 参数、行程边界（含 Z < -55.5 mm）与零长/带光 Z/3D 严格拒绝 */
     g_interlock_ok = 1U;
     assert(PrintControl_Begin(&job) == PRINT_RESULT_OK);
-    assert(PrintControl_Begin(&job) == PRINT_RESULT_OK); /* 相同 Begin 幂等 */
+    assert(PrintControl_Begin(&job) == PRINT_RESULT_OK);
     PrintJob_t job2 = { .job_id = 2U, .total_segments = 4U };
     assert(PrintControl_Begin(&job2) == PRINT_RESULT_BUSY);
 
@@ -210,7 +291,6 @@ int main(void)
         PrintSegment_t s = make_seg(10U, i, (int32_t)(i * 1000U), 0, 0, 30000U, 400U, 1U);
         assert(PrintControl_Submit(&s) == PRINT_RESULT_OK);
     }
-    /* 未达到 16 段预填充门槛前，Start 必须拒绝 */
     assert(PrintControl_Start(10U) == PRINT_RESULT_BAD_STATE);
 
     for (uint32_t i = 16U; i <= 64U; i++)
@@ -221,13 +301,11 @@ int main(void)
     PrintControl_GetStatus(&st);
     assert(st.accepted_segment_id == 64U && st.queue_free == 0U);
 
-    /* 第 65 段队满拒绝，绝不推进 accepted_segment_id */
     PrintSegment_t seg65 = make_seg(10U, 65U, 65000, 0, 0, 30000U, 400U, 1U);
     assert(PrintControl_Submit(&seg65) == PRINT_RESULT_QUEUE_FULL);
     PrintControl_GetStatus(&st);
     assert(st.accepted_segment_id == 64U && st.queue_free == 0U);
 
-    /* 重复提交 #64 同内容幂等返回 OK；篡改激光功率返回 SEQUENCE 冲突；跳号 #66 返回 SEQUENCE */
     PrintSegment_t seg64_dup = make_seg(10U, 64U, 64000, 0, 0, 30000U, 400U, 1U);
     assert(PrintControl_Submit(&seg64_dup) == PRINT_RESULT_OK);
     PrintSegment_t seg64_bad = make_seg(10U, 64U, 64000, 0, 0, 30000U, 401U, 1U);
@@ -235,15 +313,15 @@ int main(void)
     PrintSegment_t seg66_skip = make_seg(10U, 66U, 66000, 0, 0, 30000U, 400U, 1U);
     assert(PrintControl_Submit(&seg66_skip) == PRINT_RESULT_SEQUENCE);
 
-    /* 4. 连续 90° 拐角速度联动动态 PWM、激光开关边界零拖烧、Z 换层段与末段到位稳态窗 */
+    /* 4. 90° 拐角单次 0xFD 曲线直达 + 40W 动态 PWM + 激光边界零拖烧 + Z 换层 + 末段稳态窗 */
     reset_env();
     PrintJob_t job_corner = { .job_id = 20U, .total_segments = 4U };
     assert(PrintControl_Begin(&job_corner) == PRINT_RESULT_OK);
     assert(PrintControl_SetMinPower(160U) == PRINT_RESULT_OK);
-    PrintSegment_t c1 = make_seg(20U, 1U, 20000, 0, 0, 40000U, 800U, 1U);      /* (0,0)->(20,0) 出光 80% */
-    PrintSegment_t c2 = make_seg(20U, 2U, 20000, 20000, 0, 40000U, 800U, 1U);  /* (20,0)->(20,20) 90°拐角出光 */
-    PrintSegment_t c3 = make_seg(20U, 3U, 0, 20000, 0, 50000U, 0U, 1U);        /* (20,20)->(0,20) 空移关光 */
-    PrintSegment_t c4 = make_seg(20U, 4U, 0, 20000, -12500, 6000U, 0U, 1U);    /* Z 换层至 -12.5 mm */
+    PrintSegment_t c1 = make_seg(20U, 1U, 20000, 0, 0, 40000U, 800U, 1U);
+    PrintSegment_t c2 = make_seg(20U, 2U, 20000, 20000, 0, 40000U, 800U, 1U);
+    PrintSegment_t c3 = make_seg(20U, 3U, 0, 20000, 0, 50000U, 0U, 1U);
+    PrintSegment_t c4 = make_seg(20U, 4U, 0, 20000, -12500, 6000U, 0U, 1U);
     assert(PrintControl_Submit(&c1) == PRINT_RESULT_OK);
     assert(PrintControl_Submit(&c2) == PRINT_RESULT_OK);
     assert(PrintControl_Submit(&c3) == PRINT_RESULT_OK);
@@ -270,13 +348,11 @@ int main(void)
         }
         if ((st.completed_segment_id == 2U) && (st.active_segment_id == 0U))
         {
-            /* 激光出光段到空移段边界必须立即关光 */
             assert(g_laser_permille == 0U);
             saw_c2_boundary_off = 1U;
         }
         if ((st.completed_segment_id == 4U) && (st.state == PRINT_STATE_RUNNING))
         {
-            /* 末段完成后进入 60 ms 稳态窗，激光必为 0，尚未宣告 COMPLETED */
             assert(g_laser_permille == 0U);
             saw_settling_before_done = 1U;
         }
@@ -285,13 +361,15 @@ int main(void)
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 4U);
     assert(g_laser_permille == 0U && g_fan_en == 1U && g_z_goto_calls == 1U);
+    /* 核心防抖断言：3 段 XY 直线/空移仅发射 3 次单次长目标 0xFD（零 100 Hz 碎步发射！） */
+    assert(g_move_curve_calls == 3U && g_move_xy_calls == 0U && g_last_curve_acc == PRINT_VEC_CURVE_ACC);
     assert(fabsf(g_cur_z_mm - (-12.5f)) < 0.01f);
-    assert(max_cruise_pwm >= 750U && min_corner_pwm >= 160U && min_corner_pwm < 500U); /* 拐角动态降功率生效 */
+    assert(max_cruise_pwm >= 750U && min_corner_pwm >= 160U && min_corner_pwm < 500U);
     assert(saw_c2_boundary_off == 1U);
     assert(saw_settling_before_done == 1U);
     assert(strstr(g_evt_log, "PRINT_DONE:JOB=20,DONE=4;") != NULL);
 
-    /* 5. 反复暂停/恢复：暂停立即关光并保留未曝光剩余子段，恢复后绝不重放已曝光路径 */
+    /* 5. 单次长目标中途反复暂停/恢复：瞬时关光、锁存已走进度、续打绝不重烧已曝光段 */
     reset_env();
     PrintJob_t job_pr = { .job_id = 30U, .total_segments = 1U };
     assert(PrintControl_Begin(&job_pr) == PRINT_RESULT_OK);
@@ -301,17 +379,16 @@ int main(void)
     assert(PrintControl_Start(30U) == PRINT_RESULT_OK);
 
     now = 3000U;
-    tick_10ms(&now, 60U); /* 走约 15 mm */
+    tick_10ms(&now, 60U);
     assert(g_cur_x_mm > 10.0f && g_cur_x_mm < 30.0f && g_laser_permille > 0U);
     assert(PrintControl_Pause(30U) == PRINT_RESULT_OK);
-    assert(g_laser_permille == 0U); /* 暂停命令瞬间关光 */
+    assert(g_laser_permille == 0U);
     tick_10ms(&now, 30U);
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_PAUSED && g_laser_permille == 0U);
     float paused_x1 = g_cur_x_mm;
     unsigned sample_idx_after_p1 = g_sample_cnt;
 
-    /* 第一次恢复后，所有新曝光采样点 X 坐标严格 >= paused_x1，绝不回退重烧 */
     assert(PrintControl_Resume(30U) == PRINT_RESULT_OK);
     tick_10ms(&now, 50U);
     for (unsigned k = sample_idx_after_p1; k < g_sample_cnt; k++)
@@ -322,7 +399,6 @@ int main(void)
         }
     }
 
-    /* 第二次暂停/恢复并打完剩余轨迹 */
     assert(PrintControl_Pause(30U) == PRINT_RESULT_OK);
     assert(g_laser_permille == 0U);
     tick_10ms(&now, 30U);
@@ -344,12 +420,7 @@ int main(void)
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && fabsf(g_cur_x_mm - 60.0f) < 0.01f && g_laser_permille == 0U);
 
-    /* 6. 队列欠载：瞬时关光转 PAUSED 并报 PRINT_UNDERRUN，绝不自发恢复，补段后手动 Resume 完结 */
-    reset_env();
-    PrintJob_t job_ur = { .job_id = 40U, .total_segments = 2U };
-    assert(PrintControl_Begin(&job_ur) == PRINT_RESULT_OK);
-    PrintSegment_t u1 = make_seg(40U, 1U, 10000, 0, 0, 40000U, 500U, 1U);
-    /* total=2, min_prefill=2，先提交 2 段中第 1 段不行 -> 测 total=18 预填充 16 段后不调 FinishInput 触发欠载 */
+    /* 6. 连续平滑微线段（零前瞻 1:1 跟随）与队列欠载暂停 */
     reset_env();
     PrintJob_t job_ur18 = { .job_id = 41U, .total_segments = 18U };
     assert(PrintControl_Begin(&job_ur18) == PRINT_RESULT_OK);
@@ -361,15 +432,21 @@ int main(void)
     assert(PrintControl_Start(41U) == PRINT_RESULT_OK);
     now = 4000U;
     tick_10ms(&now, 120U);
+    /* 验证所有连续微曲线流采样严格满足零前瞻 (look_x == cur_x, look_y == cur_y) */
+    assert(g_move_xy_calls > 10U);
+    for (unsigned k = 0U; k < g_sample_cnt; k++)
+    {
+        assert(fabsf(g_samples[k].look_x_mm - g_samples[k].x_mm) < 0.001f);
+        assert(fabsf(g_samples[k].look_y_mm - g_samples[k].y_mm) < 0.001f);
+    }
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_PAUSED && st.completed_segment_id == 16U && g_laser_permille == 0U);
     assert(strstr(g_evt_log, "PRINT_UNDERRUN:JOB=41,SEG=16;") != NULL);
-    /* 持续空转也不得自发恢复 */
     tick_10ms(&now, 50U);
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_PAUSED && g_laser_permille == 0U);
-    /* 补齐最后 2 段 + FinishInput + Resume -> 完整收尾 */
-    u1 = make_seg(41U, 17U, 17000, 0, 0, 40000U, 500U, 1U);
+
+    PrintSegment_t u1 = make_seg(41U, 17U, 17000, 0, 0, 40000U, 500U, 1U);
     PrintSegment_t u2 = make_seg(41U, 18U, 18000, 0, 0, 40000U, 500U, 1U);
     assert(PrintControl_Submit(&u1) == PRINT_RESULT_OK);
     assert(PrintControl_Submit(&u2) == PRINT_RESULT_OK);
@@ -397,13 +474,11 @@ int main(void)
     assert(st.state == PRINT_STATE_FAULT && st.fault_code == (uint32_t)PRINT_FAULT_OVER_TEMP);
     assert(st.queue_free == PRINT_QUEUE_CAPACITY && st.active_segment_id == 0U);
     assert(strstr(g_evt_log, "PRINT_FAULT:OVER_TEMP;") != NULL);
-    /* Fault 后 Resume 必须拒绝，Tick 不得复活 */
     assert(PrintControl_Resume(50U) == PRINT_RESULT_BAD_STATE);
     tick_10ms(&now, 50U);
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_FAULT && g_laser_permille == 0U);
 
-    /* Abort 同样立即关光并清空队列 */
     reset_env();
     PrintJob_t job_ab = { .job_id = 51U, .total_segments = 2U };
     assert(PrintControl_Begin(&job_ab) == PRINT_RESULT_OK);
@@ -419,6 +494,46 @@ int main(void)
     assert(st.state == PRINT_STATE_ABORTED && st.queue_free == PRINT_QUEUE_CAPACITY);
     assert(PrintControl_Resume(51U) == PRINT_RESULT_BAD_STATE);
 
-    puts("print_control: 64-slot queue, idempotency/conflict, bounds/Z-55.5, corner dynamic PWM, laser boundary, Z-layer, pause/resume, underrun, settle & faults passed");
+    /* 8. 空移到位 0x3A 闭环确认 + 25 ms 阻尼稳态窗（绝不提前开光） + TIM6 1 kHz ISR 动态调光 */
+    reset_env();
+    g_xy_delay_inpos_ticks = 1U; /* 模拟电机到位需 1 次 0x3A 轮询确认 */
+    PrintJob_t job_isr = { .job_id = 60U, .total_segments = 2U };
+    assert(PrintControl_Begin(&job_isr) == PRINT_RESULT_OK);
+    PrintSegment_t r1 = make_seg(60U, 1U, 30000, 10000, 0, 60000U, 0U, 1U);   /* 空移至 (30,10) */
+    PrintSegment_t r2 = make_seg(60U, 2U, 50000, 10000, 0, 40000U, 600U, 1U); /* 雕刻至 (50,10) */
+    assert(PrintControl_Submit(&r1) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&r2) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(60U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(60U) == PRINT_RESULT_OK);
+
+    now = 6000U;
+    uint32_t rapid_done_ms = 0U;
+    uint32_t first_laser_on_ms = 0U;
+    for (unsigned step = 0U; step < 250U; step++)
+    {
+        tick_10ms_with_isr(&now, 1U);
+        PrintControl_GetStatus(&st);
+        if ((st.completed_segment_id == 0U) && (g_laser_permille != 0U))
+        {
+            assert(!"Laser MUST stay strictly OFF during rapid travel");
+        }
+        if ((st.completed_segment_id == 1U) && (rapid_done_ms == 0U))
+        {
+            rapid_done_ms = now;
+        }
+        if ((g_laser_permille > 0U) && (first_laser_on_ms == 0U))
+        {
+            first_laser_on_ms = now;
+        }
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 2U);
+    assert(g_move_curve_calls == 2U && g_poll_flags_calls >= 1U);
+    assert(rapid_done_ms > 0U && first_laser_on_ms >= rapid_done_ms + PRINT_RAPID_SETTLE_MS);
+    assert(g_isr_laser_writes > 400U); /* 1 kHz ISR 精确驱动单次曲线调光 */
+    assert(g_laser_permille == 0U);
+
+    puts("print_control: 64-slot queue, single-shot 0xFD curve, in-pos settle, 1kHz ISR PWM, zero-lookahead micro-curve, pause/resume, underrun & faults passed");
     return 0;
 }

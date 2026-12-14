@@ -1,9 +1,9 @@
 /**
  * @file    print_control.h
- * @brief   STM32 实时打印队列、前瞻衔接规划、40W 速度联动动态调光与硬安全执行契约
+ * @brief   STM32 精准闭环矢量打印引擎（64 段规划队列 + 单次长目标 0xFD 曲线直达 + 零前瞻微曲线流 + 1 kHz 动态 PWM）
  *
- * 保留全部既定 C 接口与数据结构，扩展故障码枚举、最小动态功率配置与硬件钩子注入，
- * 既支持 STM32 FreeRTOS 10 ms 运动环实时驱动，也支持宿主机独立单元测试全路径验证。
+ * 保留全部既定 C 接口与数据结构，扩展单次曲线直达、到位闭环确认、机械阻尼稳态窗与 TIM6 1 kHz 中断调光，
+ * 既支持 STM32 FreeRTOS 10 ms 运动环 + 1 kHz TIM6 中断实时驱动，也支持宿主机独立单元测试全路径验证。
  */
 #ifndef PRINT_CONTROL_H
 #define PRINT_CONTROL_H
@@ -20,6 +20,10 @@ extern "C" {
 #define PRINT_MIN_FEED_UM_S         500UL     /* 0.5 mm/s 最小合法路径速度 */
 #define PRINT_MAX_FEED_UM_S         100000UL  /* 100.0 mm/s 最大合法路径速度 */
 #define PRINT_FINAL_SETTLE_MS       60U       /* 末段完成后机械到位稳定窗 (ms) */
+#define PRINT_RAPID_SETTLE_MS       25U       /* 空移到位后开光前机械阻尼稳定窗 (ms) */
+#define PRINT_CORNER_SETTLE_MS      15U       /* 锐角 (>35°) 拐角机械阻尼稳定窗 (ms) */
+#define PRINT_VEC_CURVE_ACC         228U      /* 矢量单次长目标 0xFD 曲线加减速档位 (1.4 ms/RPM) */
+#define PRINT_INPOS_WAIT_MAX_MS     120U      /* 闭环到位标志 in_position_flag 等待上限 (ms) */
 
 typedef enum {
     PRINT_RESULT_OK = 0,
@@ -97,6 +101,14 @@ typedef struct {
     void     (*update_rt_rpm)(uint16_t rpm);
     void     (*notify_event)(const char *code, const char *detail);
     void     (*notify_urgent)(void);
+
+    /* 精准闭环矢量引擎扩展钩子（可为 NULL，未注册时自动兼容回退至 move_xy_abs） */
+    void     (*sync_pos_mm)(float cur_x_mm, float cur_y_mm);
+    uint8_t  (*move_xy_curve)(float target_x_mm, float target_y_mm,
+                              uint16_t rpm, uint8_t acc, uint8_t force_send);
+    uint8_t  (*is_xy_in_position)(void);
+    void     (*poll_xy_flags)(void);
+    void     (*set_laser_isr)(uint16_t permille);
 } PrintControlHooks_t;
 
 /* 核心生命周期与流控执行接口 */
@@ -112,10 +124,12 @@ PrintResult_t PrintControl_FinishInput(uint32_t job_id);
 void PrintControl_Abort(void);
 void PrintControl_GetStatus(PrintStatus_t *status);
 void PrintControl_Tick(uint32_t now_ms);
+void PrintControl_Isr1kHz(void);
 
 /* 扩展状态、40W 动态功率底限与外部硬故障注入接口 */
 uint8_t PrintControl_IsActive(void);
 uint8_t PrintControl_IsExecuting(void);
+uint8_t PrintControl_IsPollingFlags(void);
 PrintResult_t PrintControl_SetMinPower(uint16_t min_power_permille);
 void PrintControl_NotifyFault(PrintFaultCode_t fault, const char *detail);
 const char *PrintControl_StateName(PrintState_t state);

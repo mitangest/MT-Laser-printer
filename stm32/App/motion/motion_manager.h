@@ -15,6 +15,7 @@ extern "C" {
 #include "app_types.h"
 #include "main.h"
 #include "print_control.h"
+#include "raster_engine.h"
 
 typedef struct
 {
@@ -70,6 +71,15 @@ void          Motion_PrintGetStatus(PrintStatus_t *out);
 PrintResult_t Motion_PrintSetMinPower(uint16_t min_power_permille);
 void          Motion_PrintNotifyFault(PrintFaultCode_t fault, const char *detail);
 uint8_t       Motion_PrintIsActive(void);
+
+/* 硬件光栅扫描引擎接口（线程安全，复用 PRINT_PAUSE/RESUME/ABORT/STAT 与遥测） */
+PrintResult_t Motion_RasterBegin(const RasterSessionCfg_t *cfg);
+PrintResult_t Motion_RasterSubmitRow(const RasterRowHeader_t *hdr, const char *hex_data,
+                                     uint8_t *out_row_done, uint16_t *out_received_px);
+PrintResult_t Motion_RasterSubmitRowCont(uint32_t job_id, uint32_t row_id, uint16_t offset_px,
+                                         const char *hex_data,
+                                         uint8_t *out_row_done, uint16_t *out_received_px);
+PrintResult_t Motion_RasterFinishInput(uint32_t job_id);
 
 /* 弱光瞄准与 SHT4x 过温保护协同接口 */
 void          Motion_ClearAim(void);

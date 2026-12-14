@@ -302,6 +302,8 @@ static void sim_motors_tick_1ms(void)
 HAL_StatusTypeDef BspUart_SendBlocking(BspUartCh_t ch, const uint8_t *buf, uint16_t len) { handle_tx(ch, buf, len); return HAL_OK; }
 HAL_StatusTypeDef BspUart_SendUrgent(BspUartCh_t ch, const uint8_t *buf, uint16_t len) { handle_tx(ch, buf, len); return HAL_OK; }
 HAL_StatusTypeDef BspUart_SendAsyncIT(BspUartCh_t ch, const uint8_t *buf, uint16_t len) { handle_tx(ch, buf, len); return HAL_OK; }
+HAL_StatusTypeDef BspUart_EnqueueOnly(BspUartCh_t ch, const uint8_t *buf, uint16_t len) { handle_tx(ch, buf, len); return HAL_OK; }
+void BspUart_KickDualTx(BspUartCh_t ch1, BspUartCh_t ch2) { (void)ch1; (void)ch2; }
 HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t ms) { (void)ch; (void)ms; return HAL_OK; }
 uint8_t BspUart_IsTxReady(BspUartCh_t ch) { (void)ch; return 1U; }
 void BspUart_EnsureRxArmed(BspUartCh_t ch) { (void)ch; }
@@ -324,6 +326,7 @@ static void on_evt(const char *code, const char *detail)
 static void on_urgent(void) { urgent_cnt++; }
 static void on_laser_off(void) { sim_laser_permille = 0U; laser_off_cnt++; }
 static void on_set_laser(uint16_t permille) { sim_laser_permille = permille; if (permille == 0U) laser_off_cnt++; }
+HAL_StatusTypeDef BspReservedIO_SetLaserDuty(uint16_t permille) { on_set_laser(permille); return HAL_OK; }
 static void on_set_fan(uint8_t enabled) { sim_fan_en = enabled; }
 
 static void step_all(uint32_t ms)

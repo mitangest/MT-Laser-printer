@@ -27,6 +27,9 @@ HAL_StatusTypeDef Emm42Motor_Enable(MotorId_t id, uint8_t enable);
 HAL_StatusTypeDef Emm42Motor_EnableDirect(MotorId_t id, uint8_t enable);
 HAL_StatusTypeDef Emm42Motor_MovePulses(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc,
                                         uint32_t pulses, uint8_t is_absolute);
+/* 仅将位置模式 0xFD 帧装入串口发送队列（配合 BspUart_KickDualTx 实现 CoreXY 双轴同步启动） */
+HAL_StatusTypeDef Emm42Motor_QueueMovePulses(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc,
+                                             uint32_t pulses, uint8_t is_absolute);
 HAL_StatusTypeDef Emm42Motor_MoveAngleDeg(MotorId_t id, uint8_t dir, float angle_deg,
                                           uint16_t rpm, uint8_t acc, uint8_t is_absolute);
 HAL_StatusTypeDef Emm42Motor_SetVelocity(MotorId_t id, uint8_t dir, uint16_t rpm, uint8_t acc);
@@ -37,6 +40,8 @@ HAL_StatusTypeDef Emm42Motor_ToggleRun(MotorId_t id);
 
 /* 查询与辅助命令 */
 HAL_StatusTypeDef Emm42Motor_ReadStatusFlags(MotorId_t id);
+HAL_StatusTypeDef Emm42Motor_ReadStatusFlagsAsync(MotorId_t id);
+uint8_t           Emm42Motor_IsInPosition(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ReadPhaseCurrent(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ReadSpeed(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ReadPosition(MotorId_t id);

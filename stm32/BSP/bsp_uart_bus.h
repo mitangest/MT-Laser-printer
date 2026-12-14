@@ -53,6 +53,12 @@ HAL_StatusTypeDef BspUart_SendUrgent(BspUartCh_t ch, const uint8_t *buf, uint16_
 /* 非阻塞 DMA 发送（用于串口异步发送，队列空间不足立即返回 HAL_BUSY） */
 HAL_StatusTypeDef BspUart_SendAsyncIT(BspUartCh_t ch, const uint8_t *buf, uint16_t len);
 
+/* 仅将数据帧装入发送环形队列而不立即触发 DMA（配合 BspUart_KickDualTx 实现双路亚微秒同步发射） */
+HAL_StatusTypeDef BspUart_EnqueueOnly(BspUartCh_t ch, const uint8_t *buf, uint16_t len);
+
+/* 在极短关中断临界区内同时启动两路独立硬件串口 TX DMA，将 CoreXY 双轴启动相位差压至 < 2 us */
+void BspUart_KickDualTx(BspUartCh_t ch1, BspUartCh_t ch2);
+
 /* 等待指定通道 TX DMA 队列全部发送完成 */
 HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t timeout_ms);
 

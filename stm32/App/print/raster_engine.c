@@ -1,0 +1,1400 @@
+/**
+  ******************************************************************************
+  * @file    raster_engine.c
+  * @brief   STM32 硬件光栅扫描引擎实现（16 行静态环缓冲 + 单次 0xFD FOC 扫描 + 1 kHz 亚像素调光）
+  ******************************************************************************
+  */
+
+#include "raster_engine.h"
+#include "app_config.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#if defined(__arm__) || defined(__thumb__)
+#include "main.h"
+#define RASTER_IRQ_SAVE(pm)    do { (pm) = __get_PRIMASK(); __disable_irq(); } while (0)
+#define RASTER_IRQ_RESTORE(pm) do { if ((pm) == 0UL) { __enable_irq(); } } while (0)
+#else
+#define RASTER_IRQ_SAVE(pm)    do { (pm) = 0UL; (void)(pm); } while (0)
+#define RASTER_IRQ_RESTORE(pm) do { (void)(pm); } while (0)
+#endif
+
+#define RASTER_MAX_X_UM       ((int32_t)(COREXY_MAX_X_MM * 1000.0f + 0.5f))
+#define RASTER_MAX_Y_UM       ((int32_t)(COREXY_MAX_Y_MM * 1000.0f + 0.5f))
+#define RASTER_PREFILL_ROWS   4U
+#define RASTER_UART_ALIGN_MS  1U /* 13B 0xFD @ 115200bps 串口传输耗时约 1.13 ms */
+
+typedef enum
+{
+    RASTER_PH_IDLE = 0U,
+    RASTER_PH_WAIT_ROWS,
+    RASTER_PH_ROW_RAPID,
+    RASTER_PH_ROW_SETTLE,
+    RASTER_PH_ROW_SWEEP,
+    RASTER_PH_SETTLE_PAUSE,
+    RASTER_PH_SETTLE_DONE
+} RasterPhase_t;
+
+typedef struct
+{
+    uint32_t row_id;
+    float    y_mm;
+    float    x0_mm;
+    float    x1_mm;
+    float    pw_mm;
+    uint16_t npix;
+    uint8_t  dir; /* 0=L->R, 1=R->L */
+    uint8_t  pix[RASTER_ROW_NIBBLE_BYTES];
+} RasterRowSlot_t;
+
+typedef struct
+{
+    RasterHooks_t      hooks;
+
+    PrintState_t       state;
+    RasterPhase_t      phase;
+    RasterSessionCfg_t cfg;
+    float              overscan_mm;
+    float              backlash_mm;
+    uint32_t           accepted_row_id;
+    uint32_t           completed_row_id;
+    uint32_t           fault_code;
+    uint8_t            input_closed;
+
+    /* 多包拼装暂存槽（用于宽行 ENG_ROW + ENG_CONT） */
+    RasterRowSlot_t    staging;
+    uint8_t            staging_active;
+    uint8_t            staging_fmt;
+    uint16_t           staging_rx_px;
+
+    /* 上一行已提交摘要（用于首包重发幂等校验） */
+    uint32_t           last_acc_row_id;
+    int32_t            last_acc_y_um;
+    int32_t            last_acc_x0_um;
+    uint32_t           last_acc_pw_um;
+    uint16_t           last_acc_npix;
+    uint8_t            last_acc_dir;
+
+    /* 16 行静态环形队列 */
+    RasterRowSlot_t    queue[RASTER_QUEUE_CAP];
+    uint16_t           q_head;
+    uint16_t           q_tail;
+    uint16_t           q_count;
+
+    /* 当前执行行 */
+    RasterRowSlot_t    active;
+    uint8_t            has_active;
+    uint8_t            resume_mask_active;
+    uint16_t           resume_skip_px; /* 暂停续打时屏蔽已烧像素，绝不重复曝光 */
+
+    /* 运动与计时状态 */
+    float              cur_x_mm;
+    float              cur_y_mm;
+    float              sweep_start_x;
+    float              sweep_end_x;
+    float              sweep_dist_mm;
+    uint8_t            sweep_acc;
+    uint32_t           phase_start_ms;
+    uint32_t           phase_est_ms;
+    uint32_t           last_tick_ms;
+    uint8_t            tick_primed;
+    uint8_t            inpos_polled;
+
+    /* TIM6 1 kHz ISR 共享亚像素激光调制状态（由临界区保护） */
+    volatile uint8_t   isr_armed;
+    volatile uint8_t   isr_mode;          /* 0=曲线正演, 1=线性10ms插值 */
+    volatile uint8_t   isr_delay_ms;      /* 串口帧发射对齐延迟 */
+    volatile uint32_t  isr_elapsed_ms;
+    volatile float     isr_start_x;
+    volatile float     isr_dir_sign;
+    volatile float     isr_sweep_dist;
+    volatile float     isr_total_ms;
+    volatile float     isr_v_mm_ms;
+    volatile float     isr_t_acc_ms;
+    volatile float     isr_bcomp_mm;
+    volatile float     isr_lin_x_mm;
+    volatile float     isr_lin_dx_per_ms;
+    volatile uint16_t  isr_max_pm;
+    volatile uint8_t   isr_resume_mask;
+    volatile uint16_t  isr_resume_skip_px;
+} RasterCtx_t;
+
+static RasterCtx_t s_r;
+
+/* ======================== 内部钩子转发与曲线数学 ======================== */
+
+static uint8_t HookCheckInterlock(void)
+{
+    return (s_r.hooks.check_interlock != NULL) ? s_r.hooks.check_interlock() : 1U;
+}
+
+static void HookGetCurrentPosUm(int32_t *x_um, int32_t *y_um, int32_t *z_um)
+{
+    if (s_r.hooks.get_current_pos_um != NULL)
+    {
+        s_r.hooks.get_current_pos_um(x_um, y_um, z_um);
+    }
+    else
+    {
+        if (x_um != NULL) *x_um = 0;
+        if (y_um != NULL) *y_um = 0;
+        if (z_um != NULL) *z_um = 0;
+    }
+}
+
+static void HookSyncPos(float cur_x, float cur_y)
+{
+    if (s_r.hooks.sync_pos_mm != NULL)
+    {
+        s_r.hooks.sync_pos_mm(cur_x, cur_y);
+    }
+}
+
+static uint8_t HookMoveXYCurve(float tx, float ty, uint16_t rpm, uint8_t acc, uint8_t force_send)
+{
+    if (s_r.hooks.move_xy_curve != NULL)
+    {
+        return s_r.hooks.move_xy_curve(tx, ty, rpm, acc, force_send);
+    }
+    return 1U;
+}
+
+static uint8_t HookIsXYInPosition(void)
+{
+    return (s_r.hooks.is_xy_in_position != NULL) ? s_r.hooks.is_xy_in_position() : 1U;
+}
+
+static void HookPollXYFlags(void)
+{
+    if (s_r.hooks.poll_xy_flags != NULL)
+    {
+        s_r.hooks.poll_xy_flags();
+    }
+}
+
+static void HookStopAllMotors(uint32_t now_ms)
+{
+    if (s_r.hooks.stop_all_motors != NULL)
+    {
+        s_r.hooks.stop_all_motors(now_ms);
+    }
+}
+
+static void HookSetLaser(uint16_t permille)
+{
+    if (s_r.hooks.set_laser != NULL)
+    {
+        s_r.hooks.set_laser(permille);
+    }
+    else if (s_r.hooks.set_laser_isr != NULL)
+    {
+        s_r.hooks.set_laser_isr(permille);
+    }
+}
+
+static void HookSetLaserIsr(uint16_t permille)
+{
+    if (s_r.hooks.set_laser_isr != NULL)
+    {
+        s_r.hooks.set_laser_isr(permille);
+    }
+    else if (s_r.hooks.set_laser != NULL)
+    {
+        s_r.hooks.set_laser(permille);
+    }
+}
+
+static void HookSetFan(uint8_t enabled)
+{
+    if (s_r.hooks.set_fan != NULL)
+    {
+        s_r.hooks.set_fan(enabled);
+    }
+}
+
+static void HookUpdateRtRpm(uint16_t rpm)
+{
+    if (s_r.hooks.update_rt_rpm != NULL)
+    {
+        s_r.hooks.update_rt_rpm(rpm);
+    }
+}
+
+static void HookNotifyEvent(const char *code, const char *detail)
+{
+    if (s_r.hooks.notify_event != NULL)
+    {
+        s_r.hooks.notify_event(code, detail);
+    }
+}
+
+static void HookNotifyUrgent(void)
+{
+    if (s_r.hooks.notify_urgent != NULL)
+    {
+        s_r.hooks.notify_urgent();
+    }
+}
+
+/* 原子解除 ISR 武装并立即灭光（在急停/暂停/故障/段尾必须先关 ISR 再关 CCR4） */
+static void DisarmIsrAndLaserOff(void)
+{
+    uint32_t pm;
+    RASTER_IRQ_SAVE(pm);
+    s_r.isr_armed = 0U;
+    RASTER_IRQ_RESTORE(pm);
+    HookSetLaser(0U);
+}
+
+static float CalcMotorScale(float ux, float uy)
+{
+    float s1 = fabsf(ux - uy);
+    float s2 = fabsf(ux + uy);
+    float s  = (s1 > s2) ? s1 : s2;
+    return (s > 0.01f) ? s : 1.0f;
+}
+
+static uint32_t CalcCurveMoveMs(float motor_dist_mm, uint16_t dom_rpm, uint8_t acc)
+{
+    if ((motor_dist_mm <= 0.0f) || (dom_rpm == 0U))
+    {
+        return 0U;
+    }
+    float v_mm_ms = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    float total_ms;
+    if (acc == 0U)
+    {
+        total_ms = motor_dist_mm / v_mm_ms;
+    }
+    else
+    {
+        float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)dom_rpm;
+        if (motor_dist_mm >= (v_mm_ms * t_acc_ms))
+        {
+            total_ms = (motor_dist_mm / v_mm_ms) + t_acc_ms;
+        }
+        else
+        {
+            total_ms = 2.0f * sqrtf((motor_dist_mm * t_acc_ms) / v_mm_ms);
+        }
+    }
+    return (uint32_t)(total_ms + 0.999f);
+}
+
+static float EvalTrapDist(float elapsed_ms, float total_dist_mm, float total_ms,
+                          float v_mm_ms, float t_acc_ms)
+{
+    if ((elapsed_ms <= 0.0f) || (total_dist_mm <= 0.0f) || (total_ms <= 0.0f))
+    {
+        return 0.0f;
+    }
+    if (elapsed_ms >= total_ms)
+    {
+        return total_dist_mm;
+    }
+    if (t_acc_ms <= 0.01f)
+    {
+        float d = v_mm_ms * elapsed_ms;
+        return (d > total_dist_mm) ? total_dist_mm : d;
+    }
+
+    float half_t   = 0.5f * total_ms;
+    float a_mm_ms2 = v_mm_ms / t_acc_ms;
+    float dist     = 0.0f;
+    if (t_acc_ms >= half_t)
+    {
+        if (elapsed_ms <= half_t)
+        {
+            dist = 0.5f * a_mm_ms2 * elapsed_ms * elapsed_ms;
+        }
+        else
+        {
+            float tr = total_ms - elapsed_ms;
+            dist = total_dist_mm - (0.5f * a_mm_ms2 * tr * tr);
+        }
+    }
+    else
+    {
+        if (elapsed_ms <= t_acc_ms)
+        {
+            dist = 0.5f * a_mm_ms2 * elapsed_ms * elapsed_ms;
+        }
+        else if (elapsed_ms >= (total_ms - t_acc_ms))
+        {
+            float tr = total_ms - elapsed_ms;
+            dist = total_dist_mm - (0.5f * a_mm_ms2 * tr * tr);
+        }
+        else
+        {
+            dist = (0.5f * v_mm_ms * t_acc_ms) + (v_mm_ms * (elapsed_ms - t_acc_ms));
+        }
+    }
+    if (dist < 0.0f) dist = 0.0f;
+    if (dist > total_dist_mm) dist = total_dist_mm;
+    return dist;
+}
+
+static int8_t HexVal(char c)
+{
+    if ((c >= '0') && (c <= '9')) return (int8_t)(c - '0');
+    if ((c >= 'A') && (c <= 'F')) return (int8_t)(c - 'A' + 10);
+    if ((c >= 'a') && (c <= 'f')) return (int8_t)(c - 'a' + 10);
+    return -1;
+}
+
+static void SetPixelNibble(uint8_t *buf, uint16_t px, uint8_t nib)
+{
+    uint16_t idx = (uint16_t)(px >> 1);
+    if ((px & 1U) == 0U)
+    {
+        buf[idx] = (uint8_t)((buf[idx] & 0x0FU) | ((nib & 0x0FU) << 4));
+    }
+    else
+    {
+        buf[idx] = (uint8_t)((buf[idx] & 0xF0U) | (nib & 0x0FU));
+    }
+}
+
+static uint8_t GetPixelNibble(const uint8_t *buf, uint16_t px)
+{
+    uint8_t b = buf[px >> 1];
+    return ((px & 1U) == 0U) ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
+}
+
+/* 解析一段 HEX 像素串写入 dst->pix，返回实际写入像素数，格式非法返回 -1 */
+static int32_t DecodeHexChunk(RasterRowSlot_t *dst, uint8_t fmt, uint16_t start_px, const char *hex_data)
+{
+    if ((dst == NULL) || (hex_data == NULL) || (hex_data[0] == '\0'))
+    {
+        return -1;
+    }
+
+    uint16_t px = start_px;
+    const char *p = hex_data;
+    while (*p != '\0')
+    {
+        int8_t hv = HexVal(*p++);
+        if (hv < 0)
+        {
+            return -1;
+        }
+        if (fmt == (uint8_t)RASTER_FMT_BINARY_1BIT)
+        {
+            /* 1 hex 字符编码 4 个二值像素（MSB 优先），末字符允许低位补 0 填充 */
+            for (int8_t bit = 3; bit >= 0; bit--)
+            {
+                if (px >= dst->npix)
+                {
+                    break;
+                }
+                uint8_t nib = (((uint8_t)hv >> bit) & 0x01U) ? 15U : 0U;
+                SetPixelNibble(dst->pix, px++, nib);
+            }
+            if ((px >= dst->npix) && (*p != '\0'))
+            {
+                return -1; /* 超出声明像素长度的冗余字符 */
+            }
+        }
+        else
+        {
+            if (px >= dst->npix)
+            {
+                return -1;
+            }
+            SetPixelNibble(dst->pix, px++, (uint8_t)hv);
+        }
+    }
+
+    return (int32_t)(px - start_px);
+}
+
+/* 根据当前行过冲区物理余量自适应选择 Emm42 曲线加减速档位，确保在首像素前完成加速 */
+static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t rpm)
+{
+    float v_mm_ms = ((float)rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    if ((v_mm_ms <= 0.0001f) || (rpm == 0U))
+    {
+        return RASTER_SWEEP_CURVE_ACC;
+    }
+
+    /* 默认 acc=236 (delta=20 -> 1.0 ms/RPM)，若边际过冲窄（贴近机床边缘）则自动收紧加速窗 */
+    uint32_t target_delta = 256U - (uint32_t)RASTER_SWEEP_CURVE_ACC;
+    if (avail_margin_mm > 0.25f)
+    {
+        float t_acc_max = (1.7f * avail_margin_mm) / v_mm_ms;
+        float delta_max = t_acc_max / (0.05f * (float)rpm);
+        if (delta_max < (float)target_delta)
+        {
+            int32_t d = (int32_t)delta_max;
+            if (d < 8) d = 8; /* acc <= 248 (0.4 ms/RPM)，兼顾防冲击与窄边际 */
+            target_delta = (uint32_t)d;
+        }
+    }
+    else
+    {
+        target_delta = 8U;
+    }
+    if (target_delta > 46U) target_delta = 46U; /* acc >= 210 */
+    return (uint8_t)(256U - target_delta);
+}
+
+static void PrepareActiveRowGeometry(void)
+{
+    float x0 = s_r.active.x0_mm;
+    float x1 = s_r.active.x1_mm;
+    float ov = s_r.overscan_mm;
+    float bl = s_r.backlash_mm;
+
+    /* R->L 扫描时物理激光头滞后 motor_x + backlash，故左端额外预留 backlash 确保末像素不截断 */
+    float left_x  = x0 - ov - ((s_r.active.dir != 0U) ? bl : 0.0f);
+    float right_x = x1 + ov;
+    if (left_x < 0.0f) left_x = 0.0f;
+    if (right_x > COREXY_MAX_X_MM) right_x = COREXY_MAX_X_MM;
+
+    if (s_r.active.dir == 0U)
+    {
+        s_r.sweep_start_x = left_x;
+        s_r.sweep_end_x   = right_x;
+    }
+    else
+    {
+        s_r.sweep_start_x = right_x;
+        s_r.sweep_end_x   = left_x;
+    }
+    s_r.sweep_dist_mm = fabsf(s_r.sweep_end_x - s_r.sweep_start_x);
+
+    float margin_in  = (s_r.active.dir == 0U) ? (x0 - left_x) : (right_x - x1);
+    float margin_out = (s_r.active.dir == 0U) ? (right_x - x1) : (x0 - left_x);
+    float min_margin = (margin_in < margin_out) ? margin_in : margin_out;
+    s_r.sweep_acc    = SelectSweepCurveAcc(min_margin, s_r.cfg.rpm);
+}
+
+static uint8_t StartRowRapid(uint32_t now_ms)
+{
+    DisarmIsrAndLaserOff();
+    HookSetFan(1U);
+    PrepareActiveRowGeometry();
+
+    float dx   = s_r.sweep_start_x - s_r.cur_x_mm;
+    float dy   = s_r.active.y_mm   - s_r.cur_y_mm;
+    float dist = sqrtf((dx * dx) + (dy * dy));
+
+    s_r.phase_start_ms = now_ms;
+    s_r.inpos_polled   = 0U;
+
+    if (dist < 0.01f)
+    {
+        /* 已位于过冲起点，直接进入短机械稳定窗 */
+        s_r.cur_x_mm = s_r.sweep_start_x;
+        s_r.cur_y_mm = s_r.active.y_mm;
+        HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
+        s_r.phase = RASTER_PH_ROW_SETTLE;
+        return 1U;
+    }
+
+    float ux = dx / dist;
+    float uy = dy / dist;
+    float mscale = CalcMotorScale(ux, uy);
+    uint16_t rapid_rpm = s_r.cfg.rpm;
+    if (rapid_rpm < 90U) rapid_rpm = 90U;
+    if (rapid_rpm > RASTER_RAPID_MAX_RPM) rapid_rpm = RASTER_RAPID_MAX_RPM;
+    float dom_rpm_f = (float)rapid_rpm * mscale;
+    if (dom_rpm_f > (float)RASTER_MAX_RPM) dom_rpm_f = (float)RASTER_MAX_RPM;
+    uint16_t dom_rpm = (uint16_t)(dom_rpm_f + 0.5f);
+    if (dom_rpm < RASTER_MIN_RPM) dom_rpm = RASTER_MIN_RPM;
+
+    if (HookMoveXYCurve(s_r.sweep_start_x, s_r.active.y_mm, dom_rpm, RASTER_RAPID_CURVE_ACC, 1U) == 0U)
+    {
+        RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_RAPID_TX");
+        return 0U;
+    }
+
+    s_r.phase_est_ms = CalcCurveMoveMs(dist * mscale, dom_rpm, RASTER_RAPID_CURVE_ACC);
+    HookUpdateRtRpm(dom_rpm);
+    s_r.phase = RASTER_PH_ROW_RAPID;
+    return 1U;
+}
+
+static uint8_t EnterRowSweep(uint32_t now_ms)
+{
+    HookSetFan(1U);
+    s_r.phase_start_ms = now_ms;
+    s_r.inpos_polled   = 0U;
+    s_r.cur_x_mm       = s_r.sweep_start_x;
+    s_r.cur_y_mm       = s_r.active.y_mm;
+    HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
+
+    float dir_sign = (s_r.active.dir == 0U) ? 1.0f : -1.0f;
+    float v_mm_ms  = ((float)s_r.cfg.rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    float bcomp    = (s_r.active.dir != 0U) ? s_r.backlash_mm : 0.0f;
+
+    if (s_r.cfg.sweep_mode == (uint8_t)RASTER_SWEEP_SINGLE_SHOT)
+    {
+        uint32_t total_ms = CalcCurveMoveMs(s_r.sweep_dist_mm, s_r.cfg.rpm, s_r.sweep_acc);
+        if (total_ms < 1U) total_ms = 1U;
+        float t_acc_ms = (float)(256U - (uint32_t)s_r.sweep_acc) * 0.05f * (float)s_r.cfg.rpm;
+
+        if (HookMoveXYCurve(s_r.sweep_end_x, s_r.active.y_mm, s_r.cfg.rpm, s_r.sweep_acc, 1U) == 0U)
+        {
+            RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_SWEEP_TX");
+            return 0U;
+        }
+        s_r.phase_est_ms = total_ms;
+        HookUpdateRtRpm(s_r.cfg.rpm);
+
+        /* 临界区原子武装 1 kHz TIM6 亚像素激光调制器 */
+        uint32_t pm;
+        RASTER_IRQ_SAVE(pm);
+        s_r.isr_mode           = (uint8_t)RASTER_SWEEP_SINGLE_SHOT;
+        s_r.isr_delay_ms       = RASTER_UART_ALIGN_MS;
+        s_r.isr_elapsed_ms     = 0UL;
+        s_r.isr_start_x        = s_r.sweep_start_x;
+        s_r.isr_dir_sign       = dir_sign;
+        s_r.isr_sweep_dist     = s_r.sweep_dist_mm;
+        s_r.isr_total_ms       = (float)total_ms;
+        s_r.isr_v_mm_ms        = v_mm_ms;
+        s_r.isr_t_acc_ms       = t_acc_ms;
+        s_r.isr_bcomp_mm       = bcomp;
+        s_r.isr_max_pm         = s_r.cfg.max_permille;
+        s_r.isr_resume_mask    = s_r.resume_mask_active;
+        s_r.isr_resume_skip_px = s_r.resume_skip_px;
+        s_r.isr_armed          = 1U;
+        RASTER_IRQ_RESTORE(pm);
+    }
+    else
+    {
+        /* 10 ms 线性流回退模式（零前瞻绝对脉冲跟随，与 lc 方案行为一致） */
+        s_r.phase_est_ms = (uint32_t)((s_r.sweep_dist_mm / v_mm_ms) + 0.999f);
+        HookUpdateRtRpm(s_r.cfg.rpm);
+
+        uint32_t pm;
+        RASTER_IRQ_SAVE(pm);
+        s_r.isr_mode           = (uint8_t)RASTER_SWEEP_LINEAR_10MS;
+        s_r.isr_delay_ms       = 0U;
+        s_r.isr_elapsed_ms     = 0UL;
+        s_r.isr_start_x        = s_r.sweep_start_x;
+        s_r.isr_dir_sign       = dir_sign;
+        s_r.isr_bcomp_mm       = bcomp;
+        s_r.isr_lin_x_mm       = s_r.sweep_start_x;
+        s_r.isr_lin_dx_per_ms  = dir_sign * v_mm_ms;
+        s_r.isr_max_pm         = s_r.cfg.max_permille;
+        s_r.isr_resume_mask    = s_r.resume_mask_active;
+        s_r.isr_resume_skip_px = s_r.resume_skip_px;
+        s_r.isr_armed          = 1U;
+        RASTER_IRQ_RESTORE(pm);
+    }
+
+    s_r.phase = RASTER_PH_ROW_SWEEP;
+    return 1U;
+}
+
+static uint8_t PopNextRow(void)
+{
+    if (s_r.q_count == 0U)
+    {
+        return 0U;
+    }
+    s_r.active             = s_r.queue[s_r.q_head];
+    s_r.q_head             = (uint16_t)((s_r.q_head + 1U) % RASTER_QUEUE_CAP);
+    s_r.q_count--;
+    s_r.has_active         = 1U;
+    s_r.resume_mask_active = 0U;
+    s_r.resume_skip_px     = 0U;
+    return 1U;
+}
+
+static uint16_t EvalPixelPowerAtX(float x_mm)
+{
+    float eff_x = x_mm + s_r.isr_bcomp_mm;
+    if ((eff_x < s_r.active.x0_mm) || (eff_x >= s_r.active.x1_mm))
+    {
+        return 0U;
+    }
+    int32_t px = (int32_t)((eff_x - s_r.active.x0_mm) / s_r.active.pw_mm);
+    if (px < 0) px = 0;
+    if (px >= (int32_t)s_r.active.npix) px = (int32_t)s_r.active.npix - 1;
+
+    if (s_r.isr_resume_mask != 0U)
+    {
+        if ((s_r.active.dir == 0U) && ((uint16_t)px <= s_r.isr_resume_skip_px))
+        {
+            return 0U;
+        }
+        if ((s_r.active.dir != 0U) && ((uint16_t)px >= s_r.isr_resume_skip_px))
+        {
+            return 0U;
+        }
+    }
+
+    uint8_t nib = GetPixelNibble(s_r.active.pix, (uint16_t)px);
+    if (nib == 0U)
+    {
+        return 0U;
+    }
+    uint32_t pm = (((uint32_t)nib * (uint32_t)s_r.isr_max_pm) + 7UL) / 15UL;
+    if (pm > 1000UL) pm = 1000UL;
+    return (uint16_t)pm;
+}
+
+static void EnterPausedState(uint32_t row_ref)
+{
+    DisarmIsrAndLaserOff();
+    HookUpdateRtRpm(0U);
+    s_r.state = PRINT_STATE_PAUSED;
+    s_r.phase = RASTER_PH_IDLE;
+
+    char detail[48];
+    (void)snprintf(detail, sizeof(detail), "JOB=%lu,SEG=%lu",
+                   (unsigned long)s_r.cfg.job_id, (unsigned long)row_ref);
+    HookNotifyEvent("PRINT_PAUSED", detail);
+    HookNotifyUrgent();
+}
+
+/* ======================== 公共生命周期与流控接口 ======================== */
+
+void RasterEngine_Init(void)
+{
+    RasterHooks_t saved = s_r.hooks;
+    uint32_t pm;
+    RASTER_IRQ_SAVE(pm);
+    s_r.isr_armed = 0U;
+    RASTER_IRQ_RESTORE(pm);
+
+    memset(&s_r, 0, sizeof(s_r));
+    s_r.hooks = saved;
+    s_r.state = PRINT_STATE_IDLE;
+    s_r.phase = RASTER_PH_IDLE;
+    HookSetLaser(0U);
+}
+
+void RasterEngine_SetHooks(const RasterHooks_t *hooks)
+{
+    if (hooks != NULL)
+    {
+        s_r.hooks = *hooks;
+    }
+    else
+    {
+        memset(&s_r.hooks, 0, sizeof(s_r.hooks));
+    }
+}
+
+uint8_t RasterEngine_IsActive(void)
+{
+    return ((s_r.state == PRINT_STATE_BUFFERING) ||
+            (s_r.state == PRINT_STATE_RUNNING)   ||
+            (s_r.state == PRINT_STATE_PAUSING)   ||
+            (s_r.state == PRINT_STATE_PAUSED)) ? 1U : 0U;
+}
+
+uint8_t RasterEngine_IsExecuting(void)
+{
+    return ((s_r.state == PRINT_STATE_RUNNING) ||
+            (s_r.state == PRINT_STATE_PAUSING)) ? 1U : 0U;
+}
+
+uint8_t RasterEngine_IsSweeping(void)
+{
+    return ((s_r.state == PRINT_STATE_RUNNING) &&
+            (s_r.phase == RASTER_PH_ROW_SWEEP)) ? 1U : 0U;
+}
+
+uint8_t RasterEngine_IsPollingFlags(void)
+{
+    return ((s_r.state == PRINT_STATE_RUNNING) &&
+            ((s_r.phase == RASTER_PH_ROW_RAPID) || (s_r.phase == RASTER_PH_ROW_SWEEP)) &&
+            (s_r.inpos_polled != 0U)) ? 1U : 0U;
+}
+
+PrintResult_t RasterEngine_Begin(const RasterSessionCfg_t *cfg)
+{
+    if ((cfg == NULL) ||
+        (cfg->job_id == 0UL) ||
+        (cfg->total_rows == 0UL) ||
+        (cfg->rpm < RASTER_MIN_RPM) || (cfg->rpm > RASTER_MAX_RPM) ||
+        (cfg->max_permille == 0U) || (cfg->max_permille > 1000U) ||
+        (cfg->overscan_um < RASTER_MIN_OVERSCAN_UM) || (cfg->overscan_um > RASTER_MAX_OVERSCAN_UM) ||
+        (cfg->backlash_um > RASTER_MAX_BACKLASH_UM) ||
+        (cfg->sweep_mode > (uint8_t)RASTER_SWEEP_LINEAR_10MS))
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+
+    /* 相同 ENG_BEGIN 幂等返回 OK */
+    if ((s_r.state == PRINT_STATE_BUFFERING) &&
+        (s_r.cfg.job_id == cfg->job_id) &&
+        (s_r.cfg.total_rows == cfg->total_rows) &&
+        (s_r.accepted_row_id == 0UL) &&
+        (s_r.staging_active == 0U))
+    {
+        return PRINT_RESULT_OK;
+    }
+
+    if (RasterEngine_IsActive() != 0U)
+    {
+        return PRINT_RESULT_BUSY;
+    }
+    if (HookCheckInterlock() == 0U)
+    {
+        return PRINT_RESULT_INTERLOCK;
+    }
+
+    DisarmIsrAndLaserOff();
+
+    int32_t sx = 0, sy = 0, sz = 0;
+    HookGetCurrentPosUm(&sx, &sy, &sz);
+    (void)sz;
+
+    s_r.state               = PRINT_STATE_BUFFERING;
+    s_r.phase               = RASTER_PH_WAIT_ROWS;
+    s_r.cfg                 = *cfg;
+    s_r.overscan_mm         = (float)cfg->overscan_um * 0.001f;
+    s_r.backlash_mm         = (float)cfg->backlash_um * 0.001f;
+    s_r.accepted_row_id     = 0UL;
+    s_r.completed_row_id    = 0UL;
+    s_r.fault_code          = (uint32_t)PRINT_FAULT_NONE;
+    s_r.input_closed        = 0U;
+    s_r.staging_active      = 0U;
+    s_r.staging_rx_px       = 0U;
+    s_r.last_acc_row_id     = 0UL;
+    s_r.q_head              = 0U;
+    s_r.q_tail              = 0U;
+    s_r.q_count             = 0U;
+    s_r.has_active          = 0U;
+    s_r.resume_mask_active  = 0U;
+    s_r.resume_skip_px      = 0U;
+    s_r.cur_x_mm            = (float)sx * 0.001f;
+    s_r.cur_y_mm            = (float)sy * 0.001f;
+    s_r.tick_primed         = 0U;
+    s_r.inpos_polled        = 0U;
+
+    HookNotifyUrgent();
+    return PRINT_RESULT_OK;
+}
+
+static void CommitStagingRow(void)
+{
+    s_r.queue[s_r.q_tail] = s_r.staging;
+    s_r.q_tail = (uint16_t)((s_r.q_tail + 1U) % RASTER_QUEUE_CAP);
+    s_r.q_count++;
+    s_r.accepted_row_id = s_r.staging.row_id;
+
+    s_r.last_acc_row_id = s_r.staging.row_id;
+    s_r.last_acc_y_um   = (int32_t)(s_r.staging.y_mm * 1000.0f + 0.5f);
+    s_r.last_acc_x0_um  = (int32_t)(s_r.staging.x0_mm * 1000.0f + 0.5f);
+    s_r.last_acc_pw_um  = (uint32_t)(s_r.staging.pw_mm * 1000.0f + 0.5f);
+    s_r.last_acc_npix   = s_r.staging.npix;
+    s_r.last_acc_dir    = s_r.staging.dir;
+
+    s_r.staging_active  = 0U;
+    s_r.staging_rx_px   = 0U;
+
+    /* 达到最小预填充行门槛或整幅极少行时自动切换为 RUNNING 开始扫描 */
+    if (s_r.state == PRINT_STATE_BUFFERING)
+    {
+        uint32_t min_prefill = (s_r.cfg.total_rows < RASTER_PREFILL_ROWS)
+                                   ? s_r.cfg.total_rows
+                                   : RASTER_PREFILL_ROWS;
+        if (s_r.accepted_row_id >= min_prefill)
+        {
+            s_r.state = PRINT_STATE_RUNNING;
+            HookNotifyUrgent();
+        }
+    }
+}
+
+PrintResult_t RasterEngine_SubmitRow(const RasterRowHeader_t *hdr, const char *hex_data,
+                                     uint8_t *out_row_done, uint16_t *out_received_px)
+{
+    if ((hdr == NULL) || (hex_data == NULL) || (hex_data[0] == '\0'))
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+    if ((RasterEngine_IsActive() == 0U) || (s_r.input_closed != 0U))
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+    if ((hdr->job_id != s_r.cfg.job_id) ||
+        (hdr->row_id == 0UL) ||
+        (hdr->row_id > s_r.cfg.total_rows))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+
+    /* 幂等处理：重复发送刚提交的同一行 */
+    if (hdr->row_id == s_r.last_acc_row_id)
+    {
+        if ((hdr->y_um == s_r.last_acc_y_um) &&
+            (hdr->x0_um == s_r.last_acc_x0_um) &&
+            (hdr->pw_um == s_r.last_acc_pw_um) &&
+            (hdr->npix == s_r.last_acc_npix) &&
+            (hdr->dir == s_r.last_acc_dir))
+        {
+            if (out_row_done != NULL)    *out_row_done = 1U;
+            if (out_received_px != NULL) *out_received_px = hdr->npix;
+            return PRINT_RESULT_OK;
+        }
+        return PRINT_RESULT_SEQUENCE;
+    }
+
+    if (hdr->row_id != (s_r.accepted_row_id + 1UL))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if (s_r.staging_active != 0U)
+    {
+        return PRINT_RESULT_SEQUENCE; /* 上一行多包尚未拼装完 */
+    }
+
+    /* 行程边界与几何合法性硬校验 */
+    if ((hdr->npix == 0U) || (hdr->npix > RASTER_MAX_ROW_PX) ||
+        (hdr->pw_um < RASTER_MIN_PW_UM) || (hdr->pw_um > RASTER_MAX_PW_UM) ||
+        (hdr->y_um < 0) || (hdr->y_um > RASTER_MAX_Y_UM) ||
+        (hdr->x0_um < 0) || (hdr->x0_um > RASTER_MAX_X_UM) ||
+        (hdr->dir > 1U) || (hdr->fmt > (uint8_t)RASTER_FMT_GRAY_4BIT))
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+    int64_t x1_um = (int64_t)hdr->x0_um + ((int64_t)hdr->npix * (int64_t)hdr->pw_um);
+    if (x1_um > (int64_t)RASTER_MAX_X_UM)
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+
+    if (s_r.q_count >= RASTER_QUEUE_CAP)
+    {
+        return PRINT_RESULT_QUEUE_FULL;
+    }
+
+    memset(&s_r.staging, 0, sizeof(s_r.staging));
+    s_r.staging.row_id = hdr->row_id;
+    s_r.staging.y_mm   = (float)hdr->y_um * 0.001f;
+    s_r.staging.x0_mm  = (float)hdr->x0_um * 0.001f;
+    s_r.staging.pw_mm  = (float)hdr->pw_um * 0.001f;
+    s_r.staging.x1_mm  = s_r.staging.x0_mm + ((float)hdr->npix * s_r.staging.pw_mm);
+    s_r.staging.npix   = hdr->npix;
+    s_r.staging.dir    = hdr->dir;
+
+    int32_t added = DecodeHexChunk(&s_r.staging, hdr->fmt, 0U, hex_data);
+    if (added <= 0)
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+
+    s_r.staging_active = 1U;
+    s_r.staging_fmt    = hdr->fmt;
+    s_r.staging_rx_px  = (uint16_t)added;
+
+    uint8_t row_done = 0U;
+    if (s_r.staging_rx_px >= s_r.staging.npix)
+    {
+        CommitStagingRow();
+        row_done = 1U;
+    }
+
+    if (out_row_done != NULL)    *out_row_done = row_done;
+    if (out_received_px != NULL) *out_received_px = (row_done != 0U) ? hdr->npix : s_r.staging_rx_px;
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t RasterEngine_SubmitRowCont(uint32_t job_id, uint32_t row_id, uint16_t offset_px,
+                                         const char *hex_data,
+                                         uint8_t *out_row_done, uint16_t *out_received_px)
+{
+    if ((hex_data == NULL) || (hex_data[0] == '\0'))
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+    if ((RasterEngine_IsActive() == 0U) || (s_r.input_closed != 0U))
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+    if (job_id != s_r.cfg.job_id)
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    /* 若该行已完整提交，视为幂等重发 */
+    if ((s_r.staging_active == 0U) && (row_id == s_r.last_acc_row_id))
+    {
+        if (out_row_done != NULL)    *out_row_done = 1U;
+        if (out_received_px != NULL) *out_received_px = s_r.last_acc_npix;
+        return PRINT_RESULT_OK;
+    }
+    if ((s_r.staging_active == 0U) || (row_id != s_r.staging.row_id) || (offset_px != s_r.staging_rx_px))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if (s_r.q_count >= RASTER_QUEUE_CAP)
+    {
+        return PRINT_RESULT_QUEUE_FULL;
+    }
+
+    int32_t added = DecodeHexChunk(&s_r.staging, s_r.staging_fmt, offset_px, hex_data);
+    if (added <= 0)
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+    s_r.staging_rx_px = (uint16_t)(s_r.staging_rx_px + (uint16_t)added);
+
+    uint8_t row_done = 0U;
+    if (s_r.staging_rx_px >= s_r.staging.npix)
+    {
+        CommitStagingRow();
+        row_done = 1U;
+    }
+
+    if (out_row_done != NULL)    *out_row_done = row_done;
+    if (out_received_px != NULL) *out_received_px = (row_done != 0U) ? s_r.last_acc_npix : s_r.staging_rx_px;
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t RasterEngine_FinishInput(uint32_t job_id)
+{
+    if ((job_id == 0UL) || (job_id != s_r.cfg.job_id))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if (RasterEngine_IsActive() == 0U)
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+    if (s_r.input_closed != 0U)
+    {
+        return PRINT_RESULT_OK;
+    }
+    if ((s_r.staging_active != 0U) || (s_r.accepted_row_id != s_r.cfg.total_rows))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+
+    s_r.input_closed = 1U;
+    if (s_r.state == PRINT_STATE_BUFFERING)
+    {
+        s_r.state = PRINT_STATE_RUNNING;
+        HookNotifyUrgent();
+    }
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t RasterEngine_Pause(uint32_t job_id)
+{
+    if ((job_id == 0UL) || (job_id != s_r.cfg.job_id))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if ((s_r.state == PRINT_STATE_PAUSING) || (s_r.state == PRINT_STATE_PAUSED))
+    {
+        return PRINT_RESULT_OK;
+    }
+    if ((s_r.state != PRINT_STATE_RUNNING) && (s_r.state != PRINT_STATE_BUFFERING))
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+
+    /* 暂停最高优先级：原子解除 ISR 并立即关光、急停电机、锁存已烧像素屏蔽点防续打重烧 */
+    DisarmIsrAndLaserOff();
+    if (s_r.phase == RASTER_PH_ROW_SWEEP)
+    {
+        float eff_x = s_r.cur_x_mm + ((s_r.active.dir != 0U) ? s_r.backlash_mm : 0.0f);
+        if ((eff_x >= s_r.active.x0_mm) && (eff_x < s_r.active.x1_mm))
+        {
+            int32_t px = (int32_t)((eff_x - s_r.active.x0_mm) / s_r.active.pw_mm);
+            if (px < 0) px = 0;
+            if (px >= (int32_t)s_r.active.npix) px = (int32_t)s_r.active.npix - 1;
+            s_r.resume_mask_active = 1U;
+            s_r.resume_skip_px     = (uint16_t)px;
+        }
+        else if (((s_r.active.dir == 0U) && (eff_x >= s_r.active.x1_mm)) ||
+                 ((s_r.active.dir != 0U) && (eff_x < s_r.active.x0_mm)))
+        {
+            /* 实际已越过曝光区进入出口过冲，直接记该行完成 */
+            s_r.completed_row_id = s_r.active.row_id;
+            s_r.has_active       = 0U;
+        }
+    }
+
+    HookStopAllMotors(s_r.last_tick_ms);
+    HookUpdateRtRpm(0U);
+    s_r.state          = PRINT_STATE_PAUSING;
+    s_r.phase          = RASTER_PH_SETTLE_PAUSE;
+    s_r.phase_start_ms = s_r.last_tick_ms;
+    HookNotifyUrgent();
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t RasterEngine_Resume(uint32_t job_id)
+{
+    if ((job_id == 0UL) || (job_id != s_r.cfg.job_id))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if (s_r.state == PRINT_STATE_RUNNING)
+    {
+        return PRINT_RESULT_OK;
+    }
+    if (s_r.state != PRINT_STATE_PAUSED)
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+    if (HookCheckInterlock() == 0U)
+    {
+        return PRINT_RESULT_INTERLOCK;
+    }
+
+    /* 重新从真实物理位置出发，若当前行未完则重新空移回过冲起点并屏蔽已烧像素续扫 */
+    int32_t sx = 0, sy = 0, sz = 0;
+    HookGetCurrentPosUm(&sx, &sy, &sz);
+    (void)sz;
+    s_r.cur_x_mm    = (float)sx * 0.001f;
+    s_r.cur_y_mm    = (float)sy * 0.001f;
+    s_r.state       = PRINT_STATE_RUNNING;
+    s_r.phase       = RASTER_PH_WAIT_ROWS;
+    s_r.tick_primed = 0U;
+    HookNotifyUrgent();
+    return PRINT_RESULT_OK;
+}
+
+void RasterEngine_Abort(void)
+{
+    DisarmIsrAndLaserOff();
+    HookUpdateRtRpm(0U);
+    uint8_t was_active = RasterEngine_IsActive();
+
+    s_r.q_head             = 0U;
+    s_r.q_tail             = 0U;
+    s_r.q_count            = 0U;
+    s_r.has_active         = 0U;
+    s_r.staging_active     = 0U;
+    s_r.staging_rx_px      = 0U;
+    s_r.resume_mask_active = 0U;
+    s_r.phase              = RASTER_PH_IDLE;
+
+    if (was_active != 0U)
+    {
+        HookStopAllMotors(s_r.last_tick_ms);
+        s_r.state = PRINT_STATE_ABORTED;
+        HookNotifyUrgent();
+    }
+    else if (s_r.state != PRINT_STATE_FAULT)
+    {
+        s_r.state = PRINT_STATE_ABORTED;
+    }
+}
+
+void RasterEngine_NotifyFault(PrintFaultCode_t fault, const char *detail)
+{
+    DisarmIsrAndLaserOff();
+    HookUpdateRtRpm(0U);
+    if (RasterEngine_IsActive() == 0U)
+    {
+        return;
+    }
+
+    HookStopAllMotors(s_r.last_tick_ms);
+    s_r.q_head             = 0U;
+    s_r.q_tail             = 0U;
+    s_r.q_count            = 0U;
+    s_r.has_active         = 0U;
+    s_r.staging_active     = 0U;
+    s_r.staging_rx_px      = 0U;
+    s_r.resume_mask_active = 0U;
+    s_r.phase              = RASTER_PH_IDLE;
+    s_r.fault_code         = (uint32_t)fault;
+    s_r.state              = PRINT_STATE_FAULT;
+
+    const char *reason = ((detail != NULL) && (detail[0] != '\0')) ? detail : PrintControl_FaultName(fault);
+    HookNotifyEvent("PRINT_FAULT", reason);
+    HookNotifyUrgent();
+}
+
+void RasterEngine_GetPrintStatus(PrintStatus_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    out->state                = s_r.state;
+    out->job_id               = s_r.cfg.job_id;
+    out->accepted_segment_id  = s_r.accepted_row_id;
+    out->completed_segment_id = s_r.completed_row_id;
+    out->active_segment_id    = (s_r.has_active != 0U) ? s_r.active.row_id : 0UL;
+    out->queue_free           = (uint32_t)(RASTER_QUEUE_CAP - s_r.q_count);
+    out->fault_code           = s_r.fault_code;
+    out->input_closed         = s_r.input_closed;
+}
+
+/* ======================== 1 kHz TIM6 中断实时亚像素调光 ======================== */
+
+void RasterEngine_Isr1kHz(void)
+{
+    if (s_r.isr_armed == 0U)
+    {
+        return;
+    }
+
+    if (s_r.isr_delay_ms > 0U)
+    {
+        s_r.isr_delay_ms--;
+        HookSetLaserIsr(0U);
+        return;
+    }
+
+    s_r.isr_elapsed_ms++;
+
+    float x_now = 0.0f;
+    if (s_r.isr_mode == (uint8_t)RASTER_SWEEP_SINGLE_SHOT)
+    {
+        float t = (float)s_r.isr_elapsed_ms;
+        if (t >= s_r.isr_total_ms)
+        {
+            s_r.isr_armed = 0U;
+            HookSetLaserIsr(0U);
+            return;
+        }
+        float dist = EvalTrapDist(t, s_r.isr_sweep_dist, s_r.isr_total_ms,
+                                  s_r.isr_v_mm_ms, s_r.isr_t_acc_ms);
+        x_now = s_r.isr_start_x + (s_r.isr_dir_sign * dist);
+    }
+    else
+    {
+        s_r.isr_lin_x_mm += s_r.isr_lin_dx_per_ms;
+        x_now = s_r.isr_lin_x_mm;
+    }
+
+    uint16_t pm = EvalPixelPowerAtX(x_now);
+    HookSetLaserIsr(pm);
+}
+
+/* ======================== 10 ms 主运动环调度器 ======================== */
+
+void RasterEngine_Tick(uint32_t now_ms)
+{
+    if ((s_r.state != PRINT_STATE_RUNNING) && (s_r.state != PRINT_STATE_PAUSING))
+    {
+        s_r.last_tick_ms = now_ms;
+        return;
+    }
+
+    uint32_t dt_ms = COORD_HOLD_DT_MS;
+    if (s_r.tick_primed != 0U)
+    {
+        dt_ms = (uint32_t)(now_ms - s_r.last_tick_ms);
+        if (dt_ms == 0U)
+        {
+            return;
+        }
+        if (dt_ms > 35U)
+        {
+            dt_ms = COORD_HOLD_DT_MS;
+        }
+    }
+    s_r.last_tick_ms = now_ms;
+    s_r.tick_primed  = 1U;
+
+    /* 1. 暂停机械稳态窗 */
+    if (s_r.phase == RASTER_PH_SETTLE_PAUSE)
+    {
+        DisarmIsrAndLaserOff();
+        if ((uint32_t)(now_ms - s_r.phase_start_ms) >= RASTER_FINAL_SETTLE_MS)
+        {
+            uint32_t row_ref = (s_r.has_active != 0U) ? s_r.active.row_id : s_r.completed_row_id;
+            EnterPausedState(row_ref);
+        }
+        return;
+    }
+
+    /* 2. 末行完成机械稳态窗 */
+    if (s_r.phase == RASTER_PH_SETTLE_DONE)
+    {
+        DisarmIsrAndLaserOff();
+        if ((uint32_t)(now_ms - s_r.phase_start_ms) >= RASTER_FINAL_SETTLE_MS)
+        {
+            s_r.state = PRINT_STATE_COMPLETED;
+            s_r.phase = RASTER_PH_IDLE;
+            HookUpdateRtRpm(0U);
+            char detail[48];
+            (void)snprintf(detail, sizeof(detail), "JOB=%lu,DONE=%lu",
+                           (unsigned long)s_r.cfg.job_id, (unsigned long)s_r.completed_row_id);
+            HookNotifyEvent("PRINT_DONE", detail);
+            HookNotifyUrgent();
+        }
+        return;
+    }
+
+    /* 3. 等待取行 / 启动下一行空移 */
+    if (s_r.phase == RASTER_PH_WAIT_ROWS)
+    {
+        DisarmIsrAndLaserOff();
+        if (s_r.has_active != 0U)
+        {
+            /* 恢复暂停前未完成行 */
+            (void)StartRowRapid(now_ms);
+            return;
+        }
+        if (PopNextRow() != 0U)
+        {
+            (void)StartRowRapid(now_ms);
+            return;
+        }
+        if ((s_r.input_closed != 0U) && (s_r.completed_row_id >= s_r.cfg.total_rows))
+        {
+            s_r.phase          = RASTER_PH_SETTLE_DONE;
+            s_r.phase_start_ms = now_ms;
+            HookUpdateRtRpm(0U);
+        }
+        else
+        {
+            /* 队列暂时耗尽：安全灭光静等上位机补充新行，不产生误曝光 */
+            HookUpdateRtRpm(0U);
+        }
+        return;
+    }
+
+    /* 4. 行首空移至过冲起点（激光严格关闭，曲线到位 + 闭环 in_position_flag 确认） */
+    if (s_r.phase == RASTER_PH_ROW_RAPID)
+    {
+        DisarmIsrAndLaserOff();
+        uint32_t elapsed = (uint32_t)(now_ms - s_r.phase_start_ms);
+        if (elapsed >= s_r.phase_est_ms)
+        {
+            uint8_t arrived = HookIsXYInPosition();
+            if ((arrived == 0U) && (s_r.inpos_polled == 0U))
+            {
+                s_r.inpos_polled = 1U;
+                HookPollXYFlags();
+            }
+            if ((arrived != 0U) || (elapsed >= (s_r.phase_est_ms + RASTER_INPOS_WAIT_MAX_MS)))
+            {
+                s_r.cur_x_mm       = s_r.sweep_start_x;
+                s_r.cur_y_mm       = s_r.active.y_mm;
+                HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
+                HookUpdateRtRpm(0U);
+                s_r.phase          = RASTER_PH_ROW_SETTLE;
+                s_r.phase_start_ms = now_ms;
+                s_r.inpos_polled   = 0U;
+            }
+        }
+        return;
+    }
+
+    /* 5. 行首机械阻尼稳定窗（25 ms，激光严格关闭，期间允许 0x27 过流轮询） */
+    if (s_r.phase == RASTER_PH_ROW_SETTLE)
+    {
+        DisarmIsrAndLaserOff();
+        if ((uint32_t)(now_ms - s_r.phase_start_ms) >= RASTER_SETTLE_MS)
+        {
+            (void)EnterRowSweep(now_ms);
+        }
+        return;
+    }
+
+    /* 6. 行扫描中 */
+    if (s_r.phase == RASTER_PH_ROW_SWEEP)
+    {
+        if (s_r.cfg.sweep_mode == (uint8_t)RASTER_SWEEP_SINGLE_SHOT)
+        {
+            uint32_t elapsed = (uint32_t)(now_ms - s_r.phase_start_ms);
+            float t_eff = (elapsed > RASTER_UART_ALIGN_MS) ? (float)(elapsed - RASTER_UART_ALIGN_MS) : 0.0f;
+            float t_acc = (float)(256U - (uint32_t)s_r.sweep_acc) * 0.05f * (float)s_r.cfg.rpm;
+            float v_ms  = ((float)s_r.cfg.rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+            float dist  = EvalTrapDist(t_eff, s_r.sweep_dist_mm, (float)s_r.phase_est_ms, v_ms, t_acc);
+            float dir_s = (s_r.active.dir == 0U) ? 1.0f : -1.0f;
+            s_r.cur_x_mm = s_r.sweep_start_x + (dir_s * dist);
+            HookSyncPos(s_r.cur_x_mm, s_r.active.y_mm);
+
+            if (elapsed >= (s_r.phase_est_ms + RASTER_UART_ALIGN_MS))
+            {
+                DisarmIsrAndLaserOff();
+                uint8_t arrived = HookIsXYInPosition();
+                if ((arrived == 0U) && (s_r.inpos_polled == 0U))
+                {
+                    s_r.inpos_polled = 1U;
+                    HookPollXYFlags();
+                }
+                if ((arrived != 0U) || (elapsed >= (s_r.phase_est_ms + RASTER_UART_ALIGN_MS + RASTER_INPOS_WAIT_MAX_MS)))
+                {
+                    s_r.cur_x_mm         = s_r.sweep_end_x;
+                    HookSyncPos(s_r.cur_x_mm, s_r.active.y_mm);
+                    s_r.completed_row_id = s_r.active.row_id;
+                    s_r.has_active       = 0U;
+                    s_r.resume_mask_active = 0U;
+                    s_r.inpos_polled     = 0U;
+
+                    if (PopNextRow() != 0U)
+                    {
+                        (void)StartRowRapid(now_ms);
+                    }
+                    else if ((s_r.input_closed != 0U) && (s_r.completed_row_id >= s_r.cfg.total_rows))
+                    {
+                        s_r.phase          = RASTER_PH_SETTLE_DONE;
+                        s_r.phase_start_ms = now_ms;
+                        HookUpdateRtRpm(0U);
+                    }
+                    else
+                    {
+                        s_r.phase = RASTER_PH_WAIT_ROWS;
+                        HookUpdateRtRpm(0U);
+                    }
+                }
+            }
+        }
+        else
+        {
+            /* 10 ms 线性流回退模式：零前瞻绝对脉冲推进 */
+            float dir_s = (s_r.active.dir == 0U) ? 1.0f : -1.0f;
+            float v_ms  = ((float)s_r.cfg.rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+            float step  = v_ms * (float)dt_ms;
+            float next_x = s_r.cur_x_mm + (dir_s * step);
+            uint8_t done = 0U;
+            if (((dir_s > 0.0f) && (next_x >= s_r.sweep_end_x)) ||
+                ((dir_s < 0.0f) && (next_x <= s_r.sweep_end_x)))
+            {
+                next_x = s_r.sweep_end_x;
+                done   = 1U;
+            }
+            float prev_x = s_r.cur_x_mm;
+            s_r.cur_x_mm = next_x;
+            HookSyncPos(s_r.cur_x_mm, s_r.active.y_mm);
+
+            uint16_t stream_rpm = (uint16_t)((float)s_r.cfg.rpm * 1.04f + 1.5f);
+            if (stream_rpm > RASTER_MAX_RPM) stream_rpm = RASTER_MAX_RPM;
+            if (HookMoveXYCurve(s_r.cur_x_mm, s_r.active.y_mm, stream_rpm, 0U, done) == 0U)
+            {
+                RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_LIN_TX");
+                return;
+            }
+
+            if (done != 0U)
+            {
+                DisarmIsrAndLaserOff();
+                s_r.completed_row_id   = s_r.active.row_id;
+                s_r.has_active         = 0U;
+                s_r.resume_mask_active = 0U;
+                if (PopNextRow() != 0U)
+                {
+                    (void)StartRowRapid(now_ms);
+                }
+                else if ((s_r.input_closed != 0U) && (s_r.completed_row_id >= s_r.cfg.total_rows))
+                {
+                    s_r.phase          = RASTER_PH_SETTLE_DONE;
+                    s_r.phase_start_ms = now_ms;
+                    HookUpdateRtRpm(0U);
+                }
+                else
+                {
+                    s_r.phase = RASTER_PH_WAIT_ROWS;
+                    HookUpdateRtRpm(0U);
+                }
+            }
+            else
+            {
+                uint32_t pm;
+                RASTER_IRQ_SAVE(pm);
+                s_r.isr_lin_x_mm      = prev_x;
+                s_r.isr_lin_dx_per_ms = (next_x - prev_x) / (float)dt_ms;
+                RASTER_IRQ_RESTORE(pm);
+            }
+        }
+    }
+}

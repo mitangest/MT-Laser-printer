@@ -7,6 +7,7 @@
 #include "bsp_ws2812.h"
 #include "app_rgb.h"
 #include "print_control.h"
+#include "raster_engine.h"
 #include "../App/comm/host_link.c"
 
 uint8_t BspWs2812_IsReady(void) { return 1U; }
@@ -92,17 +93,44 @@ HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now) {
     }
     return HAL_OK;
 }
-PrintResult_t Motion_PrintBegin(const PrintJob_t *job) { return PrintControl_Begin(job); }
+static uint8_t sim_last_engine = 0U;
+PrintResult_t Motion_PrintBegin(const PrintJob_t *job) {
+    PrintResult_t r = PrintControl_Begin(job);
+    if (r == PRINT_RESULT_OK) sim_last_engine = 0U;
+    return r;
+}
 PrintResult_t Motion_PrintSubmit(const PrintSegment_t *seg) { return PrintControl_Submit(seg); }
 PrintResult_t Motion_PrintStart(uint32_t job_id) { return PrintControl_Start(job_id); }
-PrintResult_t Motion_PrintPause(uint32_t job_id) { return PrintControl_Pause(job_id); }
-PrintResult_t Motion_PrintResume(uint32_t job_id) { return PrintControl_Resume(job_id); }
+PrintResult_t Motion_PrintPause(uint32_t job_id) {
+    return RasterEngine_IsActive() ? RasterEngine_Pause(job_id) : PrintControl_Pause(job_id);
+}
+PrintResult_t Motion_PrintResume(uint32_t job_id) {
+    return RasterEngine_IsActive() ? RasterEngine_Resume(job_id) : PrintControl_Resume(job_id);
+}
 PrintResult_t Motion_PrintFinishInput(uint32_t job_id) { return PrintControl_FinishInput(job_id); }
-void Motion_PrintAbort(void) { print_abort_calls++; PrintControl_Abort(); }
-void Motion_PrintGetStatus(PrintStatus_t *out) { PrintControl_GetStatus(out); }
+void Motion_PrintAbort(void) { print_abort_calls++; PrintControl_Abort(); RasterEngine_Abort(); }
+void Motion_PrintGetStatus(PrintStatus_t *out) {
+    if (RasterEngine_IsActive() || (!PrintControl_IsActive() && sim_last_engine == 1U)) RasterEngine_GetPrintStatus(out);
+    else PrintControl_GetStatus(out);
+}
 PrintResult_t Motion_PrintSetMinPower(uint16_t min_p) { return PrintControl_SetMinPower(min_p); }
-void Motion_PrintNotifyFault(PrintFaultCode_t f, const char *d) { PrintControl_NotifyFault(f, d); }
-uint8_t Motion_PrintIsActive(void) { return PrintControl_IsActive(); }
+void Motion_PrintNotifyFault(PrintFaultCode_t f, const char *d) {
+    if (PrintControl_IsActive()) PrintControl_NotifyFault(f, d);
+    if (RasterEngine_IsActive()) RasterEngine_NotifyFault(f, d);
+}
+uint8_t Motion_PrintIsActive(void) { return (PrintControl_IsActive() || RasterEngine_IsActive()) ? 1U : 0U; }
+PrintResult_t Motion_RasterBegin(const RasterSessionCfg_t *cfg) {
+    PrintResult_t r = RasterEngine_Begin(cfg);
+    if (r == PRINT_RESULT_OK) sim_last_engine = 1U;
+    return r;
+}
+PrintResult_t Motion_RasterSubmitRow(const RasterRowHeader_t *hdr, const char *hex, uint8_t *done, uint16_t *rx) {
+    return RasterEngine_SubmitRow(hdr, hex, done, rx);
+}
+PrintResult_t Motion_RasterSubmitRowCont(uint32_t job, uint32_t row, uint16_t off, const char *hex, uint8_t *done, uint16_t *rx) {
+    return RasterEngine_SubmitRowCont(job, row, off, hex, done, rx);
+}
+PrintResult_t Motion_RasterFinishInput(uint32_t job_id) { return RasterEngine_FinishInput(job_id); }
 void Motion_ClearAim(void) { aim_clear_calls++; }
 void Motion_TouchAimActivity(uint32_t now) { (void)now; }
 void Motion_UpdateTemperature(int16_t t, uint8_t v, uint32_t now) { (void)t; (void)v; (void)now; }
@@ -221,7 +249,7 @@ int main(void) {
     /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
     PrintControl_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=1,AIM=1"));
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16"));
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -294,7 +322,8 @@ int main(void) {
 
     /* PRINT_BEGIN + 3 段批 PRINT_SEG + PRINT_STAT + PRINT_START + 打印期拒绝手动命令 + OTA_ENTER 优先中止 */
     PrintControl_Init();
-    clear_output(); send_command(10,"PRINT_BEGIN=7,3,120"); assert(strstr(output,"ACK,10,PRINT_BEGIN,JOB=7,CAP=64,FREE=64,ST=BUF"));
+    RasterEngine_Init();
+    clear_output(); send_command(10,"PRINT_BEGIN=7,3,120"); assert(strstr(output,"ACK,10,PRINT_BEGIN,JOB=7,CAP=64,FREE=64,ST=BUF,X=0,Y=0,Z=0"));
     clear_output(); send_command(11,"PRINT_SEG=7,1,10000,0,0,40000,500,1,20000,0,0,40000,500,1,20000,10000,0,40000,0,1");
     assert(strstr(output,"ACK,11,PRINT_SEG,JOB=7,ACC=3,FREE=61"));
     /* 重复提交同内容幂等；篡改返回 3,SEG_CONFLICT */
@@ -324,6 +353,24 @@ int main(void) {
     assert(!PrintControl_IsActive());
     assert(strstr(output,"ACK,20,OTA_ENTER,TRANSPORT=USB,PID=5741") && strstr(output,"EVT,OTA_REBOOT,ENTERING_BL"));
 
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_* & OTA abort passed");
+    /* 硬件光栅 ENG_BEGIN / ENG_ROW (B/G) / ENG_CONT / ENG_FIN / PRINT_ABORT 路由测试 */
+    RasterEngine_Init();
+    PrintControl_Init();
+    clear_output(); send_command(21,"ENG_BEGIN=9,2,90,300,4000,250,0");
+    assert(strstr(output,"ACK,21,ENG_BEGIN,JOB=9,CAP=16,FREE=16,ST=BUF,X=0,Y=0,Z=0"));
+    clear_output(); send_command(22,"ENG_ROW=9,1,10000,20000,150,8,0,G,048C");
+    assert(strstr(output,"ACK,22,ENG_ROW,JOB=9,ROW=1,DONE_ROW=0,RCV=4,ACC=0,FREE=16"));
+    clear_output(); send_command(23,"ENG_CONT=9,1,4,F840");
+    assert(strstr(output,"ACK,23,ENG_CONT,JOB=9,ROW=1,DONE_ROW=1,RCV=8,ACC=1,FREE=15"));
+    clear_output(); send_command(24,"ENG_ROW=9,2,10150,20000,150,8,1,B,A5");
+    assert(strstr(output,"ACK,24,ENG_ROW,JOB=9,ROW=2,DONE_ROW=1,RCV=8,ACC=2,FREE=14"));
+    clear_output(); send_command(25,"ENG_FIN=9");
+    assert(strstr(output,"ACK,25,ENG_FIN,JOB=9,CLOSED=1"));
+    clear_output(); send_command(26,"PRINT_STAT");
+    assert(strstr(output,"ACK,26,PRINT_STAT,ST=RUN,JOB=9,ACC=2,"));
+    clear_output(); send_command(27,"PRINT_ABORT");
+    assert(strstr(output,"ACK,27,PRINT_ABORT,ST=ABORTED") && !RasterEngine_IsActive());
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_* & OTA abort passed");
     return 0;
 }

@@ -1,0 +1,123 @@
+/**
+  ******************************************************************************
+  * @file    raster_engine.h
+  * @brief   STM32 硬件光栅扫描引擎（16 行静态环缓冲 + 4-bit 16级灰度 + 1 kHz TIM6 亚像素实时调光）
+  *
+  * 参考成熟激光雕刻机硬件扫描架构：
+  *   - 逐行高速空移至过冲起点 -> 25 ms 机械阻尼稳定 -> 单次长目标 0xFD 原生曲线扫描（可选 10 ms 线性流回退）
+  *   - 扫描期间由 TIM6 1.000 kHz 中断按实时位置亚像素直写 TIM2->CCR4（10 kHz PWM），零串口抖动
+  *   - 支持双向回差补偿 (backlash_um)、二值/16级灰度像素格式、暂停续打（不重烧已曝光像素）与全安全联锁
+  ******************************************************************************
+  */
+
+#ifndef RASTER_ENGINE_H
+#define RASTER_ENGINE_H
+
+#include "print_control.h"
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RASTER_QUEUE_CAP          16U     /* 静态行缓冲槽位数 */
+#define RASTER_MAX_ROW_PX         2240U   /* 单行最大像素数（0.125 mm/px 覆盖 280 mm 全幅面） */
+#define RASTER_ROW_NIBBLE_BYTES   (RASTER_MAX_ROW_PX / 2U) /* 1120 B/行，每字节存 2 个 4-bit 像素 */
+#define RASTER_MIN_RPM            15U
+#define RASTER_MAX_RPM            220U
+#define RASTER_MIN_PW_UM          50UL    /* 0.05 mm 最小像素步距 */
+#define RASTER_MAX_PW_UM          1000UL  /* 1.00 mm 最大像素步距 */
+#define RASTER_MIN_OVERSCAN_UM    1000UL  /* 1.0 mm 最小过冲 */
+#define RASTER_MAX_OVERSCAN_UM    15000UL /* 15.0 mm 最大过冲 */
+#define RASTER_MAX_BACKLASH_UM    3000UL  /* 3.0 mm 最大双向回差补偿 */
+#define RASTER_SETTLE_MS          25U     /* 每行空移到达后的机械阻尼稳定窗 (ms) */
+#define RASTER_FINAL_SETTLE_MS    60U     /* 末行完成后机械到位稳态窗 (ms) */
+#define RASTER_INPOS_WAIT_MAX_MS  120U    /* 单次 0xFD 到位确认上限超时 (ms) */
+#define RASTER_SWEEP_CURVE_ACC    236U    /* 扫描默认曲线加减速档位 (1.0 ms/RPM) */
+#define RASTER_RAPID_CURVE_ACC    224U    /* 空移曲线加减速档位 (1.6 ms/RPM) */
+#define RASTER_RAPID_MAX_RPM      150U    /* 空移最大转速 (100 mm/s) */
+
+typedef enum
+{
+    RASTER_FMT_BINARY_1BIT = 0U, /* 'B': 1 hex = 4 pixels MSB-first (0 -> 0, 1 -> 15) */
+    RASTER_FMT_GRAY_4BIT   = 1U  /* 'G': 1 hex = 1 pixel (0..15 级灰度) */
+} RasterPixelFmt_t;
+
+typedef enum
+{
+    RASTER_SWEEP_SINGLE_SHOT = 0U, /* 默认：单次长目标 0xFD 原生 20 kHz FOC 曲线扫描（最丝滑） */
+    RASTER_SWEEP_LINEAR_10MS = 1U  /* 回退：10 ms 零前瞻绝对位置流式扫描（与 lc 方案一致） */
+} RasterSweepMode_t;
+
+typedef struct
+{
+    uint32_t job_id;
+    uint32_t total_rows;
+    uint16_t rpm;
+    uint16_t max_permille;
+    uint32_t overscan_um;
+    uint32_t backlash_um;
+    uint8_t  sweep_mode; /* RasterSweepMode_t */
+} RasterSessionCfg_t;
+
+typedef struct
+{
+    uint32_t job_id;
+    uint32_t row_id;   /* 1..total_rows */
+    int32_t  y_um;
+    int32_t  x0_um;
+    uint32_t pw_um;
+    uint16_t npix;
+    uint8_t  dir;      /* 0=L->R (+X), 1=R->L (-X) */
+    uint8_t  fmt;      /* RasterPixelFmt_t */
+} RasterRowHeader_t;
+
+typedef struct
+{
+    uint8_t  (*check_interlock)(void);
+    void     (*get_current_pos_um)(int32_t *x_um, int32_t *y_um, int32_t *z_um);
+    void     (*sync_pos_mm)(float cur_x_mm, float cur_y_mm);
+    uint8_t  (*move_xy_curve)(float target_x_mm, float target_y_mm,
+                              uint16_t rpm, uint8_t acc, uint8_t force_send);
+    uint8_t  (*is_xy_in_position)(void);
+    void     (*poll_xy_flags)(void);
+    void     (*stop_all_motors)(uint32_t now_ms);
+    void     (*set_laser)(uint16_t permille);
+    void     (*set_laser_isr)(uint16_t permille);
+    void     (*set_fan)(uint8_t enabled);
+    void     (*update_rt_rpm)(uint16_t rpm);
+    void     (*notify_event)(const char *code, const char *detail);
+    void     (*notify_urgent)(void);
+} RasterHooks_t;
+
+/* 生命周期与会话流控 */
+void RasterEngine_Init(void);
+void RasterEngine_SetHooks(const RasterHooks_t *hooks);
+PrintResult_t RasterEngine_Begin(const RasterSessionCfg_t *cfg);
+PrintResult_t RasterEngine_SubmitRow(const RasterRowHeader_t *hdr, const char *hex_data,
+                                     uint8_t *out_row_done, uint16_t *out_received_px);
+PrintResult_t RasterEngine_SubmitRowCont(uint32_t job_id, uint32_t row_id, uint16_t offset_px,
+                                         const char *hex_data,
+                                         uint8_t *out_row_done, uint16_t *out_received_px);
+PrintResult_t RasterEngine_FinishInput(uint32_t job_id);
+PrintResult_t RasterEngine_Pause(uint32_t job_id);
+PrintResult_t RasterEngine_Resume(uint32_t job_id);
+void RasterEngine_Abort(void);
+void RasterEngine_NotifyFault(PrintFaultCode_t fault, const char *detail);
+
+/* 10 ms 主运动环调度 & 1 kHz TIM6 中断实时调光 */
+void RasterEngine_Tick(uint32_t now_ms);
+void RasterEngine_Isr1kHz(void);
+
+/* 状态查询（兼容 PrintStatus_t 供 PRINT_STAT 与遥测统一上报） */
+void    RasterEngine_GetPrintStatus(PrintStatus_t *out);
+uint8_t RasterEngine_IsActive(void);
+uint8_t RasterEngine_IsExecuting(void);
+uint8_t RasterEngine_IsSweeping(void);
+uint8_t RasterEngine_IsPollingFlags(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RASTER_ENGINE_H */
