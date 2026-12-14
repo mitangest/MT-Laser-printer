@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Callable
 
 from .mt_job import (
+    JobSegment,
     MtJobError,
+    SEG_FLAG_Z_ONLY,
+    WORK_Z_MIN_MM,
     iter_mtjob_segments,
     read_mtjob_meta,
     validate_segments_against_region,
@@ -115,6 +118,7 @@ class PrintStreamer:
         timelapse_enabled: bool | None = None,
         timelapse_interval_s: int | None = None,
         skip_cooldown_for_test: bool = False,
+        skip_revalidation: bool = False,
     ) -> dict:
         """校验 `.mtjob` 与当前围栏后启动后台推流线程。"""
         with self.lock:
@@ -137,11 +141,12 @@ class PrintStreamer:
             raise RuntimeError("设备当前正在运动，请等待空闲后再打印")
 
         # 2. 二次硬校验：所有轨迹段必须 100% 满足物理行程与当前有效多边形围栏
-        region_poly = self.calibration.get_active_polygon() if self.calibration is not None else None
-        segs_for_check = [seg for _, seg in iter_mtjob_segments(path)]
-        val = validate_segments_against_region(segs_for_check, region_polygon=region_poly)
-        if not val.ok:
-            raise MtJobError(val.summary)
+        if not skip_revalidation:
+            region_poly = self.calibration.get_active_polygon() if self.calibration is not None else None
+            segs_for_check = [seg for _, seg in iter_mtjob_segments(path)]
+            val = validate_segments_against_region(segs_for_check, region_polygon=region_poly)
+            if not val.ok:
+                raise MtJobError(val.summary)
 
         # 3. 延时摄影严格按本次显式开关（默认关闭）
         tl_meta = meta.get("timelapse") or {}
@@ -245,29 +250,120 @@ class PrintStreamer:
                 self._fault_reason = f"{code}:{detail}" if detail else code
                 self._done_evt.set()
 
-    def _prepare_z_height(self, z_policy: dict) -> None:
-        if self.calibration is None:
-            return
+    def _prepare_z_height(self, z_policy: dict) -> int:
+        """按定料高策略移动 Z 轴至焦面，等待新鲜遥测确认停稳，并返回精确焦面坐标 (µm)。"""
         mode = str(z_policy.get("mode", "manual_direct"))
-        if mode == "auto_probe":
-            self._set_state(message="正在执行自动多触测高与焦面就位…")
-            self.calibration.run_auto_probe(
-                self.controller,
-                probe_x_mm=z_policy.get("probe_x_mm"),
-                probe_y_mm=z_policy.get("probe_y_mm"),
-                move_to_focus=True,
-            )
-            return
-        if mode == "manual_thickness" and z_policy.get("thickness_mm") is not None:
-            self.calibration.set_manual_thickness(float(z_policy["thickness_mm"]))
-        h = self.calibration.get_height_state()
-        target_z = z_policy.get("z_focus_mm")
-        if target_z is None:
-            target_z = h.get("z_focus_mm")
-        if target_z is not None:
-            self._set_state(message=f"正在移动 Z 轴至工作焦面 {float(target_z):.2f} mm…")
-            self.controller.z_goto(float(target_z), rpm=45, sync=True)
-            self.calibration.wait_motion_idle(self.controller, timeout=15.0)
+        if self.calibration is not None:
+            if mode == "auto_probe":
+                self._set_state(message="正在执行自动多触测高与焦面就位…")
+                h_state = self.calibration.run_auto_probe(
+                    self.controller,
+                    probe_x_mm=z_policy.get("probe_x_mm"),
+                    probe_y_mm=z_policy.get("probe_y_mm"),
+                    move_to_focus=True,
+                )
+                zf = h_state.get("z_focus_mm")
+                if zf is not None:
+                    z_cmd = round(max(WORK_Z_MIN_MM, min(0.0, float(zf))), 2)
+                    return int(round(z_cmd * 1000.0))
+            else:
+                if mode == "manual_thickness" and z_policy.get("thickness_mm") is not None:
+                    self.calibration.set_manual_thickness(float(z_policy["thickness_mm"]))
+                h = self.calibration.get_height_state()
+                target_z = z_policy.get("z_focus_mm")
+                if target_z is None:
+                    target_z = h.get("z_focus_mm")
+                if target_z is not None:
+                    z_cmd = round(max(WORK_Z_MIN_MM, min(0.0, float(target_z))), 2)
+                    self._set_state(message=f"正在移动 Z 轴至工作焦面 {z_cmd:.2f} mm…")
+                    self.controller.z_goto(z_cmd, rpm=45, sync=True)
+                    after_z_ts = self.controller.snapshot().get("telemetry_at")
+                    self.calibration.wait_motion_idle(self.controller, timeout=20.0, after_telemetry_at=after_z_ts)
+                    return int(round(z_cmd * 1000.0))
+
+        # 未配置焦面时：以当前物理 Z 位置为准；若当前非零则发一次 Z_GOTO 对齐微米网格，避免遥测 0.1 mm 舍入差触发 3D 拒绝
+        tel = self.controller.snapshot().get("telemetry") or {}
+        try:
+            cur_z = max(WORK_Z_MIN_MM, min(0.0, float(tel.get("ZM", 0.0))))
+        except (TypeError, ValueError):
+            cur_z = 0.0
+        z_cmd = round(cur_z, 2)
+        if abs(z_cmd) > 0.001 and self.calibration is not None:
+            self.controller.z_goto(z_cmd, rpm=45, sync=True)
+            after_z_ts = self.controller.snapshot().get("telemetry_at")
+            self.calibration.wait_motion_idle(self.controller, timeout=15.0, after_telemetry_at=after_z_ts)
+        return int(round(z_cmd * 1000.0))
+
+    @staticmethod
+    def _build_mapped_segments(
+        path: Path,
+        cur_x_um: int,
+        cur_y_um: int,
+        base_z_um: int,
+    ) -> list[JobSegment]:
+        """将 .mtjob 相对焦面 Z 坐标映射到实机焦面 base_z_um，过滤零长段并拆分任何 3D 联动段。"""
+        raw_segs = [seg for _, seg in iter_mtjob_segments(path, start_index=1)]
+        if not raw_segs:
+            return []
+
+        # PC 切片默认相对焦面 Z=0 导出（多遍切割 pass 1 为 -z_step）；当实机已位于焦面 base_z_um < 0 时整体平移
+        z_offset_um = int(base_z_um) if (raw_segs[0].z_um == 0 and int(base_z_um) < 0) else 0
+        min_z_um = int(round(WORK_Z_MIN_MM * 1000.0))
+
+        mapped: list[JobSegment] = []
+        prev_x, prev_y, prev_z = int(cur_x_um), int(cur_y_um), int(base_z_um)
+        for seg in raw_segs:
+            mz = max(min_z_um, min(0, int(seg.z_um) + z_offset_um))
+            dx = seg.x_um - prev_x
+            dy = seg.y_um - prev_y
+            dz = mz - prev_z
+            if dx == 0 and dy == 0 and dz == 0:
+                continue
+            if dz != 0 and (dx != 0 or dy != 0 or seg.laser_permille > 0):
+                mapped.append(
+                    JobSegment(
+                        x_um=prev_x,
+                        y_um=prev_y,
+                        z_um=mz,
+                        feed_um_s=6000,
+                        laser_permille=0,
+                        min_power_permille=0,
+                        fan_flag=seg.fan_flag,
+                        pass_idx=seg.pass_idx,
+                        flags=SEG_FLAG_Z_ONLY,
+                    )
+                )
+                prev_z = mz
+                if dx != 0 or dy != 0:
+                    mapped.append(
+                        JobSegment(
+                            x_um=seg.x_um,
+                            y_um=seg.y_um,
+                            z_um=mz,
+                            feed_um_s=seg.feed_um_s,
+                            laser_permille=seg.laser_permille,
+                            min_power_permille=seg.min_power_permille,
+                            fan_flag=seg.fan_flag,
+                            pass_idx=seg.pass_idx,
+                            flags=seg.flags,
+                        )
+                    )
+            else:
+                mapped.append(
+                    JobSegment(
+                        x_um=seg.x_um,
+                        y_um=seg.y_um,
+                        z_um=mz,
+                        feed_um_s=seg.feed_um_s,
+                        laser_permille=seg.laser_permille,
+                        min_power_permille=seg.min_power_permille,
+                        fan_flag=seg.fan_flag,
+                        pass_idx=seg.pass_idx,
+                        flags=seg.flags,
+                    )
+                )
+            prev_x, prev_y, prev_z = seg.x_um, seg.y_um, mz
+        return mapped
 
     def _send_batch_with_retry(self, stm_job_id: int, seg1_id: int, batch: list) -> tuple[dict, int]:
         """向 STM32 提交 1..3 段批，自动处理队满退避与丢 ACK 幂等重试。"""
@@ -336,10 +432,24 @@ class PrintStreamer:
 
         self.controller.add_event_listener(self._on_device_event)
         try:
-            # 1. 料高就位
-            self._prepare_z_height(z_policy)
+            # 1. 料高就位并获取精确焦面 Z (µm)
+            base_z_um = self._prepare_z_height(z_policy)
             if self._abort_req:
                 raise Interrupted("打印在准备阶段被中止")
+
+            # 读取就位后的当前 XY 坐标并构建焦面对齐 + 零长去重后的段流
+            tel_now = self.controller.snapshot().get("telemetry") or {}
+            try:
+                cur_x_um = int(round(float(tel_now.get("X", 0.0)) * 1000.0))
+                cur_y_um = int(round(float(tel_now.get("Y", 0.0)) * 1000.0))
+            except (TypeError, ValueError):
+                cur_x_um, cur_y_um = 0, 0
+
+            mapped_segs = self._build_mapped_segments(path, cur_x_um, cur_y_um, base_z_um)
+            if not mapped_segs:
+                raise RuntimeError("作业不包含任何有效可执行轨迹段")
+            total_segments = len(mapped_segs)
+            self._set_state(total_segments=total_segments)
 
             # 2. 开启排烟风扇（40W 打印强制排烟）
             self.controller.set_fan_sync(True)
@@ -355,13 +465,25 @@ class PrintStreamer:
                 else:
                     self._set_state(timelapse_warning="摄像头未就绪，已跳过本次延时摄影并继续打印")
 
-            # 4. PRINT_BEGIN + 预填充 16 段
+            # 4. PRINT_BEGIN（若 Z/XY 恰好处于最后 30 ms 机械稳定窗内，容错等待重试）+ 预填充 16 段
             self._set_state(status="prefilling", message="正在预填充 STM32 打印规划队列…")
-            ack_begin = self.controller.print_begin(stm_job_id, total_segments, min_power=min_power)
+            ack_begin = None
+            for attempt in range(5):
+                try:
+                    ack_begin = self.controller.print_begin(stm_job_id, total_segments, min_power=min_power)
+                    break
+                except Rejected as exc:
+                    if "INTERLOCK" in str(exc) and attempt < 4:
+                        t_chk = self.controller.snapshot().get("telemetry") or {}
+                        if t_chk.get("XH") == "1" and t_chk.get("YH") == "1" and t_chk.get("ZH") == "1":
+                            self.sleep_fn(0.12)
+                            continue
+                    raise
+            assert ack_begin is not None
             queue_free = int(ack_begin.get("FREE", 64))
             self._set_state(queue_free=queue_free)
 
-            seg_iter = iter_mtjob_segments(path, start_index=1)
+            seg_iter = iter(enumerate(mapped_segs, start=1))
             pending_buf: list[tuple[int, object]] = []
 
             def fill_pending(want: int = 3):

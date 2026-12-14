@@ -203,6 +203,17 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(self.controller.hold)
         self.assertEqual(p.decode_text(self.port.writes[-1])[2], "ESTOP")
 
+    def test_idle_ui_hitch_does_not_false_estop_until_idle_lease(self):
+        # 非长按状态下 1.0 s 界面抖动不应误触发急停，超过 IDLE_UI_LEASE(2.5s) 才急停断开
+        self.clock.now += 1.0
+        self.controller.state["telemetry_at"] = self.clock.now
+        self.controller._cycle()
+        self.assertFalse(self.port.closed)
+        self.clock.now += 1.8
+        self.controller._cycle()
+        self.assertTrue(self.port.closed)
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "ESTOP")
+
     def test_hold_lease_expires_with_ui_still_alive(self):
         self.controller.begin_hold("Z", "U", 60)
         self.clock.now += 0.3

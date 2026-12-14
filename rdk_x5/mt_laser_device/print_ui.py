@@ -660,6 +660,7 @@ class PrintPageWidget(QWidget):
         self.timelapse_enabled: bool = False  # 严格默认关闭
         self.timelapse_interval_s: int = 5
         self._show_camera_in_run: bool = False
+        self._cached_run_preview: tuple[str, tuple[int, int], QPixmap] | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 12, 16, 12)
@@ -1091,10 +1092,17 @@ class PrintPageWidget(QWidget):
             self.run_vis_label.setText("等待摄像头画面…")
         else:
             jid = s_snap.get("job_uuid", "")
+            sz = self.run_vis_label.size()
+            sz_key = (sz.width(), sz.height())
+            if jid and self._cached_run_preview and self._cached_run_preview[0] == jid and self._cached_run_preview[1] == sz_key:
+                self.run_vis_label.setPixmap(self._cached_run_preview[2])
+                return
             png = self.hub.job_queue.get_preview_bytes(jid) if jid else None
             if png:
                 pm = QPixmap()
                 if pm.loadFromData(png):
-                    self.run_vis_label.setPixmap(pm.scaled(self.run_vis_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    scaled = pm.scaled(sz, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    self._cached_run_preview = (jid, sz_key, scaled)
+                    self.run_vis_label.setPixmap(scaled)
                     return
             self.run_vis_label.setText("实时轨迹预览")

@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +63,7 @@ class JobQueueManager:
         self.on_change = on_change
         self.lock = threading.RLock()
         self.jobs: list[dict] = []
+        self._last_progress_save = 0.0
         self.load()
         if self.streamer is not None:
             prev_cb = self.streamer.on_state_change
@@ -132,6 +134,7 @@ class JobQueueManager:
         if not mapped:
             return
         changed = False
+        status_changed = False
         with self.lock:
             for item in self.jobs:
                 if item["job_id"] == job_id:
@@ -140,6 +143,7 @@ class JobQueueManager:
                         or item.get("progress_pct") != s_snap.get("progress_pct")
                         or item.get("message") != s_snap.get("message")
                     ):
+                        status_changed = (item.get("status") != mapped) or (mapped in ("completed", "aborted", "failed"))
                         item["status"] = mapped
                         item["progress_pct"] = s_snap.get("progress_pct", 0.0)
                         item["completed_segments"] = s_snap.get("completed_segments", 0)
@@ -150,7 +154,10 @@ class JobQueueManager:
                         changed = True
                     break
         if changed:
-            self.save()
+            now_t = time.monotonic()
+            if status_changed or (now_t - self._last_progress_save) >= 2.0:
+                self._last_progress_save = now_t
+                self.save()
             self._notify()
 
     # ======================== 核心操作 ========================
@@ -257,6 +264,7 @@ class JobQueueManager:
                             timelapse_enabled=tl_en,
                             timelapse_interval_s=tl_iv,
                             remote=is_remote,
+                            skip_revalidation=validate_region,
                         )
                         auto_started = True
                     except Exception as exc:
@@ -278,6 +286,7 @@ class JobQueueManager:
         timelapse_interval_s: int | None = None,
         remote: bool = False,
         skip_cooldown_for_test: bool = False,
+        skip_revalidation: bool = False,
     ) -> dict:
         if remote and self.controller is not None and self.controller.is_local_maintenance_locked():
             raise PermissionError("设备已开启本地维护锁定，暂不允许远端启动打印")
@@ -307,6 +316,7 @@ class JobQueueManager:
                 timelapse_enabled=use_tl,
                 timelapse_interval_s=use_iv,
                 skip_cooldown_for_test=skip_cooldown_for_test,
+                skip_revalidation=skip_revalidation,
             )
         except MtJobError as exc:
             raise JobValidationError(str(exc)) from exc

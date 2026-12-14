@@ -243,7 +243,19 @@ class CalibrationManager:
         self.save()
         return self.get_height_state()
 
-    def wait_motion_idle(self, controller, timeout: float = 20.0, cancel_event: threading.Event | None = None) -> None:
+    def wait_motion_idle(
+        self,
+        controller,
+        timeout: float = 20.0,
+        cancel_event: threading.Event | None = None,
+        after_telemetry_at: float | None = None,
+    ) -> None:
+        """等待 STM32 XY 与 Z 轴均回到 IDLE。
+
+        当传入 `after_telemetry_at`（且控制器快照包含 `telemetry_at` 时间戳）时，
+        强制至少等待 1 帧晚于该时刻的新遥测到达，彻底消除刚发完 GOTO / Z_GOTO 时
+        读到指令前旧缓存 `IDLE` 引发的 MOTION_BUSY / INTERLOCK 竞态。
+        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
@@ -251,10 +263,18 @@ class CalibrationManager:
             snap = controller.snapshot()
             if snap.get("connection") != "ready":
                 raise CalibrationError("等待运动到位期间设备断开连接")
+            tel_at = snap.get("telemetry_at")
+            if (
+                after_telemetry_at is not None
+                and isinstance(tel_at, (int, float))
+                and tel_at <= after_telemetry_at
+            ):
+                time.sleep(0.025)
+                continue
             tel = snap.get("telemetry") or {}
             if tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE":
                 return
-            time.sleep(0.04)
+            time.sleep(0.03)
         raise CalibrationError("等待设备运动到位超时")
 
     def run_auto_probe(
@@ -279,10 +299,11 @@ class CalibrationManager:
         if not (0.0 <= tx <= WORK_X_MAX_MM and 0.0 <= ty <= WORK_Y_MAX_MM):
             raise CalibrationError("测高坐标超出工作台范围")
 
-        # 1. 关光并移动到测高点
+        # 1. 关光并移动到测高点（强制等待 ACK 后新鲜遥测确认 XY 已停稳，防止 Z_PROBE 报 MOTION_BUSY）
         controller.aim(False, sync=True)
         controller.goto_sync(tx, ty, rpm=80)
-        self.wait_motion_idle(controller, timeout=20.0)
+        after_goto_ts = controller.snapshot().get("telemetry_at")
+        self.wait_motion_idle(controller, timeout=20.0, after_telemetry_at=after_goto_ts)
 
         # 2. 订阅事件并启动 Z_PROBE
         done_evt = threading.Event()
@@ -313,9 +334,12 @@ class CalibrationManager:
 
         state = self.record_probe_result(result_box["z"])
         if move_to_focus and state.get("z_focus_mm") is not None:
-            self.wait_motion_idle(controller, timeout=15.0)
-            controller.z_goto(state["z_focus_mm"], rpm=45, sync=True)
-            self.wait_motion_idle(controller, timeout=15.0)
+            after_probe_ts = controller.snapshot().get("telemetry_at")
+            self.wait_motion_idle(controller, timeout=15.0, after_telemetry_at=after_probe_ts)
+            z_cmd = round(_clamp_z(state["z_focus_mm"]), 2)
+            controller.z_goto(z_cmd, rpm=45, sync=True)
+            after_z_ts = controller.snapshot().get("telemetry_at")
+            self.wait_motion_idle(controller, timeout=15.0, after_telemetry_at=after_z_ts)
         return state
 
     # ======================== 5% 弱光标点与多边形围栏 ========================
@@ -539,7 +563,8 @@ class CalibrationManager:
                 if self._trace_cancel.is_set():
                     break
                 controller.goto_sync(float(pt[0]), float(pt[1]), rpm=rpm)
-                self.wait_motion_idle(controller, timeout=20.0, cancel_event=self._trace_cancel)
+                after_ts = controller.snapshot().get("telemetry_at")
+                self.wait_motion_idle(controller, timeout=20.0, cancel_event=self._trace_cancel, after_telemetry_at=after_ts)
         finally:
             try:
                 controller.aim(False, sync=True)

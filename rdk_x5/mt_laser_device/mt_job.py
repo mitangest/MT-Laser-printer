@@ -13,6 +13,7 @@ import json
 import math
 import os
 import struct
+import time
 import uuid
 import zipfile
 from dataclasses import dataclass
@@ -556,6 +557,20 @@ def validate_segments_against_region(
                 summary=f"当前围栏无效：{reason}",
             )
 
+    target_poly = region_polygon if region_polygon is not None else poly_box
+    # 轴对齐矩形快速通道：凸矩形内两点均在边界内即可 O(1) 判定，万段光栅校验提速 ~30x
+    rect_bounds: tuple[float, float, float, float] | None = None
+    if len(target_poly) == 4:
+        rxs = [float(p[0]) for p in target_poly]
+        rys = [float(p[1]) for p in target_poly]
+        rx_min, rx_max = min(rxs), max(rxs)
+        ry_min, ry_max = min(rys), max(rys)
+        if rx_max > rx_min + 1e-3 and ry_max > ry_min + 1e-3:
+            if all((abs(x - rx_min) <= 1e-4 or abs(x - rx_max) <= 1e-4) for x in rxs) and all(
+                (abs(y - ry_min) <= 1e-4 or abs(y - ry_max) <= 1e-4) for y in rys
+            ):
+                rect_bounds = (rx_min - 1e-3, rx_max + 1e-3, ry_min - 1e-3, ry_max + 1e-3)
+
     prev_x_um = int(round(start_pos_mm[0] * 1000.0))
     prev_y_um = int(round(start_pos_mm[1] * 1000.0))
     prev_z_um = int(round(start_pos_mm[2] * 1000.0))
@@ -567,6 +582,8 @@ def validate_segments_against_region(
 
     for idx, seg in enumerate(segments, start=1):
         count += 1
+        if (count & 0x7FF) == 0:
+            time.sleep(0)  # 周期让出 GIL，避免大任务校验饿死触屏 Qt 主线程
         dx = seg.x_um - prev_x_um
         dy = seg.y_um - prev_y_um
         dz = seg.z_um - prev_z_um
@@ -585,23 +602,34 @@ def validate_segments_against_region(
             machine_errors.append(f"段 #{idx} 包含带光 Z 移动或 3D 联动")
 
         if seg.laser_permille > 0:
-            p_start = (prev_x_um * 0.001, prev_y_um * 0.001)
-            p_end = (seg.x_um * 0.001, seg.y_um * 0.001)
-            target_poly = region_polygon if region_polygon is not None else poly_box
-            ok_seg, subs, dist, direction = check_segment_in_polygon(p_start, p_end, target_poly)
-            if not ok_seg:
-                if dist > max_oob:
-                    max_oob = dist
-                violations.append(
-                    OobViolation(
-                        segment_index=idx,
-                        start_mm=p_start,
-                        end_mm=p_end,
-                        oob_subsegments=tuple(subs),
-                        oob_mm=dist,
-                        direction=direction,
+            sx = prev_x_um * 0.001
+            sy = prev_y_um * 0.001
+            ex = seg.x_um * 0.001
+            ey = seg.y_um * 0.001
+            if rect_bounds is not None and (
+                rect_bounds[0] <= sx <= rect_bounds[1]
+                and rect_bounds[0] <= ex <= rect_bounds[1]
+                and rect_bounds[2] <= sy <= rect_bounds[3]
+                and rect_bounds[2] <= ey <= rect_bounds[3]
+            ):
+                pass
+            else:
+                p_start = (sx, sy)
+                p_end = (ex, ey)
+                ok_seg, subs, dist, direction = check_segment_in_polygon(p_start, p_end, target_poly)
+                if not ok_seg:
+                    if dist > max_oob:
+                        max_oob = dist
+                    violations.append(
+                        OobViolation(
+                            segment_index=idx,
+                            start_mm=p_start,
+                            end_mm=p_end,
+                            oob_subsegments=tuple(subs),
+                            oob_mm=dist,
+                            direction=direction,
+                        )
                     )
-                )
 
         prev_x_um, prev_y_um, prev_z_um = seg.x_um, seg.y_um, seg.z_um
 

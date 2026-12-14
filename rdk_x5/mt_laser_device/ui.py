@@ -2271,14 +2271,18 @@ class MainWindow(QMainWindow):
         self.progress.setValue(state["progress"])
         self.choose_button.setEnabled(not state["busy"])
         self.upgrade_button.setEnabled(bool(self.file_path) and not state["busy"] and state["connection"] in ("ready", "bootloader"))
-        # 刷新局域网状态、6 位配对码、本地维护锁与打印主页
+        # 刷新局域网状态、6 位配对码、本地维护锁与打印主页（IPv4 缓存 10 秒，避免 10 Hz 建 socket）
         if hasattr(self, "lan_info_lbl"):
-            from .lan_api import get_local_ipv4
+            now_ip = time.monotonic()
+            if not hasattr(self, "_cached_lan_ip") or now_ip - getattr(self, "_cached_lan_ip_at", 0.0) >= 10.0:
+                from .lan_api import get_local_ipv4
+                self._cached_lan_ip = get_local_ipv4()
+                self._cached_lan_ip_at = now_ip
             p_sum = self.hub.pairing.summary()
             lan_on = self.lan_server is not None or self.preview
             lan_st = "运行中" if lan_on else "未启动"
             port = self.lan_server.bound_port if self.lan_server is not None else self.hub._lan_port
-            self.lan_info_lbl.setText(f"局域网 {lan_st} · {get_local_ipv4()}:{port} · 已配对 {p_sum['paired_clients']} 台")
+            self.lan_info_lbl.setText(f"局域网 {lan_st} · {self._cached_lan_ip}:{port} · 已配对 {p_sum['paired_clients']} 台")
             self.lan_pin_lbl.setText(f"配对码：{p_sum['pin']}")
             locked = self.controller.is_local_maintenance_locked()
             self.local_lock_btn.blockSignals(True)

@@ -83,6 +83,7 @@ class PcMainWindow(QMainWindow):
     wsEventReceived = Signal(dict)
     asyncMessage = Signal(str)
     discoveredEndpoint = Signal(str, int)
+    uploadFinished = Signal()
 
     def __init__(self, host: str = "10.42.0.101", port: int = 8090, client: LanClient | None = None):
         super().__init__()
@@ -95,6 +96,7 @@ class PcMainWindow(QMainWindow):
         self.layer_settings: dict[str, dict] = {}
         self.last_status: dict = {}
         self._validation_ok: bool = False
+        self._uploading: bool = False
         self._syncing_transform = False
 
         central = QWidget()
@@ -195,6 +197,7 @@ class PcMainWindow(QMainWindow):
         self.wsEventReceived.connect(self._on_ws_event)
         self.asyncMessage.connect(self._set_status_msg)
         self.discoveredEndpoint.connect(self._apply_discovered_endpoint)
+        self.uploadFinished.connect(self._on_upload_finished)
         self._apply_material_defaults()
 
     # ======================== 右侧工艺与下发页 ========================
@@ -355,8 +358,8 @@ class PcMainWindow(QMainWindow):
     def _on_validation_changed(self, ok: bool, result) -> None:
         self._validation_ok = bool(ok)
         self.export_btn.setEnabled(ok)
-        self.queue_only_btn.setEnabled(ok)
-        self.auto_print_btn.setEnabled(ok)
+        self.queue_only_btn.setEnabled(ok and not self._uploading)
+        self.auto_print_btn.setEnabled(ok and not self._uploading)
         if ok:
             self.oob_banner.setText(f"✓ {result.summary}")
             self.oob_banner.setStyleSheet("background:#064e3b; color:#a7f3d0; padding:8px 12px; border-radius:6px; font-weight:700;")
@@ -473,13 +476,26 @@ class PcMainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "切片导出被拦截", str(exc))
 
+    def _on_upload_finished(self) -> None:
+        self._uploading = False
+        self.queue_only_btn.setEnabled(self._validation_ok)
+        self.auto_print_btn.setEnabled(self._validation_ok)
+
     def _send_to_rdk(self, auto_start: bool) -> None:
+        if self._uploading:
+            self._set_status_msg("正在切片并上传上一份任务，请稍候…")
+            return
         if not self._validation_ok:
             QMessageBox.warning(self, "禁止下发", "图稿存在越界线段，请调整至 100% 位于围栏内再下发。")
             return
         if not self.client.token:
             QMessageBox.information(self, "未配对设备", "请先点击顶部「PIN 配对连接」输入 RDK 屏幕上的 6 位配对码。")
             return
+
+        self._uploading = True
+        self.queue_only_btn.setEnabled(False)
+        self.auto_print_btn.setEnabled(False)
+        self._set_status_msg("正在切片校验并上传至 RDK X5…")
 
         layers = self._build_current_layers()
         mat = self.mat_combo.currentText()
@@ -516,6 +532,8 @@ class PcMainWindow(QMainWindow):
                     self.asyncMessage.emit(f"已加入 RDK 打印队列：{res.get('name')}" + (f"（{reason}）" if reason else ""))
             except Exception as exc:
                 self.asyncMessage.emit(f"下发失败：{exc}")
+            finally:
+                self.uploadFinished.emit()
 
         threading.Thread(target=_work, daemon=True, name="pc-upload").start()
 

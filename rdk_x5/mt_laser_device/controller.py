@@ -105,7 +105,8 @@ def parse_rgb_telemetry(raw):
 
 
 class DeviceController:
-    UI_LEASE = 0.5
+    UI_LEASE = 0.5          # 触屏长按点动期间严格 0.5 s 界面失活急停保护
+    IDLE_UI_LEASE = 2.5     # 非长按期间放宽至 2.5 s，避免大文件切片校验/弹窗重绘误触发急停
     UPGRADE_UI_LEASE = 3.0
     HOLD_LEASE = 0.25
     TELEMETRY_LEASE = 0.8
@@ -795,11 +796,14 @@ class DeviceController:
                 self.state["inhibited"] = True
         self.wake_evt.set()
 
+    def _ui_lease_limit(self):
+        return self.UI_LEASE if self.hold is not None else self.IDLE_UI_LEASE
+
     def _cancelled(self, epoch):
         with self.lock:
             return (self.quit.is_set() or epoch != self.epoch
                     or self.urgent is not None
-                    or self.clock() - self.ui_seen > self.UI_LEASE
+                    or self.clock() - self.ui_seen > self._ui_lease_limit()
                     or (self.hold is not None and self.clock() - self.hold_seen > self.HOLD_LEASE))
 
     def _request(self, command):
@@ -1009,7 +1013,7 @@ class DeviceController:
         self.serial_number = device.serial or self.serial_number
         self._update(connection="connecting", port=device.port, serial=device.serial)
         self.link = UsbLink(self.opener(device), self._frame)
-        info = self.link.handshake(lambda: self.quit.is_set() or self.clock() - self.ui_seen > self.UI_LEASE)
+        info = self.link.handshake(lambda: self.quit.is_set() or self.clock() - self.ui_seen > self.IDLE_UI_LEASE)
         self.last_request = self.clock()
         self.connected_at = self.clock()
         self._update(connection="ready", info=info)
@@ -1021,7 +1025,7 @@ class DeviceController:
         now = self.clock()
         ui_expired = False
         with self.lock:
-            if now - self.ui_seen > self.UI_LEASE:
+            if now - self.ui_seen > self._ui_lease_limit():
                 ui_expired = True
                 image = None
             else:

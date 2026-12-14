@@ -310,5 +310,100 @@ class PrintStreamerTests(unittest.TestCase):
             ctrl.close()
 
 
+    def test_focus_z_mapping_prevents_3d_unsupported_seg_and_dedups_zero_len(self):
+        """复现实机 Z=-48.6 mm 焦面下发相对 Z=0 的 .mtjob：验证焦面映射、零长跳过、多遍下沉与新鲜遥测等待。"""
+        class StrictStm32Controller(FakePrintController):
+            def __init__(self):
+                super().__init__(queue_cap=64)
+                self.cur_x_um = 50179
+                self.cur_y_um = 40500
+                self.cur_z_um = 0
+                self.planned_x = 0
+                self.planned_y = 0
+                self.planned_z = 0
+                self.tel_at = 100.0
+                self.z_moving = False
+                self.submitted_segs = []
+
+            def snapshot(self):
+                s = super().snapshot()
+                with self.lock:
+                    s["telemetry"]["X"] = f"{self.cur_x_um / 1000.0:.3f}"
+                    s["telemetry"]["Y"] = f"{self.cur_y_um / 1000.0:.3f}"
+                    s["telemetry"]["ZM"] = f"{self.cur_z_um / 1000.0:.1f}"
+                    s["telemetry"]["ZS"] = "GOTO" if self.z_moving else "IDLE"
+                    s["telemetry_at"] = self.tel_at
+                return s
+
+            def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = True):
+                res = super().z_goto(z_mm, rpm=rpm, sync=sync)
+                # 模拟真实异步过程：刚 ACK 时旧遥测仍是 IDLE，60ms 后先变 GOTO，再 60ms 后到位回 IDLE
+                def _finish():
+                    time.sleep(0.04)
+                    with self.lock:
+                        self.z_moving = True
+                        self.tel_at += 0.05
+                    time.sleep(0.06)
+                    with self.lock:
+                        self.cur_z_um = int(round(z_mm * 1000.0))
+                        self.z_moving = False
+                        self.tel_at += 0.06
+                threading.Thread(target=_finish, daemon=True).start()
+                return res
+
+            def print_begin(self, job_id: int, total_segments: int, min_power: int = 0):
+                with self.lock:
+                    if self.z_moving:
+                        raise Rejected("NAK,58,PRINT_BEGIN,5,INTERLOCK")
+                    self.planned_x = self.cur_x_um
+                    self.planned_y = self.cur_y_um
+                    self.planned_z = self.cur_z_um
+                return super().print_begin(job_id, total_segments, min_power=min_power)
+
+            def print_seg_batch(self, job_id: int, seg1_id: int, segments):
+                with self.lock:
+                    for seg in segments[:3]:
+                        dx = seg.x_um - self.planned_x
+                        dy = seg.y_um - self.planned_y
+                        dz = seg.z_um - self.planned_z
+                        if dx == 0 and dy == 0 and dz == 0:
+                            raise Rejected("NAK,58,PRINT_SEG,3,UNSUPPORTED_SEG")
+                        if dz != 0 and (seg.laser_permille > 0 or dx != 0 or dy != 0):
+                            raise Rejected("NAK,58,PRINT_SEG,3,UNSUPPORTED_SEG")
+                        if seg.z_um < -55500 or seg.z_um > 0:
+                            raise Rejected("NAK,58,PRINT_SEG,3,BAD_PRINT_ARG")
+                        self.planned_x, self.planned_y, self.planned_z = seg.x_um, seg.y_um, seg.z_um
+                        self.submitted_segs.append(seg)
+                return super().print_seg_batch(job_id, seg1_id, segments)
+
+        ctrl = StrictStm32Controller()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.set_manual_direct(-48.6)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal)
+                # 首段终点恰好等于当前机头位置 (50.179, 40.5, z=0)，且包含第 2 遍 Z=-1.5mm 下沉
+                segs = [
+                    mt_job.JobSegment(50179, 40500, 0, 80000, 0, 0, 1, 0),      # 相对当前点零长 -> 应自动过滤
+                    mt_job.JobSegment(70179, 40500, 0, 30000, 300, 60, 1, 0),   # Pass 0 -> 应映射到 Z=-48600
+                    mt_job.JobSegment(70179, 40500, -1500, 6000, 0, 0, 1, 1, mt_job.SEG_FLAG_Z_ONLY),  # Pass 1 -> Z=-50100
+                    mt_job.JobSegment(50179, 40500, -1500, 30000, 300, 60, 1, 1),
+                ]
+                pkg = Path(tmp) / "focus_map.mtjob"
+                mt_job.write_mtjob(pkg, {"name": "focus_map", "fan_cooldown_s": 0}, segs)
+
+                strm.start(pkg, skip_cooldown_for_test=True)
+                strm.join(timeout=8.0)
+                snap = strm.snapshot()
+                self.assertEqual(snap["status"], "completed", snap.get("error"))
+                self.assertEqual(len(ctrl.submitted_segs), 3)
+                self.assertEqual(ctrl.submitted_segs[0].z_um, -48600)
+                self.assertEqual(ctrl.submitted_segs[1].z_um, -50100)
+                self.assertEqual(ctrl.submitted_segs[1].laser_permille, 0)
+                self.assertEqual(ctrl.submitted_segs[2].z_um, -50100)
+        finally:
+            ctrl.close()
+
+
 if __name__ == "__main__":
     unittest.main()
