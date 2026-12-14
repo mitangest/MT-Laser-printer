@@ -20,9 +20,12 @@ extern "C" {
 #define PRINT_MIN_FEED_UM_S         500UL     /* 0.5 mm/s 最小合法路径速度 */
 #define PRINT_MAX_FEED_UM_S         100000UL  /* 100.0 mm/s 最大合法路径速度 */
 #define PRINT_FINAL_SETTLE_MS       60U       /* 末段完成后机械到位稳定窗 (ms) */
-#define PRINT_RAPID_SETTLE_MS       25U       /* 空移到位后开光前机械阻尼稳定窗 (ms) */
-#define PRINT_CORNER_SETTLE_MS      15U       /* 锐角 (>35°) 拐角机械阻尼稳定窗 (ms) */
-#define PRINT_VEC_CURVE_ACC         228U      /* 矢量单次长目标 0xFD 曲线加减速档位 (1.4 ms/RPM) */
+#define PRINT_RAPID_SETTLE_MS       50U       /* 常规空移到位后开光前机械阻尼稳定窗 (ms) */
+#define PRINT_RAPID_Y_SETTLE_MS     100U      /* 含显著 Y 向位移空移后阻尼稳定窗 (ms，覆盖 ~1 个 9.7 Hz 周期) */
+#define PRINT_CORNER_SETTLE_MS      35U       /* 锐角 (>35°) 拐角机械阻尼稳定窗 (ms) */
+#define PRINT_VEC_CURVE_ACC         240U      /* 矢量雕刻单次长目标 0xFD 曲线加减速档位 (0.8 ms/RPM，缩短短线加减速区) */
+#define PRINT_RAPID_CURVE_ACC       216U      /* 空移段柔和曲线加减速档位 (2.0 ms/RPM，抑制 Y 龙门急停悬臂冲击) */
+#define PRINT_UART_ALIGN_MS         2U        /* 0xFD 串口发射+Emm42 起转响应对齐延时 (ms，消除起笔静止黑点) */
 #define PRINT_INPOS_WAIT_MAX_MS     120U      /* 闭环到位标志 in_position_flag 等待上限 (ms) */
 
 typedef enum {
@@ -129,6 +132,7 @@ void PrintControl_Isr1kHz(void);
 /* 扩展状态、40W 动态功率底限与外部硬故障注入接口 */
 uint8_t PrintControl_IsActive(void);
 uint8_t PrintControl_IsExecuting(void);
+uint8_t PrintControl_IsSingleShotMoving(void);
 uint8_t PrintControl_IsPollingFlags(void);
 PrintResult_t PrintControl_SetMinPower(uint16_t min_power_permille);
 void PrintControl_NotifyFault(PrintFaultCode_t fault, const char *detail);

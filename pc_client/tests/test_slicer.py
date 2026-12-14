@@ -203,13 +203,16 @@ class SlicerTests(unittest.TestCase):
         self.assertIn("3mm 椴木板", names)
         self.assertIn("牛皮纸 / 卡纸", names)
 
-        # 验证 P_cap 功率上限强约束（不可超过材料安全上限）
+        # 验证 P_cap 功率上限强约束（牛皮纸保留防火护栏，3mm 椴木板全功率 1000‰ 开放且默认 M4 min_power=0）
         paper = resolve_process("牛皮纸 / 卡纸", "through_cut", power_override=1000, min_power_override=500)
-        self.assertEqual(paper.power_permille, 220)
+        self.assertEqual(paper.power_permille, 600)
         self.assertLessEqual(paper.min_power_permille, paper.power_permille)
 
         wood = resolve_process("3mm 椴木板", "vector_engrave", power_override=999)
-        self.assertEqual(wood.power_permille, 350)
+        self.assertEqual(wood.power_permille, 999)
+        wood_def = resolve_process("3mm 椴木板", "vector_engrave")
+        self.assertEqual(wood_def.power_permille, 550)
+        self.assertEqual(wood_def.min_power_permille, 0)
 
         # 验证 40W 测试网格：5 功率 × 4 速度 = 20 格，每格 3 横线 + 1 外框 = 80 条路径
         grid = generate_power_speed_test_grid(
@@ -222,13 +225,25 @@ class SlicerTests(unittest.TestCase):
         self.assertEqual(len(grid), 3 * 2 * 4)
         self.assertEqual({p.power_permille for p in grid}, {100, 200, 400})
         self.assertEqual({p.speed_mm_s for p in grid}, {20.0, 50.0})
+        self.assertTrue(all(p.min_power_permille == 0 for p in grid))
 
-        # 验证牛皮纸/卡纸（P_cap=220‰）默认测试网格：5 列功率互不相同且严格 <= 220‰，绝不坍缩同值
+        # 验证 3mm 椴木板默认测试网格覆盖 200..1000‰ 满量程且导出时不因图层工艺被截断或混入非零 min_power
+        wood_grid = generate_power_speed_test_grid(material_name="3mm 椴木板")
+        wood_pwrs = sorted({p.power_permille for p in wood_grid})
+        self.assertEqual(wood_pwrs, [200, 400, 600, 800, 1000])
+        g_segs, g_sum = build_segments_from_layers(
+            [SliceLayerSpec(layer_id="g", content_type="raster_engrave", paths=wood_grid, min_power_override=120)],
+            material_name="牛皮纸 / 卡纸",
+        )
+        self.assertEqual(sorted({s.laser_permille for s in g_segs if s.laser_permille > 0}), [200, 400, 600, 800, 1000])
+        self.assertEqual(g_sum["min_power_permille"], 0)
+
+        # 验证牛皮纸/卡纸（P_cap=600‰）默认测试网格：5 列功率互不相同且严格 <= 600‰，绝不坍缩同值
         paper_grid = generate_power_speed_test_grid(material_name="牛皮纸 / 卡纸")
         paper_pwrs = sorted({p.power_permille for p in paper_grid})
         self.assertEqual(len(paper_pwrs), 5)
-        self.assertEqual(paper_pwrs[-1], 220)
-        self.assertLessEqual(paper_pwrs[0], 60)
+        self.assertEqual(paper_pwrs[-1], 600)
+        self.assertLessEqual(paper_pwrs[0], 150)
 
     def test_native_16_level_grayscale_raster_rows_and_mtjob_export(self):
         mt_job = ensure_shared_mt_job()
@@ -339,8 +354,8 @@ class SlicerTests(unittest.TestCase):
         segs, _ = build_segments_from_layers([cut_layer, vec_layer, ras_layer], material_name="3mm 椴木板")
         # 找到各类激光开启段的首个索引
         first_ras = next(i for i, s in enumerate(segs) if s.laser_permille > 0 and (s.flags & mt_job.SEG_FLAG_RASTER_RLE))
-        first_vec = next(i for i, s in enumerate(segs) if s.laser_permille == 160)
-        first_cut = next(i for i, s in enumerate(segs) if s.laser_permille == 700)
+        first_vec = next(i for i, s in enumerate(segs) if s.laser_permille == 550)
+        first_cut = next(i for i, s in enumerate(segs) if s.laser_permille == 950)
         self.assertLess(first_ras, first_vec)
         self.assertLess(first_vec, first_cut)
 

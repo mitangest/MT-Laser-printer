@@ -26,7 +26,9 @@
 
 #define PRINT_XY_ACCEL_MM_S2        400.0f  /* 连续微曲线段梯形加减速 (mm/s^2) */
 #define PRINT_JUNCTION_DEV_MM       0.05f   /* 拐角衔接偏差 (mm) */
-#define PRINT_LASER_CUTOFF_MM_S     1.0f    /* 低于 1.0 mm/s 时瞬时关光防过烧 */
+#define PRINT_LASER_CUTOFF_MM_S     1.5f    /* 低于阈值速度时瞬时关光防起止点过烧 */
+#define PRINT_RAPID_Y_MAX_MMS       45.0f   /* 含 Y 分量空移最大线速度 (mm/s)，防重型 X 横梁激起 Y 向悬臂共振 */
+#define PRINT_RAPID_Y_SETTLE_TH_MM  0.8f    /* 空移 |dy| >= 0.8 mm 时启用 100 ms Y 向阻尼稳定窗 */
 #define PRINT_MIN_MOVE_V_MM_S       1.5f    /* 连续微曲线段逼近终点最低速度 */
 #define PRINT_SMOOTH_COS_TH         0.9063f /* cos(25°) — 小于 25° 视为平滑微曲线可连续衔接 */
 #define PRINT_SHARP_COS_TH          0.8192f /* cos(35°) — 大于 35° 视为锐角拐角需机械稳定窗 */
@@ -104,6 +106,7 @@ typedef struct {
     uint8_t             prev_was_laser_on;
     float               prev_ux;
     float               prev_uy;
+    float               prev_abs_dy_mm;
 
     /* 单次长目标 0xFD 闭环执行状态 */
     uint8_t             ss_active;
@@ -128,6 +131,7 @@ typedef struct {
     /* TIM6 1 kHz ISR 共享曲线动态调光上下文 */
     volatile uint8_t    isr_armed;
     volatile uint8_t    isr_seen;
+    volatile uint8_t    isr_delay_ms;
     volatile uint32_t   isr_elapsed_ms;
     volatile float      isr_total_ms;
     volatile float      isr_total_dist_mm;
@@ -556,14 +560,23 @@ static void RecalcLookahead(void)
     }
 }
 
-/* 40W 第二级速度联动动态 PWM（低速/拐角平滑降功率防过烧，低于 cutoff 瞬时归零） */
+/* 40W 恒定线能量密度（GRBL M4）动态 PWM：
+ *   - 速度低于 cutoff（max(1.5 mm/s, 6% 巡航速)）时瞬时灭光，杜绝起止与拐角积热黑点；
+ *   - 正常运行时按 P = cmd * (v_cur / v_nom) 严格保持 E/mm 恒定；
+ *   - 若显式配置了非零 min_floor，仅作极低速起辉托底 max(min_floor, P_prop)，绝不抬高整段加减速坡道。
+ */
 static float CalcLaserCutoffSpeed(float v_nom)
 {
     if (v_nom <= 0.01f)
     {
         return PRINT_LASER_CUTOFF_MM_S;
     }
-    return (v_nom < (2.0f * PRINT_LASER_CUTOFF_MM_S)) ? (0.4f * v_nom) : PRINT_LASER_CUTOFF_MM_S;
+    if (v_nom < (2.0f * PRINT_LASER_CUTOFF_MM_S))
+    {
+        return 0.4f * v_nom;
+    }
+    float prop_cut = 0.06f * v_nom;
+    return (prop_cut > PRINT_LASER_CUTOFF_MM_S) ? prop_cut : PRINT_LASER_CUTOFF_MM_S;
 }
 
 static uint16_t CalcDynamicLaserPwmWithFloor(uint16_t cmd_permille, uint16_t min_floor,
@@ -578,10 +591,16 @@ static uint16_t CalcDynamicLaserPwmWithFloor(uint16_t cmd_permille, uint16_t min
     if (ratio < 0.0f) ratio = 0.0f;
     if (ratio > 1.0f) ratio = 1.0f;
 
+    float p_f = (float)cmd_permille * ratio;
     uint16_t p_min = (min_floor < cmd_permille) ? min_floor : cmd_permille;
-    float p_f = (float)p_min + ((float)(cmd_permille - p_min) * ratio);
-    if (p_f < 0.0f) p_f = 0.0f;
-    if (p_f > (float)cmd_permille) p_f = (float)cmd_permille;
+    if (p_f < (float)p_min)
+    {
+        p_f = (float)p_min;
+    }
+    if (p_f > (float)cmd_permille)
+    {
+        p_f = (float)cmd_permille;
+    }
     return (uint16_t)(p_f + 0.5f);
 }
 
@@ -658,7 +677,11 @@ static uint8_t ShouldUseSingleShotCurve(const PrintBlock_t *blk)
     return 1U;
 }
 
-/* 判断当前新弹出 XY 段前是否需要插入机械阻尼稳定窗（空移->开光 25 ms，>35° 锐角 15 ms） */
+/* 判断当前新弹出 XY 段前是否需要插入机械阻尼稳定窗：
+ *   - 含显著 Y 向位移（>=0.8 mm）的空移后开光：100 ms（覆盖 ~1 个 9.7 Hz 悬臂点头周期，彻底消振）；
+ *   - 常规短/纯 X 空移后开光：50 ms；
+ *   - 锐角（>35°，含 90° 拐角）连续开光：35 ms。
+ */
 static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
 {
     if ((next_blk == NULL) || (next_blk->is_z_only != 0U) || (s_p.has_prev_xy == 0U))
@@ -671,7 +694,9 @@ static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
     }
     if (s_p.prev_was_laser_on == 0U)
     {
-        return PRINT_RAPID_SETTLE_MS;
+        return (s_p.prev_abs_dy_mm >= PRINT_RAPID_Y_SETTLE_TH_MM)
+                   ? PRINT_RAPID_Y_SETTLE_MS
+                   : PRINT_RAPID_SETTLE_MS;
     }
     float dot = (s_p.prev_ux * next_blk->ux) + (s_p.prev_uy * next_blk->uy);
     if (dot < PRINT_SHARP_COS_TH)
@@ -690,10 +715,18 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
         return 1U;
     }
 
+    uint8_t is_rapid = (s_p.active.seg.laser_permille == 0U) ? 1U : 0U;
+    float target_v_mms = s_p.active.nominal_v_mms;
+    if ((is_rapid != 0U) && (fabsf(s_p.active.uy) > 0.25f) && (target_v_mms > PRINT_RAPID_Y_MAX_MMS))
+    {
+        /* 含 Y 分量的空移段主动柔和限速，防止重型 X 龙门急停猛踹 40W 悬臂激光头 */
+        target_v_mms = PRINT_RAPID_Y_MAX_MMS;
+    }
+
     float mscale = CalcMotorScale(s_p.active.ux, s_p.active.uy);
-    uint16_t dom_rpm = SpeedToCoreXYRpm(s_p.active.nominal_v_mms * mscale);
+    uint16_t dom_rpm = SpeedToCoreXYRpm(target_v_mms * mscale);
     float actual_v_mms = (((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60.0f) / mscale;
-    uint8_t acc = PRINT_VEC_CURVE_ACC;
+    uint8_t acc = (is_rapid != 0U) ? PRINT_RAPID_CURVE_ACC : PRINT_VEC_CURVE_ACC;
     uint32_t total_ms = CalcCurveMoveMs(rem_mm * mscale, dom_rpm, acc);
     if (total_ms < 1U) total_ms = 1U;
     float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)dom_rpm;
@@ -716,11 +749,12 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
     HookUpdateRtRpm(dom_rpm);
     HookSetFan((s_p.active.seg.fan_permille > 0U) ? 1U : 0U);
 
-    if (s_p.active.seg.laser_permille > 0U)
+    if (is_rapid == 0U)
     {
         uint32_t pm;
         PRINT_IRQ_SAVE(pm);
         s_p.isr_seen          = 0U;
+        s_p.isr_delay_ms      = PRINT_UART_ALIGN_MS;
         s_p.isr_elapsed_ms    = 0UL;
         s_p.isr_total_ms      = (float)total_ms;
         s_p.isr_total_dist_mm = rem_mm;
@@ -744,6 +778,7 @@ static void CompleteActiveXYSegment(uint32_t now_ms, uint8_t keep_beam_running)
     s_p.prev_was_laser_on = (s_p.active.seg.laser_permille > 0U) ? 1U : 0U;
     s_p.prev_ux           = s_p.active.ux;
     s_p.prev_uy           = s_p.active.uy;
+    s_p.prev_abs_dy_mm    = fabsf(s_p.active.end_y_mm - s_p.active.start_y_mm);
 
     s_p.completed_segment_id = s_p.active.seg.segment_id;
     s_p.has_active           = 0U;
@@ -832,6 +867,12 @@ uint8_t PrintControl_IsExecuting(void)
             (s_p.state == PRINT_STATE_PAUSING)) ? 1U : 0U;
 }
 
+uint8_t PrintControl_IsSingleShotMoving(void)
+{
+    return ((s_p.state == PRINT_STATE_RUNNING) &&
+            (s_p.ss_active != 0U)) ? 1U : 0U;
+}
+
 uint8_t PrintControl_IsPollingFlags(void)
 {
     return ((s_p.state == PRINT_STATE_RUNNING) &&
@@ -909,6 +950,7 @@ PrintResult_t PrintControl_Begin(const PrintJob_t *job)
     s_p.tick_primed          = 0U;
     s_p.has_prev_xy          = 0U;
     s_p.prev_was_laser_on    = 0U;
+    s_p.prev_abs_dy_mm       = 0.0f;
     s_p.ss_active            = 0U;
     s_p.ss_inpos_polled      = 0U;
     s_p.settling_inter       = 0U;
@@ -1261,6 +1303,13 @@ void PrintControl_Isr1kHz(void)
         return;
     }
     s_p.isr_seen = 1U;
+    if (s_p.isr_delay_ms > 0U)
+    {
+        /* 等待 0xFD 串口帧传输及 Emm42 响应起转，避免起笔静止烧焦黑点 */
+        s_p.isr_delay_ms--;
+        HookSetLaserIsr(0U);
+        return;
+    }
     s_p.isr_elapsed_ms++;
 
     float t = (float)s_p.isr_elapsed_ms;
@@ -1485,7 +1534,7 @@ void PrintControl_Tick(uint32_t now_ms)
             }
         }
 
-        if (elapsed >= s_p.ss_total_ms)
+        if (elapsed >= (s_p.ss_total_ms + PRINT_UART_ALIGN_MS))
         {
             DisarmIsrAndLaserOff();
             uint8_t arrived = HookIsXYInPosition();
@@ -1494,7 +1543,7 @@ void PrintControl_Tick(uint32_t now_ms)
                 s_p.ss_inpos_polled = 1U;
                 HookPollXYFlags();
             }
-            if ((arrived != 0U) || (elapsed >= (s_p.ss_total_ms + PRINT_INPOS_WAIT_MAX_MS)))
+            if ((arrived != 0U) || (elapsed >= (s_p.ss_total_ms + PRINT_UART_ALIGN_MS + PRINT_INPOS_WAIT_MAX_MS)))
             {
                 s_p.active.done_mm = s_p.active.length_mm;
                 s_p.cur_x_mm       = s_p.active.end_x_mm;

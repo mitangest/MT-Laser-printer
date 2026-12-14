@@ -55,6 +55,7 @@ def build_segments_from_layers(
     max_cooldown = 15
     max_passes = 1
     min_powers: list[int] = []
+    emitted_min_powers: list[int] = []
     thickness_mm = 3.0
 
     def _emit(x_um: int, y_um: int, z_um: int, feed_um_s: int, laser: int, min_p: int, pass_idx: int, flags: int):
@@ -110,9 +111,13 @@ def build_segments_from_layers(
             for vp in opt_paths:
                 if len(vp.points) < 2:
                     continue
-                eff_pwr = proc.power_permille if vp.power_permille is None else min(proc.p_cap_permille, int(vp.power_permille))
-                eff_min = proc.min_power_permille if vp.min_power_permille is None else min(eff_pwr, int(vp.min_power_permille))
+                # 路径已显式指定功率（如功率×速度测试网格或 G-code S 值）时仅受硬件 0..1000‰ 上限约束，
+                # 绝不用当前图层单一工艺的 p_cap_permille 静默压扁高功率测试列
+                eff_pwr = proc.power_permille if vp.power_permille is None else max(0, min(1000, int(vp.power_permille)))
+                eff_min = proc.min_power_permille if vp.min_power_permille is None else max(0, min(eff_pwr, int(vp.min_power_permille)))
                 eff_spd = proc.speed_mm_s if vp.speed_mm_s is None else float(vp.speed_mm_s)
+                if eff_pwr > 0:
+                    emitted_min_powers.append(eff_min)
                 cut_feed = int(round(eff_spd * 1000.0))
                 flags = mt_job.SEG_FLAG_DYNAMIC_PWM | (mt_job.SEG_FLAG_RASTER_RLE if vp.is_raster else 0)
 
@@ -137,7 +142,11 @@ def build_segments_from_layers(
         "material": {"name": material_name, "thickness_mm": thickness_mm},
         "fan_cooldown_s": max_cooldown,
         "passes": max_passes,
-        "min_power_permille": min(min_powers) if min_powers else 40,
+        "min_power_permille": (
+            min(emitted_min_powers)
+            if emitted_min_powers
+            else (min(min_powers) if min_powers else 0)
+        ),
     }
     return segments, summary
 

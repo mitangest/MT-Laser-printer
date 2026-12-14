@@ -223,7 +223,9 @@ class PcMainWindow(QMainWindow):
         form.addRow("内容类型:", self.content_combo)
 
         self.pwr_spin = QSpinBox(); self.pwr_spin.setRange(0, 1000); self.pwr_spin.setSuffix(" ‰ (×0.04W)")
+        self.pwr_spin.setToolTip("激光基准功率 (0..1000‰，1000‰ = 100% 满功率)")
         self.min_pwr_spin = QSpinBox(); self.min_pwr_spin.setRange(0, 1000); self.min_pwr_spin.setSuffix(" ‰")
+        self.min_pwr_spin.setToolTip("设为 0 启用恒定线能量密度 M4 动态调光（推荐，消除线段两头过烧）")
         self.spd_spin = QDoubleSpinBox(); self.spd_spin.setRange(0.5, 100.0); self.spd_spin.setSuffix(" mm/s")
         self.passes_spin = QSpinBox(); self.passes_spin.setRange(1, 10)
         self.z_step_spin = QDoubleSpinBox(); self.z_step_spin.setRange(0.0, 10.0); self.z_step_spin.setSingleStep(0.5); self.z_step_spin.setSuffix(" mm")
@@ -445,14 +447,21 @@ class PcMainWindow(QMainWindow):
             QMessageBox.warning(self, "G-code 导入失败", str(exc))
 
     def load_test_grid(self) -> None:
+        mat = self.mat_combo.currentText()
         paths = generate_power_speed_test_grid(
             origin_x=20.0,
             origin_y=20.0,
-            material_name=self.mat_combo.currentText(),
+            material_name=mat,
         )
-        self.design_name = f"40W_测试网格_{self.mat_combo.currentText()}"
+        pwrs = sorted({int(p.power_permille) for p in paths if p.power_permille is not None})
+        spds = sorted({float(p.speed_mm_s) for p in paths if p.speed_mm_s is not None})
+        p_str = "/".join(str(p) for p in pwrs)
+        s_str = "/".join(f"{s:g}" for s in spds)
+        self.design_name = f"40W_测试网格_{mat}"
         self.canvas.set_design_paths(paths, reset_transform=True)
-        self._set_status_msg(f"已生成 40W 功率×速度测试网格（{len(paths)} 条路径）")
+        self._set_status_msg(
+            f"已生成测试网格（{mat}）：功率 {p_str}‰ × 速度 {s_str} mm/s（共 {len(paths)} 条路径）"
+        )
 
     def _build_current_layers(self) -> list[SliceLayerSpec]:
         paths = self.canvas.get_transformed_paths()

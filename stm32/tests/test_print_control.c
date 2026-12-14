@@ -24,6 +24,12 @@ static unsigned g_poll_flags_calls = 0U;
 static unsigned g_z_goto_calls = 0U;
 static unsigned g_isr_laser_writes = 0U;
 static uint8_t  g_last_curve_acc = 0U;
+static uint16_t g_last_curve_rpm = 0U;
+static uint8_t  g_curve_accs[16];
+static uint16_t g_curve_rpms[16];
+static unsigned g_curve_rec_cnt = 0U;
+static uint16_t g_isr_trace[32];
+static unsigned g_isr_trace_cnt = 0U;
 static char     g_evt_log[1024];
 
 /* 记录轨迹采样用于断言动态 PWM、零前瞻与暂停续打不重放 */
@@ -87,9 +93,16 @@ static uint8_t stub_move_xy(float cx, float cy, float lx, float ly, uint16_t rpm
 }
 static uint8_t stub_move_xy_curve(float tx, float ty, uint16_t rpm, uint8_t acc, uint8_t force_send)
 {
-    (void)tx; (void)ty; (void)rpm; (void)force_send;
+    (void)tx; (void)ty; (void)force_send;
     g_move_curve_calls++;
     g_last_curve_acc = acc;
+    g_last_curve_rpm = rpm;
+    if (g_curve_rec_cnt < 16U)
+    {
+        g_curve_accs[g_curve_rec_cnt] = acc;
+        g_curve_rpms[g_curve_rec_cnt] = rpm;
+        g_curve_rec_cnt++;
+    }
     g_xy_in_pos = (g_xy_delay_inpos_ticks == 0U) ? 1U : 0U;
     return 1U;
 }
@@ -136,6 +149,10 @@ static void stub_set_laser_isr(uint16_t permille)
 {
     g_isr_laser_writes++;
     g_laser_permille = permille;
+    if (g_isr_trace_cnt < 32U)
+    {
+        g_isr_trace[g_isr_trace_cnt++] = permille;
+    }
 }
 static void stub_set_fan(uint8_t enabled) { g_fan_en = enabled; }
 static void stub_update_rpm(uint16_t rpm) { g_rt_rpm = rpm; }
@@ -174,6 +191,9 @@ static void reset_env(void)
     g_z_goto_calls         = 0U;
     g_isr_laser_writes     = 0U;
     g_last_curve_acc       = 0U;
+    g_last_curve_rpm       = 0U;
+    g_curve_rec_cnt        = 0U;
+    g_isr_trace_cnt        = 0U;
     g_evt_log[0]           = '\0';
     g_sample_cnt           = 0U;
 
@@ -361,8 +381,10 @@ int main(void)
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 4U);
     assert(g_laser_permille == 0U && g_fan_en == 1U && g_z_goto_calls == 1U);
-    /* 核心防抖断言：3 段 XY 直线/空移仅发射 3 次单次长目标 0xFD（零 100 Hz 碎步发射！） */
-    assert(g_move_curve_calls == 3U && g_move_xy_calls == 0U && g_last_curve_acc == PRINT_VEC_CURVE_ACC);
+    /* 核心防抖断言：3 段 XY 直线/空移仅发射 3 次单次长目标 0xFD，切割段用 VEC_ACC、空移段用柔和 RAPID_ACC */
+    assert(g_move_curve_calls == 3U && g_move_xy_calls == 0U && g_curve_rec_cnt == 3U);
+    assert(g_curve_accs[0] == PRINT_VEC_CURVE_ACC && g_curve_accs[1] == PRINT_VEC_CURVE_ACC);
+    assert(g_curve_accs[2] == PRINT_RAPID_CURVE_ACC);
     assert(fabsf(g_cur_z_mm - (-12.5f)) < 0.01f);
     assert(max_cruise_pwm >= 750U && min_corner_pwm >= 160U && min_corner_pwm < 500U);
     assert(saw_c2_boundary_off == 1U);
@@ -530,10 +552,64 @@ int main(void)
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 2U);
     assert(g_move_curve_calls == 2U && g_poll_flags_calls >= 1U);
-    assert(rapid_done_ms > 0U && first_laser_on_ms >= rapid_done_ms + PRINT_RAPID_SETTLE_MS);
+    assert(g_curve_accs[0] == PRINT_RAPID_CURVE_ACC && g_curve_accs[1] == PRINT_VEC_CURVE_ACC);
+    /* 含显著 Y 空移 (dy=10 mm >= 0.8 mm) 必须触发 100 ms Y 向阻尼稳定窗，且前 2 ms UART 对齐期间严禁出光 */
+    assert(rapid_done_ms > 0U && first_laser_on_ms >= rapid_done_ms + PRINT_RAPID_Y_SETTLE_MS);
+    assert(g_isr_trace_cnt >= PRINT_UART_ALIGN_MS);
+    for (unsigned k = 0U; k < PRINT_UART_ALIGN_MS; k++)
+    {
+        assert(g_isr_trace[k] == 0U);
+    }
     assert(g_isr_laser_writes > 400U); /* 1 kHz ISR 精确驱动单次曲线调光 */
     assert(g_laser_permille == 0U);
 
-    puts("print_control: 64-slot queue, single-shot 0xFD curve, in-pos settle, 1kHz ISR PWM, zero-lookahead micro-curve, pause/resume, underrun & faults passed");
+    /* 9. 纯 Y 高速空移限速 + 0x27 让道标志 IsSingleShotMoving + 恒定线能量密度 M4 (min_power=0) 验证 */
+    reset_env();
+    PrintJob_t job_m4 = { .job_id = 70U, .total_segments = 2U };
+    assert(PrintControl_Begin(&job_m4) == PRINT_RESULT_OK);
+    assert(PrintControl_SetMinPower(0U) == PRINT_RESULT_OK);
+    PrintSegment_t y_rap = make_seg(70U, 1U, 0, 10000, 0, 80000U, 0U, 1U);     /* 纯 Y 80 mm/s 空移，应柔和限速至 <=45 mm/s */
+    PrintSegment_t x_cut = make_seg(70U, 2U, 10000, 10000, 0, 40000U, 800U, 1U); /* X 10 mm 雕刻 @ 40 mm/s, 800‰ */
+    assert(PrintControl_Submit(&y_rap) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&x_cut) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(70U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(70U) == PRINT_RESULT_OK);
+
+    now = 7000U;
+    uint8_t saw_ss_moving = 0U;
+    uint8_t saw_settle_not_moving = 0U;
+    uint16_t low_speed_pwm = 1000U;
+    uint16_t cruise_pwm = 0U;
+    for (unsigned step = 0U; step < 200U; step++)
+    {
+        tick_10ms_with_isr(&now, 1U);
+        PrintControl_GetStatus(&st);
+        if (PrintControl_IsSingleShotMoving() != 0U)
+        {
+            saw_ss_moving = 1U;
+        }
+        else if ((st.completed_segment_id == 1U) && (st.state == PRINT_STATE_RUNNING))
+        {
+            saw_settle_not_moving = 1U;
+        }
+        if ((st.completed_segment_id == 1U) && (g_cur_x_mm > 0.1f) && (g_cur_x_mm < 0.8f) && (g_laser_permille > 0U))
+        {
+            if (g_laser_permille < low_speed_pwm) low_speed_pwm = g_laser_permille;
+        }
+        if ((st.completed_segment_id == 1U) && (g_cur_x_mm > 3.5f) && (g_cur_x_mm < 6.5f))
+        {
+            if (g_laser_permille > cruise_pwm) cruise_pwm = g_laser_permille;
+        }
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED);
+    /* 纯 Y 80 mm/s 空移被柔和限速至 <=45 mm/s (<=68 RPM) 且采用 RAPID_ACC */
+    assert(g_curve_rec_cnt == 2U && g_curve_accs[0] == PRINT_RAPID_CURVE_ACC && g_curve_rpms[0] <= 70U);
+    assert(saw_ss_moving == 1U && saw_settle_not_moving == 1U);
+    /* M4 恒定线能量密度：低速起步段功率严格按速度比例降至巡航一半以下，巡航段达到满指令功率 */
+    assert(cruise_pwm >= 780U && low_speed_pwm > 0U && low_speed_pwm < 420U);
+
+    puts("print_control: 64-slot queue, single-shot 0xFD curve, Y-damping settle, UART-align M4 PWM, 0x27 yield, pause/resume & faults passed");
     return 0;
 }

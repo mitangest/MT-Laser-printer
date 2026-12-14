@@ -1245,19 +1245,24 @@ void Motion_SafetyTick(uint32_t now)
                          (s_mgr.hold_dir != COORD_HOLD_NONE)) ? 1U : 0U;
 
     /* XY 双电机 (USART6/USART3) 相电流 0x27 中点轮询：
-     *   - 光栅高速扫描行内与 0x3A 到位查询期间主动让道，空移/行间 25 ms 稳态窗恢复轮询，兼顾零抖动与防撞保护；
-     *   - 普通运动/回零期间在两次 10 ms 运动拍正中点（偏移 4~6 ms）且距最近 0xFD >=4 ms 时发送。
+     *   - 光栅高速扫描行内与 0x3A 到位查询期间主动让道，行间稳态窗恢复轮询；
+     *   - 矢量单次长目标 0xFD 运动期间采用 80 ms (12.5 Hz) 非谐波低扰动间隔，且 0xFD 起步后 20 ms 内静默，
+     *     既彻底错开 9.7 Hz 机械模态避免 2:1 谐波扰动，又保证长直线撞机时 <=360 ms 触发 XY 过流急停；
+     *   - 普通长按/GOTO/回零期间在两次 10 ms 运动拍正中点（偏移 4~6 ms）且距最近 0xFD >=4 ms 时发送。
      */
     uint8_t xy_poll_yield = ((RasterEngine_IsSweeping() != 0U) ||
                              (RasterEngine_IsPollingFlags() != 0U) ||
                              (PrintControl_IsPollingFlags() != 0U)) ? 1U : 0U;
+    uint8_t vec_ss_moving = PrintControl_IsSingleShotMoving();
+    uint32_t xy_tx_guard  = (vec_ss_moving != 0U) ? 20U : 4U;
+    uint32_t xy_poll_iv   = (vec_ss_moving != 0U) ? XY_CUR_POLL_PRINT_MS : XY_CUR_POLL_MOTION_MS;
     uint8_t xy_tx_clear = ((CoreXYKin_HasTxTimestamp() == 0U) ||
-                           ((uint32_t)(now - CoreXYKin_GetLastTxMs()) >= 4U)) ? 1U : 0U;
+                           ((uint32_t)(now - CoreXYKin_GetLastTxMs()) >= xy_tx_guard)) ? 1U : 0U;
     if ((xy_moving != 0U) && (xy_poll_yield == 0U))
     {
         uint32_t ctrl_offset = (uint32_t)(now - s_mgr.last_ctrl_tick_ms);
         if ((ctrl_offset >= 4U) && (ctrl_offset <= 6U) && (xy_tx_clear != 0U) &&
-            ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= XY_CUR_POLL_MOTION_MS) &&
+            ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= xy_poll_iv) &&
             (BspUart_IsTxReady(BSP_UART_M1) != 0U) &&
             (BspUart_IsTxReady(BSP_UART_M2) != 0U))
         {

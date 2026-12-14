@@ -27,52 +27,54 @@ class MaterialProcess:
     passes: int = 1
     z_step_mm: float = 0.0    # 多遍切割逐遍下沉量 (mm)
     fan_cooldown_s: int = 25  # 打印结束后排烟延时 (s)
-    travel_speed_mm_s: float = 80.0
+    travel_speed_mm_s: float = 55.0  # 柔和空移速度，降低 Y 向龙门急停悬臂冲击
 
 
-# 对照 docs/print_queue_and_slicing_plan.md §3.3 完整 40W 工艺参数表
+# 结合实测 3mm 椴木板加工曲线调优的 40W 工艺参数表：
+#   - min_power_permille 默认 0（启用 STM32 恒定线能量密度 M4 动态调光，彻底消除两头黑/中段淡）
+#   - 木材/亚克力/铝开放 1000‰ 满功率上限；易燃牛皮纸/卡纸保留 500~600‰ 防火护栏
 MATERIAL_PRESETS: dict[str, dict[str, MaterialProcess]] = {
     "3mm 椴木板": {
-        "through_cut": MaterialProcess("3mm 椴木板", 3.0, "through_cut", 18.0, 700, 200, 850, 1, 0.0, 25),
-        "score_halfcut": MaterialProcess("3mm 椴木板", 3.0, "score_halfcut", 35.0, 350, 80, 600, 1, 0.0, 20),
-        "vector_engrave": MaterialProcess("3mm 椴木板", 3.0, "vector_engrave", 60.0, 160, 40, 350, 1, 0.0, 20),
-        "fill_engrave": MaterialProcess("3mm 椴木板", 3.0, "fill_engrave", 65.0, 180, 40, 350, 1, 0.0, 20),
-        "raster_engrave": MaterialProcess("3mm 椴木板", 3.0, "raster_engrave", 70.0, 140, 30, 300, 1, 0.0, 20),
+        "through_cut": MaterialProcess("3mm 椴木板", 3.0, "through_cut", 12.0, 950, 0, 1000, 1, 0.0, 25),
+        "score_halfcut": MaterialProcess("3mm 椴木板", 3.0, "score_halfcut", 25.0, 750, 0, 1000, 1, 0.0, 20),
+        "vector_engrave": MaterialProcess("3mm 椴木板", 3.0, "vector_engrave", 45.0, 550, 0, 1000, 1, 0.0, 20),
+        "fill_engrave": MaterialProcess("3mm 椴木板", 3.0, "fill_engrave", 50.0, 550, 0, 1000, 1, 0.0, 20),
+        "raster_engrave": MaterialProcess("3mm 椴木板", 3.0, "raster_engrave", 55.0, 500, 0, 1000, 1, 0.0, 20),
     },
     "5mm 椴木/胶合板": {
-        "through_cut": MaterialProcess("5mm 椴木/胶合板", 5.0, "through_cut", 12.0, 820, 250, 920, 2, 1.5, 30),
-        "score_halfcut": MaterialProcess("5mm 椴木/胶合板", 5.0, "score_halfcut", 30.0, 400, 100, 650, 1, 0.0, 25),
-        "vector_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "vector_engrave", 60.0, 170, 40, 350, 1, 0.0, 20),
-        "fill_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "fill_engrave", 65.0, 190, 40, 350, 1, 0.0, 20),
-        "raster_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "raster_engrave", 70.0, 150, 30, 300, 1, 0.0, 20),
+        "through_cut": MaterialProcess("5mm 椴木/胶合板", 5.0, "through_cut", 10.0, 1000, 0, 1000, 2, 1.5, 30),
+        "score_halfcut": MaterialProcess("5mm 椴木/胶合板", 5.0, "score_halfcut", 20.0, 800, 0, 1000, 1, 0.0, 25),
+        "vector_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "vector_engrave", 45.0, 580, 0, 1000, 1, 0.0, 20),
+        "fill_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "fill_engrave", 50.0, 580, 0, 1000, 1, 0.0, 20),
+        "raster_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "raster_engrave", 55.0, 520, 0, 1000, 1, 0.0, 20),
     },
     "牛皮纸 / 卡纸": {
-        "through_cut": MaterialProcess("牛皮纸 / 卡纸", 0.4, "through_cut", 50.0, 100, 20, 220, 1, 0.0, 15),
-        "score_halfcut": MaterialProcess("牛皮纸 / 卡纸", 0.4, "score_halfcut", 65.0, 75, 15, 180, 1, 0.0, 15),
-        "vector_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "vector_engrave", 80.0, 60, 10, 150, 1, 0.0, 15),
-        "fill_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "fill_engrave", 80.0, 60, 10, 150, 1, 0.0, 15),
-        "raster_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "raster_engrave", 80.0, 55, 10, 150, 1, 0.0, 15),
+        "through_cut": MaterialProcess("牛皮纸 / 卡纸", 0.4, "through_cut", 35.0, 420, 0, 600, 1, 0.0, 15),
+        "score_halfcut": MaterialProcess("牛皮纸 / 卡纸", 0.4, "score_halfcut", 50.0, 320, 0, 550, 1, 0.0, 15),
+        "vector_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "vector_engrave", 60.0, 250, 0, 500, 1, 0.0, 15),
+        "fill_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "fill_engrave", 60.0, 250, 0, 500, 1, 0.0, 15),
+        "raster_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "raster_engrave", 60.0, 220, 0, 500, 1, 0.0, 15),
     },
     "3mm 黑色亚克力": {
-        "through_cut": MaterialProcess("3mm 黑色亚克力", 3.0, "through_cut", 12.0, 800, 200, 920, 1, 0.0, 30),
-        "score_halfcut": MaterialProcess("3mm 黑色亚克力", 3.0, "score_halfcut", 30.0, 380, 90, 600, 1, 0.0, 25),
-        "vector_engrave": MaterialProcess("3mm 黑色亚克力", 3.0, "vector_engrave", 55.0, 220, 60, 400, 1, 0.0, 25),
-        "fill_engrave": MaterialProcess("3mm 黑色亚克力", 3.0, "fill_engrave", 60.0, 200, 50, 400, 1, 0.0, 25),
-        "raster_engrave": MaterialProcess("3mm 黑色亚克力", 3.0, "raster_engrave", 65.0, 180, 40, 350, 1, 0.0, 25),
+        "through_cut": MaterialProcess("3mm 黑色亚克力", 3.0, "through_cut", 10.0, 950, 0, 1000, 1, 0.0, 30),
+        "score_halfcut": MaterialProcess("3mm 黑色亚克力", 3.0, "score_halfcut", 25.0, 750, 0, 1000, 1, 0.0, 25),
+        "vector_engrave": MaterialProcess("3mm 黑色亚克力", 3.0, "vector_engrave", 45.0, 550, 0, 1000, 1, 0.0, 25),
+        "fill_engrave": MaterialProcess("3mm 黑色亚克力", 3.0, "fill_engrave", 50.0, 520, 0, 1000, 1, 0.0, 25),
+        "raster_engrave": MaterialProcess("3mm 黑色亚克力", 3.0, "raster_engrave", 55.0, 450, 0, 1000, 1, 0.0, 25),
     },
     "皮革 (2mm)": {
-        "through_cut": MaterialProcess("皮革 (2mm)", 2.0, "through_cut", 25.0, 450, 150, 650, 1, 0.0, 30),
-        "score_halfcut": MaterialProcess("皮革 (2mm)", 2.0, "score_halfcut", 45.0, 220, 60, 400, 1, 0.0, 25),
-        "vector_engrave": MaterialProcess("皮革 (2mm)", 2.0, "vector_engrave", 70.0, 100, 30, 250, 1, 0.0, 30),
-        "fill_engrave": MaterialProcess("皮革 (2mm)", 2.0, "fill_engrave", 70.0, 110, 30, 250, 1, 0.0, 30),
-        "raster_engrave": MaterialProcess("皮革 (2mm)", 2.0, "raster_engrave", 75.0, 95, 25, 220, 1, 0.0, 30),
+        "through_cut": MaterialProcess("皮革 (2mm)", 2.0, "through_cut", 20.0, 750, 0, 1000, 1, 0.0, 30),
+        "score_halfcut": MaterialProcess("皮革 (2mm)", 2.0, "score_halfcut", 35.0, 550, 0, 950, 1, 0.0, 25),
+        "vector_engrave": MaterialProcess("皮革 (2mm)", 2.0, "vector_engrave", 55.0, 380, 0, 900, 1, 0.0, 30),
+        "fill_engrave": MaterialProcess("皮革 (2mm)", 2.0, "fill_engrave", 55.0, 380, 0, 900, 1, 0.0, 30),
+        "raster_engrave": MaterialProcess("皮革 (2mm)", 2.0, "raster_engrave", 60.0, 320, 0, 900, 1, 0.0, 30),
     },
     "阳极氧化铝": {
-        "through_cut": MaterialProcess("阳极氧化铝", 1.0, "through_cut", 35.0, 650, 150, 850, 1, 0.0, 20),
-        "score_halfcut": MaterialProcess("阳极氧化铝", 1.0, "score_halfcut", 40.0, 550, 150, 800, 1, 0.0, 20),
-        "vector_engrave": MaterialProcess("阳极氧化铝", 1.0, "vector_engrave", 45.0, 520, 150, 800, 1, 0.0, 20),
-        "fill_engrave": MaterialProcess("阳极氧化铝", 1.0, "fill_engrave", 50.0, 500, 150, 800, 1, 0.0, 20),
-        "raster_engrave": MaterialProcess("阳极氧化铝", 1.0, "raster_engrave", 55.0, 480, 140, 750, 1, 0.0, 20),
+        "through_cut": MaterialProcess("阳极氧化铝", 1.0, "through_cut", 25.0, 950, 0, 1000, 1, 0.0, 20),
+        "score_halfcut": MaterialProcess("阳极氧化铝", 1.0, "score_halfcut", 30.0, 850, 0, 1000, 1, 0.0, 20),
+        "vector_engrave": MaterialProcess("阳极氧化铝", 1.0, "vector_engrave", 40.0, 750, 0, 1000, 1, 0.0, 20),
+        "fill_engrave": MaterialProcess("阳极氧化铝", 1.0, "fill_engrave", 45.0, 720, 0, 1000, 1, 0.0, 20),
+        "raster_engrave": MaterialProcess("阳极氧化铝", 1.0, "raster_engrave", 50.0, 650, 0, 1000, 1, 0.0, 20),
     },
 }
 
@@ -136,7 +138,7 @@ def generate_power_speed_test_grid(
     if powers_permille is not None:
         powers = [max(10, min(p_cap, int(p))) for p in powers_permille]
     else:
-        # 在 [max(20, 20% * P_cap), P_cap] 区间内等分 5 个互异档位（如牛皮纸 220‰ -> 45/90/130/175/220）
+        # 在 [max(20, 20% * P_cap), P_cap] 区间内等分 5 个互异档位（如椴木板 1000‰ -> 200/400/600/800/1000，牛皮纸 600‰ -> 120/240/360/480/600）
         p_lo = max(20, int(round((p_cap * 0.20) / 5.0) * 5))
         if p_lo >= p_cap:
             p_lo = max(10, p_cap // 5)
@@ -151,9 +153,11 @@ def generate_power_speed_test_grid(
     else:
         cut_v = mat_map["through_cut"].speed_mm_s
         eng_v = mat_map["vector_engrave"].speed_mm_s
-        s_lo = max(10.0, round(min(cut_v, eng_v) * 0.65 / 5.0) * 5.0)
-        s_hi = min(95.0, max(s_lo + 30.0, round(max(cut_v, eng_v) * 1.15 / 5.0) * 5.0))
-        speeds = [round(s_lo + (s_hi - s_lo) * (i / 3.0), 1) for i in range(4)]
+        s_lo = max(10.0, round(min(cut_v, eng_v) / 5.0) * 5.0)
+        s_hi = min(70.0, max(s_lo + 30.0, round(max(cut_v, eng_v) * 1.2 / 5.0) * 5.0))
+        speeds = [round((s_lo + (s_hi - s_lo) * (i / 3.0)) / 5.0) * 5.0 for i in range(4)]
+        # 保证 4 档速度严格递增且末档对齐 s_hi
+        speeds[-1] = s_hi
 
     paths: list[VectorPath] = []
     for row, spd in enumerate(speeds):
@@ -174,7 +178,7 @@ def generate_power_speed_test_grid(
                         content_type="vector_engrave",
                         power_permille=eff_pwr,
                         speed_mm_s=float(spd),
-                        min_power_permille=max(10, eff_pwr // 4),
+                        min_power_permille=0,
                     )
                 )
             paths.append(
@@ -185,7 +189,7 @@ def generate_power_speed_test_grid(
                     content_type="vector_engrave",
                     power_permille=eff_pwr,
                     speed_mm_s=float(spd),
-                    min_power_permille=max(10, eff_pwr // 4),
+                    min_power_permille=0,
                 )
             )
     return paths

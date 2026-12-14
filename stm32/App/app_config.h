@@ -148,7 +148,8 @@ extern "C" {
 
 /* XY 轴双电机（M1/M2）实时相电流 (0x27) 过流防撞保护参数（防止限位开关失效） */
 #define XY_CUR_POLL_IDLE_MS         250U    /* 空闲状态 4 Hz 轮询 M1/M2 相电流 */
-#define XY_CUR_POLL_MOTION_MS       40U     /* 运动/回零期间 25 Hz 交错轮询 M1/M2 相电流 */
+#define XY_CUR_POLL_MOTION_MS       40U     /* 回零/手动运动期间 25 Hz 交错轮询 M1/M2 相电流 */
+#define XY_CUR_POLL_PRINT_MS        80U     /* 矢量单次长目标 0xFD 打印期间 12.5 Hz 非谐波低扰动轮询（错开 ~10 Hz 共振同时保留防撞保护） */
 #define XY_CUR_STALE_MS             1200U   /* 超过该时间无新采样则遥测显示 NA */
 #define XY_OC_DEFAULT_MA            900U    /* XY 过流防撞相电流阈值默认 900 mA */
 #define XY_OC_MIN_MA                50U
