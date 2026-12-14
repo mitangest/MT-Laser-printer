@@ -275,6 +275,118 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(state["upgrade_done"])
         self.assertEqual(state["progress"], 100)
 
+    def test_release_hold_uses_axis_stop_while_stop_motion_uses_global_stop(self):
+        self.assertTrue(self.controller.begin_hold("Z", "D", 60))
+        self.controller.release_hold()
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "Z_HOLD=STOP")
+
+        self.assertTrue(self.controller.begin_hold("XY", "R", 60))
+        self.controller.release_hold()
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "HOLD=STOP")
+
+        self.controller.stop_motion()
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "STOP")
+
+    def test_upgrade_survives_dtr_eio_ota_disconnect_and_udev_retry(self):
+        # 复现实机 OTA 升级失败链路：OTA_ENTER 后 USB 立即断连、dtr=False 抛 EIO、
+        # Bootloader 延迟枚举且 /dev/ttyACM0 首次 open 触发 udev 权限/握手短暂错误 -> 应一次点击成功升级
+        image = struct.pack("<II", 0x2001FFC0, 0x08010101) + bytes(504)
+
+        class DisconnectOnOtaPort(Port):
+            @property
+            def dtr(self):
+                return self._dtr
+
+            @dtr.setter
+            def dtr(self, value):
+                self._dtr = value
+                if value is False:
+                    raise OSError(5, "Input/output error")
+
+            def write(self, wire):
+                self.writes.append(wire)
+                decoded = p.decode_text(wire)
+                if decoded[2] == "OTA_ENTER":
+                    # 模拟 STM32 收到 OTA_ENTER 后立即软断开 USB，主机读取 ACK 前即断开
+                    raise OSError(5, "device disconnected")
+                return super().write(wire)
+
+        class BootPort(Port):
+            def __init__(self, clock):
+                super().__init__(clock)
+                self.hello_flaky = 1
+
+            def write(self, wire):
+                self.writes.append(wire)
+                cmd, seq, body = p.OtaDecoder().feed(wire)[0]
+                if cmd == 1 and self.hello_flaky > 0:
+                    self.hello_flaky -= 1
+                    raise OSError(5, "cdc not ready yet")
+                if cmd == 1:
+                    extra = struct.pack("<IIIIHBBI", 0, p.APP_BASE, p.APP_MAX, 0, 512, 0, 0, 0)
+                elif cmd == 2:
+                    extra = struct.pack("<IHH", 65536, 512, 0)
+                elif cmd == 3:
+                    extra = struct.pack("<I", struct.unpack_from("<I", body)[0] + len(body) - 4)
+                elif cmd == 4:
+                    extra = struct.pack("<II", p.binascii.crc32(image), len(image))
+                else:
+                    extra = b""
+                self.data += p.encode_ota(0x81, seq, bytes([cmd, 0]) + extra)
+                return len(wire)
+
+        old_port = DisconnectOnOtaPort(self.clock)
+        old_port._dtr = True
+        self.controller.link = UsbLink(old_port, self.controller._frame, self.clock)
+        self.controller.serial_number = "MCU-123"
+        boot = BootPort(self.clock)
+        app = Port(self.clock)
+        find_counts = {p.BOOT_PID: 0, p.APP_PID: 0}
+        open_counts = {p.BOOT_PID: 0, p.APP_PID: 0}
+
+        def find(pid, serial_number):
+            self.controller.pulse()
+            find_counts[pid] += 1
+            if pid == p.BOOT_PID and find_counts[pid] <= 2:
+                raise FileNotFoundError("still rebooting to bootloader")
+            if pid == p.APP_PID and find_counts[pid] <= 2:
+                raise FileNotFoundError("still booting app")
+            return Device("/dev/ttyACM0", serial_number, pid)
+
+        def open_dev(device):
+            self.controller.pulse()
+            open_counts[device.pid] += 1
+            if device.pid == p.BOOT_PID and open_counts[device.pid] <= 2:
+                raise PermissionError("udev chmod pending")
+            if device.pid == p.APP_PID and open_counts[device.pid] == 1:
+                raise PermissionError("udev chmod pending")
+            return boot if device.pid == p.BOOT_PID else app
+
+        self.controller.finder = find
+        self.controller.opener = open_dev
+        self.controller._flash(image)
+        self.assertTrue(old_port.closed)
+        self.assertTrue(boot.closed)
+        state = self.controller.snapshot()
+        self.assertEqual(state["connection"], "ready")
+        self.assertTrue(state["upgrade_done"])
+        self.assertEqual(state["progress"], 100)
+        self.assertGreaterEqual(open_counts[p.BOOT_PID], 4)
+        self.assertEqual(open_counts[p.APP_PID], 2)
+
+    def test_upgrade_rejected_ota_enter_aborts_without_waiting_boot(self):
+        image = struct.pack("<II", 0x2001FFC0, 0x08010101) + bytes(504)
+        self.port.reject = True
+        self.controller.serial_number = "MCU-123"
+        found = []
+        self.controller.finder = lambda **kw: found.append(kw)
+        with self.assertRaises(Rejected):
+            self.controller._flash(image)
+        self.assertEqual(found, [])
+
     def test_release_cancels_inflight_hold(self):
         self.assertTrue(self.controller.begin_hold("XY", "R", 60))
         epoch = self.controller.epoch

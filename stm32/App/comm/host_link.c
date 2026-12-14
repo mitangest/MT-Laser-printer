@@ -290,6 +290,8 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
     HostLink_SendAck(seq, "OTA_ENTER", "TRANSPORT=USB,PID=5741");
     HostLink_SendEvent("OTA_REBOOT", "ENTERING_BL");
     (void)BspUsbCdc_FlushTx(150U);
+    /* 预留 25 ms 让 Linux cdc_acm 完整取走 ACK 并关闭端口，再断连 USB 软复位进 Bootloader */
+    HAL_Delay(25U);
     BspUsbCdc_DeInitForReset(40U);
     BootMailbox_WriteRequest(BOOT_REASON_APP_CMD, 0U);
     __DSB();

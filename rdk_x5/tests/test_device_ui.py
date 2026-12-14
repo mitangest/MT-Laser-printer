@@ -6,6 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
     from PySide6.QtCore import Qt, QEvent
+    from PySide6.QtGui import QFocusEvent, QTouchEvent
     from PySide6.QtWidgets import QApplication, QPushButton
     from PySide6.QtTest import QTest
     from mt_laser_device.ui import MainWindow, HoldButton, Keyboard
@@ -311,6 +312,29 @@ class UiTests(unittest.TestCase):
         QTest.mousePress(b, Qt.LeftButton)
         self.app.sendEvent(b, QEvent(QEvent.TouchCancel))
         self.assertIsNone(self.controller.hold)
+        # 触摸松手 TouchEnd（QWindow 级）、滑离按钮释放、失焦 FocusOut、以及触屏漏发 Release 导致 isDown()==False 均须可靠停机
+        z_btn = [x for x in self.window.findChildren(HoldButton) if "上升" in x.text() or "下降" in x.text()][0]
+        QTest.mousePress(z_btn, Qt.LeftButton)
+        self.assertIsNotNone(self.controller.hold)
+        self.app.sendEvent(self.window.windowHandle(), QTouchEvent(QEvent.TouchEnd))
+        self.assertIsNone(self.controller.hold)
+        self.assertFalse(z_btn.engaged)
+        QTest.mousePress(z_btn, Qt.LeftButton)
+        self.assertIsNotNone(self.controller.hold)
+        QTest.mouseRelease(self.window, Qt.LeftButton)  # 模拟手指滑离按钮后在其他区域松手
+        self.assertIsNone(self.controller.hold)
+        self.assertFalse(z_btn.engaged)
+        QTest.mousePress(z_btn, Qt.LeftButton)
+        self.assertIsNotNone(self.controller.hold)
+        self.app.sendEvent(z_btn, QFocusEvent(QEvent.FocusOut))
+        self.assertIsNone(self.controller.hold)
+        self.assertFalse(z_btn.engaged)
+        QTest.mousePress(z_btn, Qt.LeftButton)
+        self.assertIsNotNone(self.controller.hold)
+        z_btn.setDown(False)  # 模拟 X11 触屏偶发漏发 mouseReleaseEvent 但按钮视觉已弹起
+        self.window.refresh()
+        self.assertIsNone(self.controller.hold)
+        self.assertFalse(z_btn.engaged)
 
     def test_stale_status_and_emergency(self):
         self.controller._update(connection="disconnected")

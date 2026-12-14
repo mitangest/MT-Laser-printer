@@ -49,6 +49,8 @@ static unsigned     tx_log_cnt[MOTOR_COUNT];
 
 static char     evt_log[1024];
 static unsigned urgent_cnt, laser_off_cnt;
+static unsigned m3_cnt_9c, m3_cnt_fe, m3_cnt_0a;
+static uint32_t m3_last_9c_tick, m3_last_fe_tick;
 
 uint32_t HAL_GetTick(void) { return sim_tick; }
 void HAL_Delay(uint32_t ms) { sim_tick += ms; }
@@ -88,6 +90,7 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
 
     if (cmd == EMM_CMD_CLEAR_POS)
     {
+        if (id == MOTOR_3) m3_cnt_0a++;
         sim_m[id].pos_p      = 0.0;
         sim_m[id].target_p   = 0;
         sim_m[id].cur_rpm    = 0.0;
@@ -95,8 +98,24 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
         uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
         push_rx(id, r, 4U);
     }
+    else if (cmd == EMM_CMD_INTERRUPT_ORIGIN)
+    {
+        if (id == MOTOR_3)
+        {
+            m3_cnt_9c++;
+            m3_last_9c_tick = sim_tick;
+            drv_z_homing    = 0U;
+        }
+        uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
+        push_rx(id, r, 4U);
+    }
     else if (cmd == EMM_CMD_STOP_NOW)
     {
+        if (id == MOTOR_3)
+        {
+            m3_cnt_fe++;
+            m3_last_fe_tick = sim_tick;
+        }
         sim_m[id].target_p = (int32_t)llround(sim_m[id].pos_p);
         sim_m[id].cur_rpm  = 0.0;
         sim_m[id].moving   = 0U;
@@ -311,6 +330,8 @@ static void reset_all(void)
     drv_m2_ma = 210U;
     evt_log[0] = '\0';
     urgent_cnt = laser_off_cnt = 0U;
+    m3_cnt_9c = m3_cnt_fe = m3_cnt_0a = 0U;
+    m3_last_9c_tick = m3_last_fe_tick = 0U;
     Emm42Motor_InitAll();
     MotionHooks_t hooks = { .notify_event = on_evt, .notify_urgent = on_urgent, .laser_off = on_laser_off };
     Motion_Init(&hooks);
@@ -575,6 +596,21 @@ int main(void)
     assert_min_fd_27_gap(MOTOR_1, 4U);
     assert_min_fd_27_gap(MOTOR_2, 4U);
 
-    puts("origin_guard: XYZ one-click homing, smooth streaming 0xFD (0-drop 5ms 0x27, soft-start, lookahead, drift-free settle, monotonic GOTO), HOLD dedup, origin & XY overcurrent guards passed");
+    /* 9. 显式 MOTION_CMD_STOP_ALL（STOP）硬件强停兜底：即使 Z 轴软件空闲，也能立即刹停孤儿运动并重锚定 */
+    sim_m[MOTOR_3].moving   = 1U;
+    sim_m[MOTOR_3].target_p = 80000;
+    unsigned prev_m3_9c = m3_cnt_9c;
+    unsigned prev_m3_fe = m3_cnt_fe;
+    unsigned prev_m3_0a = m3_cnt_0a;
+    MotionCmd_t stop_all = { .type = MOTION_CMD_STOP_ALL, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&stop_all, sim_tick) == HAL_OK);
+    assert(m3_cnt_9c == prev_m3_9c + 1U);
+    assert(m3_cnt_fe == prev_m3_fe + 1U);
+    assert((m3_last_fe_tick - m3_last_9c_tick) >= 3U);
+    assert(sim_m[MOTOR_3].moving == 0U);
+    step_all(60U);
+    assert(m3_cnt_0a > prev_m3_0a);
+
+    puts("origin_guard: XYZ one-click homing, smooth streaming 0xFD, HOLD dedup, STOP hardware Z-halt, origin & XY overcurrent guards passed");
     return 0;
 }

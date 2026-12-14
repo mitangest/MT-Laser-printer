@@ -834,8 +834,12 @@ class HoldButton(QPushButton):
         super().hideEvent(event)
 
     def event(self, event):
-        if event.type() in (QEvent.TouchCancel, QEvent.UngrabMouse) and hasattr(self, "engaged"):
-            self.release_control()
+        kind = event.type()
+        if (kind in (QEvent.TouchEnd, QEvent.TouchCancel, QEvent.UngrabMouse,
+                     QEvent.FocusOut, QEvent.WindowDeactivate, QEvent.EnabledChange)
+                and hasattr(self, "engaged")):
+            if kind != QEvent.EnabledChange or not self.isEnabled():
+                self.release_control()
         return super().event(event)
 
 
@@ -1464,15 +1468,27 @@ class MainWindow(QMainWindow):
             self.held = btn
 
     def release_hold(self):
+        held = self.held
         self.held = None
+        if held is not None:
+            held.engaged = False
+            held.setDown(False)
         self.controller.release_hold()
 
     def stop_all(self):
         self.held = None
+        for btn in self.motion_buttons:
+            if isinstance(btn, HoldButton):
+                btn.engaged = False
+                btn.setDown(False)
         self.controller.stop_motion()
 
     def emergency(self):
         self.held = None
+        for btn in self.motion_buttons:
+            if isinstance(btn, HoldButton):
+                btn.engaged = False
+                btn.setDown(False)
         self.controller.stop_motion(True)
 
     def confirm(self, title, text):
@@ -1902,7 +1918,8 @@ class MainWindow(QMainWindow):
     def refresh(self):
         self.controller.pulse()
         if self.held:
-            if self.held.engaged and self.held.isVisible() and self.held.isEnabled():
+            if (self.held.engaged and self.held.isDown()
+                    and self.held.isVisible() and self.held.isEnabled()):
                 self.controller.renew_hold()
             else:
                 self.release_hold()
@@ -2204,6 +2221,9 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event):
         kind = event.type()
         if kind in (QEvent.ApplicationDeactivate, QEvent.WindowDeactivate) and obj in (self, QApplication.instance()):
+            self.release_hold()
+        elif self.held is not None and kind in (QEvent.TouchEnd, QEvent.TouchCancel, QEvent.MouseButtonRelease):
+            # 应用级兜底：X11 触屏手指滑离按钮或漏发控件级 Release 时，任意松手/触控结束立即释放长按
             self.release_hold()
         if kind in (QEvent.TouchBegin, QEvent.MouseButtonPress, QEvent.KeyPress):
             self.note_activity()

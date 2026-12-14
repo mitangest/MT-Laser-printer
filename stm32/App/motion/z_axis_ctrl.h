@@ -42,10 +42,12 @@ void              ZAxis_GetConfig(ZCurrentConfig_t *out_cfg);
 uint8_t           ZAxis_ValidateConfig(const ZCurrentConfig_t *cfg);
 HAL_StatusTypeDef ZAxis_SetConfig(const ZCurrentConfig_t *cfg);
 
-/* 锚点同步、中止坐标锁存、常规停止与急停 */
+/* 锚点同步、中止坐标锁存、延迟重锚定、强停与急停 */
 void ZAxis_SyncZeroAnchorHere(void);
+void ZAxis_ScheduleReanchor(uint32_t now);
 void ZAxis_LatchAbortPosition(uint32_t now);
 void ZAxis_AbortAll(uint32_t now, uint8_t send_estop, const char *reason);
+void ZAxis_ForceHardwareStop(uint32_t now);
 
 /* 1 ms 高频安全守护（下探相电流超阈值即时刹停）与 10 ms 周期状态机更新 */
 void ZAxis_SafetyTick(uint32_t now);

@@ -149,10 +149,15 @@ class UsbLink:
         return info
 
     def close(self):
+        # 设备切入 Bootloader 或热拔插时 DTR 写回/关闭串口可能抛出 OSError(EIO)，须静默兜底
         try:
             self.port.dtr = False
-        finally:
+        except Exception:
+            pass
+        try:
             self.port.close()
+        except Exception:
+            pass
 
 
 class BootLink:
@@ -183,11 +188,17 @@ class BootLink:
                         return body[2:]
         raise LinkError(f"升级命令 {cmd} 应答超时；请重新完整升级")
 
-    def flash(self, image, progress=lambda percent, message: None):
-        validate_image(image)
-        info = self.request(1)
+    def hello(self, timeout=0.8, retries=1):
+        """查询 Bootloader 能力信息并校验长度，确认 CDC 引导通道已就绪。"""
+        info = self.request(1, timeout=timeout, retries=retries)
         if len(info) != 24:
             raise LinkError("Bootloader 能力应答长度异常")
+        return info
+
+    def flash(self, image, progress=lambda percent, message: None, info=None):
+        validate_image(image)
+        if info is None:
+            info = self.hello(timeout=0.8, retries=2)
         _, base, maximum, _, chunk, _, _, _ = struct.unpack("<IIIIHBBI", info)
         if base != APP_BASE or len(image) > min(APP_MAX, maximum) or chunk < 16:
             raise LinkError("固件超出设备分区或分片能力不匹配")

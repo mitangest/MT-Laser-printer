@@ -1022,22 +1022,29 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     }
 
     case MOTION_CMD_STOP_ALL:
+        LatchAllAbortPositions(now);
         if (Homing_IsActive() != 0U)
         {
             Homing_Abort(1U, "STOP");
-            Bridge_StopXYMotors();
         }
-        s_mgr.rem_hold_dir = COORD_HOLD_NONE;
+        MotionTraj_GotoStop();
+        ResetHoldMotionState(1U);
+        Bridge_StopXYMotors();
+        if ((CoreXYKin_GetState()->x_homed_ok == 0U) && (CoreXYKin_GetState()->y_homed_ok == 0U))
+        {
+            CoreXYKin_ScheduleReanchorAfterEstop(now);
+        }
         if (ZAxis_IsAutoOpActive() != 0U)
         {
             ZAxis_AbortAll(now, 1U, "STOP");
         }
         else
         {
-            ZAxis_StopRemote();
+            /* 显式 STOP 指令对 Z 轴执行硬件强停（0x9C + 3ms IDLE + 0xFE + 排程重锚定），
+             * 确保任何失步或孤儿回零/下探状态均能被常规停止可靠刹停，不再只能依赖急停 */
+            ZAxis_ForceHardwareStop(now);
         }
         s_mgr.home_xyz_stage = 0U;
-        MotionTraj_GotoStop();
         if (cmd->from_remote != 0U)
         {
             HookNotifyUrgent();

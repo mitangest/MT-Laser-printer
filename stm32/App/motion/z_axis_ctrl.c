@@ -59,6 +59,7 @@ typedef struct
     float      cur_turns;
     float      anchor_turns;
     int32_t    last_cmd_abs_p;
+    uint32_t   reanchor_after_stop_ms;
     uint8_t    z_homed_ok;
     uint8_t    wait_release;
     uint8_t    probe_valid;
@@ -402,17 +403,24 @@ static uint8_t StepManualHold(uint32_t dt_ms, uint8_t use_lookahead, uint32_t no
     return 0U;
 }
 
-static void StopHomingDriverNow(void)
+static void StopHomingDriverNow(uint32_t now)
 {
-    /* 先发 0x9C 退出驱动内置回零，冲刷 4 字节后再发 0xFE 立即刹停，避免覆盖发送队列 */
+    /* 先等待前序帧发完并留 2 ms IDLE 间隙，避免 0x9C 因 TX 忙被丢弃或与前帧粘包；
+     * 再发 0x9C 退出驱动内置回零，冲刷 4 字节并留足 3 ms IDLE 间隙（>34 字节时间），
+     * 最后发 0xFE 立即刹停，彻底杜绝 UART5 上 0x9C+0xFE 粘包被驱动整帧丢弃 */
+    (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+    HAL_Delay(2U);
     (void)Emm42Motor_InterruptOrigin(MOTOR_3);
     (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+    HAL_Delay(3U);
     (void)Emm42Motor_EmergencyStop(MOTOR_3);
+    (void)now;
+    ZAxis_ScheduleReanchor(HAL_GetTick());
 }
 
 static void FailHome(const char *reason)
 {
-    StopHomingDriverNow();
+    StopHomingDriverNow(HAL_GetTick());
     s_z.phase          = Z_PH_IDLE;
     s_z.stage_cmd_sent = 0U;
     NotifyEvent("Z_HOME_FAIL", reason);
@@ -422,6 +430,7 @@ static void FailHome(const char *reason)
 static void FailProbe(const char *reason)
 {
     (void)Emm42Motor_EmergencyStop(MOTOR_3);
+    ZAxis_ScheduleReanchor(HAL_GetTick());
     s_z.phase          = Z_PH_IDLE;
     s_z.stage_cmd_sent = 0U;
     NotifyEvent("Z_PROBE_FAIL", reason);
@@ -1259,6 +1268,8 @@ HAL_StatusTypeDef ZAxis_Zero(void)
     s_z.wait_release = 0U;
     s_z.probe_valid  = 0U;
     ZAxis_SyncZeroAnchorHere();
+    (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+    HAL_Delay(3U);
     return HAL_OK;
 }
 
@@ -1288,6 +1299,17 @@ HAL_StatusTypeDef ZAxis_StartHome(uint32_t now)
     s_z.home_round         = 1U;
     s_z.home_seek_start_ms = now;
     s_z.home_last_seek_ms  = 0U;
+
+    /* 确保空闲 0x27 轮询已发送完毕并留出 IDLE 间隙，防止 0x4C 返回 HAL_BUSY */
+    (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+    if ((uint32_t)(HAL_GetTick() - s_z.last_cur_poll_ms) < 3U)
+    {
+        HAL_Delay(2U);
+    }
+    now = HAL_GetTick();
+    s_z.op_start_ms        = now;
+    s_z.phase_start_ms     = now;
+    s_z.home_seek_start_ms = now;
 
     /* 写入驱动 RAM 回零参数 (svF=0 不擦写 Flash)：第 1 轮粗触顶（向上 logical_dir=1） */
     if (Emm42Motor_ModifyOriginConfig(MOTOR_3, 0U, EMM_ORIGIN_MODE_SENLESS, 1U,
@@ -1319,6 +1341,11 @@ HAL_StatusTypeDef ZAxis_StartProbe(uint32_t now)
 
     s_z.rem_dir = Z_HOLD_NONE;
     EnsureEnabledAndAnchored();
+    /* 下探前重锚定 M3 编码器零点，防止此前异常停止残留的硬件脉冲偏移导致首帧 0xFD 方向错乱 */
+    ZAxis_SyncZeroAnchorHere();
+    (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+    HAL_Delay(3U);
+    now = HAL_GetTick();
 
     const MotorState_t *st = Emm42Motor_GetState(MOTOR_3);
     s_z.last_cur_seq        = (st != NULL) ? st->phase_current_seq : 0UL;
@@ -1395,11 +1422,27 @@ HAL_StatusTypeDef ZAxis_SetConfig(const ZCurrentConfig_t *cfg)
 
 void ZAxis_SyncZeroAnchorHere(void)
 {
-    (void)Emm42Motor_ClearPosition(MOTOR_3);
-    s_z.last_motion_tx_ms = HAL_GetTick();
-    s_z.has_motion_tx     = 1U;
-    s_z.anchor_turns      = s_z.cur_turns;
-    s_z.last_cmd_abs_p    = 0;
+    uint32_t now = HAL_GetTick();
+    (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+    if (((uint32_t)(now - s_z.last_cur_poll_ms) < 3U) ||
+        ((s_z.has_motion_tx != 0U) && ((uint32_t)(now - s_z.last_motion_tx_ms) < 3U)))
+    {
+        HAL_Delay(2U);
+    }
+    if (Emm42Motor_ClearPosition(MOTOR_3) == HAL_OK)
+    {
+        s_z.last_motion_tx_ms      = HAL_GetTick();
+        s_z.has_motion_tx          = 1U;
+        s_z.anchor_turns           = s_z.cur_turns;
+        s_z.last_cmd_abs_p         = 0;
+        s_z.reanchor_after_stop_ms = 0U;
+    }
+}
+
+void ZAxis_ScheduleReanchor(uint32_t now)
+{
+    uint32_t due = now + ESTOP_REANCHOR_DELAY_MS;
+    s_z.reanchor_after_stop_ms = (due == 0U) ? 1U : due;
 }
 
 void ZAxis_LatchAbortPosition(uint32_t now)
@@ -1441,12 +1484,16 @@ void ZAxis_AbortAll(uint32_t now, uint8_t send_estop, const char *reason)
 
     if (IsHomePhase(prev_phase) != 0U)
     {
+        (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+        HAL_Delay(2U);
         (void)Emm42Motor_InterruptOrigin(MOTOR_3);
         (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+        HAL_Delay(3U); /* 保留 >34 字节串口 IDLE 间隙，防止 0x9C 与后续 0xFE 粘包被丢弃 */
         if (send_estop != 0U)
         {
             (void)Emm42Motor_EmergencyStop(MOTOR_3);
         }
+        ZAxis_ScheduleReanchor(HAL_GetTick());
         if (reason != NULL)
         {
             NotifyEvent("Z_HOME_ABORT", reason);
@@ -1457,8 +1504,11 @@ void ZAxis_AbortAll(uint32_t now, uint8_t send_estop, const char *reason)
     {
         if (send_estop != 0U)
         {
+            (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+            HAL_Delay(2U);
             (void)Emm42Motor_EmergencyStop(MOTOR_3);
         }
+        ZAxis_ScheduleReanchor(HAL_GetTick());
         if (reason != NULL)
         {
             NotifyEvent("Z_PROBE_ABORT", reason);
@@ -1467,8 +1517,29 @@ void ZAxis_AbortAll(uint32_t now, uint8_t send_estop, const char *reason)
     }
     else if (send_estop != 0U)
     {
+        (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+        HAL_Delay(2U);
         (void)Emm42Motor_EmergencyStop(MOTOR_3);
+        ZAxis_ScheduleReanchor(HAL_GetTick());
     }
+    else
+    {
+        ZAxis_ScheduleReanchor(HAL_GetTick());
+    }
+}
+
+/* 显式 STOP 硬件强停兜底：即使软件侧认为 Z 轴空闲或仅处于手动按住，也发 0x9C + 3ms IDLE + 0xFE 并排程重锚定 */
+void ZAxis_ForceHardwareStop(uint32_t now)
+{
+    ZAxis_LatchAbortPosition(now);
+    s_z.hold_dir         = Z_HOLD_NONE;
+    s_z.rem_dir          = Z_HOLD_NONE;
+    s_z.hold_lead_dturns = 0.0f;
+    s_z.hold_ramp_rpm    = 0.0f;
+    s_z.stage_cmd_sent   = 0U;
+    s_z.phase            = Z_PH_IDLE;
+    StopHomingDriverNow(now);
+    NotifyUrgent();
 }
 
 void ZAxis_SafetyTick(uint32_t now)
@@ -1481,6 +1552,16 @@ void ZAxis_SafetyTick(uint32_t now)
 
     if (s_z.phase != Z_PH_IDLE)
     {
+        return;
+    }
+
+    /* 急停/中止/强停停稳 45 ms 后自动清零 M3 编码器重锚定，彻底防止下次手动移动朝旧绝对坐标狂奔 */
+    if ((s_z.reanchor_after_stop_ms != 0U) &&
+        (s_z.hold_dir == Z_HOLD_NONE) &&
+        ((int32_t)(now - s_z.reanchor_after_stop_ms) >= 0) &&
+        (BspUart_IsTxReady(BSP_UART_M3) != 0U))
+    {
+        ZAxis_SyncZeroAnchorHere();
         return;
     }
 
@@ -1560,7 +1641,16 @@ void ZAxis_Update(uint32_t now)
                     s_z.cur_turns = 0.0f;
                 }
                 uint16_t settle_rpm = (s_z.last_cmd_rpm >= 8U) ? s_z.last_cmd_rpm : 12U;
-                (void)MoveToAbsTargetTurns(s_z.cur_turns, settle_rpm, 0U, 1U, now);
+                if (MoveToAbsTargetTurns(s_z.cur_turns, settle_rpm, 0U, 1U, now) != HAL_OK)
+                {
+                    (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+                    HAL_Delay(2U);
+                    if (MoveToAbsTargetTurns(s_z.cur_turns, settle_rpm, 0U, 1U, HAL_GetTick()) != HAL_OK)
+                    {
+                        (void)Emm42Motor_EmergencyStop(MOTOR_3);
+                        ZAxis_ScheduleReanchor(HAL_GetTick());
+                    }
+                }
             }
             s_z.hold_dir         = Z_HOLD_NONE;
             s_z.last_dt_ms       = 0U;
@@ -1616,6 +1706,12 @@ void ZAxis_Update(uint32_t now)
     }
 
     EnsureEnabledAndAnchored();
+
+    /* 每次从静止起步新的手动 Z 长按时先发送 0x0A 重锚定当前位置（保留 s_z.cur_turns 标定坐标）：
+     * 首帧 0xFD 在下一拍（10 ms 后）发出，零阻塞且 100% 杜绝 M3 硬件编码器失步导致单向狂奔 */
+    ZAxis_SyncZeroAnchorHere();
+    now = HAL_GetTick();
+    s_z.last_update_tick_ms = now;
 
     s_z.hold_dir         = want;
     s_z.sent_any_step    = 0U;

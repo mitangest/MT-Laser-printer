@@ -101,6 +101,7 @@ def parse_rgb_telemetry(raw):
 
 class DeviceController:
     UI_LEASE = 0.5
+    UPGRADE_UI_LEASE = 3.0
     HOLD_LEASE = 0.25
     TELEMETRY_LEASE = 0.8
 
@@ -277,11 +278,11 @@ class DeviceController:
                 and self.state["info"].get("RGB") == "1"
                 and parse_rgb_telemetry(self.state["telemetry"].get("RGB", "")).get("mode") != "OFF"
             )
-            if laser_active and self.urgent not in ("ESTOP", "STOP"):
+            if laser_active and self.urgent not in ("ESTOP", "STOP", "HOLD=STOP", "Z_HOLD=STOP"):
                 self.urgent = "LASER=0"
                 if want_rgb_off:
                     self.pending = ("RGB=OFF", self.clock())
-            elif want_rgb_off and self.urgent not in ("ESTOP", "STOP", "LASER=0"):
+            elif want_rgb_off and self.urgent not in ("ESTOP", "STOP", "HOLD=STOP", "Z_HOLD=STOP", "LASER=0"):
                 self.urgent = "RGB=OFF"
             self._message("面板进入休眠，激光已关且运动操作已锁定")
             return True
@@ -497,7 +498,7 @@ class DeviceController:
                 # 关闭激光始终最高优先级，即使处于运动或操作锁状态也立即下发
                 if self.pending and self.pending[0].startswith("LASER="):
                     self.pending = None
-                if self.urgent not in ("ESTOP", "STOP"):
+                if self.urgent not in ("ESTOP", "STOP", "HOLD=STOP", "Z_HOLD=STOP"):
                     self.epoch += 1
                     self.urgent = "LASER=0"
                 return True
@@ -600,8 +601,14 @@ class DeviceController:
 
     def release_hold(self):
         with self.lock:
-            if self.hold:
-                self.stop_motion()
+            if not self.hold:
+                return
+            # 正常松手下发轴级 HOLD=STOP / Z_HOLD=STOP 以保留平滑收口；显式“停止”与超时租约仍走 STOP 硬件强停
+            stop_cmd = "Z_HOLD=STOP" if self.hold.startswith("Z_HOLD=") else "HOLD=STOP"
+            self.hold = None
+            self.epoch += 1
+            if self.urgent not in ("ESTOP", "STOP"):
+                self.urgent = stop_cmd
 
     def stop_motion(self, emergency=False):
         with self.lock:
@@ -669,37 +676,141 @@ class DeviceController:
             self.state.update(busy=True, inhibited=True, upgrade_done=False)
             return True
 
-    def _wait_device(self, pid, timeout=15):
-        deadline = self.clock() + timeout
+    @staticmethod
+    def _safe_close_port(port):
+        if port is None:
+            return
+        try:
+            port.dtr = False
+        except Exception:
+            pass
+        try:
+            port.close()
+        except Exception:
+            pass
+
+    def _upgrade_cancelled(self):
+        with self.lock:
+            return (self.quit.is_set()
+                    or self.urgent is not None
+                    or self.clock() - self.ui_seen > self.UPGRADE_UI_LEASE)
+
+    def _wait_device(self, pid, timeout=15, deadline=None):
+        if deadline is None:
+            deadline = self.clock() + timeout
         while self.clock() < deadline:
-            if self.quit.is_set() or self.urgent or self.clock() - self.ui_seen > self.UI_LEASE:
-                raise Interrupted("界面已失活，升级中止")
+            if self._upgrade_cancelled():
+                raise Interrupted("界面已失活或收到停机指令，升级中止")
             try:
                 return self.finder(pid=pid, serial_number=self.serial_number)
             except FileNotFoundError:
                 self.quit.wait(0.1)
-        raise LinkError("USB 设备未重新枚举，请检查连接")
+        if pid == BOOT_PID:
+            raise LinkError("等待设备进入引导模式超时，请检查 USB 连接后重试")
+        raise LinkError("USB 设备未重新枚举为运行模式，请检查连接")
 
     def _flash(self, image):
         if not self.serial_number:
             raise LinkError("设备没有 USB 序列号，无法安全识别升级后的同一块板")
+        cancel = self._upgrade_cancelled
+        self._update(connection="upgrading", telemetry_at=-math.inf, progress=0,
+                     message="正在请求设备进入引导模式…")
         if self.link:
-            self._request("OTA_ENTER")
-            self.link.close()
-            self.link = None
-        self._update(connection="upgrading", telemetry_at=-math.inf, progress=0)
-        device = self._wait_device(BOOT_PID)
-        port = self.opener(device)
+            try:
+                # OTA_ENTER 会让 STM32 急停、清串口并立即软断开 USB 切入引导模式；
+                # 放宽应答超时，若发送后因 USB 已断开抛出传输异常，仍继续等待引导设备枚举
+                self.link.request("OTA_ENTER", cancel=cancel, timeout=0.6, retries=1)
+            except (Rejected, Interrupted):
+                raise
+            except Exception:
+                self._update(message="已发送切换引导指令，正在等待设备进入引导模式…")
+            finally:
+                try:
+                    self.link.close()
+                except Exception:
+                    pass
+                self.link = None
+
+        self._update(message="正在等待设备进入引导模式…")
+        boot_deadline = self.clock() + 15.0
+        boot = None
+        port = None
+        boot_info = None
+        last_boot_err = None
+        while self.clock() < boot_deadline:
+            if cancel():
+                raise Interrupted("升级已中止，设备可能处于引导模式，可重新完整升级")
+            device = self._wait_device(BOOT_PID, deadline=boot_deadline)
+            port = None
+            try:
+                port = self.opener(device)
+                try:
+                    if hasattr(port, "reset_input_buffer"):
+                        port.reset_input_buffer()
+                except Exception:
+                    pass
+                boot = BootLink(port, cancel=cancel, clock=self.clock)
+                boot_info = boot.hello(timeout=0.8, retries=1)
+                break
+            except (Rejected, Interrupted):
+                self._safe_close_port(port)
+                raise
+            except Exception as exc:
+                # 新枚举的 /dev/ttyACM* 可能尚未完成 udev 授权或 ModemManager 释放，短间隔重试
+                last_boot_err = exc
+                self._safe_close_port(port)
+                port = None
+                boot = None
+                self._update(message="已检测到引导设备，正在等待串口就绪…")
+                self.quit.wait(0.15)
+        if boot is None or boot_info is None:
+            detail = f"（{last_boot_err}）" if last_boot_err else ""
+            raise LinkError(f"连接引导模式串口超时{detail}，请重试升级")
+
         try:
-            boot = BootLink(port, cancel=lambda: self.quit.is_set() or bool(self.urgent) or self.clock() - self.ui_seen > self.UI_LEASE)
-            boot.flash(image, lambda p, msg: self._update(progress=p, message=msg))
+            boot.flash(image, lambda p, msg: self._update(progress=p, message=msg), info=boot_info)
         finally:
-            port.close()
-        device = self._wait_device(APP_PID)
-        self.link = UsbLink(self.opener(device), self._frame)
-        info = self.link.handshake(lambda: self.quit.is_set() or self.clock() - self.ui_seen > self.UI_LEASE)
-        self._update(connection="ready", info=info, port=device.port, busy=False,
+            self._safe_close_port(port)
+
+        self._update(progress=96, message="固件已写入，正在等待设备重启并恢复连接…")
+        app_deadline = self.clock() + 18.0
+        reconnected_device = None
+        info = None
+        last_app_err = None
+        while self.clock() < app_deadline:
+            if cancel():
+                raise Interrupted("固件已写入，但等待运行模式重连被中止")
+            device = self._wait_device(APP_PID, deadline=app_deadline)
+            link = None
+            try:
+                app_port = self.opener(device)
+                try:
+                    if hasattr(app_port, "reset_input_buffer"):
+                        app_port.reset_input_buffer()
+                except Exception:
+                    pass
+                link = UsbLink(app_port, self._frame, self.clock)
+                info = link.handshake(cancel)
+                self.link = link
+                reconnected_device = device
+                break
+            except (Rejected, Interrupted):
+                if link is not None:
+                    link.close()
+                raise
+            except Exception as exc:
+                last_app_err = exc
+                if link is not None:
+                    link.close()
+                self._update(message="设备已重启，正在等待运行模式串口就绪…")
+                self.quit.wait(0.15)
+        if self.link is None or reconnected_device is None or info is None:
+            detail = f"（{last_app_err}）" if last_app_err else ""
+            raise LinkError(f"固件已写入，但重新连接运行模式超时{detail}")
+
+        self._update(connection="ready", info=info, port=reconnected_device.port, busy=False,
                      progress=100, upgrade_done=True)
+        self.last_request = self.clock()
         self.connected_at = self.clock()
         self._message("固件升级完成，已重新握手；请检查状态后解除操作锁")
 

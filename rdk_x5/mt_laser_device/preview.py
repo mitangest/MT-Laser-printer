@@ -264,9 +264,15 @@ class PreviewController(DeviceController):
                 self._sync_preview_rgb()
         return ok
 
-    def stop_motion(self, emergency=False):
-        self.hold = None
+    def release_hold(self):
         with self.lock:
+            self.hold = None
+            self.urgent = None
+
+    def stop_motion(self, emergency=False):
+        with self.lock:
+            self.hold = None
+            self.urgent = None
             self.state["telemetry"]["LASER"] = "0"
             if emergency:
                 self._rgb_estop = True
