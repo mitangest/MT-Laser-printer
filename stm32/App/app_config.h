@@ -71,12 +71,14 @@ extern "C" {
 #define HOLD_RAMP_RATE_RPM_PER_MS   0.6f    /* 手动长按软启动爬坡斜率 (0.6 RPM/ms，12->60 RPM 约 80 ms) */
 #define HOME_CURVE_ACC              220U    /* 回零/Z测高单次长目标 0xFD 原生曲线加减速档位 ((256-220)*50us=1.8ms/RPM) */
 
-/* Z 轴丝杆长按、导程标定、原点上限保护与混合电流检测参数 */
+/* Z 轴丝杆长按、导程标定、原点上下限保护与混合电流检测参数 */
 #define Z_LEAD_MM_PER_REV           12.0f   /* Z 轴丝杆导程：12.0 mm / 圈 */
+#define Z_MAX_DOWN_MM               55.5f   /* 回零校准后 Z 轴到底板最大安全行程 (mm)，向下严禁超过 -55.5 mm */
+#define Z_MIN_LIMIT_TURNS           (-(Z_MAX_DOWN_MM / Z_LEAD_MM_PER_REV)) /* -4.625 圈 */
 #define Z_HOLD_DEFAULT_RPM          60U     /* 电机3 默认转速 */
 #define Z_HOLD_MAX_RPM              300U    /* 电机3 转速上限 */
-#define Z_ORIGIN_SLOW_ZONE_MM       4.0f    /* 靠近已校准顶部原点 0.0 mm 前自动平滑降速区间 */
-#define Z_ORIGIN_SLOW_MIN_RPM       8U      /* 贴近 Z=0.0 mm 上限时的最低缓触转速 */
+#define Z_ORIGIN_SLOW_ZONE_MM       4.0f    /* 靠近已校准上/下限 (0.0 / -55.5 mm) 前自动平滑降速区间 */
+#define Z_ORIGIN_SLOW_MIN_RPM       8U      /* 贴近 Z 轴限位时的最低缓触转速 */
 
 /* Z 轴实时相电流 (0x27) 轮询节拍 */
 #define Z_CUR_POLL_IDLE_MS          200U    /* 空闲状态 5 Hz 轮询相电流 */
@@ -128,7 +130,7 @@ extern "C" {
 #define Z_PROBE_MIN_MS              1U
 #define Z_PROBE_MAX_MS              200U
 #define Z_PROBE_BLANK_MS            220U    /* 首触起步加速电流屏蔽窗，防启动尖峰误触 */
-#define Z_PROBE_DEFAULT_MAX_MM      180.0f  /* 最大下探行程保护 (mm) */
+#define Z_PROBE_DEFAULT_MAX_MM      Z_MAX_DOWN_MM /* 默认最大下探行程保护 (55.5 mm，与底板安全距离对齐) */
 #define Z_PROBE_MIN_MAX_MM          5.0f
 #define Z_PROBE_MAX_MAX_MM          300.0f
 #define Z_PROBE_DEFAULT_RETRACT_MM  2.0f    /* 触碰确认后向上回退距离 (mm) */

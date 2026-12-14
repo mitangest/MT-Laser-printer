@@ -223,7 +223,7 @@ int main(void) {
     clear_output(); send_command(44,"Z_HOME"); assert(strstr(output,"ACK,44,Z_HOME,RPM=40,MA=300,MS=60") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
     clear_output(); send_command(45,"LASER=250"); assert(laser_duty==250);
     clear_output(); send_command(46,"Z_PROBE"); assert(strstr(output,"ACK,46,Z_PROBE,RPM=25,MA=250,MS=60,RET=2.0") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_PROBE);
-    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=180.0,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0"));
+    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0"));
     clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1") && nvm_save_calls==1);
     clear_output(); send_command(49,"Z_CFG=HMA=1001"); assert(strstr(output,"NAK,49,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(50,"Z_CFG=XYMA=49"); assert(strstr(output,"NAK,50,Z_CFG,3,Z_CFG_RANGE"));

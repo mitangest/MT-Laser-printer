@@ -531,13 +531,24 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("多次轻触高度偏差过大", self.controller.snapshot()["message"])
         self.controller._frame(["EVT", "HOME_FAIL", "M1_NO_ACK"])
         self.assertIn("M1 电机未应答", self.controller.snapshot()["message"])
-        # 原点防越界保护：X/Y=0 时禁止负向点动与长按，Z=0且ZH=1 时禁止继续上升
+        # 原点与底板防越界保护：X/Y=0 时禁止负向点动与长按，Z=0且ZH=1 时禁止上升，Z=-55.5且ZH=1 时禁止下降与测高
         self.controller.state["telemetry"].update({"X": "0.0", "Y": "0.0", "XH": "1", "YH": "1", "ZM": "0.0", "ZH": "1"})
         self.assertFalse(self.controller.step(-1, 0, 60))
         self.assertFalse(self.controller.step(0, -1, 60))
         self.assertFalse(self.controller.begin_hold("XY", "L", 60))
         self.assertFalse(self.controller.begin_hold("XY", "U", 60))
         self.assertFalse(self.controller.begin_hold("Z", "U", 60))
+        self.controller.state["telemetry"]["ZM"] = "-55.5"
+        self.assertFalse(self.controller.begin_hold("Z", "D", 60))
+        self.assertFalse(self.controller.probe_z())
+        self.assertTrue(self.controller.begin_hold("Z", "U", 60))
+        self.controller.release_hold()
+        self.controller._cycle()
+        self.controller._frame(["EVT", "SOFT_LIMIT", "Z_MIN"])
+        self.assertIn("-55.5 mm", self.controller.snapshot()["message"])
+        self.controller._frame(["EVT", "Z_PROBE_FAIL", "Z_LIMIT"])
+        self.assertIn("-55.5 mm", self.controller.snapshot()["message"])
+        self.controller.state["telemetry"]["ZM"] = "0.0"
         # 向工作区内部移动和 Z 向下移动正常放行
         self.assertTrue(self.controller.step(5, 0, 60))
         self.controller._cycle()

@@ -836,6 +836,80 @@ int main(void)
     step_sim(60U);
     assert(cnt_0a > cnt_0a_before);
 
-    puts("z_ctrl: Emm42 0x4C/0x9A upward homing, single-0xFD 0x27 downward probe, smooth Z manual hold, runaway prevention & guards passed");
+    /* 11. Z 轴底板最大行程软限位保护（回零校准后向下严禁超过 -55.5 mm）：
+     *    (a) 手动长按持续向下：前瞻与实际物理目标全程 >= -55.5 mm，触底报 SOFT_LIMIT,Z_MIN 并锁死下行；
+     *    (b) 触底状态下尝试再次下行或启动 Z_PROBE 立即拦截，但向上脱离立即放行；
+     *    (c) 即使配置 PMAX=180 mm，回零后向下测高无料板时也在 -55.5 mm 精准停机报 Z_LIMIT */
+    reset_env();
+    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
+    step_sim(3500U);
+    assert(ZAxis_IsHomed() == 1U && fabsf(ZAxis_GetCurrentMm()) < 0.05f);
+    phys_z_mm        = 0.0f;
+    anchor_phys_z_mm = 0.0f;
+    z_clear_tx_log();
+    last_evt_code[0] = last_evt_detail[0] = '\0';
+    for (int k = 0; k < 25; k++)
+    {
+        assert(ZAxis_SetRemoteHold(Z_HOLD_DOWN, 180U, sim_tick) == HAL_OK);
+        step_sim(150U);
+    }
+    assert(ZAxis_GetCurrentMm() >= -(Z_MAX_DOWN_MM + 0.01f) && ZAxis_GetCurrentMm() <= -(Z_MAX_DOWN_MM - 0.05f));
+    assert(phys_z_mm >= -(Z_MAX_DOWN_MM + 0.05f));
+    assert(strcmp(last_evt_code, "SOFT_LIMIT") == 0 && strcmp(last_evt_detail, "Z_MIN") == 0);
+    for (unsigned i = 0U; i < z_tx_cnt; i++)
+    {
+        if (z_tx_log[i].cmd == EMM_CMD_POS_CTRL)
+        {
+            assert(z_tx_log[i].phys_target_mm >= -(Z_MAX_DOWN_MM + 0.02f));
+        }
+    }
+    ZAxis_StopRemote();
+    step_sim(30U);
+
+    /* (b) 已在 -55.5 mm 触底：继续下行与启动测高均拦截，向上脱离不受阻 */
+    unsigned fd_at_bottom = cnt_fd;
+    last_evt_code[0] = last_evt_detail[0] = '\0';
+    assert(ZAxis_SetRemoteHold(Z_HOLD_DOWN, 60U, sim_tick) == HAL_OK);
+    step_sim(100U);
+    assert(cnt_fd == fd_at_bottom);
+    assert(strcmp(last_evt_code, "SOFT_LIMIT") == 0 && strcmp(last_evt_detail, "Z_MIN") == 0);
+    ZAxis_StopRemote();
+    step_sim(20U);
+    assert(ZAxis_StartProbe(sim_tick) == HAL_ERROR);
+    assert(cnt_fd == fd_at_bottom);
+
+    /* 向上脱离 -55.5 mm 正常放行 */
+    assert(ZAxis_SetRemoteHold(Z_HOLD_UP, 60U, sim_tick) == HAL_OK);
+    step_sim(250U);
+    ZAxis_StopRemote();
+    step_sim(40U);
+    assert(ZAxis_GetCurrentMm() > -(Z_MAX_DOWN_MM - 1.0f));
+
+    /* (c) 即使配置 PMAX=180 mm，已回零后无料板下探也严格限制在 -55.5 mm，绝不撞穿底板 */
+    reset_env();
+    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
+    step_sim(3500U);
+    phys_z_mm        = 0.0f;
+    anchor_phys_z_mm = 0.0f;
+    ZAxis_GetConfig(&cfg);
+    cfg.probe_max_mm = 180.0f;
+    cfg.probe_rpm    = 60U;
+    assert(ZAxis_SetConfig(&cfg) == HAL_OK);
+    z_clear_tx_log();
+    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
+    step_sim(8000U);
+    assert(ZAxis_GetOpMode() == Z_OP_IDLE);
+    assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "Z_LIMIT") == 0);
+    assert(ZAxis_GetCurrentMm() >= -(Z_MAX_DOWN_MM + 0.01f));
+    assert(phys_z_mm >= -(Z_MAX_DOWN_MM + 0.05f));
+    for (unsigned i = 0U; i < z_tx_cnt; i++)
+    {
+        if (z_tx_log[i].cmd == EMM_CMD_POS_CTRL)
+        {
+            assert(z_tx_log[i].phys_target_mm >= -(Z_MAX_DOWN_MM + 0.02f));
+        }
+    }
+
+    puts("z_ctrl: Emm42 0x4C/0x9A upward homing, single-0xFD 0x27 downward probe, smooth Z manual hold, -55.5mm bottom limit & runaway prevention passed");
     return 0;
 }

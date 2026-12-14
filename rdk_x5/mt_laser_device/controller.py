@@ -11,6 +11,8 @@ from .protocol import APP_PID, BOOT_PID, validate_image
 from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkError, Rejected, Interrupted
 
 
+Z_MAX_DOWN_MM = 55.5
+
 DEFAULT_Z_CONFIG = {
     "HRPM": 40,
     "HMA": 300,
@@ -21,7 +23,7 @@ DEFAULT_Z_CONFIG = {
     "PRPM": 25,
     "PMA": 250,
     "PMS": 60,
-    "PMAX": 180.0,
+    "PMAX": Z_MAX_DOWN_MM,
     "PRET": 2.0,
     "XYMA": 900,
     "XYMS": 80,
@@ -207,6 +209,8 @@ class DeviceController:
             elif code == "SOFT_LIMIT":
                 if detail == "Z_ORIGIN":
                     self._message("已到达 Z 轴校准原点上限（0.0 mm），禁止继续上升以保护设备")
+                elif detail == "Z_MIN":
+                    self._message(f"已到达 Z 轴底板下限（-{Z_MAX_DOWN_MM:.1f} mm），禁止继续下降以保护设备")
                 elif detail in ("X_MIN", "Y_MIN", "XY_MIN"):
                     self._message(f"已到达已校准原点边界（{detail}），禁止越过原点以保护设备")
                 else:
@@ -241,6 +245,7 @@ class DeviceController:
                 reason_map = {
                     "INCONSISTENT": "多次轻触高度偏差过大，请检查料板稳定性或微调电流阈值",
                     "NO_CLEARANCE": "距离顶部原点过近，无法微退复测",
+                    "Z_LIMIT": f"已到达底板最大安全距离（-{Z_MAX_DOWN_MM:.1f} mm）仍未触碰料板，已保护停机",
                     "MAX_TRAVEL": "达到最大下探行程仍未触碰料板",
                     "CUR_TIMEOUT": "相电流采样超时，请检查 Z 轴电机连线",
                     "OFFLINE": "Z 轴电机离线或无应答",
@@ -408,6 +413,15 @@ class DeviceController:
             if self.state["info"].get("Z_CUR") != "1":
                 self._message("当前 STM32 固件不支持 Z 轴电流测高，请先升级固件")
                 return False
+            tel = self.state["telemetry"]
+            if tel.get("ZH") == "1":
+                try:
+                    zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
+                except (KeyError, ValueError):
+                    zm = None
+                if zm is not None and zm <= -(Z_MAX_DOWN_MM - 0.2):
+                    self._message(f"已到达 Z 轴底板下限（-{Z_MAX_DOWN_MM:.1f} mm），无法继续向下测高")
+                    return False
         return self._submit("Z_PROBE")
 
     def query_z_config(self):
@@ -574,14 +588,17 @@ class DeviceController:
             tel = self.state["telemetry"]
             if tel.get("STATE") != "IDLE" or tel.get("ZS") != "IDLE":
                 return False
-            # 原点防越界前置保护（与 STM32 固件硬拦截双向兜底）
-            if axis == "Z" and direction == "U" and tel.get("ZH") == "1":
+            # 原点与行程防越界前置保护（与 STM32 固件硬拦截双向兜底）
+            if axis == "Z" and tel.get("ZH") == "1":
                 try:
                     zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
                 except (KeyError, ValueError):
                     zm = None
-                if zm is not None and zm >= -0.02:
+                if direction == "U" and zm is not None and zm >= -0.02:
                     self._message("已到达 Z 轴校准原点上限（0.0 mm），禁止继续上升以保护设备")
+                    return False
+                if direction == "D" and zm is not None and zm <= -(Z_MAX_DOWN_MM - 0.02):
+                    self._message(f"已到达 Z 轴底板下限（-{Z_MAX_DOWN_MM:.1f} mm），禁止继续下降以保护设备")
                     return False
             if axis == "XY":
                 if direction == "L" and tel.get("XH") == "1" and "X" in tel:

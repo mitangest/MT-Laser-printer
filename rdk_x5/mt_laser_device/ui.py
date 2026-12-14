@@ -2118,7 +2118,7 @@ class MainWindow(QMainWindow):
             self.z_status_label.setStyleSheet("color: #b54708; font-weight: 600;")
         elif ready:
             self.z_status_label.setText(
-                "12 mm/圈 · 已回零 · 上限 0 mm 保护" if zh_ok else "12 mm/圈 · 未回零 · 阈值见系统设置"
+                "12 mm/圈 · 已回零 · 0 ~ -55.5 mm 保护" if zh_ok else "12 mm/圈 · 未回零 · 阈值见系统设置"
             )
             self.z_status_label.setStyleSheet("color: #136954; font-weight: 600;" if zh_ok else "")
         else:
