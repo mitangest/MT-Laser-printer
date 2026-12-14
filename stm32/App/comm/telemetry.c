@@ -15,6 +15,7 @@
 #include "corexy_kinematics.h"
 #include "host_link.h"
 #include "motion_manager.h"
+#include "print_control.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -30,7 +31,7 @@ static float            s_rt_vy_mms    = 0.0f;
 static float            s_rt_spd_mms   = 0.0f;
 static uint16_t         s_rt_rpm_est   = 0U;
 
-static char s_body_buf[280];
+static char s_body_buf[304];
 
 static void FormatFixed1(char *buf, size_t sz, float val)
 {
@@ -138,6 +139,10 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
     {
         zs_str = "PROBE";
     }
+    else if (snap->z_op_mode == Z_OP_GOTO)
+    {
+        zs_str = "GOTO";
+    }
     else if (snap->z_hold_dir == Z_HOLD_UP)
     {
         zs_str = "UP";
@@ -171,9 +176,33 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         (void)snprintf(stemp, sizeof(stemp), "NA");
     }
 
+    const char *pr_str = PrintControl_StateName((PrintState_t)snap->print_state);
+    uint8_t pr_detailed = ((snap->print_state == (uint8_t)PRINT_STATE_BUFFERING) ||
+                           (snap->print_state == (uint8_t)PRINT_STATE_RUNNING)   ||
+                           (snap->print_state == (uint8_t)PRINT_STATE_PAUSING)   ||
+                           (snap->print_state == (uint8_t)PRINT_STATE_PAUSED)    ||
+                           (snap->print_state == (uint8_t)PRINT_STATE_FAULT)) ? 1U : 0U;
+    char sprint[64];
+    if (pr_detailed != 0U)
+    {
+        (void)snprintf(sprint, sizeof(sprint), "PR=%s,PJ=%lu,PA=%lu,PC=%lu,PF=%lu,AIM=%u",
+                       pr_str,
+                       (unsigned long)snap->print_job_id,
+                       (unsigned long)snap->print_accepted,
+                       (unsigned long)snap->print_completed,
+                       (unsigned long)snap->print_queue_free,
+                       (unsigned)snap->aim_active);
+    }
+    else
+    {
+        (void)snprintf(sprint, sizeof(sprint), "PR=%s,AIM=%u",
+                       pr_str,
+                       (unsigned)snap->aim_active);
+    }
+
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZM=%s,ZS=%s,ZH=%u,ZC=%s,ZP=%s,M1C=%s,M2C=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZM=%s,ZS=%s,ZH=%u,ZC=%s,ZP=%s,M1C=%s,M2C=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s,%s",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
@@ -199,7 +228,8 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         (unsigned)rgb.eff_b,
         (unsigned)rgb.brightness,
         AppRgb_OverrideName(rgb.override_state),
-        stemp
+        stemp,
+        sprint
     );
 
     uint8_t sent = 0U;
@@ -265,7 +295,8 @@ void Telemetry_Tick(uint32_t now)
     uint8_t motion_busy = ((snap.hold_dir != COORD_HOLD_NONE) ||
                            (snap.z_active != 0U) ||
                            (snap.goto_active != 0U) ||
-                           (snap.homing_active != 0U)) ? 1U : 0U;
+                           (snap.homing_active != 0U) ||
+                           (snap.mode == MOTION_MODE_PRINT)) ? 1U : 0U;
 
     uint32_t base_int = (motion_busy != 0U) ? HOST_TELEM_MOTION_MS : HOST_TELEM_INTERVAL_MS;
     uint32_t interval = (s_urgent != 0U) ? HOST_TELEM_URGENT_MIN_MS : base_int;

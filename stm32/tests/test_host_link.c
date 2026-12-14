@@ -1,10 +1,12 @@
 /* Exercise the real routing and framing code with a simulated USB stream. */
 #include <assert.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 #include "crc_util.h"
 #include "bsp_ws2812.h"
 #include "app_rgb.h"
+#include "print_control.h"
 #include "../App/comm/host_link.c"
 
 uint8_t BspWs2812_IsReady(void) { return 1U; }
@@ -20,7 +22,9 @@ static uint8_t connect_event, disconnect_event, overflow_event, telemetry_enable
 static uint8_t  fan_state, reserved_io_ready = 1;
 static uint16_t laser_duty;
 static unsigned all_off_calls, urgent_telem_calls, nvm_save_calls;
-static uint8_t  nvm_valid_flag;
+static unsigned print_abort_calls, aim_clear_calls, ota_reset_calls;
+static uint8_t  nvm_valid_flag, sim_over_temp, allow_ota_reset;
+static jmp_buf  ota_jmp;
 static XYOvercurrentConfig_t xy_oc_cfg = {
     .oc_ma = XY_OC_DEFAULT_MA,
     .oc_ms = XY_OC_DEFAULT_MS
@@ -43,7 +47,13 @@ static size_t input_len, input_pos, output_len;
 
 uint32_t HAL_GetTick(void) { return tick; }
 void HAL_Delay(uint32_t ms) { tick += ms; }
-void NVIC_SystemReset(void) { assert(!"unexpected reset"); }
+void NVIC_SystemReset(void) {
+    if (allow_ota_reset) {
+        ota_reset_calls++;
+        longjmp(ota_jmp, 1);
+    }
+    assert(!"unexpected reset");
+}
 void BootMailbox_WriteRequest(BootReason_t reason, uint32_t baud) { (void)reason; (void)baud; }
 HAL_StatusTypeDef BspUart_FlushTx(BspUartCh_t ch, uint32_t ms) { (void)ch; (void)ms; return HAL_OK; }
 HAL_StatusTypeDef BspReservedIO_SetLaserDuty(uint16_t permille) {
@@ -72,9 +82,31 @@ void BspUsbCdc_DeInitForReset(uint32_t ms) { (void)ms; }
 HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now) {
     (void)now;
     last_motion = *cmd;
-    if (cmd->type == MOTION_CMD_ESTOP) stops++; else moves++;
+    if (cmd->type == MOTION_CMD_ESTOP) stops++;
+    else if (cmd->type == MOTION_CMD_AIM_SET) {
+        if (cmd->param_u8 == 0U) laser_duty = 0U;
+        else laser_duty = cmd->rpm;
+    } else {
+        if (PrintControl_IsActive()) return HAL_BUSY;
+        moves++;
+    }
     return HAL_OK;
 }
+PrintResult_t Motion_PrintBegin(const PrintJob_t *job) { return PrintControl_Begin(job); }
+PrintResult_t Motion_PrintSubmit(const PrintSegment_t *seg) { return PrintControl_Submit(seg); }
+PrintResult_t Motion_PrintStart(uint32_t job_id) { return PrintControl_Start(job_id); }
+PrintResult_t Motion_PrintPause(uint32_t job_id) { return PrintControl_Pause(job_id); }
+PrintResult_t Motion_PrintResume(uint32_t job_id) { return PrintControl_Resume(job_id); }
+PrintResult_t Motion_PrintFinishInput(uint32_t job_id) { return PrintControl_FinishInput(job_id); }
+void Motion_PrintAbort(void) { print_abort_calls++; PrintControl_Abort(); }
+void Motion_PrintGetStatus(PrintStatus_t *out) { PrintControl_GetStatus(out); }
+PrintResult_t Motion_PrintSetMinPower(uint16_t min_p) { return PrintControl_SetMinPower(min_p); }
+void Motion_PrintNotifyFault(PrintFaultCode_t f, const char *d) { PrintControl_NotifyFault(f, d); }
+uint8_t Motion_PrintIsActive(void) { return PrintControl_IsActive(); }
+void Motion_ClearAim(void) { aim_clear_calls++; }
+void Motion_TouchAimActivity(uint32_t now) { (void)now; }
+void Motion_UpdateTemperature(int16_t t, uint8_t v, uint32_t now) { (void)t; (void)v; (void)now; }
+uint8_t Motion_IsOverTemp(void) { return sim_over_temp; }
 void Motion_MarkUserInteracted(void) {}
 void Motion_GetSnapshot(MotionSnapshot_t *out) { memset(out,0,sizeof(*out)); }
 uint8_t Motion_IsAllEnabled(void) { return 0; }
@@ -184,11 +216,12 @@ int main(void) {
     clear_output(); send_command(14,"DEMO=START,0"); assert(strstr(output,"NAK,14,CMD,2,UNKNOWN"));
     clear_output(); send_command(15,"DEMO=STOP"); assert(strstr(output,"NAK,15,CMD,2,UNKNOWN"));
     clear_output(); send_command(16,"SHAPE=3"); assert(strstr(output,"NAK,16,CMD,2,UNKNOWN"));
-    clear_output(); send_command(17,"PRINT_BEGIN=1"); assert(strstr(output,"UNKNOWN"));
+    clear_output(); send_command(17,"PRINT_BEGIN=1"); assert(strstr(output,"NAK,17,PRINT_BEGIN,3,BAD_BEGIN_ARG"));
     assert(moves==previous_moves && stops==before);
     /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0"));
+    PrintControl_Init();
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=1,AIM=1"));
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -245,6 +278,52 @@ int main(void) {
     send_command(60,"HELLO"); send_command(61,"FAN=1"); send_command(62,"LASER=150");
     assert(laser_duty==150 && fan_state==1);
     disconnect_event=1; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, laser/fan/rgb/home/z-cur interlocks and disconnect passed");
+
+    /* AIM 5% 弱光瞄准、Z_GOTO、PRINT_* 3 段批解析、打印期互斥与 OTA_ENTER 优先中止打印 */
+    connect_event=1; HostLink_ProcessRx(tick);
+    send_command(1,"HELLO");
+    clear_output(); send_command(2,"AIM=ON,50"); assert(strstr(output,"ACK,2,AIM,EN=1,PWR=50") && laser_duty==50);
+    clear_output(); send_command(3,"AIM=ON,51"); assert(strstr(output,"NAK,3,AIM,3,EXPECT_5_50"));
+    clear_output(); send_command(4,"AIM=ON,4");  assert(strstr(output,"NAK,4,AIM,3,EXPECT_5_50"));
+    /* 激光开启时禁止 Z_GOTO */
+    clear_output(); send_command(5,"Z_GOTO=-15.5,40"); assert(strstr(output,"NAK,5,Z_GOTO,5,LASER_ON"));
+    clear_output(); send_command(6,"AIM=OFF"); assert(strstr(output,"ACK,6,AIM,EN=0,PWR=0") && laser_duty==0);
+    clear_output(); send_command(7,"Z_GOTO=-15.5,40"); assert(strstr(output,"ACK,7,Z_GOTO,Z=-15.50,RPM=40") && last_motion.type==MOTION_CMD_Z_GOTO);
+    clear_output(); send_command(8,"Z_GOTO=-55.6,40"); assert(strstr(output,"NAK,8,Z_GOTO,3,Z_RANGE"));
+    clear_output(); send_command(9,"Z_GOTO=0.2,40");   assert(strstr(output,"NAK,9,Z_GOTO,3,Z_RANGE"));
+
+    /* PRINT_BEGIN + 3 段批 PRINT_SEG + PRINT_STAT + PRINT_START + 打印期拒绝手动命令 + OTA_ENTER 优先中止 */
+    PrintControl_Init();
+    clear_output(); send_command(10,"PRINT_BEGIN=7,3,120"); assert(strstr(output,"ACK,10,PRINT_BEGIN,JOB=7,CAP=64,FREE=64,ST=BUF"));
+    clear_output(); send_command(11,"PRINT_SEG=7,1,10000,0,0,40000,500,1,20000,0,0,40000,500,1,20000,10000,0,40000,0,1");
+    assert(strstr(output,"ACK,11,PRINT_SEG,JOB=7,ACC=3,FREE=61"));
+    /* 重复提交同内容幂等；篡改返回 3,SEG_CONFLICT */
+    clear_output(); send_command(12,"PRINT_SEG=7,3,20000,10000,0,40000,0,1");
+    assert(strstr(output,"ACK,12,PRINT_SEG,JOB=7,ACC=3,FREE=61"));
+    clear_output(); send_command(13,"PRINT_SEG=7,3,20000,10000,0,40000,100,1");
+    assert(strstr(output,"NAK,13,PRINT_SEG,3,SEG_CONFLICT"));
+    clear_output(); send_command(14,"PRINT_STAT");
+    assert(strstr(output,"ACK,14,PRINT_STAT,ST=BUF,JOB=7,ACC=3,ACT=0,DONE=0,FREE=61,CLOSED=0,FLT=0"));
+    clear_output(); send_command(15,"PRINT_START=7");
+    assert(strstr(output,"ACK,15,PRINT_START,JOB=7,ST=RUN"));
+    /* 打印期间手动点动与手动激光必须被互斥拒绝 */
+    clear_output(); send_command(16,"STEP=1,1"); assert(strstr(output,"NAK,16,STEP,4,MOTION_BUSY"));
+    clear_output(); send_command(17,"LASER=200"); assert(strstr(output,"NAK,17,LASER,4,PRINT_ACTIVE"));
+    clear_output(); send_command(18,"PRINT_PAUSE=7"); assert(strstr(output,"ACK,18,PRINT_PAUSE,JOB=7,ST=PAUSING"));
+    clear_output(); send_command(19,"PRINT_FIN=7"); assert(strstr(output,"ACK,19,PRINT_FIN,JOB=7,CLOSED=1"));
+    /* OTA_ENTER 必须优先调用 PrintControl_Abort() 并发送 ACK + OTA_REBOOT 后软复位 */
+    allow_ota_reset = 1U;
+    unsigned prev_aborts = print_abort_calls;
+    clear_output();
+    if (setjmp(ota_jmp) == 0) {
+        send_command(20,"OTA_ENTER");
+        assert(!"OTA_ENTER must call NVIC_SystemReset");
+    }
+    allow_ota_reset = 0U;
+    assert(ota_reset_calls == 1U && print_abort_calls == prev_aborts + 1U);
+    assert(!PrintControl_IsActive());
+    assert(strstr(output,"ACK,20,OTA_ENTER,TRANSPORT=USB,PID=5741") && strstr(output,"EVT,OTA_REBOOT,ENTERING_BL"));
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_* & OTA abort passed");
     return 0;
 }

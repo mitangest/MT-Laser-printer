@@ -32,6 +32,14 @@ typedef enum
     APP_RGB_OVR_ESTOP = 2U
 } AppRgbOverride_t;
 
+typedef enum
+{
+    APP_RGB_HINT_NONE         = 0U,
+    APP_RGB_HINT_AIM          = 1U, /* 5% 弱光瞄准：柔和琥珀呼吸 */
+    APP_RGB_HINT_PRINT_PAUSED = 2U, /* 打印暂停：黄色慢呼吸 */
+    APP_RGB_HINT_PRINT_DONE   = 3U  /* 打印完成：翠绿常亮 */
+} AppRgbHint_t;
+
 typedef struct
 {
     AppRgbMode_t     mode;
@@ -57,6 +65,7 @@ void AppRgb_SetBrightness(uint8_t brightness);
 /* 急停/失联全红覆盖锁存与解除 */
 void AppRgb_SetEstopActive(uint8_t active);
 void AppRgb_ClearEstop(void);
+void AppRgb_SetSystemHint(AppRgbHint_t hint);
 
 /* 25 ms 周期驱动（在 ledTask 中调用，内部按优先级合成安全覆盖与呼吸动画） */
 void AppRgb_Tick(uint32_t now_ms, uint8_t usb_connected, uint8_t motion_active, uint16_t laser_permille);

@@ -23,6 +23,7 @@ static volatile uint8_t          s_user_g        = 158U;
 static volatile uint8_t          s_user_b        = 110U;
 static volatile uint8_t          s_brightness    = APP_RGB_DEFAULT_BRIGHTNESS;
 static volatile uint8_t          s_estop_latched = 0U;
+static volatile AppRgbHint_t     s_sys_hint      = APP_RGB_HINT_NONE;
 
 static volatile AppRgbOverride_t s_cur_override  = APP_RGB_OVR_NONE;
 static volatile uint8_t          s_eff_r         = 0U;
@@ -66,9 +67,18 @@ static void RefreshEffectivePreview(uint8_t usb_connected, uint8_t motion_active
     else if (laser_permille > 0U)
     {
         s_cur_override = APP_RGB_OVR_LASER;
-        s_eff_r = 255U;
-        s_eff_g = 72U;
-        s_eff_b = 0U;
+        if ((s_sys_hint == APP_RGB_HINT_AIM) && (laser_permille <= 50U))
+        {
+            s_eff_r = 255U;
+            s_eff_g = 165U;
+            s_eff_b = 24U;
+        }
+        else
+        {
+            s_eff_r = 255U;
+            s_eff_g = 72U;
+            s_eff_b = 0U;
+        }
     }
     else
     {
@@ -81,7 +91,19 @@ static void RefreshEffectivePreview(uint8_t usb_connected, uint8_t motion_active
                 s_eff_b = 0U;
                 break;
             case APP_RGB_MODE_AUTO:
-                if (motion_active != 0U)
+                if (s_sys_hint == APP_RGB_HINT_PRINT_PAUSED)
+                {
+                    s_eff_r = 245U;
+                    s_eff_g = 158U;
+                    s_eff_b = 11U;
+                }
+                else if (s_sys_hint == APP_RGB_HINT_PRINT_DONE)
+                {
+                    s_eff_r = 16U;
+                    s_eff_g = 185U;
+                    s_eff_b = 129U;
+                }
+                else if (motion_active != 0U)
                 {
                     s_eff_r = 37U;
                     s_eff_g = 99U;
@@ -119,6 +141,7 @@ void AppRgb_Init(void)
     s_user_b        = 110U;
     s_brightness    = APP_RGB_DEFAULT_BRIGHTNESS;
     s_estop_latched = 0U;
+    s_sys_hint      = APP_RGB_HINT_NONE;
     s_cur_override  = APP_RGB_OVR_NONE;
     s_eff_r         = 20U;
     s_eff_g         = 140U;
@@ -216,6 +239,15 @@ void AppRgb_ClearEstop(void)
     AppRgb_SetEstopActive(0U);
 }
 
+void AppRgb_SetSystemHint(AppRgbHint_t hint)
+{
+    if (s_sys_hint != hint)
+    {
+        s_sys_hint = hint;
+        s_dirty    = 1U;
+    }
+}
+
 void AppRgb_Tick(uint32_t now_ms, uint8_t usb_connected, uint8_t motion_active, uint16_t laser_permille)
 {
     if (BspWs2812_IsReady() == 0U)
@@ -252,6 +284,11 @@ void AppRgb_Tick(uint32_t now_ms, uint8_t usb_connected, uint8_t motion_active, 
     else if (s_mode == APP_RGB_MODE_BREATH)
     {
         out_bri = ScaleByte(s_brightness, EvalBreathScale(now_ms, 2600U, 18U));
+    }
+    else if ((s_mode == APP_RGB_MODE_AUTO) && (s_sys_hint == APP_RGB_HINT_PRINT_PAUSED))
+    {
+        /* 打印暂停时以琥珀黄慢呼吸提示等待续打或处理 */
+        out_bri = ScaleByte(s_brightness, EvalBreathScale(now_ms, 2200U, 25U));
     }
     else if ((s_mode == APP_RGB_MODE_AUTO) && (usb_connected == 0U) && (motion_active == 0U))
     {

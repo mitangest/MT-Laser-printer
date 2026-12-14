@@ -75,7 +75,8 @@ typedef enum
     MOTION_MODE_IDLE   = 0, /* 空闲待机 */
     MOTION_MODE_JOG    = 1, /* 上位机八向/摇杆360°连续移动 */
     MOTION_MODE_GOTO   = 2, /* S曲线绝对/相对定点移动 */
-    MOTION_MODE_HOMING = 3  /* XY 限位自动回零校准中 */
+    MOTION_MODE_HOMING = 3, /* XY 限位自动回零校准中 */
+    MOTION_MODE_PRINT  = 4  /* 实时打印队列执行/缓冲/暂停中 */
 } MotionMode_t;
 
 typedef enum
@@ -121,7 +122,8 @@ typedef enum
     Z_OP_IDLE  = 0, /* Z 轴空闲 */
     Z_OP_JOG   = 1, /* Z 轴远程按住升降 */
     Z_OP_HOME  = 2, /* Z 轴向上碰撞回零（Emm42 内置 0x9A） */
-    Z_OP_PROBE = 3  /* Z 轴向下检测料板高度（STM32 0x27 相电流监测） */
+    Z_OP_PROBE = 3, /* Z 轴向下检测料板高度（STM32 0x27 相电流监测） */
+    Z_OP_GOTO  = 4  /* Z 轴精准毫米绝对定位（Z_GOTO / 打印换层） */
 } ZOpMode_t;
 
 typedef struct
@@ -162,7 +164,9 @@ typedef enum
     MOTION_CMD_Z_ZERO,         /* 清零 Z 轴圈数与编码器零点 */
     MOTION_CMD_HOME,           /* param_u8: HomeAxes_t（XY 限位自动回零，不动 Z 轴） */
     MOTION_CMD_Z_HOME,         /* Z 轴向上碰撞回零（Emm42 0x9A 模式 2） */
-    MOTION_CMD_Z_PROBE         /* Z 轴向下测料板高度（STM32 0x27 电流检测） */
+    MOTION_CMD_Z_PROBE,        /* Z 轴向下测料板高度（STM32 0x27 电流检测） */
+    MOTION_CMD_Z_GOTO,         /* x=target z_mm (-55.5..0.0), rpm (8..150) */
+    MOTION_CMD_AIM_SET         /* param_u8: 1=开弱光瞄准, 0=关; rpm=permille (5..50) */
 } MotionCmdType_t;
 
 typedef struct
@@ -214,6 +218,15 @@ typedef struct
     uint8_t         y_homed_ok;
     uint8_t         x_limit_hit;
     uint8_t         y_limit_hit;
+    uint8_t         aim_active;
+    uint16_t        aim_permille;
+    uint8_t         over_temp;
+    uint8_t         print_state;
+    uint32_t        print_job_id;
+    uint32_t        print_accepted;
+    uint32_t        print_completed;
+    uint32_t        print_queue_free;
+    uint32_t        print_fault_code;
     const char     *state_code;
 } MotionSnapshot_t;
 

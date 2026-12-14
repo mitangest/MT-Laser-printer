@@ -29,6 +29,16 @@ static void App_ForceLaserOff(void)
     (void)BspReservedIO_SetLaserDuty(0U);
 }
 
+static void App_SetLaserDuty(uint16_t permille)
+{
+    (void)BspReservedIO_SetLaserDuty(permille);
+}
+
+static void App_SetFanEnable(uint8_t enabled)
+{
+    (void)BspReservedIO_SetFanEnable(enabled);
+}
+
 /* ======================== 顶层初始化 ======================== */
 
 void App_Init(void)
@@ -46,11 +56,13 @@ void App_Init(void)
     HostLink_Init();
     Telemetry_Init();
 
-    /* 3. 初始化统一运动状态机仲裁器并注入事件/遥测/急停关光钩子 */
+    /* 3. 初始化统一运动状态机仲裁器并注入事件/遥测/激光/排烟钩子 */
     MotionHooks_t motion_hooks = {
         .notify_event  = HostLink_SendEvent,
         .notify_urgent = Telemetry_RequestUrgent,
-        .laser_off     = App_ForceLaserOff
+        .laser_off     = App_ForceLaserOff,
+        .set_laser     = App_SetLaserDuty,
+        .set_fan       = App_SetFanEnable
     };
     Motion_Init(&motion_hooks);
 
@@ -177,15 +189,41 @@ void App_TaskLed(void)
             BspLed_Toggle();
         }
 
+        BspSht4x_Poll(now);
+        {
+            BspSht4xReading_t sht;
+            BspSht4x_GetReading(&sht);
+            Motion_UpdateTemperature(sht.temp_deci_c, sht.valid, now);
+        }
+
         MotionSnapshot_t snap;
         Motion_GetSnapshot(&snap);
         uint8_t motion_active = ((snap.hold_dir != COORD_HOLD_NONE) ||
                                  (snap.z_active != 0U) ||
                                  (snap.goto_active != 0U) ||
-                                 (snap.homing_active != 0U)) ? 1U : 0U;
+                                 (snap.homing_active != 0U) ||
+                                 (snap.mode == MOTION_MODE_PRINT)) ? 1U : 0U;
 
+        if (snap.over_temp != 0U)
+        {
+            AppRgb_SetEstopActive(1U);
+        }
+        AppRgbHint_t hint = APP_RGB_HINT_NONE;
+        if (snap.aim_active != 0U)
+        {
+            hint = APP_RGB_HINT_AIM;
+        }
+        else if ((snap.print_state == (uint8_t)PRINT_STATE_PAUSED) ||
+                 (snap.print_state == (uint8_t)PRINT_STATE_PAUSING))
+        {
+            hint = APP_RGB_HINT_PRINT_PAUSED;
+        }
+        else if (snap.print_state == (uint8_t)PRINT_STATE_COMPLETED)
+        {
+            hint = APP_RGB_HINT_PRINT_DONE;
+        }
+        AppRgb_SetSystemHint(hint);
         AppRgb_Tick(now, HostLink_IsSessionReady(), motion_active, BspReservedIO_GetLaserDuty());
-        BspSht4x_Poll(now);
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(25U));
     }

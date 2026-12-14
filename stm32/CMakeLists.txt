@@ -56,6 +56,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/motion/homing_ctrl.c
     App/motion/motion_manager.c
 
+    # 实时打印队列与执行器层 (App/print)
+    App/print/print_control.c
+
     # 通信与遥测层 (App/comm)
     App/comm/host_link.c
     Shared/host_protocol.c
@@ -74,6 +77,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     Components
     App
     App/motion
+    App/print
     App/comm
 )
 

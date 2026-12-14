@@ -14,12 +14,15 @@ extern "C" {
 
 #include "app_types.h"
 #include "main.h"
+#include "print_control.h"
 
 typedef struct
 {
     MotionEventCb_t       notify_event;
     MotionUrgentTelemCb_t notify_urgent;
     void                (*laser_off)(void);
+    void                (*set_laser)(uint16_t permille);
+    void                (*set_fan)(uint8_t enabled);
 } MotionHooks_t;
 
 /* 初始化运动状态机与全部下属子模块（CoreXY、Z轴、轨迹插补） */
@@ -54,6 +57,25 @@ HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg);
 void              Motion_GetXYOvercurrentConfig(XYOvercurrentConfig_t *out_cfg);
 uint8_t           Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg);
 HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg);
+
+/* 实时打印队列与执行器接口（线程安全） */
+PrintResult_t Motion_PrintBegin(const PrintJob_t *job);
+PrintResult_t Motion_PrintSubmit(const PrintSegment_t *segment);
+PrintResult_t Motion_PrintStart(uint32_t job_id);
+PrintResult_t Motion_PrintPause(uint32_t job_id);
+PrintResult_t Motion_PrintResume(uint32_t job_id);
+PrintResult_t Motion_PrintFinishInput(uint32_t job_id);
+void          Motion_PrintAbort(void);
+void          Motion_PrintGetStatus(PrintStatus_t *out);
+PrintResult_t Motion_PrintSetMinPower(uint16_t min_power_permille);
+void          Motion_PrintNotifyFault(PrintFaultCode_t fault, const char *detail);
+uint8_t       Motion_PrintIsActive(void);
+
+/* 弱光瞄准与 SHT4x 过温保护协同接口 */
+void          Motion_ClearAim(void);
+void          Motion_TouchAimActivity(uint32_t now);
+void          Motion_UpdateTemperature(int16_t temp_deci_c, uint8_t valid, uint32_t now);
+uint8_t       Motion_IsOverTemp(void);
 
 #ifdef __cplusplus
 }

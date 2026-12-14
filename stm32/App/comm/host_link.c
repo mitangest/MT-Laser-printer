@@ -236,15 +236,16 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
     (void)now;
-    char extra[240];
+    char extra[256];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=1,AIM=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)Z_LEAD_MM_PER_REV,
                    (double)COREXY_MAX_X_MM,
                    (double)COREXY_MAX_Y_MM,
-                   (unsigned long)APP_FLASH_BASE);
+                   (unsigned long)APP_FLASH_BASE,
+                   (unsigned)PRINT_QUEUE_CAPACITY);
     HostLink_SendAck(seq, "INFO", extra);
 }
 
@@ -275,7 +276,9 @@ static void Cmd_TelemetryCtrl(uint32_t seq, const char *arg, uint32_t now)
 static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
-    /* 1. 最高安全优先级：急停三台电机并冲刷串口确保停稳 */
+    /* 1. 最高安全优先级：中止打印、强制关光、急停三台电机并冲刷串口确保停稳 */
+    (void)BspReservedIO_SetLaserDuty(0U);
+    Motion_PrintAbort();
     MotionCmd_t estop_cmd = { .type = MOTION_CMD_ESTOP, .from_remote = 1U };
     (void)Motion_DispatchCmd(&estop_cmd, now);
     (void)BspUart_FlushTx(BSP_UART_M1, 20U);
@@ -374,6 +377,18 @@ static void Cmd_Laser(uint32_t seq, const char *arg, uint32_t now)
         return;
     }
 
+    if ((permille > 0) && (Motion_PrintIsActive() != 0U))
+    {
+        HostLink_SendNak(seq, "LASER", HOST_ERR_BUSY, "PRINT_ACTIVE");
+        return;
+    }
+    if ((permille > 0) && (Motion_IsOverTemp() != 0U))
+    {
+        HostLink_SendNak(seq, "LASER", HOST_ERR_REJECTED, "OVER_TEMP");
+        return;
+    }
+
+    Motion_ClearAim();
     if (BspReservedIO_SetLaserDuty((uint16_t)permille) != HAL_OK)
     {
         HostLink_SendNak(seq, "LASER", HOST_ERR_REJECTED, "IO_NOT_READY");
@@ -1059,6 +1074,481 @@ static void Cmd_SetZero(uint32_t seq, const char *arg, uint32_t now)
     }
 }
 
+/* ======================== 5% 弱光瞄准、Z 精准定位与实时打印队列命令 ======================== */
+
+static uint8_t ParseU32Field(const char **pp, uint32_t *out_val, uint8_t require_comma)
+{
+    int32_t v = 0;
+    const char *next = NULL;
+    if ((pp == NULL) || (*pp == NULL) || (out_val == NULL) ||
+        (ParseIntStrict(*pp, &v, &next) == 0U) || (v < 0) || (next == NULL))
+    {
+        return 0U;
+    }
+    if (require_comma != 0U)
+    {
+        if (*next != ',') return 0U;
+        *pp = next + 1;
+    }
+    else
+    {
+        if ((*next != '\0') && (*next != ',')) return 0U;
+        *pp = next;
+    }
+    *out_val = (uint32_t)v;
+    return 1U;
+}
+
+static uint8_t ParseI32Field(const char **pp, int32_t *out_val, uint8_t require_comma)
+{
+    int32_t v = 0;
+    const char *next = NULL;
+    if ((pp == NULL) || (*pp == NULL) || (out_val == NULL) ||
+        (ParseIntStrict(*pp, &v, &next) == 0U) || (next == NULL))
+    {
+        return 0U;
+    }
+    if (require_comma != 0U)
+    {
+        if (*next != ',') return 0U;
+        *pp = next + 1;
+    }
+    else
+    {
+        if ((*next != '\0') && (*next != ',')) return 0U;
+        *pp = next;
+    }
+    *out_val = v;
+    return 1U;
+}
+
+static void ReplyPrintResultError(uint32_t seq, const char *cmd_name, PrintResult_t res)
+{
+    switch (res)
+    {
+        case PRINT_RESULT_QUEUE_FULL:
+            HostLink_SendNak(seq, cmd_name, HOST_ERR_BUSY, "QUEUE_FULL");
+            break;
+        case PRINT_RESULT_BUSY:
+            HostLink_SendNak(seq, cmd_name, HOST_ERR_BUSY, "PRINT_BUSY");
+            break;
+        case PRINT_RESULT_SEQUENCE:
+            HostLink_SendNak(seq, cmd_name, HOST_ERR_BAD_ARG, "SEG_CONFLICT");
+            break;
+        case PRINT_RESULT_BAD_ARGUMENT:
+            HostLink_SendNak(seq, cmd_name, HOST_ERR_BAD_ARG, "BAD_PRINT_ARG");
+            break;
+        case PRINT_RESULT_UNSUPPORTED:
+            HostLink_SendNak(seq, cmd_name, HOST_ERR_BAD_ARG, "UNSUPPORTED_SEG");
+            break;
+        case PRINT_RESULT_INTERLOCK:
+            HostLink_SendNak(seq, cmd_name, HOST_ERR_REJECTED, "INTERLOCK");
+            break;
+        case PRINT_RESULT_BAD_STATE:
+        default:
+            HostLink_SendNak(seq, cmd_name, HOST_ERR_REJECTED, "BAD_STATE");
+            break;
+    }
+}
+
+static void Cmd_Aim(uint32_t seq, const char *arg, uint32_t now)
+{
+    MotionCmd_t cmd = { .type = MOTION_CMD_AIM_SET, .from_remote = 1U };
+    if ((strcmp(arg, "OFF") == 0) || (strcmp(arg, "0") == 0))
+    {
+        cmd.param_u8 = 0U;
+        cmd.rpm      = 0U;
+        HAL_StatusTypeDef st = Motion_DispatchCmd(&cmd, now);
+        if (st == HAL_OK)
+        {
+            Telemetry_RequestUrgent();
+            HostLink_SendAck(seq, "AIM", "EN=0,PWR=0");
+        }
+        else
+        {
+            ReplyMotionStatus(seq, "AIM", st);
+        }
+        return;
+    }
+
+    uint16_t permille = AIM_DEFAULT_PERMILLE;
+    if (strcmp(arg, "ON") == 0)
+    {
+        permille = AIM_DEFAULT_PERMILLE;
+    }
+    else if (strncmp(arg, "ON,", 3U) == 0)
+    {
+        int32_t p = 0;
+        if ((ParseIntStrict(arg + 3U, &p, NULL) == 0U) ||
+            (p < (int32_t)AIM_MIN_PERMILLE) || (p > (int32_t)AIM_MAX_PERMILLE))
+        {
+            HostLink_SendNak(seq, "AIM", HOST_ERR_BAD_ARG, "EXPECT_5_50");
+            return;
+        }
+        permille = (uint16_t)p;
+    }
+    else
+    {
+        HostLink_SendNak(seq, "AIM", HOST_ERR_BAD_ARG, "EXPECT_ON_OFF");
+        return;
+    }
+
+    cmd.param_u8 = 1U;
+    cmd.rpm      = permille;
+    HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
+    if (st == HAL_OK)
+    {
+        char extra[32];
+        (void)snprintf(extra, sizeof(extra), "EN=1,PWR=%u", (unsigned)permille);
+        Telemetry_RequestUrgent();
+        HostLink_SendAck(seq, "AIM", extra);
+    }
+    else if (st == HAL_BUSY)
+    {
+        HostLink_SendNak(seq, "AIM", HOST_ERR_BUSY, "AIM_BUSY");
+    }
+    else
+    {
+        HostLink_SendNak(seq, "AIM", HOST_ERR_REJECTED, "AIM_INTERLOCK");
+    }
+}
+
+static void Cmd_ZGoto(uint32_t seq, const char *arg, uint32_t now)
+{
+    float z_mm = 0.0f;
+    const char *next = NULL;
+    if ((ParseFloatStrict(arg, &z_mm, &next) == 0U) ||
+        (next == NULL) || ((*next != '\0') && (*next != ',')))
+    {
+        HostLink_SendNak(seq, "Z_GOTO", HOST_ERR_BAD_ARG, "BAD_Z");
+        return;
+    }
+
+    uint16_t rpm = 40U;
+    if (*next == ',')
+    {
+        int32_t rpm_in = 0;
+        if ((ParseIntStrict(next + 1, &rpm_in, NULL) == 0U) || (rpm_in < 8) || (rpm_in > 150))
+        {
+            HostLink_SendNak(seq, "Z_GOTO", HOST_ERR_BAD_ARG, "BAD_RPM");
+            return;
+        }
+        rpm = (uint16_t)rpm_in;
+    }
+
+    if ((z_mm > 0.001f) || (z_mm < -(Z_MAX_DOWN_MM + 0.001f)))
+    {
+        HostLink_SendNak(seq, "Z_GOTO", HOST_ERR_BAD_ARG, "Z_RANGE");
+        return;
+    }
+
+    if (BspReservedIO_GetLaserDuty() != 0U)
+    {
+        HostLink_SendNak(seq, "Z_GOTO", HOST_ERR_REJECTED, "LASER_ON");
+        return;
+    }
+
+    MotionCmd_t cmd = {
+        .type = MOTION_CMD_Z_GOTO,
+        .x    = z_mm,
+        .rpm  = rpm
+    };
+    HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
+    if (st == HAL_OK)
+    {
+        char extra[40];
+        (void)snprintf(extra, sizeof(extra), "Z=%.2f,RPM=%u", (double)z_mm, (unsigned)rpm);
+        Telemetry_RequestUrgent();
+        HostLink_SendAck(seq, "Z_GOTO", extra);
+    }
+    else if (st == HAL_BUSY)
+    {
+        HostLink_SendNak(seq, "Z_GOTO", HOST_ERR_BUSY, "MOTION_BUSY");
+    }
+    else
+    {
+        HostLink_SendNak(seq, "Z_GOTO", HOST_ERR_REJECTED, "Z_NOT_HOMED");
+    }
+}
+
+static void Cmd_PrintBegin(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL, total_seg = 0UL, min_pwr = 0UL;
+    uint8_t has_min_pwr = 0U;
+
+    if ((ParseU32Field(&p, &job_id, 1U) == 0U) ||
+        (ParseU32Field(&p, &total_seg, 0U) == 0U) ||
+        (job_id == 0UL) || (total_seg == 0UL))
+    {
+        HostLink_SendNak(seq, "PRINT_BEGIN", HOST_ERR_BAD_ARG, "BAD_BEGIN_ARG");
+        return;
+    }
+    if (*p == ',')
+    {
+        p++;
+        if ((ParseU32Field(&p, &min_pwr, 0U) == 0U) || (*p != '\0') || (min_pwr > 1000UL))
+        {
+            HostLink_SendNak(seq, "PRINT_BEGIN", HOST_ERR_BAD_ARG, "BAD_MIN_PWR");
+            return;
+        }
+        has_min_pwr = 1U;
+    }
+    else if (*p != '\0')
+    {
+        HostLink_SendNak(seq, "PRINT_BEGIN", HOST_ERR_BAD_ARG, "BAD_BEGIN_ARG");
+        return;
+    }
+
+    PrintJob_t job = { .job_id = job_id, .total_segments = total_seg };
+    PrintResult_t res = Motion_PrintBegin(&job);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "PRINT_BEGIN", res);
+        return;
+    }
+    if (has_min_pwr != 0U)
+    {
+        (void)Motion_PrintSetMinPower((uint16_t)min_pwr);
+    }
+
+    AppRgb_ClearEstop();
+    PrintStatus_t pst;
+    Motion_PrintGetStatus(&pst);
+    char extra[72];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,CAP=%u,FREE=%lu,ST=%s",
+                   (unsigned long)pst.job_id, (unsigned)PRINT_QUEUE_CAPACITY,
+                   (unsigned long)pst.queue_free, PrintControl_StateName(pst.state));
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "PRINT_BEGIN", extra);
+}
+
+static void Cmd_PrintSeg(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL, seg1 = 0UL;
+    if ((ParseU32Field(&p, &job_id, 1U) == 0U) ||
+        (ParseU32Field(&p, &seg1, 1U) == 0U) ||
+        (job_id == 0UL) || (seg1 == 0UL))
+    {
+        HostLink_SendNak(seq, "PRINT_SEG", HOST_ERR_BAD_ARG, "BAD_SEG_ARG");
+        return;
+    }
+
+    PrintSegment_t segs[3];
+    uint8_t seg_cnt = 0U;
+    for (uint8_t k = 0U; k < 3U; k++)
+    {
+        int32_t x_um = 0, y_um = 0, z_um = 0;
+        uint32_t feed = 0UL, laser = 0UL, fan = 0UL;
+        if ((ParseI32Field(&p, &x_um, 1U) == 0U) ||
+            (ParseI32Field(&p, &y_um, 1U) == 0U) ||
+            (ParseI32Field(&p, &z_um, 1U) == 0U) ||
+            (ParseU32Field(&p, &feed, 1U) == 0U) ||
+            (ParseU32Field(&p, &laser, 1U) == 0U) ||
+            (ParseU32Field(&p, &fan, 0U) == 0U) ||
+            (laser > 1000UL) || (fan > 1000UL))
+        {
+            HostLink_SendNak(seq, "PRINT_SEG", HOST_ERR_BAD_ARG, "BAD_SEG_ARG");
+            return;
+        }
+
+        segs[k].job_id         = job_id;
+        segs[k].segment_id     = seg1 + (uint32_t)k;
+        segs[k].x_um           = x_um;
+        segs[k].y_um           = y_um;
+        segs[k].z_um           = z_um;
+        segs[k].feed_um_s      = feed;
+        segs[k].laser_permille = (uint16_t)laser;
+        segs[k].fan_permille   = (uint16_t)fan;
+        seg_cnt++;
+
+        if (*p == '\0')
+        {
+            break;
+        }
+        if (*p != ',')
+        {
+            HostLink_SendNak(seq, "PRINT_SEG", HOST_ERR_BAD_ARG, "BAD_SEG_ARG");
+            return;
+        }
+        p++;
+        if ((k == 2U) || (*p == '\0'))
+        {
+            HostLink_SendNak(seq, "PRINT_SEG", HOST_ERR_BAD_ARG, "BAD_SEG_COUNT");
+            return;
+        }
+    }
+
+    /* 批量入队前原子校验剩余空间，避免 3 段批只写入一半返回 QUEUE_FULL */
+    PrintStatus_t pst;
+    Motion_PrintGetStatus(&pst);
+    if ((pst.job_id == job_id) &&
+        ((pst.state == PRINT_STATE_BUFFERING) || (pst.state == PRINT_STATE_RUNNING) ||
+         (pst.state == PRINT_STATE_PAUSING)   || (pst.state == PRINT_STATE_PAUSED)))
+    {
+        uint32_t new_cnt = 0U;
+        for (uint8_t k = 0U; k < seg_cnt; k++)
+        {
+            if (segs[k].segment_id > pst.accepted_segment_id)
+            {
+                new_cnt++;
+            }
+        }
+        if (new_cnt > pst.queue_free)
+        {
+            HostLink_SendNak(seq, "PRINT_SEG", HOST_ERR_BUSY, "QUEUE_FULL");
+            return;
+        }
+    }
+
+    for (uint8_t k = 0U; k < seg_cnt; k++)
+    {
+        PrintResult_t res = Motion_PrintSubmit(&segs[k]);
+        if (res != PRINT_RESULT_OK)
+        {
+            ReplyPrintResultError(seq, "PRINT_SEG", res);
+            return;
+        }
+    }
+
+    Motion_PrintGetStatus(&pst);
+    char extra[64];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,ACC=%lu,FREE=%lu",
+                   (unsigned long)pst.job_id,
+                   (unsigned long)pst.accepted_segment_id,
+                   (unsigned long)pst.queue_free);
+    HostLink_SendAck(seq, "PRINT_SEG", extra);
+}
+
+static void Cmd_PrintStart(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL;
+    if ((ParseU32Field(&p, &job_id, 0U) == 0U) || (*p != '\0') || (job_id == 0UL))
+    {
+        HostLink_SendNak(seq, "PRINT_START", HOST_ERR_BAD_ARG, "BAD_JOB_ID");
+        return;
+    }
+
+    PrintResult_t res = Motion_PrintStart(job_id);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "PRINT_START", res);
+        return;
+    }
+    AppRgb_ClearEstop();
+    char extra[40];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,ST=RUN", (unsigned long)job_id);
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "PRINT_START", extra);
+}
+
+static void Cmd_PrintPause(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL;
+    if ((ParseU32Field(&p, &job_id, 0U) == 0U) || (*p != '\0') || (job_id == 0UL))
+    {
+        HostLink_SendNak(seq, "PRINT_PAUSE", HOST_ERR_BAD_ARG, "BAD_JOB_ID");
+        return;
+    }
+
+    PrintResult_t res = Motion_PrintPause(job_id);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "PRINT_PAUSE", res);
+        return;
+    }
+    PrintStatus_t pst;
+    Motion_PrintGetStatus(&pst);
+    char extra[48];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,ST=%s",
+                   (unsigned long)job_id, PrintControl_StateName(pst.state));
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "PRINT_PAUSE", extra);
+}
+
+static void Cmd_PrintResume(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL;
+    if ((ParseU32Field(&p, &job_id, 0U) == 0U) || (*p != '\0') || (job_id == 0UL))
+    {
+        HostLink_SendNak(seq, "PRINT_RESUME", HOST_ERR_BAD_ARG, "BAD_JOB_ID");
+        return;
+    }
+
+    PrintResult_t res = Motion_PrintResume(job_id);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "PRINT_RESUME", res);
+        return;
+    }
+    AppRgb_ClearEstop();
+    char extra[40];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,ST=RUN", (unsigned long)job_id);
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "PRINT_RESUME", extra);
+}
+
+static void Cmd_PrintFin(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL;
+    if ((ParseU32Field(&p, &job_id, 0U) == 0U) || (*p != '\0') || (job_id == 0UL))
+    {
+        HostLink_SendNak(seq, "PRINT_FIN", HOST_ERR_BAD_ARG, "BAD_JOB_ID");
+        return;
+    }
+
+    PrintResult_t res = Motion_PrintFinishInput(job_id);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "PRINT_FIN", res);
+        return;
+    }
+    char extra[40];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,CLOSED=1", (unsigned long)job_id);
+    HostLink_SendAck(seq, "PRINT_FIN", extra);
+}
+
+static void Cmd_PrintAbort(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)arg;
+    (void)now;
+    (void)BspReservedIO_SetLaserDuty(0U);
+    Motion_PrintAbort();
+    Telemetry_RequestUrgent();
+    HostLink_SendAck(seq, "PRINT_ABORT", "ST=ABORTED");
+}
+
+static void Cmd_PrintStat(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)arg;
+    (void)now;
+    PrintStatus_t pst;
+    Motion_PrintGetStatus(&pst);
+    char extra[128];
+    (void)snprintf(extra, sizeof(extra),
+                   "ST=%s,JOB=%lu,ACC=%lu,ACT=%lu,DONE=%lu,FREE=%lu,CLOSED=%u,FLT=%lu",
+                   PrintControl_StateName(pst.state),
+                   (unsigned long)pst.job_id,
+                   (unsigned long)pst.accepted_segment_id,
+                   (unsigned long)pst.active_segment_id,
+                   (unsigned long)pst.completed_segment_id,
+                   (unsigned long)pst.queue_free,
+                   (unsigned)pst.input_closed,
+                   (unsigned long)pst.fault_code);
+    HostLink_SendAck(seq, "PRINT_STAT", extra);
+}
+
 /* ======================== 命令路由表 ======================== */
 
 static const HostCmdRoute_t s_cmd_routes[] = {
@@ -1077,16 +1567,28 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "EN=",         0U, Cmd_Enable        },
     { "FAN=",        0U, Cmd_Fan           },
     { "LASER=",      0U, Cmd_Laser         },
+    { "AIM=",        0U, Cmd_Aim           },
     { "RGB=",        0U, Cmd_Rgb           },
 
-    /* XY 连续/摇杆移动与 Z 轴丝杆（含电流回零/测高与在线参数） */
+    /* XY 连续/摇杆移动与 Z 轴丝杆（含电流回零/测高、精准定位与在线参数） */
     { "HOLD=",       0U, Cmd_Hold          },
     { "Z_HOLD=",     0U, Cmd_ZHold         },
+    { "Z_GOTO=",     0U, Cmd_ZGoto         },
     { "Z_ZERO",      1U, Cmd_ZZero         },
     { "Z_HOME",      1U, Cmd_ZHome         },
     { "Z_PROBE",     1U, Cmd_ZProbe        },
     { "Z_CFG",       1U, Cmd_ZCfg          },
     { "Z_CFG=",      0U, Cmd_ZCfg          },
+
+    /* 实时打印队列与流控命令 */
+    { "PRINT_BEGIN=",  0U, Cmd_PrintBegin  },
+    { "PRINT_SEG=",    0U, Cmd_PrintSeg    },
+    { "PRINT_START=",  0U, Cmd_PrintStart  },
+    { "PRINT_PAUSE=",  0U, Cmd_PrintPause  },
+    { "PRINT_RESUME=", 0U, Cmd_PrintResume },
+    { "PRINT_FIN=",    0U, Cmd_PrintFin    },
+    { "PRINT_ABORT",   1U, Cmd_PrintAbort  },
+    { "PRINT_STAT",    1U, Cmd_PrintStat   },
 
     /* 定点、自动回零与软件设零 */
     { "HOME",        1U, Cmd_Home          },
@@ -1108,6 +1610,11 @@ static void StopHostMotion(void)
 {
     (void)BspReservedIO_SetLaserDuty(0U);
     AppRgb_SetEstopActive(1U);
+    Motion_ClearAim();
+    if (Motion_PrintIsActive() != 0U)
+    {
+        Motion_PrintNotifyFault(PRINT_FAULT_LINK_LOST, "LINK_LOST");
+    }
     MotionCmd_t cmd = { .type = MOTION_CMD_ESTOP, .from_remote = 1U };
     (void)Motion_DispatchCmd(&cmd, HAL_GetTick());
 }

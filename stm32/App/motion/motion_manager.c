@@ -14,6 +14,7 @@
 #include "emm42_proto.h"
 #include "homing_ctrl.h"
 #include "motion_traj.h"
+#include "print_control.h"
 #include "z_axis_ctrl.h"
 #include <math.h>
 #include <stdio.h>
@@ -66,6 +67,16 @@ typedef struct
     uint32_t              last_m1_cur_seq;
     uint32_t              last_m2_cur_seq;
 
+    /* 40W 弱光瞄准模式（AIM=ON, 5..50 千分比, 30 s 静止自动关光） */
+    uint8_t               aim_active;
+    uint16_t              aim_permille;
+    uint32_t              aim_last_act_ms;
+
+    /* SHT4x 舱温过温保护状态（> 55.0 °C 停光报警强排风，<= 50.0 °C 回滞解除） */
+    uint8_t               over_temp_latched;
+    int16_t               last_temp_deci_c;
+    uint32_t              last_ot_evt_ms;
+
     /* 保活与配置重试计时器 */
     uint32_t       last_guard_tick;
     uint32_t       last_cfg_retry_tick;
@@ -99,9 +110,51 @@ static void HookNotifyUrgent(void)
 
 static void HookLaserOff(void)
 {
-    if (s_mgr.hooks.laser_off != NULL)
+    if (s_mgr.hooks.set_laser != NULL)
+    {
+        s_mgr.hooks.set_laser(0U);
+    }
+    else if (s_mgr.hooks.laser_off != NULL)
     {
         s_mgr.hooks.laser_off();
+    }
+}
+
+static void HookSetLaser(uint16_t permille)
+{
+    if ((permille == 0U) || (s_mgr.over_temp_latched != 0U))
+    {
+        HookLaserOff();
+        return;
+    }
+    if (s_mgr.hooks.set_laser != NULL)
+    {
+        s_mgr.hooks.set_laser(permille);
+    }
+}
+
+static void HookSetFan(uint8_t enabled)
+{
+    if (s_mgr.hooks.set_fan != NULL)
+    {
+        s_mgr.hooks.set_fan((enabled != 0U) ? 1U : 0U);
+    }
+}
+
+static void CancelAimLocked(uint8_t turn_off_laser)
+{
+    if (s_mgr.aim_active != 0U)
+    {
+        s_mgr.aim_active   = 0U;
+        s_mgr.aim_permille = 0U;
+        if (turn_off_laser != 0U)
+        {
+            HookLaserOff();
+        }
+    }
+    else if (turn_off_laser != 0U)
+    {
+        HookLaserOff();
     }
 }
 
@@ -128,6 +181,7 @@ static void EvaluateXYOvercurrent(uint32_t now)
 {
     uint8_t xy_moving = ((Homing_IsActive() != 0U) ||
                          (MotionTraj_IsGotoActive() != 0U) ||
+                         (PrintControl_IsExecuting() != 0U) ||
                          (s_mgr.hold_dir != COORD_HOLD_NONE)) ? 1U : 0U;
 
     const MotorState_t *m1 = Emm42Motor_GetState(MOTOR_1);
@@ -202,11 +256,17 @@ static void EvaluateXYOvercurrent(uint32_t now)
         return;
     }
 
-    /* 触发 XY 过流防撞急停：立刻关激光、急停双电机、中止当前运动/回零并上报事件 */
+    /* 触发 XY 过流防撞急停：立刻关激光、急停双电机、中止当前运动/回零/打印并上报事件 */
+    CancelAimLocked(1U);
     HookLaserOff();
     uint8_t was_homing = Homing_IsActive();
+    uint8_t was_print  = PrintControl_IsActive();
     LatchAllAbortPositions(now);
     Bridge_StopXYMotors();
+    if (was_print != 0U)
+    {
+        PrintControl_NotifyFault(PRINT_FAULT_XY_OVERCURRENT, "XY_OVERCURRENT");
+    }
     MotionTraj_GotoForceIdle();
     ResetHoldMotionState(1U);
     s_mgr.coord_wait_release = 1U;
@@ -363,6 +423,62 @@ static void Bridge_StopXYMotors(void)
     (void)Emm42Motor_EmergencyStop(MOTOR_1);
     (void)Emm42Motor_EmergencyStop(MOTOR_2);
     CoreXYKin_NoteTx(HAL_GetTick());
+}
+
+static uint8_t Bridge_PrintCheckInterlock(void)
+{
+    const CoreXYKinState_t *kin = CoreXYKin_GetState();
+    if ((kin->x_homed_ok == 0U) || (kin->y_homed_ok == 0U) || (ZAxis_IsHomed() == 0U))
+    {
+        return 0U;
+    }
+    if (s_mgr.over_temp_latched != 0U)
+    {
+        return 0U;
+    }
+    if ((Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U) ||
+        (MotionTraj_IsGotoActive() != 0U) || (s_mgr.hold_dir != COORD_HOLD_NONE) ||
+        (ZAxis_IsActive() != 0U))
+    {
+        return 0U;
+    }
+    return 1U;
+}
+
+static void Bridge_PrintGetCurrentPosUm(int32_t *x_um, int32_t *y_um, int32_t *z_um)
+{
+    const CoreXYKinState_t *kin = CoreXYKin_GetState();
+    if (x_um != NULL) *x_um = CoreXYKin_RoundToInt32(kin->cur_x_mm * 1000.0f);
+    if (y_um != NULL) *y_um = CoreXYKin_RoundToInt32(kin->cur_y_mm * 1000.0f);
+    if (z_um != NULL) *z_um = CoreXYKin_RoundToInt32(ZAxis_GetCurrentMm() * 1000.0f);
+}
+
+static uint8_t Bridge_PrintMoveXY(float cur_x_mm, float cur_y_mm,
+                                  float look_x_mm, float look_y_mm,
+                                  uint16_t rpm, uint8_t force_send)
+{
+    EnsureCoreXYEnabledAndAnchored();
+    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
+    kin->cur_x_mm = cur_x_mm;
+    kin->cur_y_mm = cur_y_mm;
+    return (CoreXYKin_MoveToAbsTargetMM(look_x_mm, look_y_mm, rpm, 0U, force_send) == HAL_OK) ? 1U : 0U;
+}
+
+static uint8_t Bridge_PrintStartZGoto(float z_mm, uint16_t rpm, uint32_t now_ms)
+{
+    return (ZAxis_GotoMm(z_mm, rpm, now_ms) == HAL_OK) ? 1U : 0U;
+}
+
+static uint8_t Bridge_PrintIsZBusy(void)
+{
+    return ZAxis_IsActive();
+}
+
+static void Bridge_PrintStopAllMotors(uint32_t now_ms)
+{
+    Bridge_StopXYMotors();
+    ZAxis_AbortAll(now_ms, 1U, NULL);
+    CoreXYKin_SyncCmdAbsPulsesToCurrent();
 }
 
 static void Bridge_ZEvent(const char *code, const char *detail)
@@ -833,6 +949,7 @@ static void CoordHold_Update(uint32_t now)
 
 static const char *ComputeStateCode(void)
 {
+    if (PrintControl_IsActive() != 0U)                             return "PRINT";
     if ((Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U)) return "HOMING";
     if (MotionTraj_IsGotoActive() != 0U)                           return "GOTO";
 
@@ -899,6 +1016,22 @@ void Motion_Init(const MotionHooks_t *hooks)
         .update_rt_rpm           = Bridge_UpdateRtRpm
     };
     Homing_Init(&h_hooks);
+
+    PrintControlHooks_t p_hooks = {
+        .check_interlock    = Bridge_PrintCheckInterlock,
+        .get_current_pos_um = Bridge_PrintGetCurrentPosUm,
+        .move_xy_abs        = Bridge_PrintMoveXY,
+        .start_z_goto       = Bridge_PrintStartZGoto,
+        .is_z_busy          = Bridge_PrintIsZBusy,
+        .stop_all_motors    = Bridge_PrintStopAllMotors,
+        .set_laser          = HookSetLaser,
+        .set_fan            = HookSetFan,
+        .update_rt_rpm      = Bridge_UpdateRtRpm,
+        .notify_event       = HookNotifyEvent,
+        .notify_urgent      = HookNotifyUrgent
+    };
+    PrintControl_SetHooks(&p_hooks);
+    PrintControl_Init();
 }
 
 void Motion_SafetyTick(uint32_t now)
@@ -910,17 +1043,27 @@ void Motion_SafetyTick(uint32_t now)
     ZAxis_SafetyTick(now);
     EvaluateXYOvercurrent(now);
 
-    /* 非回零期间的硬限位碰撞防护：仅在朝向限位 (-X/-Y) 运动时急停，允许反向 (+X/+Y) 脱离 */
+    /* 非回零期间的硬限位碰撞防护：仅在朝向限位 (-X/-Y) 运动时急停，允许反向 (+X/+Y) 脱离；打印中触发即刻关光故障停机 */
     if (Homing_IsActive() == 0U)
     {
         uint8_t xl = Homing_IsXLimitTriggered();
         uint8_t yl = Homing_IsYLimitTriggered();
+        if ((PrintControl_IsExecuting() != 0U) && ((xl != 0U) || (yl != 0U)))
+        {
+            CancelAimLocked(1U);
+            HookLaserOff();
+            PrintControl_NotifyFault(PRINT_FAULT_HARD_LIMIT,
+                                     (xl && yl) ? "HARD_LIMIT_XY" : (xl ? "HARD_LIMIT_X" : "HARD_LIMIT_Y"));
+            HookNotifyEvent("HARD_LIMIT", (xl && yl) ? "XY_MIN" : (xl ? "X_MIN" : "Y_MIN"));
+            HookNotifyUrgent();
+        }
         if (s_mgr.hold_dir != COORD_HOLD_NONE)
         {
             uint8_t hx = ((xl != 0U) && (s_mgr.hold_ux < -0.05f)) ? 1U : 0U;
             uint8_t hy = ((yl != 0U) && (s_mgr.hold_uy < -0.05f)) ? 1U : 0U;
             if ((hx != 0U) || (hy != 0U))
             {
+                CancelAimLocked(1U);
                 LatchAllAbortPositions(now);
                 ResetHoldMotionState(1U);
                 Bridge_StopXYMotors();
@@ -935,6 +1078,7 @@ void Motion_SafetyTick(uint32_t now)
             uint8_t hy = ((yl != 0U) && (MotionTraj_IsMovingNegY() != 0U)) ? 1U : 0U;
             if ((hx != 0U) || (hy != 0U))
             {
+                CancelAimLocked(1U);
                 LatchAllAbortPositions(now);
                 MotionTraj_GotoForceIdle();
                 Bridge_StopXYMotors();
@@ -944,8 +1088,26 @@ void Motion_SafetyTick(uint32_t now)
         }
     }
 
+    /* 40W 弱光瞄准 30 s 静止自动关光看门狗 */
+    if (s_mgr.aim_active != 0U)
+    {
+        if ((s_mgr.hold_dir != COORD_HOLD_NONE) ||
+            (MotionTraj_IsGotoActive() != 0U) ||
+            (ZAxis_IsActive() != 0U))
+        {
+            s_mgr.aim_last_act_ms = now;
+        }
+        else if ((uint32_t)(now - s_mgr.aim_last_act_ms) >= AIM_IDLE_TIMEOUT_MS)
+        {
+            CancelAimLocked(1U);
+            HookNotifyEvent("AIM_TIMEOUT", "IDLE_30S");
+            HookNotifyUrgent();
+        }
+    }
+
     uint8_t xy_moving = ((Homing_IsActive() != 0U) ||
                          (MotionTraj_IsGotoActive() != 0U) ||
+                         (PrintControl_IsExecuting() != 0U) ||
                          (s_mgr.hold_dir != COORD_HOLD_NONE)) ? 1U : 0U;
 
     /* XY 双电机 (USART6/USART3) 相电流 0x27 中点轮询：
@@ -991,6 +1153,7 @@ void Motion_ControlTick(uint32_t now)
     s_mgr.last_ctrl_tick_ms = now;
 
     /* 每个 10 ms 周期运动状态机必执行（0x27 轮询已迁至 5 ms 串口空闲中点，运动 0 丢拍） */
+    PrintControl_Tick(now);
     Homing_Update(now);
     CoordHold_Update(now);
     MotionTraj_GotoUpdate(now);
@@ -1021,6 +1184,7 @@ void Motion_KeepAliveTick(uint32_t now)
     }
     else if ((MotionTraj_IsGotoActive() == 0U) &&
              (Homing_IsActive() == 0U) &&
+             (PrintControl_IsActive() == 0U) &&
              (s_mgr.hold_dir == COORD_HOLD_NONE) &&
              (ZAxis_IsActive() == 0U) &&
              ((now - s_mgr.last_cfg_retry_tick) >= CFG_RETRY_INTERVAL_MS))
@@ -1055,6 +1219,12 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     {
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
 
+        CancelAimLocked(1U);
+        HookLaserOff();
+        if (PrintControl_IsActive() != 0U)
+        {
+            PrintControl_Abort();
+        }
         LatchAllAbortPositions(now);
         Homing_Abort(1U, "ESTOP");
         MotionTraj_GotoForceIdle();
@@ -1082,6 +1252,12 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     }
 
     case MOTION_CMD_STOP_ALL:
+        CancelAimLocked(1U);
+        HookLaserOff();
+        if (PrintControl_IsActive() != 0U)
+        {
+            PrintControl_Abort();
+        }
         LatchAllAbortPositions(now);
         if (Homing_IsActive() != 0U)
         {
@@ -1112,6 +1288,8 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         return HAL_OK;
 
     case MOTION_CMD_ENABLE_SET:
+        if (PrintControl_IsActive() != 0U) return HAL_BUSY;
+        if (cmd->param_u8 == 0U) CancelAimLocked(1U);
         Homing_Abort(1U, "DISABLE");
         MotionTraj_GotoForceIdle();
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
@@ -1122,6 +1300,8 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         return HAL_OK;
 
     case MOTION_CMD_ENABLE_TOGGLE:
+        if (PrintControl_IsActive() != 0U) return HAL_BUSY;
+        CancelAimLocked(1U);
         LatchAllAbortPositions(now);
         Homing_Abort(1U, "DISABLE");
         MotionTraj_GotoForceIdle();
@@ -1135,7 +1315,8 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_SET_ZERO:
     {
-        if ((MotionTraj_IsGotoActive() != 0U) ||
+        if ((PrintControl_IsActive() != 0U) ||
+            (MotionTraj_IsGotoActive() != 0U) ||
             (Homing_IsActive() != 0U) ||
             (ZAxis_IsAutoOpActive() != 0U) ||
             (s_mgr.hold_dir != COORD_HOLD_NONE))
@@ -1192,28 +1373,31 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_GOTO_ABS:
     {
-        if ((Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U)) return HAL_BUSY;
+        if ((PrintControl_IsActive() != 0U) || (Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U)) return HAL_BUSY;
         HAL_StatusTypeDef ret = MotionTraj_GotoStart(cmd->x, cmd->y, cmd->rpm);
         if (ret == HAL_OK)
         {
             ResetHoldMotionState(1U);
+            if (s_mgr.aim_active != 0U) s_mgr.aim_last_act_ms = now;
         }
         return ret;
     }
 
     case MOTION_CMD_GOTO_REL:
     {
-        if ((Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U)) return HAL_BUSY;
+        if ((PrintControl_IsActive() != 0U) || (Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U)) return HAL_BUSY;
         const CoreXYKinState_t *kin = CoreXYKin_GetState();
         HAL_StatusTypeDef ret = MotionTraj_GotoStart(kin->cur_x_mm + cmd->x, kin->cur_y_mm + cmd->y, cmd->rpm);
         if (ret == HAL_OK)
         {
             ResetHoldMotionState(1U);
+            if (s_mgr.aim_active != 0U) s_mgr.aim_last_act_ms = now;
         }
         return ret;
     }
 
     case MOTION_CMD_GOTO_STOP:
+        if (PrintControl_IsActive() != 0U) return HAL_BUSY;
         if (Homing_IsActive() != 0U)
         {
             Homing_Abort(1U, "STOP");
@@ -1229,10 +1413,12 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_REM_HOLD_SET:
     {
-        if ((MotionTraj_IsGotoActive() != 0U) || (Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U))
+        if ((PrintControl_IsActive() != 0U) || (MotionTraj_IsGotoActive() != 0U) ||
+            (Homing_IsActive() != 0U) || (ZAxis_IsAutoOpActive() != 0U))
         {
             return HAL_BUSY;
         }
+        if (s_mgr.aim_active != 0U) s_mgr.aim_last_act_ms = now;
         uint8_t state_changed = 0U;
         if ((cmd->rpm >= 8U) && (cmd->rpm <= MOTION_MAX_RPM))
         {
@@ -1277,8 +1463,10 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_REM_HOLD_STOP:
     {
+        if (PrintControl_IsActive() != 0U) return HAL_BUSY;
         uint8_t was_active = (s_mgr.rem_hold_dir != COORD_HOLD_NONE) ? 1U : 0U;
         s_mgr.rem_hold_dir = COORD_HOLD_NONE;
+        if (s_mgr.aim_active != 0U) s_mgr.aim_last_act_ms = now;
         if ((cmd->from_remote != 0U) && (was_active != 0U))
         {
             HookNotifyUrgent();
@@ -1288,10 +1476,11 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_Z_HOLD_SET:
     {
-        if (Homing_IsActive() != 0U)
+        if ((PrintControl_IsActive() != 0U) || (Homing_IsActive() != 0U))
         {
             return HAL_BUSY;
         }
+        if (s_mgr.aim_active != 0U) s_mgr.aim_last_act_ms = now;
         ZHoldDir_t prev_dir = Z_HOLD_NONE;
         uint16_t   prev_rpm = 0U;
         ZAxis_GetRemoteTarget(&prev_dir, &prev_rpm);
@@ -1312,9 +1501,11 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_Z_HOLD_STOP:
     {
+        if (PrintControl_IsActive() != 0U) return HAL_BUSY;
         ZHoldDir_t prev_dir = Z_HOLD_NONE;
         ZAxis_GetRemoteTarget(&prev_dir, NULL);
         ZAxis_StopRemote();
+        if (s_mgr.aim_active != 0U) s_mgr.aim_last_act_ms = now;
         if ((cmd->from_remote != 0U) && (prev_dir != Z_HOLD_NONE))
         {
             HookNotifyUrgent();
@@ -1324,6 +1515,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 
     case MOTION_CMD_Z_ZERO:
     {
+        if (PrintControl_IsActive() != 0U) return HAL_BUSY;
         HAL_StatusTypeDef ret = ZAxis_Zero();
         if ((ret == HAL_OK) && (cmd->from_remote != 0U))
         {
@@ -1333,7 +1525,8 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
     }
 
     case MOTION_CMD_HOME:
-        if ((MotionTraj_IsGotoActive() != 0U) ||
+        if ((PrintControl_IsActive() != 0U) ||
+            (MotionTraj_IsGotoActive() != 0U) ||
             (Homing_IsActive() != 0U) ||
             (s_mgr.home_xyz_stage != 0U) ||
             (s_mgr.hold_dir != COORD_HOLD_NONE) ||
@@ -1341,6 +1534,7 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         {
             return HAL_BUSY;
         }
+        CancelAimLocked(1U);
         if ((HomeAxes_t)cmd->param_u8 == HOME_AXES_XYZ)
         {
             /* 一键回零校准：安全顺序先 Z 向上碰撞回零清空台面，完成后自动衔接 X -> Y 限位回零 */
@@ -1358,24 +1552,71 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         return Homing_Start((HomeAxes_t)cmd->param_u8, now);
 
     case MOTION_CMD_Z_HOME:
-        if ((MotionTraj_IsGotoActive() != 0U) ||
+        if ((PrintControl_IsActive() != 0U) ||
+            (MotionTraj_IsGotoActive() != 0U) ||
             (Homing_IsActive() != 0U) ||
             (s_mgr.hold_dir != COORD_HOLD_NONE) ||
             (ZAxis_IsActive() != 0U))
         {
             return HAL_BUSY;
         }
+        CancelAimLocked(1U);
         return ZAxis_StartHome(now);
 
     case MOTION_CMD_Z_PROBE:
-        if ((MotionTraj_IsGotoActive() != 0U) ||
+        if ((PrintControl_IsActive() != 0U) ||
+            (MotionTraj_IsGotoActive() != 0U) ||
             (Homing_IsActive() != 0U) ||
             (s_mgr.hold_dir != COORD_HOLD_NONE) ||
             (ZAxis_IsActive() != 0U))
         {
             return HAL_BUSY;
         }
+        CancelAimLocked(1U);
         return ZAxis_StartProbe(now);
+
+    case MOTION_CMD_Z_GOTO:
+        if ((PrintControl_IsActive() != 0U) ||
+            (MotionTraj_IsGotoActive() != 0U) ||
+            (Homing_IsActive() != 0U) ||
+            (s_mgr.home_xyz_stage != 0U) ||
+            (s_mgr.hold_dir != COORD_HOLD_NONE) ||
+            (ZAxis_IsActive() != 0U))
+        {
+            return HAL_BUSY;
+        }
+        if (s_mgr.aim_active != 0U) s_mgr.aim_last_act_ms = now;
+        return ZAxis_GotoMm(cmd->x, cmd->rpm, now);
+
+    case MOTION_CMD_AIM_SET:
+        if (cmd->param_u8 == 0U)
+        {
+            CancelAimLocked(1U);
+            HookNotifyUrgent();
+            return HAL_OK;
+        }
+        if ((PrintControl_IsActive() != 0U) ||
+            (Homing_IsActive() != 0U) ||
+            (s_mgr.home_xyz_stage != 0U) ||
+            (ZAxis_IsAutoOpActive() != 0U))
+        {
+            return HAL_BUSY;
+        }
+        {
+            const CoreXYKinState_t *kin = CoreXYKin_GetState();
+            if ((s_mgr.over_temp_latched != 0U) ||
+                (kin->x_homed_ok == 0U) || (kin->y_homed_ok == 0U) || (ZAxis_IsHomed() == 0U) ||
+                (cmd->rpm < AIM_MIN_PERMILLE) || (cmd->rpm > AIM_MAX_PERMILLE))
+            {
+                return HAL_ERROR;
+            }
+            s_mgr.aim_active      = 1U;
+            s_mgr.aim_permille    = cmd->rpm;
+            s_mgr.aim_last_act_ms = now;
+            HookSetLaser(s_mgr.aim_permille);
+            HookNotifyUrgent();
+            return HAL_OK;
+        }
 
     default:
         return HAL_ERROR;
@@ -1406,13 +1647,19 @@ void Motion_MarkUserInteracted(void)
     AppOs_UnlockMotion();
 }
 
+static MotionMode_t ComputeModeLocked(void)
+{
+    if (PrintControl_IsActive() != 0U) return MOTION_MODE_PRINT;
+    if ((Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U)) return MOTION_MODE_HOMING;
+    if (MotionTraj_IsGotoActive() != 0U) return MOTION_MODE_GOTO;
+    if (s_mgr.hold_dir != COORD_HOLD_NONE) return MOTION_MODE_JOG;
+    return MOTION_MODE_IDLE;
+}
+
 MotionMode_t Motion_GetMode(void)
 {
     AppOs_LockMotion();
-    MotionMode_t mode = MOTION_MODE_IDLE;
-    if ((Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U)) mode = MOTION_MODE_HOMING;
-    else if (MotionTraj_IsGotoActive() != 0U) mode = MOTION_MODE_GOTO;
-    else if (s_mgr.hold_dir != COORD_HOLD_NONE) mode = MOTION_MODE_JOG;
+    MotionMode_t mode = ComputeModeLocked();
     AppOs_UnlockMotion();
     return mode;
 }
@@ -1436,7 +1683,7 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
     const CoreXYKinState_t *kin = CoreXYKin_GetState();
     uint32_t now = HAL_GetTick();
 
-    out->mode            = Motion_GetMode();
+    out->mode            = ComputeModeLocked();
     out->goto_active     = MotionTraj_IsGotoActive();
     out->homing_active   = ((Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U)) ? 1U : 0U;
     out->hold_dir        = s_mgr.hold_dir;
@@ -1465,6 +1712,19 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
     out->y_homed_ok      = kin->y_homed_ok;
     out->x_limit_hit     = Homing_IsXLimitTriggered();
     out->y_limit_hit     = Homing_IsYLimitTriggered();
+    out->aim_active      = s_mgr.aim_active;
+    out->aim_permille    = s_mgr.aim_permille;
+    out->over_temp       = s_mgr.over_temp_latched;
+    {
+        PrintStatus_t pst;
+        PrintControl_GetStatus(&pst);
+        out->print_state      = (uint8_t)pst.state;
+        out->print_job_id     = pst.job_id;
+        out->print_accepted   = pst.accepted_segment_id;
+        out->print_completed  = pst.completed_segment_id;
+        out->print_queue_free = pst.queue_free;
+        out->print_fault_code = pst.fault_code;
+    }
     out->state_code      = ComputeStateCode();
     AppOs_UnlockMotion();
 }
@@ -1479,6 +1739,11 @@ void Motion_GetZConfig(ZCurrentConfig_t *out_cfg)
 HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg)
 {
     AppOs_LockMotion();
+    if (PrintControl_IsActive() != 0U)
+    {
+        AppOs_UnlockMotion();
+        return HAL_BUSY;
+    }
     HAL_StatusTypeDef ret = ZAxis_SetConfig(cfg);
     AppOs_UnlockMotion();
     return ret;
@@ -1503,7 +1768,8 @@ uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg)
 HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg)
 {
     AppOs_LockMotion();
-    if ((Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U) ||
+    if ((PrintControl_IsActive() != 0U) ||
+        (Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U) ||
         (MotionTraj_IsGotoActive() != 0U) || (s_mgr.hold_dir != COORD_HOLD_NONE))
     {
         AppOs_UnlockMotion();
@@ -1517,6 +1783,165 @@ HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg
     s_mgr.xy_oc_cfg = *cfg;
     AppOs_UnlockMotion();
     return HAL_OK;
+}
+
+/* ======================== 实时打印队列与弱光/过温协同实现 ======================== */
+
+PrintResult_t Motion_PrintBegin(const PrintJob_t *job)
+{
+    AppOs_LockMotion();
+    CancelAimLocked(1U);
+    PrintResult_t res = PrintControl_Begin(job);
+    AppOs_UnlockMotion();
+    return res;
+}
+
+PrintResult_t Motion_PrintSubmit(const PrintSegment_t *segment)
+{
+    AppOs_LockMotion();
+    PrintResult_t res = PrintControl_Submit(segment);
+    AppOs_UnlockMotion();
+    return res;
+}
+
+PrintResult_t Motion_PrintStart(uint32_t job_id)
+{
+    AppOs_LockMotion();
+    PrintResult_t res = PrintControl_Start(job_id);
+    AppOs_UnlockMotion();
+    return res;
+}
+
+PrintResult_t Motion_PrintPause(uint32_t job_id)
+{
+    AppOs_LockMotion();
+    PrintResult_t res = PrintControl_Pause(job_id);
+    AppOs_UnlockMotion();
+    return res;
+}
+
+PrintResult_t Motion_PrintResume(uint32_t job_id)
+{
+    AppOs_LockMotion();
+    PrintResult_t res = PrintControl_Resume(job_id);
+    AppOs_UnlockMotion();
+    return res;
+}
+
+PrintResult_t Motion_PrintFinishInput(uint32_t job_id)
+{
+    AppOs_LockMotion();
+    PrintResult_t res = PrintControl_FinishInput(job_id);
+    AppOs_UnlockMotion();
+    return res;
+}
+
+void Motion_PrintAbort(void)
+{
+    AppOs_LockMotion();
+    CancelAimLocked(1U);
+    PrintControl_Abort();
+    AppOs_UnlockMotion();
+}
+
+void Motion_PrintGetStatus(PrintStatus_t *out)
+{
+    AppOs_LockMotion();
+    PrintControl_GetStatus(out);
+    AppOs_UnlockMotion();
+}
+
+PrintResult_t Motion_PrintSetMinPower(uint16_t min_power_permille)
+{
+    AppOs_LockMotion();
+    PrintResult_t res = PrintControl_SetMinPower(min_power_permille);
+    AppOs_UnlockMotion();
+    return res;
+}
+
+void Motion_PrintNotifyFault(PrintFaultCode_t fault, const char *detail)
+{
+    AppOs_LockMotion();
+    CancelAimLocked(1U);
+    PrintControl_NotifyFault(fault, detail);
+    AppOs_UnlockMotion();
+}
+
+uint8_t Motion_PrintIsActive(void)
+{
+    AppOs_LockMotion();
+    uint8_t active = PrintControl_IsActive();
+    AppOs_UnlockMotion();
+    return active;
+}
+
+void Motion_ClearAim(void)
+{
+    AppOs_LockMotion();
+    if (s_mgr.aim_active != 0U)
+    {
+        s_mgr.aim_active   = 0U;
+        s_mgr.aim_permille = 0U;
+        HookNotifyUrgent();
+    }
+    AppOs_UnlockMotion();
+}
+
+void Motion_TouchAimActivity(uint32_t now)
+{
+    AppOs_LockMotion();
+    if (s_mgr.aim_active != 0U)
+    {
+        s_mgr.aim_last_act_ms = now;
+    }
+    AppOs_UnlockMotion();
+}
+
+void Motion_UpdateTemperature(int16_t temp_deci_c, uint8_t valid, uint32_t now)
+{
+    if (valid == 0U)
+    {
+        return;
+    }
+    AppOs_LockMotion();
+    s_mgr.last_temp_deci_c = temp_deci_c;
+    if (temp_deci_c > OVER_TEMP_TRIP_DECI_C)
+    {
+        uint8_t first_trip = (s_mgr.over_temp_latched == 0U) ? 1U : 0U;
+        s_mgr.over_temp_latched = 1U;
+        CancelAimLocked(1U);
+        HookLaserOff();
+        HookSetFan(1U);
+        if (PrintControl_IsActive() != 0U)
+        {
+            PrintControl_NotifyFault(PRINT_FAULT_OVER_TEMP, "OVER_TEMP");
+        }
+        if ((first_trip != 0U) || ((uint32_t)(now - s_mgr.last_ot_evt_ms) >= 5000UL))
+        {
+            s_mgr.last_ot_evt_ms = now;
+            int32_t abs_t = (temp_deci_c < 0) ? -(int32_t)temp_deci_c : (int32_t)temp_deci_c;
+            char detail[24];
+            (void)snprintf(detail, sizeof(detail), "C=%s%ld.%ld",
+                           (temp_deci_c < 0) ? "-" : "",
+                           (long)(abs_t / 10), (long)(abs_t % 10));
+            HookNotifyEvent("OVER_TEMP", detail);
+            HookNotifyUrgent();
+        }
+    }
+    else if ((s_mgr.over_temp_latched != 0U) && (temp_deci_c <= OVER_TEMP_CLEAR_DECI_C))
+    {
+        s_mgr.over_temp_latched = 0U;
+        HookNotifyUrgent();
+    }
+    AppOs_UnlockMotion();
+}
+
+uint8_t Motion_IsOverTemp(void)
+{
+    AppOs_LockMotion();
+    uint8_t ot = s_mgr.over_temp_latched;
+    AppOs_UnlockMotion();
+    return ot;
 }
 
 /* ======================== 内部电机使能与急停 ======================== */

@@ -174,6 +174,14 @@ extern "C" {
 #define HOME_Y_SEEK_MAX_MM          (COREXY_MAX_Y_MM + 40.0f) /* 220 mm 行程保护 */
 #define HOME_AXIS_TIMEOUT_MS        25000U  /* 单轴寻零最大超时保护 */
 
+/* ======================== 4.5 弱光瞄准、过温保护与实时打印队列参数 ======================== */
+#define AIM_DEFAULT_PERMILLE        50U     /* 5% 激光弱光瞄准默认功率 (40W -> 2.0 W) */
+#define AIM_MIN_PERMILLE            5U      /* 0.5% 最小瞄准弱光 */
+#define AIM_MAX_PERMILLE            50U     /* 5.0% 弱光瞄准固件硬上限，严禁超限 */
+#define AIM_IDLE_TIMEOUT_MS         30000UL /* 瞄准模式连续 30 s 无操作自动关光 */
+#define OVER_TEMP_TRIP_DECI_C       550     /* SHT4x 舱温超限保护阈值：> 55.0 °C 停光强排风 */
+#define OVER_TEMP_CLEAR_DECI_C      500     /* 舱温回滞恢复阈值：<= 50.0 °C */
+
 /* ======================== 5. 版本与通信定时参数 ======================== */
 
 #define BOOT_DISABLE_GUARD_MS       500U

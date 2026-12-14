@@ -36,6 +36,8 @@ void              ZAxis_ClearHomed(void);
  */
 HAL_StatusTypeDef ZAxis_StartHome(uint32_t now);
 HAL_StatusTypeDef ZAxis_StartProbe(uint32_t now);
+/* 精准毫米绝对定位（打印前料高就位与多遍切割换层，严格限制在 [-Z_MAX_DOWN_MM, 0.0]） */
+HAL_StatusTypeDef ZAxis_GotoMm(float z_mm, uint16_t rpm, uint32_t now);
 
 /* 在线参数读写与校验 */
 void              ZAxis_GetConfig(ZCurrentConfig_t *out_cfg);

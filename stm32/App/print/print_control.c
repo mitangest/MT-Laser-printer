@@ -1,0 +1,1152 @@
+/**
+  ******************************************************************************
+  * @file    print_control.c
+  * @brief   STM32 实时打印队列（64 段）、前瞻衔接规划、40W 速度联动动态 PWM 与硬安全执行器
+  ******************************************************************************
+  */
+
+#include "print_control.h"
+#include "app_config.h"
+#include "crc_util.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#define PRINT_XY_ACCEL_MM_S2        400.0f  /* CoreXY 打印梯形加减速 (mm/s^2) */
+#define PRINT_JUNCTION_DEV_MM       0.05f   /* 拐角衔接偏差 (mm)，控制转角降速平滑度 */
+#define PRINT_LASER_CUTOFF_MM_S     1.0f    /* 低于 1.0 mm/s 时瞬时关光防过烧 */
+#define PRINT_MIN_MOVE_V_MM_S       1.5f    /* 逼近段终点时的最低爬行速度，避免无限趋近 */
+#define PRINT_Z_MIN_RPM             8U
+#define PRINT_Z_MAX_RPM             150U
+#define PRINT_MAX_X_UM              ((int32_t)(COREXY_MAX_X_MM * 1000.0f + 0.5f))
+#define PRINT_MAX_Y_UM              ((int32_t)(COREXY_MAX_Y_MM * 1000.0f + 0.5f))
+#define PRINT_MIN_Z_UM              (-((int32_t)(Z_MAX_DOWN_MM * 1000.0f + 0.5f)))
+
+typedef struct {
+    PrintSegment_t seg;
+    float          start_x_mm;
+    float          start_y_mm;
+    float          start_z_mm;
+    float          end_x_mm;
+    float          end_y_mm;
+    float          end_z_mm;
+    float          ux;
+    float          uy;
+    float          length_mm;
+    float          done_mm;
+    float          nominal_v_mms;
+    float          max_entry_v_mms;
+    float          exit_v_mms;
+    uint32_t       crc32;
+    uint8_t        is_z_only;
+    uint8_t        z_started;
+} PrintBlock_t;
+
+typedef struct {
+    uint32_t segment_id;
+    uint32_t crc32;
+} PrintIdempEntry_t;
+
+typedef struct {
+    PrintControlHooks_t hooks;
+
+    PrintState_t        state;
+    uint32_t            job_id;
+    uint32_t            total_segments;
+    uint32_t            accepted_segment_id;
+    uint32_t            completed_segment_id;
+    uint32_t            fault_code;
+    uint8_t             input_closed;
+    uint16_t            job_min_power;
+
+    /* 队列尾规划终点（用于校验下一段几何与零长/3D 约束） */
+    int32_t             planned_x_um;
+    int32_t             planned_y_um;
+    int32_t             planned_z_um;
+
+    /* 64 段静态环形队列 */
+    PrintBlock_t        queue[PRINT_QUEUE_CAPACITY];
+    uint16_t            q_head;
+    uint16_t            q_tail;
+    uint16_t            q_count;
+
+    /* 最近 16 段 (segment_id, content_crc32) 幂等去重历史 */
+    PrintIdempEntry_t   idemp[PRINT_IDEMP_HISTORY_SIZE];
+    uint8_t             idemp_pos;
+    uint8_t             idemp_cnt;
+
+    /* 当前执行段与运动插补状态 */
+    PrintBlock_t        active;
+    uint8_t             has_active;
+    float               cur_x_mm;
+    float               cur_y_mm;
+    float               cur_z_mm;
+    float               cur_v_mms;
+    uint32_t            last_tick_ms;
+    uint8_t             tick_primed;
+
+    /* 暂停/完成机械到位稳定窗 */
+    uint8_t             settling_pause;
+    uint8_t             settling_done;
+    uint32_t            settle_start_ms;
+} PrintCtx_t;
+
+static PrintCtx_t s_p;
+
+/* ======================== 内部钩子转发与数学辅助 ======================== */
+
+static uint8_t HookCheckInterlock(void)
+{
+    return (s_p.hooks.check_interlock != NULL) ? s_p.hooks.check_interlock() : 1U;
+}
+
+static void HookGetCurrentPosUm(int32_t *x_um, int32_t *y_um, int32_t *z_um)
+{
+    if (s_p.hooks.get_current_pos_um != NULL)
+    {
+        s_p.hooks.get_current_pos_um(x_um, y_um, z_um);
+    }
+    else
+    {
+        if (x_um != NULL) *x_um = 0;
+        if (y_um != NULL) *y_um = 0;
+        if (z_um != NULL) *z_um = 0;
+    }
+}
+
+static uint8_t HookMoveXY(float cur_x, float cur_y, float look_x, float look_y,
+                          uint16_t rpm, uint8_t force_send)
+{
+    if (s_p.hooks.move_xy_abs != NULL)
+    {
+        return s_p.hooks.move_xy_abs(cur_x, cur_y, look_x, look_y, rpm, force_send);
+    }
+    return 1U;
+}
+
+static uint8_t HookStartZGoto(float z_mm, uint16_t rpm, uint32_t now_ms)
+{
+    if (s_p.hooks.start_z_goto != NULL)
+    {
+        return s_p.hooks.start_z_goto(z_mm, rpm, now_ms);
+    }
+    return 1U;
+}
+
+static uint8_t HookIsZBusy(void)
+{
+    return (s_p.hooks.is_z_busy != NULL) ? s_p.hooks.is_z_busy() : 0U;
+}
+
+static void HookStopAllMotors(uint32_t now_ms)
+{
+    if (s_p.hooks.stop_all_motors != NULL)
+    {
+        s_p.hooks.stop_all_motors(now_ms);
+    }
+}
+
+static void HookSetLaser(uint16_t permille)
+{
+    if (s_p.hooks.set_laser != NULL)
+    {
+        s_p.hooks.set_laser(permille);
+    }
+}
+
+static void HookSetFan(uint8_t enabled)
+{
+    if (s_p.hooks.set_fan != NULL)
+    {
+        s_p.hooks.set_fan(enabled);
+    }
+}
+
+static void HookUpdateRtRpm(uint16_t rpm)
+{
+    if (s_p.hooks.update_rt_rpm != NULL)
+    {
+        s_p.hooks.update_rt_rpm(rpm);
+    }
+}
+
+static void HookNotifyEvent(const char *code, const char *detail)
+{
+    if (s_p.hooks.notify_event != NULL)
+    {
+        s_p.hooks.notify_event(code, detail);
+    }
+}
+
+static void HookNotifyUrgent(void)
+{
+    if (s_p.hooks.notify_urgent != NULL)
+    {
+        s_p.hooks.notify_urgent();
+    }
+}
+
+static void PutLe32(uint8_t *dst, uint32_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFUL);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFUL);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFUL);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFUL);
+}
+
+static void PutLe16(uint8_t *dst, uint16_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+/* 规范小端打包计算段内容 CRC32，避免结构体内存对齐填充导致幂等校验失真 */
+static uint32_t ComputeSegmentCrc(const PrintSegment_t *s)
+{
+    uint8_t raw[28];
+    PutLe32(raw + 0U,  s->job_id);
+    PutLe32(raw + 4U,  s->segment_id);
+    PutLe32(raw + 8U,  (uint32_t)s->x_um);
+    PutLe32(raw + 12U, (uint32_t)s->y_um);
+    PutLe32(raw + 16U, (uint32_t)s->z_um);
+    PutLe32(raw + 20U, s->feed_um_s);
+    PutLe16(raw + 24U, s->laser_permille);
+    PutLe16(raw + 26U, s->fan_permille);
+    return Crc32_Calc(raw, sizeof(raw));
+}
+
+static void RecordIdemp(uint32_t seg_id, uint32_t crc)
+{
+    s_p.idemp[s_p.idemp_pos].segment_id = seg_id;
+    s_p.idemp[s_p.idemp_pos].crc32      = crc;
+    s_p.idemp_pos = (uint8_t)((s_p.idemp_pos + 1U) % PRINT_IDEMP_HISTORY_SIZE);
+    if (s_p.idemp_cnt < PRINT_IDEMP_HISTORY_SIZE)
+    {
+        s_p.idemp_cnt++;
+    }
+}
+
+/* 返回：1=命中同 ID 同内容(幂等)，2=命中同 ID 异内容(冲突)，0=未在缓存中 */
+static uint8_t CheckIdempCache(uint32_t seg_id, uint32_t crc)
+{
+    /* 1. 先检查当前活动段 */
+    if ((s_p.has_active != 0U) && (s_p.active.seg.segment_id == seg_id))
+    {
+        return (s_p.active.crc32 == crc) ? 1U : 2U;
+    }
+
+    /* 2. 检查环形队列中尚未出队的段 */
+    for (uint16_t i = 0U; i < s_p.q_count; i++)
+    {
+        uint16_t idx = (uint16_t)((s_p.q_head + i) % PRINT_QUEUE_CAPACITY);
+        if (s_p.queue[idx].seg.segment_id == seg_id)
+        {
+            return (s_p.queue[idx].crc32 == crc) ? 1U : 2U;
+        }
+    }
+
+    /* 3. 检查最近 16 段历史指纹表 */
+    for (uint8_t i = 0U; i < s_p.idemp_cnt; i++)
+    {
+        if (s_p.idemp[i].segment_id == seg_id)
+        {
+            return (s_p.idemp[i].crc32 == crc) ? 1U : 2U;
+        }
+    }
+
+    return 0U;
+}
+
+static PrintBlock_t *QueueAt(uint16_t offset)
+{
+    return &s_p.queue[(s_p.q_head + offset) % PRINT_QUEUE_CAPACITY];
+}
+
+/* 计算相邻两段 XY 路径的最大允许衔接速度（激光开关跳变、Z 换层或锐角折返强制降速至 0） */
+static float CalcJunctionSpeed(const PrintBlock_t *prev, const PrintBlock_t *next)
+{
+    if ((prev == NULL) || (next == NULL))
+    {
+        return 0.0f;
+    }
+    if ((prev->is_z_only != 0U) || (next->is_z_only != 0U))
+    {
+        return 0.0f;
+    }
+    /* 出光与空移切换边界必须完全停稳归零，实现段边界精准开关光、零拖烧 */
+    uint8_t prev_on = (prev->seg.laser_permille > 0U) ? 1U : 0U;
+    uint8_t next_on = (next->seg.laser_permille > 0U) ? 1U : 0U;
+    if (prev_on != next_on)
+    {
+        return 0.0f;
+    }
+
+    float max_v = (prev->nominal_v_mms < next->nominal_v_mms) ? prev->nominal_v_mms : next->nominal_v_mms;
+    float dot   = (prev->ux * next->ux) + (prev->uy * next->uy);
+    if (dot >= 0.9995f)
+    {
+        return max_v;
+    }
+    if (dot <= -0.9995f)
+    {
+        return 0.0f;
+    }
+
+    float sin_half = sqrtf(0.5f * (1.0f + dot));
+    if (sin_half >= 0.9995f)
+    {
+        return max_v;
+    }
+    float v_j = sqrtf((PRINT_XY_ACCEL_MM_S2 * PRINT_JUNCTION_DEV_MM * sin_half) / (1.0f - sin_half));
+    return (v_j < max_v) ? v_j : max_v;
+}
+
+/* 反向前瞻规划：更新队列中所有段的 max_entry_v 与 exit_v，确保任意时刻可在队尾安全刹停 */
+static void RecalcLookahead(void)
+{
+    if (s_p.q_count == 0U)
+    {
+        if (s_p.has_active != 0U)
+        {
+            s_p.active.exit_v_mms = 0.0f;
+        }
+        return;
+    }
+
+    /* 队尾最后一段出口速度永远为 0（防欠载过冲） */
+    PrintBlock_t *tail = QueueAt((uint16_t)(s_p.q_count - 1U));
+    tail->exit_v_mms = 0.0f;
+
+    for (int32_t i = (int32_t)s_p.q_count - 1; i >= 0; i--)
+    {
+        PrintBlock_t *cur = QueueAt((uint16_t)i);
+        float max_v_from_exit = sqrtf((cur->exit_v_mms * cur->exit_v_mms) +
+                                      (2.0f * PRINT_XY_ACCEL_MM_S2 * cur->length_mm));
+        float entry_cap = (cur->nominal_v_mms < max_v_from_exit) ? cur->nominal_v_mms : max_v_from_exit;
+
+        if (i > 0)
+        {
+            PrintBlock_t *prev = QueueAt((uint16_t)(i - 1));
+            float jv = CalcJunctionSpeed(prev, cur);
+            cur->max_entry_v_mms = (entry_cap < jv) ? entry_cap : jv;
+            prev->exit_v_mms     = cur->max_entry_v_mms;
+        }
+        else
+        {
+            cur->max_entry_v_mms = entry_cap;
+        }
+    }
+
+    if (s_p.has_active != 0U)
+    {
+        PrintBlock_t *first = QueueAt(0U);
+        float jv = CalcJunctionSpeed(&s_p.active, first);
+        s_p.active.exit_v_mms = (first->max_entry_v_mms < jv) ? first->max_entry_v_mms : jv;
+    }
+}
+
+/* 40W 第二级速度联动动态 PWM（低速/拐角平滑降功率防过烧，低于 cutoff 瞬时归零） */
+static float CalcLaserCutoffSpeed(float v_nom)
+{
+    if (v_nom <= 0.01f)
+    {
+        return PRINT_LASER_CUTOFF_MM_S;
+    }
+    return (v_nom < (2.0f * PRINT_LASER_CUTOFF_MM_S)) ? (0.4f * v_nom) : PRINT_LASER_CUTOFF_MM_S;
+}
+
+static uint16_t CalcDynamicLaserPwm(uint16_t cmd_permille, float v_cur, float v_nom)
+{
+    float cutoff = CalcLaserCutoffSpeed(v_nom);
+    if ((cmd_permille == 0U) || (v_cur < cutoff) || (v_nom <= 0.01f))
+    {
+        return 0U;
+    }
+    float ratio = v_cur / v_nom;
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
+
+    uint16_t p_min = (s_p.job_min_power < cmd_permille) ? s_p.job_min_power : cmd_permille;
+    float p_f = (float)p_min + ((float)(cmd_permille - p_min) * ratio);
+    if (p_f < 0.0f) p_f = 0.0f;
+    if (p_f > (float)cmd_permille) p_f = (float)cmd_permille;
+    return (uint16_t)(p_f + 0.5f);
+}
+
+static uint16_t SpeedToCoreXYRpm(float speed_mms)
+{
+    float rpm_f = (speed_mms * 60.0f) / COREXY_BELT_MM_PER_REV;
+    if (rpm_f < 8.0f) rpm_f = 8.0f;
+    if (rpm_f > (float)MOTION_MAX_RPM) rpm_f = (float)MOTION_MAX_RPM;
+    return (uint16_t)(rpm_f + 0.5f);
+}
+
+static uint16_t SpeedToZRpm(float speed_mms)
+{
+    float rpm_f = (speed_mms * 60.0f) / Z_LEAD_MM_PER_REV;
+    if (rpm_f < (float)PRINT_Z_MIN_RPM) rpm_f = (float)PRINT_Z_MIN_RPM;
+    if (rpm_f > (float)PRINT_Z_MAX_RPM) rpm_f = (float)PRINT_Z_MAX_RPM;
+    return (uint16_t)(rpm_f + 0.5f);
+}
+
+static uint8_t PopNextActiveBlock(void)
+{
+    if (s_p.q_count == 0U)
+    {
+        return 0U;
+    }
+    s_p.active     = s_p.queue[s_p.q_head];
+    s_p.q_head     = (uint16_t)((s_p.q_head + 1U) % PRINT_QUEUE_CAPACITY);
+    s_p.q_count--;
+    s_p.has_active = 1U;
+    RecalcLookahead();
+    return 1U;
+}
+
+static void EnterPausedState(uint32_t seg_ref)
+{
+    HookSetLaser(0U);
+    HookUpdateRtRpm(0U);
+    s_p.cur_v_mms      = 0.0f;
+    s_p.settling_pause = 0U;
+    s_p.state          = PRINT_STATE_PAUSED;
+
+    char detail[48];
+    (void)snprintf(detail, sizeof(detail), "JOB=%lu,SEG=%lu",
+                   (unsigned long)s_p.job_id, (unsigned long)seg_ref);
+    HookNotifyEvent("PRINT_PAUSED", detail);
+    HookNotifyUrgent();
+}
+
+/* ======================== 公共生命周期与流控接口 ======================== */
+
+void PrintControl_Init(void)
+{
+    PrintControlHooks_t saved_hooks = s_p.hooks;
+    memset(&s_p, 0, sizeof(s_p));
+    s_p.hooks = saved_hooks;
+    s_p.state = PRINT_STATE_IDLE;
+    HookSetLaser(0U);
+}
+
+void PrintControl_SetHooks(const PrintControlHooks_t *hooks)
+{
+    if (hooks != NULL)
+    {
+        s_p.hooks = *hooks;
+    }
+    else
+    {
+        memset(&s_p.hooks, 0, sizeof(s_p.hooks));
+    }
+}
+
+uint8_t PrintControl_IsActive(void)
+{
+    return ((s_p.state == PRINT_STATE_BUFFERING) ||
+            (s_p.state == PRINT_STATE_RUNNING)   ||
+            (s_p.state == PRINT_STATE_PAUSING)   ||
+            (s_p.state == PRINT_STATE_PAUSED)) ? 1U : 0U;
+}
+
+uint8_t PrintControl_IsExecuting(void)
+{
+    return ((s_p.state == PRINT_STATE_RUNNING) ||
+            (s_p.state == PRINT_STATE_PAUSING)) ? 1U : 0U;
+}
+
+PrintResult_t PrintControl_SetMinPower(uint16_t min_power_permille)
+{
+    if (min_power_permille > 1000U)
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+    if (PrintControl_IsActive() == 0U)
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+    s_p.job_min_power = min_power_permille;
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t PrintControl_Begin(const PrintJob_t *job)
+{
+    if ((job == NULL) || (job->job_id == 0UL) || (job->total_segments == 0UL))
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+
+    /* 重复相同 Begin 请求幂等返回 OK，不重复建队列 */
+    if ((s_p.state == PRINT_STATE_BUFFERING) &&
+        (s_p.job_id == job->job_id) &&
+        (s_p.total_segments == job->total_segments) &&
+        (s_p.accepted_segment_id == 0UL))
+    {
+        return PRINT_RESULT_OK;
+    }
+
+    if (PrintControl_IsActive() != 0U)
+    {
+        return PRINT_RESULT_BUSY;
+    }
+
+    if (HookCheckInterlock() == 0U)
+    {
+        return PRINT_RESULT_INTERLOCK;
+    }
+
+    int32_t sx = 0, sy = 0, sz = 0;
+    HookGetCurrentPosUm(&sx, &sy, &sz);
+
+    s_p.state                = PRINT_STATE_BUFFERING;
+    s_p.job_id               = job->job_id;
+    s_p.total_segments       = job->total_segments;
+    s_p.accepted_segment_id  = 0UL;
+    s_p.completed_segment_id = 0UL;
+    s_p.fault_code           = (uint32_t)PRINT_FAULT_NONE;
+    s_p.input_closed         = 0U;
+    s_p.job_min_power        = 0U;
+
+    s_p.planned_x_um         = sx;
+    s_p.planned_y_um         = sy;
+    s_p.planned_z_um         = sz;
+    s_p.cur_x_mm             = (float)sx * 0.001f;
+    s_p.cur_y_mm             = (float)sy * 0.001f;
+    s_p.cur_z_mm             = (float)sz * 0.001f;
+
+    s_p.q_head               = 0U;
+    s_p.q_tail               = 0U;
+    s_p.q_count              = 0U;
+    s_p.idemp_pos            = 0U;
+    s_p.idemp_cnt            = 0U;
+    s_p.has_active           = 0U;
+    s_p.cur_v_mms            = 0.0f;
+    s_p.tick_primed          = 0U;
+    s_p.settling_pause       = 0U;
+    s_p.settling_done        = 0U;
+
+    /* Begin 严禁触发任何运动或出光 */
+    HookSetLaser(0U);
+    HookNotifyUrgent();
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t PrintControl_Submit(const PrintSegment_t *segment)
+{
+    if (segment == NULL)
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+
+    if ((PrintControl_IsActive() == 0U) || (s_p.input_closed != 0U))
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+
+    if ((segment->job_id != s_p.job_id) ||
+        (segment->segment_id == 0UL) ||
+        (segment->segment_id > s_p.total_segments))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+
+    uint32_t seg_crc = ComputeSegmentCrc(segment);
+
+    /* 1. 幂等与冲突判定：同 ID 同内容返回 OK 不重复入队，同 ID 异内容返回 SEQUENCE 冲突 */
+    if (segment->segment_id <= s_p.accepted_segment_id)
+    {
+        uint8_t hit = CheckIdempCache(segment->segment_id, seg_crc);
+        return (hit == 1U) ? PRINT_RESULT_OK : PRINT_RESULT_SEQUENCE;
+    }
+
+    /* 2. 必须严格递增连续，拒绝乱序/跳号 */
+    if (segment->segment_id != (s_p.accepted_segment_id + 1UL))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+
+    /* 3. 行程边界与工艺参数硬校验（绝不静默裁剪） */
+    if ((segment->x_um < 0) || (segment->x_um > PRINT_MAX_X_UM) ||
+        (segment->y_um < 0) || (segment->y_um > PRINT_MAX_Y_UM) ||
+        (segment->z_um > 0) || (segment->z_um < PRINT_MIN_Z_UM) ||
+        (segment->feed_um_s < PRINT_MIN_FEED_UM_S) ||
+        (segment->feed_um_s > PRINT_MAX_FEED_UM_S) ||
+        (segment->laser_permille > 1000U) ||
+        (segment->fan_permille > 1000U))
+    {
+        return PRINT_RESULT_BAD_ARGUMENT;
+    }
+
+    /* 4. 几何合法性校验：拒绝零长段、带光 Z 移动、3D 联动段 */
+    int32_t dx_um = segment->x_um - s_p.planned_x_um;
+    int32_t dy_um = segment->y_um - s_p.planned_y_um;
+    int32_t dz_um = segment->z_um - s_p.planned_z_um;
+
+    if ((dx_um == 0) && (dy_um == 0) && (dz_um == 0))
+    {
+        return PRINT_RESULT_UNSUPPORTED;
+    }
+    if (dz_um != 0)
+    {
+        if ((segment->laser_permille > 0U) || (dx_um != 0) || (dy_um != 0))
+        {
+            return PRINT_RESULT_UNSUPPORTED;
+        }
+    }
+
+    /* 5. 队满暂时拒绝：不丢段、不推进 accepted_segment_id */
+    if (s_p.q_count >= PRINT_QUEUE_CAPACITY)
+    {
+        return PRINT_RESULT_QUEUE_FULL;
+    }
+
+    /* 6. 复制整段入队并计算几何参数与前瞻衔接速度 */
+    PrintBlock_t *blk = &s_p.queue[s_p.q_tail];
+    memset(blk, 0, sizeof(*blk));
+    blk->seg           = *segment;
+    blk->start_x_mm    = (float)s_p.planned_x_um * 0.001f;
+    blk->start_y_mm    = (float)s_p.planned_y_um * 0.001f;
+    blk->start_z_mm    = (float)s_p.planned_z_um * 0.001f;
+    blk->end_x_mm      = (float)segment->x_um * 0.001f;
+    blk->end_y_mm      = (float)segment->y_um * 0.001f;
+    blk->end_z_mm      = (float)segment->z_um * 0.001f;
+    blk->nominal_v_mms = (float)segment->feed_um_s * 0.001f;
+    blk->crc32         = seg_crc;
+
+    if (dz_um != 0)
+    {
+        blk->is_z_only = 1U;
+        blk->length_mm = fabsf(blk->end_z_mm - blk->start_z_mm);
+    }
+    else
+    {
+        float dx_mm    = blk->end_x_mm - blk->start_x_mm;
+        float dy_mm    = blk->end_y_mm - blk->start_y_mm;
+        blk->length_mm = sqrtf((dx_mm * dx_mm) + (dy_mm * dy_mm));
+        blk->ux        = dx_mm / blk->length_mm;
+        blk->uy        = dy_mm / blk->length_mm;
+    }
+
+    s_p.q_tail = (uint16_t)((s_p.q_tail + 1U) % PRINT_QUEUE_CAPACITY);
+    s_p.q_count++;
+    s_p.accepted_segment_id = segment->segment_id;
+    s_p.planned_x_um        = segment->x_um;
+    s_p.planned_y_um        = segment->y_um;
+    s_p.planned_z_um        = segment->z_um;
+
+    RecordIdemp(segment->segment_id, seg_crc);
+    RecalcLookahead();
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t PrintControl_Start(uint32_t job_id)
+{
+    if ((job_id == 0UL) || (job_id != s_p.job_id))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if (s_p.state == PRINT_STATE_RUNNING)
+    {
+        return PRINT_RESULT_OK; /* 幂等 */
+    }
+    if (s_p.state != PRINT_STATE_BUFFERING)
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+    if (HookCheckInterlock() == 0U)
+    {
+        return PRINT_RESULT_INTERLOCK;
+    }
+
+    uint32_t min_prefill = (s_p.total_segments < PRINT_PREFILL_MIN_SEGMENTS)
+                               ? s_p.total_segments
+                               : PRINT_PREFILL_MIN_SEGMENTS;
+    if ((s_p.accepted_segment_id < min_prefill) &&
+        ((s_p.input_closed == 0U) || (s_p.accepted_segment_id == 0UL)))
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+
+    s_p.state          = PRINT_STATE_RUNNING;
+    s_p.cur_v_mms      = 0.0f;
+    s_p.tick_primed    = 0U;
+    s_p.settling_pause = 0U;
+    s_p.settling_done  = 0U;
+    HookNotifyUrgent();
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t PrintControl_Pause(uint32_t job_id)
+{
+    if ((job_id == 0UL) || (job_id != s_p.job_id))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if ((s_p.state == PRINT_STATE_PAUSING) || (s_p.state == PRINT_STATE_PAUSED))
+    {
+        return PRINT_RESULT_OK; /* 幂等 */
+    }
+    if (s_p.state != PRINT_STATE_RUNNING)
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+
+    /* 暂停最高优先级：立刻关光再受控减速，确认停稳后进入 PAUSED */
+    HookSetLaser(0U);
+    s_p.state          = PRINT_STATE_PAUSING;
+    s_p.settling_pause = 0U;
+    HookNotifyUrgent();
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t PrintControl_Resume(uint32_t job_id)
+{
+    if ((job_id == 0UL) || (job_id != s_p.job_id))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if (s_p.state == PRINT_STATE_RUNNING)
+    {
+        return PRINT_RESULT_OK; /* 幂等 */
+    }
+    if (s_p.state != PRINT_STATE_PAUSED)
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+    if (HookCheckInterlock() == 0U)
+    {
+        return PRINT_RESULT_INTERLOCK;
+    }
+    /* 欠载暂停后至少要有待续打剩余段或新入队段，才能恢复运行 */
+    if ((s_p.has_active == 0U) && (s_p.q_count == 0U) && (s_p.input_closed == 0U))
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+
+    s_p.state          = PRINT_STATE_RUNNING;
+    s_p.cur_v_mms      = 0.0f;
+    s_p.tick_primed    = 0U;
+    s_p.settling_pause = 0U;
+    RecalcLookahead();
+    HookNotifyUrgent();
+    return PRINT_RESULT_OK;
+}
+
+PrintResult_t PrintControl_FinishInput(uint32_t job_id)
+{
+    if ((job_id == 0UL) || (job_id != s_p.job_id))
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+    if (PrintControl_IsActive() == 0U)
+    {
+        return PRINT_RESULT_BAD_STATE;
+    }
+    if (s_p.input_closed != 0U)
+    {
+        return PRINT_RESULT_OK; /* 幂等 */
+    }
+    if (s_p.accepted_segment_id != s_p.total_segments)
+    {
+        return PRINT_RESULT_SEQUENCE;
+    }
+
+    s_p.input_closed = 1U;
+    return PRINT_RESULT_OK;
+}
+
+void PrintControl_Abort(void)
+{
+    HookSetLaser(0U);
+    HookUpdateRtRpm(0U);
+    uint8_t was_active = PrintControl_IsActive();
+    s_p.q_head         = 0U;
+    s_p.q_tail         = 0U;
+    s_p.q_count        = 0U;
+    s_p.has_active     = 0U;
+    s_p.cur_v_mms      = 0.0f;
+    s_p.settling_pause = 0U;
+    s_p.settling_done  = 0U;
+
+    if (was_active != 0U)
+    {
+        HookStopAllMotors(s_p.last_tick_ms);
+        s_p.state = PRINT_STATE_ABORTED;
+        HookNotifyUrgent();
+    }
+    else if (s_p.state != PRINT_STATE_FAULT)
+    {
+        s_p.state = PRINT_STATE_ABORTED;
+    }
+}
+
+void PrintControl_NotifyFault(PrintFaultCode_t fault, const char *detail)
+{
+    HookSetLaser(0U);
+    HookUpdateRtRpm(0U);
+    if (PrintControl_IsActive() == 0U)
+    {
+        return;
+    }
+
+    HookStopAllMotors(s_p.last_tick_ms);
+    s_p.q_head         = 0U;
+    s_p.q_tail         = 0U;
+    s_p.q_count        = 0U;
+    s_p.has_active     = 0U;
+    s_p.cur_v_mms      = 0.0f;
+    s_p.settling_pause = 0U;
+    s_p.settling_done  = 0U;
+    s_p.fault_code     = (uint32_t)fault;
+    s_p.state          = PRINT_STATE_FAULT;
+
+    const char *reason = (detail != NULL && detail[0] != '\0') ? detail : PrintControl_FaultName(fault);
+    HookNotifyEvent("PRINT_FAULT", reason);
+    HookNotifyUrgent();
+}
+
+void PrintControl_GetStatus(PrintStatus_t *status)
+{
+    if (status == NULL)
+    {
+        return;
+    }
+    status->state                = s_p.state;
+    status->job_id               = s_p.job_id;
+    status->accepted_segment_id  = s_p.accepted_segment_id;
+    status->completed_segment_id = s_p.completed_segment_id;
+    status->active_segment_id    = (s_p.has_active != 0U) ? s_p.active.seg.segment_id : 0UL;
+    status->queue_free           = (uint32_t)(PRINT_QUEUE_CAPACITY - s_p.q_count);
+    status->fault_code           = s_p.fault_code;
+    status->input_closed         = s_p.input_closed;
+}
+
+void PrintControl_Tick(uint32_t now_ms)
+{
+    if ((s_p.state != PRINT_STATE_RUNNING) && (s_p.state != PRINT_STATE_PAUSING))
+    {
+        s_p.last_tick_ms = now_ms;
+        return;
+    }
+
+    /* 1. 末段完成后的机械到位稳态窗（仅到位确认后宣告 PRINT_STATE_COMPLETED） */
+    if (s_p.settling_done != 0U)
+    {
+        HookSetLaser(0U);
+        if ((uint32_t)(now_ms - s_p.settle_start_ms) >= PRINT_FINAL_SETTLE_MS)
+        {
+            s_p.settling_done = 0U;
+            s_p.state         = PRINT_STATE_COMPLETED;
+            HookUpdateRtRpm(0U);
+            char detail[48];
+            (void)snprintf(detail, sizeof(detail), "JOB=%lu,DONE=%lu",
+                           (unsigned long)s_p.job_id, (unsigned long)s_p.completed_segment_id);
+            HookNotifyEvent("PRINT_DONE", detail);
+            HookNotifyUrgent();
+        }
+        s_p.last_tick_ms = now_ms;
+        return;
+    }
+
+    /* 2. 暂停减速停稳后的机械稳态窗 */
+    if (s_p.settling_pause != 0U)
+    {
+        HookSetLaser(0U);
+        if ((uint32_t)(now_ms - s_p.settle_start_ms) >= PRINT_FINAL_SETTLE_MS)
+        {
+            uint32_t seg_ref = (s_p.has_active != 0U) ? s_p.active.seg.segment_id : s_p.completed_segment_id;
+            EnterPausedState(seg_ref);
+        }
+        s_p.last_tick_ms = now_ms;
+        return;
+    }
+
+    /* 3. 计算 10 ms 周期步长 */
+    uint32_t dt_ms = COORD_HOLD_DT_MS;
+    if (s_p.tick_primed != 0U)
+    {
+        dt_ms = (uint32_t)(now_ms - s_p.last_tick_ms);
+        if (dt_ms == 0U)
+        {
+            return;
+        }
+        if (dt_ms > 35U)
+        {
+            dt_ms = COORD_HOLD_DT_MS;
+        }
+    }
+    s_p.last_tick_ms = now_ms;
+    s_p.tick_primed  = 1U;
+
+    /* 4. 若当前无活动段，尝试从 64 段规划队列取下一段 */
+    if (s_p.has_active == 0U)
+    {
+        if (s_p.state == PRINT_STATE_PAUSING)
+        {
+            EnterPausedState(s_p.completed_segment_id);
+            return;
+        }
+
+        if (PopNextActiveBlock() == 0U)
+        {
+            HookSetLaser(0U);
+            if ((s_p.input_closed != 0U) && (s_p.completed_segment_id >= s_p.total_segments))
+            {
+                s_p.cur_v_mms       = 0.0f;
+                s_p.settling_done   = 1U;
+                s_p.settle_start_ms = now_ms;
+                HookUpdateRtRpm(0U);
+            }
+            else
+            {
+                /* 队列欠载：瞬时关光并进入 PAUSED，绝不保持功率空等或自发恢复曝光 */
+                s_p.cur_v_mms = 0.0f;
+                HookUpdateRtRpm(0U);
+                char detail[48];
+                (void)snprintf(detail, sizeof(detail), "JOB=%lu,SEG=%lu",
+                               (unsigned long)s_p.job_id, (unsigned long)s_p.completed_segment_id);
+                HookNotifyEvent("PRINT_UNDERRUN", detail);
+                EnterPausedState(s_p.completed_segment_id);
+            }
+            return;
+        }
+    }
+
+    /* 5. Z 轴独立换层段（强制关光 -> Z_GOTO 精准定位 -> 到位完成） */
+    if (s_p.active.is_z_only != 0U)
+    {
+        HookSetLaser(0U);
+        HookSetFan((s_p.active.seg.fan_permille > 0U) ? 1U : 0U);
+        if (s_p.active.z_started == 0U)
+        {
+            uint16_t z_rpm = SpeedToZRpm(s_p.active.nominal_v_mms);
+            if (HookStartZGoto(s_p.active.end_z_mm, z_rpm, now_ms) == 0U)
+            {
+                PrintControl_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "Z_GOTO_ERR");
+                return;
+            }
+            s_p.active.z_started = 1U;
+            return;
+        }
+        if (HookIsZBusy() != 0U)
+        {
+            return;
+        }
+
+        s_p.cur_z_mm             = s_p.active.end_z_mm;
+        s_p.completed_segment_id = s_p.active.seg.segment_id;
+        s_p.has_active           = 0U;
+        s_p.cur_v_mms            = 0.0f;
+        if (s_p.state == PRINT_STATE_PAUSING)
+        {
+            EnterPausedState(s_p.completed_segment_id);
+        }
+        else if ((s_p.q_count == 0U) && (s_p.input_closed != 0U) &&
+                 (s_p.completed_segment_id >= s_p.total_segments))
+        {
+            s_p.settling_done   = 1U;
+            s_p.settle_start_ms = now_ms;
+            HookUpdateRtRpm(0U);
+        }
+        return;
+    }
+
+    /* 6. XY 连续插补段（梯形加减速 + 前瞻衔接 + 25 ms 0xFD 前瞻 + 40W 速度联动动态 PWM） */
+    float dt_s   = (float)dt_ms * 0.001f;
+    float rem_mm = s_p.active.length_mm - s_p.active.done_mm;
+    if (rem_mm < 0.0f) rem_mm = 0.0f;
+
+    float v_exit = (s_p.state == PRINT_STATE_PAUSING) ? 0.0f : s_p.active.exit_v_mms;
+    float v_nom  = s_p.active.nominal_v_mms;
+
+    if (s_p.state == PRINT_STATE_PAUSING)
+    {
+        /* 受控暂停：全程关光，沿原轨迹平滑减速至停稳，保留剩余未曝光子段供 Resume 续打 */
+        HookSetLaser(0U);
+        s_p.cur_v_mms -= PRINT_XY_ACCEL_MM_S2 * dt_s;
+        if (s_p.cur_v_mms <= PRINT_MIN_MOVE_V_MM_S)
+        {
+            s_p.cur_v_mms = 0.0f;
+            (void)HookMoveXY(s_p.cur_x_mm, s_p.cur_y_mm, s_p.cur_x_mm, s_p.cur_y_mm, 12U, 1U);
+            HookUpdateRtRpm(0U);
+            s_p.settling_pause  = 1U;
+            s_p.settle_start_ms = now_ms;
+            return;
+        }
+    }
+    else
+    {
+        float d_decel = 0.0f;
+        if (s_p.cur_v_mms > v_exit)
+        {
+            d_decel = ((s_p.cur_v_mms * s_p.cur_v_mms) - (v_exit * v_exit)) /
+                      (2.0f * PRINT_XY_ACCEL_MM_S2);
+        }
+
+        if (rem_mm <= (d_decel + (s_p.cur_v_mms * dt_s * 0.5f)))
+        {
+            float v_next = s_p.cur_v_mms - (PRINT_XY_ACCEL_MM_S2 * dt_s);
+            if (v_next < v_exit) v_next = v_exit;
+            s_p.cur_v_mms = v_next;
+        }
+        else if (s_p.cur_v_mms < v_nom)
+        {
+            s_p.cur_v_mms += PRINT_XY_ACCEL_MM_S2 * dt_s;
+            if (s_p.cur_v_mms > v_nom) s_p.cur_v_mms = v_nom;
+        }
+        else if (s_p.cur_v_mms > v_nom)
+        {
+            s_p.cur_v_mms -= PRINT_XY_ACCEL_MM_S2 * dt_s;
+            if (s_p.cur_v_mms < v_nom) s_p.cur_v_mms = v_nom;
+        }
+
+        if (s_p.cur_v_mms < PRINT_MIN_MOVE_V_MM_S)
+        {
+            s_p.cur_v_mms = (v_nom < PRINT_MIN_MOVE_V_MM_S) ? v_nom : PRINT_MIN_MOVE_V_MM_S;
+        }
+    }
+
+    float step_mm = s_p.cur_v_mms * dt_s;
+    uint8_t seg_done = 0U;
+    if (step_mm >= rem_mm)
+    {
+        step_mm  = rem_mm;
+        seg_done = 1U;
+    }
+
+    s_p.active.done_mm += step_mm;
+    if (seg_done != 0U)
+    {
+        s_p.active.done_mm = s_p.active.length_mm;
+        s_p.cur_x_mm       = s_p.active.end_x_mm;
+        s_p.cur_y_mm       = s_p.active.end_y_mm;
+    }
+    else
+    {
+        s_p.cur_x_mm = s_p.active.start_x_mm + (s_p.active.ux * s_p.active.done_mm);
+        s_p.cur_y_mm = s_p.active.start_y_mm + (s_p.active.uy * s_p.active.done_mm);
+    }
+
+    /* 25 ms 连续前瞻目标（严格钳位在本段终点与工作台范围之内） */
+    float look_x = s_p.cur_x_mm;
+    float look_y = s_p.cur_y_mm;
+    if ((seg_done == 0U) && (s_p.state == PRINT_STATE_RUNNING))
+    {
+        float rem_after = s_p.active.length_mm - s_p.active.done_mm;
+        float lead_mm   = s_p.cur_v_mms * ((float)MOTION_LOOKAHEAD_MS * 0.001f);
+        if (lead_mm > rem_after) lead_mm = rem_after;
+        look_x = s_p.cur_x_mm + (s_p.active.ux * lead_mm);
+        look_y = s_p.cur_y_mm + (s_p.active.uy * lead_mm);
+    }
+    if (look_x < 0.0f) look_x = 0.0f;
+    if (look_x > COREXY_MAX_X_MM) look_x = COREXY_MAX_X_MM;
+    if (look_y < 0.0f) look_y = 0.0f;
+    if (look_y > COREXY_MAX_Y_MM) look_y = COREXY_MAX_Y_MM;
+
+    uint16_t rpm = SpeedToCoreXYRpm(s_p.cur_v_mms);
+    float seg_cutoff = CalcLaserCutoffSpeed(v_nom);
+    uint8_t force_tx = ((seg_done != 0U) && (v_exit < seg_cutoff)) ? 1U : 0U;
+    if (HookMoveXY(s_p.cur_x_mm, s_p.cur_y_mm, look_x, look_y, rpm, force_tx) == 0U)
+    {
+        PrintControl_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "XY_TX_ERR");
+        return;
+    }
+    HookUpdateRtRpm(rpm);
+    HookSetFan((s_p.active.seg.fan_permille > 0U) ? 1U : 0U);
+
+    /* 动态激光 PWM 输出：段末若下一段关光或队列已空或正在暂停，则在边界精准关光 */
+    if (s_p.state == PRINT_STATE_PAUSING)
+    {
+        HookSetLaser(0U);
+    }
+    else if (seg_done != 0U)
+    {
+        uint8_t keep_beam = ((v_exit >= seg_cutoff) &&
+                             (s_p.active.seg.laser_permille > 0U) &&
+                             (s_p.q_count > 0U) &&
+                             (QueueAt(0U)->seg.laser_permille > 0U)) ? 1U : 0U;
+        if (keep_beam != 0U)
+        {
+            HookSetLaser(CalcDynamicLaserPwm(s_p.active.seg.laser_permille, s_p.cur_v_mms, v_nom));
+        }
+        else
+        {
+            HookSetLaser(0U);
+        }
+    }
+    else
+    {
+        HookSetLaser(CalcDynamicLaserPwm(s_p.active.seg.laser_permille, s_p.cur_v_mms, v_nom));
+    }
+
+    if (seg_done != 0U)
+    {
+        s_p.completed_segment_id = s_p.active.seg.segment_id;
+        s_p.has_active           = 0U;
+
+        if (s_p.state == PRINT_STATE_PAUSING)
+        {
+            HookSetLaser(0U);
+            s_p.cur_v_mms       = 0.0f;
+            s_p.settling_pause  = 1U;
+            s_p.settle_start_ms = now_ms;
+            HookUpdateRtRpm(0U);
+            return;
+        }
+
+        if (s_p.q_count == 0U)
+        {
+            HookSetLaser(0U);
+            s_p.cur_v_mms = 0.0f;
+            HookUpdateRtRpm(0U);
+            if ((s_p.input_closed != 0U) && (s_p.completed_segment_id >= s_p.total_segments))
+            {
+                s_p.settling_done   = 1U;
+                s_p.settle_start_ms = now_ms;
+            }
+            else
+            {
+                char detail[48];
+                (void)snprintf(detail, sizeof(detail), "JOB=%lu,SEG=%lu",
+                               (unsigned long)s_p.job_id, (unsigned long)s_p.completed_segment_id);
+                HookNotifyEvent("PRINT_UNDERRUN", detail);
+                EnterPausedState(s_p.completed_segment_id);
+            }
+        }
+        else if (v_exit < seg_cutoff)
+        {
+            s_p.cur_v_mms = 0.0f;
+        }
+    }
+}
+
+const char *PrintControl_StateName(PrintState_t state)
+{
+    switch (state)
+    {
+        case PRINT_STATE_IDLE:      return "IDLE";
+        case PRINT_STATE_BUFFERING: return "BUF";
+        case PRINT_STATE_RUNNING:   return "RUN";
+        case PRINT_STATE_PAUSING:   return "PAUSING";
+        case PRINT_STATE_PAUSED:    return "PAUSED";
+        case PRINT_STATE_COMPLETED: return "DONE";
+        case PRINT_STATE_ABORTED:   return "ABORT";
+        case PRINT_STATE_FAULT:     return "FAULT";
+        default:                    return "IDLE";
+    }
+}
+
+const char *PrintControl_FaultName(PrintFaultCode_t fault)
+{
+    switch (fault)
+    {
+        case PRINT_FAULT_NONE:           return "NONE";
+        case PRINT_FAULT_HARD_LIMIT:     return "HARD_LIMIT";
+        case PRINT_FAULT_XY_OVERCURRENT: return "XY_OVERCURRENT";
+        case PRINT_FAULT_OVER_TEMP:      return "OVER_TEMP";
+        case PRINT_FAULT_MOTOR_FAULT:    return "MOTOR_FAULT";
+        case PRINT_FAULT_UNDERRUN:       return "UNDERRUN";
+        case PRINT_FAULT_LINK_LOST:      return "LINK_LOST";
+        default:                         return "FAULT";
+    }
+}

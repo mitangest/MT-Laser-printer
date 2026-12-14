@@ -34,7 +34,10 @@ typedef enum
     Z_PH_PROBE_RETOUCH_PAUSE,
     Z_PH_PROBE_SETTLE,
     Z_PH_PROBE_RETRACT,
-    Z_PH_PROBE_FINAL_SETTLE
+    Z_PH_PROBE_FINAL_SETTLE,
+    /* 精准毫米绝对定位（单次曲线 0xFD + 稳态窗） */
+    Z_PH_GOTO,
+    Z_PH_GOTO_SETTLE
 } ZPhase_t;
 
 typedef struct
@@ -111,6 +114,11 @@ typedef struct
     uint16_t   probe_cur_confirm_ms;
     uint16_t   probe_cur_blank_ms;
     uint16_t   probe_cur_poll_ms;
+
+    /* Z_GOTO 精准毫米定位状态 */
+    float      goto_target_turns;
+    uint16_t   goto_rpm;
+    int8_t     goto_dir_sign;
 } ZAxisCtx_t;
 
 static ZAxisCtx_t s_z;
@@ -192,6 +200,11 @@ static uint8_t IsHomePhase(ZPhase_t ph)
 static uint8_t IsProbePhase(ZPhase_t ph)
 {
     return ((ph >= Z_PH_PROBE_PREP) && (ph <= Z_PH_PROBE_FINAL_SETTLE)) ? 1U : 0U;
+}
+
+static uint8_t IsGotoPhase(ZPhase_t ph)
+{
+    return ((ph == Z_PH_GOTO) || (ph == Z_PH_GOTO_SETTLE)) ? 1U : 0U;
 }
 
 static float CalcZAccelCruiseDistMM(float elapsed_ms, uint16_t rpm, uint8_t acc)
@@ -1299,6 +1312,62 @@ static void UpdateProbeStateMachine(uint32_t now)
     }
 }
 
+static void UpdateGotoStateMachine(uint32_t now)
+{
+    if ((uint32_t)(now - s_z.op_start_ms) >= (s_z.stage_expected_ms + 5000UL))
+    {
+        ZAxis_AbortAll(now, 1U, "Z_GOTO_TMO");
+        return;
+    }
+
+    if (s_z.phase == Z_PH_GOTO)
+    {
+        if (s_z.stage_cmd_sent == 0U)
+        {
+            if ((uint32_t)(now - s_z.phase_start_ms) >= 5U)
+            {
+                if (MoveToAbsTargetTurns(s_z.goto_target_turns, s_z.goto_rpm, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                {
+                    s_z.stage_cmd_sent = 1U;
+                    s_z.stage_cmd_ms   = now;
+                }
+            }
+            return;
+        }
+
+        float elapsed_ms = (float)(uint32_t)(now - s_z.stage_cmd_ms);
+        float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, s_z.goto_rpm, HOME_CURVE_ACC);
+        if (traveled > s_z.stage_target_mm)
+        {
+            traveled = s_z.stage_target_mm;
+        }
+        s_z.cur_turns = s_z.stage_start_turns + (((float)s_z.goto_dir_sign * traveled) / Z_LEAD_MM_PER_REV);
+        if (s_z.cur_turns > 0.0f) s_z.cur_turns = 0.0f;
+        if (s_z.cur_turns < Z_MIN_LIMIT_TURNS) s_z.cur_turns = Z_MIN_LIMIT_TURNS;
+
+        if ((uint32_t)(now - s_z.stage_cmd_ms) >= s_z.stage_expected_ms)
+        {
+            s_z.cur_turns      = s_z.goto_target_turns;
+            s_z.stage_cmd_sent = 0U;
+            s_z.phase          = Z_PH_GOTO_SETTLE;
+            s_z.phase_start_ms = now;
+        }
+        return;
+    }
+
+    if (s_z.phase == Z_PH_GOTO_SETTLE)
+    {
+        if ((uint32_t)(now - s_z.phase_start_ms) >= 30U)
+        {
+            s_z.phase = Z_PH_IDLE;
+            NotifyUrgent();
+        }
+        return;
+    }
+
+    s_z.phase = Z_PH_IDLE;
+}
+
 /* ======================== 公共生命周期与接口 ======================== */
 
 void ZAxis_Init(const ZAxisHooks_t *hooks)
@@ -1475,6 +1544,56 @@ HAL_StatusTypeDef ZAxis_StartProbe(uint32_t now)
                    (unsigned)s_z.cfg.probe_ms,
                    smax);
     NotifyEvent("Z_PROBE_START", detail);
+    NotifyUrgent();
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef ZAxis_GotoMm(float z_mm, uint16_t rpm, uint32_t now)
+{
+    if ((s_z.phase != Z_PH_IDLE) || (s_z.hold_dir != Z_HOLD_NONE))
+    {
+        return HAL_BUSY;
+    }
+    if ((s_z.z_homed_ok == 0U) || !isfinite(z_mm) ||
+        (z_mm > 0.001f) || (z_mm < -(Z_MAX_DOWN_MM + 0.001f)) ||
+        (rpm < 8U) || (rpm > 150U))
+    {
+        return HAL_ERROR;
+    }
+
+    if (z_mm > 0.0f) z_mm = 0.0f;
+    if (z_mm < -Z_MAX_DOWN_MM) z_mm = -Z_MAX_DOWN_MM;
+
+    float target_turns = z_mm / Z_LEAD_MM_PER_REV;
+    float cur_mm       = s_z.cur_turns * Z_LEAD_MM_PER_REV;
+    float dist_mm      = fabsf(z_mm - cur_mm);
+    if (dist_mm < 0.01f)
+    {
+        s_z.cur_turns = target_turns;
+        return HAL_OK;
+    }
+
+    s_z.rem_dir         = Z_HOLD_NONE;
+    s_z.limit_block_dir = Z_HOLD_NONE;
+    EnsureEnabledAndAnchored();
+    ZAxis_SyncZeroAnchorHere();
+    (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+    now = HAL_GetTick();
+
+    s_z.goto_target_turns = target_turns;
+    s_z.goto_rpm          = rpm;
+    s_z.goto_dir_sign     = (target_turns >= s_z.cur_turns) ? 1 : -1;
+    s_z.stage_start_turns = s_z.cur_turns;
+    s_z.stage_target_mm   = dist_mm;
+    s_z.stage_expected_ms = CalcZCurveMoveTimeMs(dist_mm, rpm, HOME_CURVE_ACC);
+    if (s_z.stage_expected_ms < 10U)
+    {
+        s_z.stage_expected_ms = 10U;
+    }
+    s_z.stage_cmd_sent = 0U;
+    s_z.op_start_ms    = now;
+    s_z.phase_start_ms = now;
+    s_z.phase          = Z_PH_GOTO;
     NotifyUrgent();
     return HAL_OK;
 }
@@ -1716,6 +1835,11 @@ void ZAxis_Update(uint32_t now)
         UpdateProbeStateMachine(now);
         return;
     }
+    if (IsGotoPhase(s_z.phase) != 0U)
+    {
+        UpdateGotoStateMachine(now);
+        return;
+    }
 
     /* 2. 手动按住升降模式 */
     ZHoldDir_t want = s_z.rem_dir;
@@ -1855,6 +1979,7 @@ ZOpMode_t ZAxis_GetOpMode(void)
 {
     if (IsHomePhase(s_z.phase) != 0U) return Z_OP_HOME;
     if (IsProbePhase(s_z.phase) != 0U) return Z_OP_PROBE;
+    if (IsGotoPhase(s_z.phase) != 0U) return Z_OP_GOTO;
     if (s_z.hold_dir != Z_HOLD_NONE) return Z_OP_JOG;
     return Z_OP_IDLE;
 }

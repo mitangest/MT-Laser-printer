@@ -49,6 +49,8 @@ static unsigned     tx_log_cnt[MOTOR_COUNT];
 
 static char     evt_log[1024];
 static unsigned urgent_cnt, laser_off_cnt;
+static uint16_t sim_laser_permille;
+static uint8_t  sim_fan_en;
 static unsigned m3_cnt_9c, m3_cnt_fe, m3_cnt_0a;
 static uint32_t m3_last_9c_tick, m3_last_fe_tick;
 static uint32_t last_0a_tick[MOTOR_COUNT];
@@ -320,7 +322,9 @@ static void on_evt(const char *code, const char *detail)
     }
 }
 static void on_urgent(void) { urgent_cnt++; }
-static void on_laser_off(void) { laser_off_cnt++; }
+static void on_laser_off(void) { sim_laser_permille = 0U; laser_off_cnt++; }
+static void on_set_laser(uint16_t permille) { sim_laser_permille = permille; if (permille == 0U) laser_off_cnt++; }
+static void on_set_fan(uint8_t enabled) { sim_fan_en = enabled; }
 
 static void step_all(uint32_t ms)
 {
@@ -373,6 +377,8 @@ static void reset_all(void)
     drv_m2_ma = 210U;
     evt_log[0] = '\0';
     urgent_cnt = laser_off_cnt = 0U;
+    sim_laser_permille = 0U;
+    sim_fan_en = 0U;
     m3_cnt_9c = m3_cnt_fe = m3_cnt_0a = 0U;
     m3_last_9c_tick = m3_last_fe_tick = 0U;
     memset(last_0a_tick, 0, sizeof(last_0a_tick));
@@ -380,8 +386,15 @@ static void reset_all(void)
     enforce_strict_xy_uart_gap = 0U;
     m1_reject_fd_cnt = m1_drop_fd_cnt = m1_always_drop_fd = 0U;
     Emm42Motor_InitAll();
-    MotionHooks_t hooks = { .notify_event = on_evt, .notify_urgent = on_urgent, .laser_off = on_laser_off };
+    MotionHooks_t hooks = {
+        .notify_event  = on_evt,
+        .notify_urgent = on_urgent,
+        .laser_off     = on_laser_off,
+        .set_laser     = on_set_laser,
+        .set_fan       = on_set_fan
+    };
     Motion_Init(&hooks);
+    urgent_cnt = laser_off_cnt = 0U;
 }
 
 int main(void)
@@ -692,6 +705,90 @@ int main(void)
     assert(fabsf(snap.x_mm) < 0.05f); /* 绝不假走 X 坐标 */
     assert(strstr(evt_log, "HOME_FAIL:M1_NO_ACK;") != NULL);
 
-    puts("origin_guard: XYZ one-click homing, boot-first-homing gap & 0xFD ACK retry/fail-fast, smooth 0xFD, STOP hardware Z-halt & guards passed");
+    /* 11. AIM 5% 弱光瞄准联锁、30 s 静止自动关光与 Z_GOTO 精准定位及底板 -55.5 mm 拦截 */
+    reset_all();
+    MotionCmd_t aim_on = { .type = MOTION_CMD_AIM_SET, .param_u8 = 1U, .rpm = 40U, .from_remote = 1U };
+    /* 未回零时严禁开启 AIM */
+    assert(Motion_DispatchCmd(&aim_on, sim_tick) == HAL_ERROR && sim_laser_permille == 0U);
+    MotionCmd_t home_all = { .type = MOTION_CMD_HOME, .param_u8 = (uint8_t)HOME_AXES_XYZ, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&home_all, sim_tick) == HAL_OK);
+    step_all(9500U);
+    /* 超出 5% 硬上限 (51) 必拒绝 */
+    MotionCmd_t aim_bad = { .type = MOTION_CMD_AIM_SET, .param_u8 = 1U, .rpm = 51U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&aim_bad, sim_tick) == HAL_ERROR && sim_laser_permille == 0U);
+    /* 合法 4% 弱光开启，20 s 时点动刷新计时，再静止 30.05 s 后自动关光并发 AIM_TIMEOUT */
+    evt_log[0] = '\0';
+    assert(Motion_DispatchCmd(&aim_on, sim_tick) == HAL_OK && sim_laser_permille == 40U);
+    step_all(20000U);
+    assert(sim_laser_permille == 40U);
+    MotionCmd_t aim_jog = { .type = MOTION_CMD_GOTO_ABS, .x = 10.0f, .y = 10.0f, .rpm = 60U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&aim_jog, sim_tick) == HAL_OK);
+    step_all(1200U);
+    assert(sim_laser_permille == 40U); /* GOTO 到位后仍保持弱光常亮 */
+    step_all(28500U);
+    assert(sim_laser_permille == 40U);
+    step_all(1600U);
+    assert(sim_laser_permille == 0U);
+    assert(strstr(evt_log, "AIM_TIMEOUT:IDLE_30S;") != NULL);
+
+    /* Z_GOTO：-55.6 mm 越界拒绝，-24.0 mm 精准到达并停稳回 IDLE */
+    MotionCmd_t zg_bad = { .type = MOTION_CMD_Z_GOTO, .x = -55.6f, .rpm = 40U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&zg_bad, sim_tick) == HAL_ERROR);
+    MotionCmd_t zg_ok = { .type = MOTION_CMD_Z_GOTO, .x = -24.0f, .rpm = 60U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&zg_ok, sim_tick) == HAL_OK);
+    step_all(2600U);
+    Motion_GetSnapshot(&snap);
+    assert(snap.z_op_mode == Z_OP_IDLE && fabsf(snap.z_mm - (-24.0f)) < 0.05f);
+
+    /* 12. 打印队列全链路联锁：打印期拒绝手动操作 + 过温 (>55°C) 瞬时停光开排风故障 + 打印期 XY 过流保护 */
+    PrintJob_t pj = { .job_id = 101U, .total_segments = 2U };
+    assert(Motion_PrintBegin(&pj) == PRINT_RESULT_OK);
+    PrintSegment_t ps1 = { .job_id = 101U, .segment_id = 1U, .x_um = 60000, .y_um = 10000, .z_um = -24000, .feed_um_s = 30000U, .laser_permille = 600U, .fan_permille = 1U };
+    PrintSegment_t ps2 = { .job_id = 101U, .segment_id = 2U, .x_um = 60000, .y_um = 40000, .z_um = -24000, .feed_um_s = 30000U, .laser_permille = 600U, .fan_permille = 1U };
+    assert(Motion_PrintSubmit(&ps1) == PRINT_RESULT_OK);
+    assert(Motion_PrintSubmit(&ps2) == PRINT_RESULT_OK);
+    assert(Motion_PrintFinishInput(101U) == PRINT_RESULT_OK);
+    assert(Motion_PrintStart(101U) == PRINT_RESULT_OK);
+    step_all(120U);
+    assert(sim_laser_permille > 0U && sim_fan_en == 1U);
+    /* 打印期手动点动/回零/松轴必须全部返回 HAL_BUSY */
+    MotionCmd_t try_jog = { .type = MOTION_CMD_REM_HOLD_SET, .hold_dir = COORD_HOLD_RIGHT, .rpm = 40U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&try_jog, sim_tick) == HAL_BUSY);
+    MotionCmd_t try_dis = { .type = MOTION_CMD_ENABLE_SET, .param_u8 = 0U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&try_dis, sim_tick) == HAL_BUSY);
+    /* 注入 XY 过流：必须瞬时关光并进入 PRINT_STATE_FAULT(XY_OVERCURRENT) */
+    evt_log[0] = '\0';
+    drv_m1_ma = 1200U;
+    step_all(250U);
+    Motion_GetSnapshot(&snap);
+    assert(sim_laser_permille == 0U && snap.print_state == (uint8_t)PRINT_STATE_FAULT);
+    assert(snap.print_fault_code == (uint32_t)PRINT_FAULT_XY_OVERCURRENT);
+    assert(strstr(evt_log, "PRINT_FAULT:XY_OVERCURRENT;") != NULL);
+
+    /* 过温保护：SHT4x 56.0°C (>55.0°C) 立即关光、强开排风并中止打印，降至 50.0°C 后恢复 */
+    drv_m1_ma = 220U;
+    sim_fan_en = 0U;
+    PrintJob_t pj2 = { .job_id = 102U, .total_segments = 1U };
+    assert(Motion_PrintBegin(&pj2) == PRINT_RESULT_OK);
+    PrintSegment_t ps3 = { .job_id = 102U, .segment_id = 1U, .x_um = 100000, .y_um = 10000, .z_um = -24000, .feed_um_s = 30000U, .laser_permille = 500U, .fan_permille = 0U };
+    assert(Motion_PrintSubmit(&ps3) == PRINT_RESULT_OK);
+    assert(Motion_PrintFinishInput(102U) == PRINT_RESULT_OK);
+    assert(Motion_PrintStart(102U) == PRINT_RESULT_OK);
+    step_all(80U);
+    assert(sim_laser_permille > 0U);
+    evt_log[0] = '\0';
+    Motion_UpdateTemperature(560, 1U, sim_tick); /* 56.0°C */
+    Motion_GetSnapshot(&snap);
+    assert(sim_laser_permille == 0U && sim_fan_en == 1U && snap.over_temp == 1U);
+    assert(snap.print_state == (uint8_t)PRINT_STATE_FAULT && snap.print_fault_code == (uint32_t)PRINT_FAULT_OVER_TEMP);
+    assert(strstr(evt_log, "OVER_TEMP:C=56.0;") != NULL);
+    /* 过温锁存期间禁止开启新打印或 AIM */
+    assert(Motion_PrintBegin(&pj) == PRINT_RESULT_INTERLOCK);
+    assert(Motion_DispatchCmd(&aim_on, sim_tick) == HAL_ERROR);
+    /* 降温至 50.0°C 自动解除过温锁存 */
+    Motion_UpdateTemperature(500, 1U, sim_tick + 1000U);
+    assert(Motion_IsOverTemp() == 0U);
+
+    puts("origin_guard: XYZ one-click homing, boot-first-homing gap & 0xFD ACK retry/fail-fast, smooth 0xFD, AIM/Z_GOTO/PRINT/OVER_TEMP guards passed");
     return 0;
 }
