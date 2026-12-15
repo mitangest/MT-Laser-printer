@@ -52,12 +52,32 @@ MotionMode_t Motion_GetMode(void);
 uint8_t      Motion_IsAllEnabled(void);
 void         Motion_GetSnapshot(MotionSnapshot_t *out);
 
-/* Z 轴与 XY 过流检测参数读写（线程安全） */
+/* Z 轴、XY 过流与正交斜切补偿参数读写（线程安全） */
 void              Motion_GetZConfig(ZCurrentConfig_t *out_cfg);
 HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg);
 void              Motion_GetXYOvercurrentConfig(XYOvercurrentConfig_t *out_cfg);
 uint8_t           Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg);
 HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg);
+
+/* XY 双电机 Emm42 V5.0 细分与位置环 PID (0x21 / 0x4A) 在线读取与调优 */
+typedef struct
+{
+    uint16_t m1_microsteps;
+    uint16_t m2_microsteps;
+    uint8_t  m1_pid_valid;
+    uint32_t m1_kp;
+    uint32_t m1_ki;
+    uint32_t m1_kd;
+    uint8_t  m2_pid_valid;
+    uint32_t m2_kp;
+    uint32_t m2_ki;
+    uint32_t m2_kd;
+} MotorPidSnapshot_t;
+
+HAL_StatusTypeDef Motion_ReadXYPid(MotorPidSnapshot_t *out);
+HAL_StatusTypeDef Motion_SetXYPid(uint8_t mask, uint8_t save_flash,
+                                  uint32_t kp, uint32_t ki, uint32_t kd,
+                                  MotorPidSnapshot_t *out);
 
 /* 实时打印队列与执行器接口（线程安全） */
 PrintResult_t Motion_PrintBegin(const PrintJob_t *job);

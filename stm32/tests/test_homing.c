@@ -92,6 +92,11 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsCurrentMM(uint16_t rpm, uint8_t acc, uint8_
     return CoreXYKin_MoveToAbsTargetMM(s_kin.cur_x_mm, s_kin.cur_y_mm, rpm, acc, force_send);
 }
 
+void CoreXYKin_SetSkewBypass(uint8_t bypass)
+{
+    s_kin.skew_bypass = (bypass != 0U) ? 1U : 0U;
+}
+
 static void on_enable(void)
 {
     enable_calls++;

@@ -19,6 +19,7 @@ extern "C" {
 #define EMM_CMD_ERROR_REPLY         0x00U
 #define EMM_CMD_CLEAR_POS           0x0AU
 #define EMM_CMD_CLEAR_STALL         0x0EU
+#define EMM_CMD_READ_PID            0x21U
 #define EMM_CMD_READ_ORIGIN_CFG     0x22U
 #define EMM_CMD_READ_PHASE_CUR      0x27U
 #define EMM_CMD_READ_SPEED          0x35U
@@ -26,6 +27,7 @@ extern "C" {
 #define EMM_CMD_READ_FLAGS          0x3AU
 #define EMM_CMD_READ_ORIGIN_FLAGS   0x3BU
 #define EMM_CMD_READ_CONFIG         0x42U
+#define EMM_CMD_MODIFY_PID          0x4AU
 #define EMM_CMD_MODIFY_ORIGIN_CFG   0x4CU
 #define EMM_CMD_TRIGGER_ORIGIN      0x9AU
 #define EMM_CMD_INTERRUPT_ORIGIN    0x9CU
@@ -56,6 +58,7 @@ extern "C" {
 #define EMM_PHASE_CUR_RESP_LEN      5U
 #define EMM_SPEED_RESP_LEN          6U
 #define EMM_POS_RESP_LEN            8U
+#define EMM_PID_RESP_LEN            15U
 #define EMM_ORIGIN_CFG_RESP_LEN     18U
 #define EMM_CONFIG_RESP_LEN         33U
 #define EMM_CONFIG_PARAM_COUNT      21U
@@ -76,6 +79,9 @@ uint16_t EmmProto_PackReadPhaseCurrent(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadSpeed(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadPos(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadConfig(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackReadPid(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackModifyPid(uint8_t *out_buf, uint8_t addr, uint8_t save_flash,
+                                uint32_t kp, uint32_t ki, uint32_t kd);
 uint16_t EmmProto_PackReadOriginConfig(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadOriginFlags(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackModifyOriginConfig(uint8_t *out_buf, uint8_t addr, uint8_t save_flash,

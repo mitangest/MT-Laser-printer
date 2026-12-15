@@ -227,6 +227,24 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                 obj->state.rt_speed_rpm = (obj->frame_buf[2] != 0U) ? (int16_t)(-sv) : sv;
                 obj->bad_fmt_streak     = 0U;
             }
+            else if (obj->frame_buf[1] == EMM_CMD_READ_PID)
+            {
+                obj->state.pid_kp = ((uint32_t)obj->frame_buf[2] << 24) |
+                                    ((uint32_t)obj->frame_buf[3] << 16) |
+                                    ((uint32_t)obj->frame_buf[4] << 8)  |
+                                    (uint32_t)obj->frame_buf[5];
+                obj->state.pid_ki = ((uint32_t)obj->frame_buf[6] << 24) |
+                                    ((uint32_t)obj->frame_buf[7] << 16) |
+                                    ((uint32_t)obj->frame_buf[8] << 8)  |
+                                    (uint32_t)obj->frame_buf[9];
+                obj->state.pid_kd = ((uint32_t)obj->frame_buf[10] << 24) |
+                                    ((uint32_t)obj->frame_buf[11] << 16) |
+                                    ((uint32_t)obj->frame_buf[12] << 8)  |
+                                    (uint32_t)obj->frame_buf[13];
+                obj->state.pid_valid = 1U;
+                obj->state.pid_seq++;
+                obj->bad_fmt_streak  = 0U;
+            }
             else if (obj->frame_buf[1] == EMM_CMD_READ_ORIGIN_CFG)
             {
                 obj->bad_fmt_streak = 0U;
@@ -261,6 +279,12 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                     obj->state.origin_flags_seq++;
                     obj->state.origin_flags_tick  = now;
                     obj->bad_fmt_streak           = 0U;
+                }
+                else if (obj->frame_buf[1] == EMM_CMD_MODIFY_PID)
+                {
+                    obj->state.pid_write_status = obj->frame_buf[2];
+                    obj->state.pid_write_seq++;
+                    obj->bad_fmt_streak         = 0U;
                 }
                 else if ((obj->frame_buf[1] == EMM_CMD_MODIFY_ORIGIN_CFG) ||
                          (obj->frame_buf[1] == EMM_CMD_TRIGGER_ORIGIN) ||
@@ -592,6 +616,23 @@ HAL_StatusTypeDef Emm42Motor_ReadConfig(MotorId_t id)
     if (id >= MOTOR_COUNT) return HAL_ERROR;
     uint8_t cmd[6];
     uint16_t len = EmmProto_PackReadConfig(cmd, s_motors[id].state.addr);
+    return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ReadPid(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[4];
+    uint16_t len = EmmProto_PackReadPid(cmd, s_motors[id].state.addr);
+    return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ModifyPid(MotorId_t id, uint8_t save_flash,
+                                       uint32_t kp, uint32_t ki, uint32_t kd)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[20];
+    uint16_t len = EmmProto_PackModifyPid(cmd, s_motors[id].state.addr, save_flash, kp, ki, kd);
     return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
 }
 

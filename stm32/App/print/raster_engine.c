@@ -410,10 +410,11 @@ static int32_t DecodeHexChunk(RasterRowSlot_t *dst, uint8_t fmt, uint16_t start_
     return (int32_t)(px - start_px);
 }
 
-/* 连续时间 ZV 零振动斜坡整形（与矢量引擎共享 Sinc(f0 * t_acc) = 0 原理）：
- *   - 针对实测 10.0 Hz (T0 = 100 ms) 主共振模态，按 t_acc = 100 ms 动态求解最优 Emm42 acc 档位，
- *     彻底根治固定 acc=236 在 52 RPM (35 mm/s) 时 t_acc=52 ms 精准踩中半周期最大激振峰导致全图波浪纹的问题；
- *   - 若贴近工作台边缘导致可用过冲窄，自动收紧 t_acc 并主动避开 38..62 ms 半周期最大激振禁区。
+/* 连续时间宽带 EI / ZV 零振动斜坡整形（Sinc(f * t_acc) 多零点原理）：
+ *   - 实测 CoreXY 在同步带弹性/张力微差下呈 9~10 Hz 与 14~15 Hz 分裂双峰；
+ *   - 过冲充足时优先采用 200 ms 双周期宽带零振（同时命中 10 Hz sinc(2)=0 与 15 Hz sinc(3)=0，
+ *     并在 9.5~16 Hz 全频带将最差残振压至 <=12.7%）；
+ *   - 边缘过冲较窄时自动退至 100 ms 单周期 ZV 零振，若仍不足则避开 32..62 ms 半周期最大激振禁区。
  */
 static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t rpm)
 {
@@ -429,18 +430,26 @@ static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t rpm)
         return RASTER_SWEEP_CURVE_ACC;
     }
 
-    float t_target = RASTER_ZV_SHAPER_PERIOD_MS; /* 100.0 ms = 1.0 * T0 零振点 */
+    float t_target = RASTER_EI_SHAPER_PERIOD_MS; /* 优先 200.0 ms = 双峰宽带零振点 */
     if (avail_margin_mm > 0.25f)
     {
-        /* 保证加速距离 d_acc = 0.5 * v * t_acc <= 0.85 * avail_margin，在首像素前彻底停振进入稳态巡航 */
+        /* 保证加速距离 d_acc = 0.5 * v * t_acc <= 0.85 * avail_margin，在首像素前彻底进入稳态巡航 */
         float t_acc_max = (1.70f * avail_margin_mm) / v_mm_ms;
         if (t_acc_max < t_target)
         {
-            t_target = t_acc_max;
-            /* 窄过冲无法达到 100 ms 时，主动跳过 38..62 ms 半周期共振峰禁区 */
-            if ((t_target > 38.0f) && (t_target < 62.0f))
+            if (t_acc_max >= RASTER_ZV_SHAPER_PERIOD_MS)
             {
-                t_target = 36.0f;
+                /* 介于 100..200 ms 时优先锁定 100 ms 精确零振点，避开 135..165 ms 1.5T0 旁瓣峰 */
+                t_target = RASTER_ZV_SHAPER_PERIOD_MS;
+            }
+            else
+            {
+                t_target = t_acc_max;
+                /* 窄过冲无法达到 100 ms 时，主动跳过 32..62 ms 半周期共振峰禁区 */
+                if ((t_target > 32.0f) && (t_target < 62.0f))
+                {
+                    t_target = 30.0f;
+                }
             }
         }
     }
@@ -452,7 +461,7 @@ static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t rpm)
 
     float delta_f = t_target / (0.05f * (float)rpm);
     int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
-    if (acc < 192) acc = 192;
+    if (acc < 150) acc = 150;
     if (acc > 246) acc = 246;
     return (uint8_t)acc;
 }

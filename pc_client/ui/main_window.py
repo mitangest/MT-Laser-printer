@@ -259,10 +259,10 @@ class PcMainWindow(QMainWindow):
         self.overscan_spin = QDoubleSpinBox()
         self.overscan_spin.setRange(1.0, 15.0)
         self.overscan_spin.setSingleStep(0.5)
-        self.overscan_spin.setValue(5.0)
+        self.overscan_spin.setValue(6.0)
         self.overscan_spin.setPrefix("过冲 ")
         self.overscan_spin.setSuffix(" mm")
-        self.overscan_spin.setToolTip("行首/行尾关光过冲跑道，推荐 5.0 mm 以完整容纳 100 ms ZV 零振加速段")
+        self.overscan_spin.setToolTip("行首/行尾关光过冲跑道，推荐 6.0 mm 以完整容纳 200 ms 宽带 EI 双峰零振加速段")
 
         self.backlash_spin = QDoubleSpinBox()
         self.backlash_spin.setRange(0.0, 3.0)
@@ -275,6 +275,14 @@ class PcMainWindow(QMainWindow):
         for sp in (self.line_interval_spin, self.overscan_spin, self.backlash_spin):
             ras_row.addWidget(sp)
         rform.addRow(ras_row)
+
+        self.raster_scan_dir_combo = QComboBox()
+        self.raster_scan_dir_combo.addItem("单向高精度 (消波浪/零回差 · 推荐)", False)
+        self.raster_scan_dir_combo.addItem("双向扫描 (更快)", True)
+        self.raster_scan_dir_combo.setToolTip(
+            "单向扫描使所有相邻扫描行同相位且双向回差严格归零，显著消除光栅波浪条纹与竖边毛刺"
+        )
+        rform.addRow("扫描方向:", self.raster_scan_dir_combo)
         lay.addWidget(ras_box)
 
         # 2. 打印前选项：料高模式 + 本次延时摄影开关（严格默认关闭）
@@ -506,6 +514,7 @@ class PcMainWindow(QMainWindow):
             backlash_mm=self.backlash_spin.value(),
             power_permille=self.pwr_spin.value(),
             speed_mm_s=self.spd_spin.value(),
+            bidirectional=bool(self.raster_scan_dir_combo.currentData()),
         )
 
     def _export_local_mtjob(self) -> None:

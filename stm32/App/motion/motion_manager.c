@@ -1065,6 +1065,7 @@ void Motion_Init(const MotionHooks_t *hooks)
     s_mgr.rem_hold_rpm        = COORD_HOLD_RPM;
     s_mgr.xy_oc_cfg.oc_ma     = XY_OC_DEFAULT_MA;
     s_mgr.xy_oc_cfg.oc_ms     = XY_OC_DEFAULT_MS;
+    s_mgr.xy_oc_cfg.skew_e5   = XY_SKEW_DEFAULT_E5;
     s_mgr.user_touched_enable = 1U;
     s_mgr.last_guard_tick     = HAL_GetTick();
     s_mgr.last_cfg_retry_tick = s_mgr.last_guard_tick;
@@ -1921,6 +1922,7 @@ uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg)
     if (cfg == NULL) return 0U;
     if ((cfg->oc_ma < XY_OC_MIN_MA) || (cfg->oc_ma > XY_OC_MAX_MA)) return 0U;
     if ((cfg->oc_ms < XY_OC_MIN_MS) || (cfg->oc_ms > XY_OC_MAX_MS)) return 0U;
+    if ((cfg->skew_e5 < XY_SKEW_MIN_E5) || (cfg->skew_e5 > XY_SKEW_MAX_E5)) return 0U;
     return 1U;
 }
 
@@ -1940,8 +1942,121 @@ HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg
         return HAL_ERROR;
     }
     s_mgr.xy_oc_cfg = *cfg;
+    CoreXYKin_SetSkewXY((float)s_mgr.xy_oc_cfg.skew_e5 * 1e-5f);
     AppOs_UnlockMotion();
     return HAL_OK;
+}
+
+static void FillPidSnapshotLocked(MotorPidSnapshot_t *out)
+{
+    if (out == NULL) return;
+    const MotorState_t *m1 = Emm42Motor_GetState(MOTOR_1);
+    const MotorState_t *m2 = Emm42Motor_GetState(MOTOR_2);
+    out->m1_microsteps = (m1 != NULL) ? m1->microsteps : (uint16_t)MOTOR_MICROSTEPS;
+    out->m2_microsteps = (m2 != NULL) ? m2->microsteps : (uint16_t)MOTOR_MICROSTEPS;
+    out->m1_pid_valid  = (m1 != NULL) ? m1->pid_valid : 0U;
+    out->m1_kp         = (m1 != NULL) ? m1->pid_kp : 0UL;
+    out->m1_ki         = (m1 != NULL) ? m1->pid_ki : 0UL;
+    out->m1_kd         = (m1 != NULL) ? m1->pid_kd : 0UL;
+    out->m2_pid_valid  = (m2 != NULL) ? m2->pid_valid : 0U;
+    out->m2_kp         = (m2 != NULL) ? m2->pid_kp : 0UL;
+    out->m2_ki         = (m2 != NULL) ? m2->pid_ki : 0UL;
+    out->m2_kd         = (m2 != NULL) ? m2->pid_kd : 0UL;
+}
+
+static uint8_t IsXYBusyLocked(void)
+{
+    return ((AnyPrintActive() != 0U) ||
+            (Homing_IsActive() != 0U) || (s_mgr.home_xyz_stage != 0U) ||
+            (MotionTraj_IsGotoActive() != 0U) || (s_mgr.hold_dir != COORD_HOLD_NONE)) ? 1U : 0U;
+}
+
+HAL_StatusTypeDef Motion_ReadXYPid(MotorPidSnapshot_t *out)
+{
+    if (out == NULL) return HAL_ERROR;
+    AppOs_LockMotion();
+    if (IsXYBusyLocked() != 0U)
+    {
+        AppOs_UnlockMotion();
+        return HAL_BUSY;
+    }
+
+    (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+    (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+    uint32_t now = HAL_GetTick();
+    if ((CoreXYKin_HasTxTimestamp() != 0U) && ((uint32_t)(now - CoreXYKin_GetLastTxMs()) < 4U))
+    {
+        HAL_Delay(4U);
+    }
+
+    (void)Emm42Motor_ReadPid(MOTOR_1);
+    (void)Emm42Motor_ReadPid(MOTOR_2);
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(20U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    FillPidSnapshotLocked(out);
+    AppOs_UnlockMotion();
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef Motion_SetXYPid(uint8_t mask, uint8_t save_flash,
+                                  uint32_t kp, uint32_t ki, uint32_t kd,
+                                  MotorPidSnapshot_t *out)
+{
+    if ((mask == 0U) || ((mask & ~0x03U) != 0U)) return HAL_ERROR;
+    if ((kp < 1000UL) || (kp > 200000UL) || (ki > 10000UL) || (kd < 1000UL) || (kd > 200000UL))
+    {
+        return HAL_ERROR;
+    }
+
+    AppOs_LockMotion();
+    if (IsXYBusyLocked() != 0U)
+    {
+        AppOs_UnlockMotion();
+        return HAL_BUSY;
+    }
+
+    (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+    (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+    uint32_t now = HAL_GetTick();
+    if ((CoreXYKin_HasTxTimestamp() != 0U) && ((uint32_t)(now - CoreXYKin_GetLastTxMs()) < 4U))
+    {
+        HAL_Delay(4U);
+    }
+
+    HAL_StatusTypeDef st = HAL_OK;
+    if ((mask & 0x01U) != 0U)
+    {
+        if (Emm42Motor_ModifyPid(MOTOR_1, save_flash, kp, ki, kd) != HAL_OK)
+        {
+            st = HAL_ERROR;
+        }
+    }
+    if ((mask & 0x02U) != 0U)
+    {
+        if (Emm42Motor_ModifyPid(MOTOR_2, save_flash, kp, ki, kd) != HAL_OK)
+        {
+            st = HAL_ERROR;
+        }
+    }
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(20U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    /* 回读实际生效的 PID 参数确认驱动已接收 */
+    if ((mask & 0x01U) != 0U) (void)Emm42Motor_ReadPid(MOTOR_1);
+    if ((mask & 0x02U) != 0U) (void)Emm42Motor_ReadPid(MOTOR_2);
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(20U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    if (out != NULL)
+    {
+        FillPidSnapshotLocked(out);
+    }
+    AppOs_UnlockMotion();
+    return st;
 }
 
 /* ======================== 实时打印队列与弱光/过温协同实现 ======================== */

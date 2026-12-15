@@ -16,6 +16,8 @@ uint8_t EmmProto_ExpectedRespLen(uint8_t cmd_code)
         return EMM_CONFIG_RESP_LEN;
     case EMM_CMD_READ_ORIGIN_CFG:
         return EMM_ORIGIN_CFG_RESP_LEN;
+    case EMM_CMD_READ_PID:
+        return EMM_PID_RESP_LEN;
     case EMM_CMD_READ_POS:
         return EMM_POS_RESP_LEN;
     case EMM_CMD_READ_SPEED:
@@ -27,6 +29,7 @@ uint8_t EmmProto_ExpectedRespLen(uint8_t cmd_code)
     case EMM_CMD_CLEAR_STALL:
     case EMM_CMD_READ_FLAGS:
     case EMM_CMD_READ_ORIGIN_FLAGS:
+    case EMM_CMD_MODIFY_PID:
     case EMM_CMD_MODIFY_ORIGIN_CFG:
     case EMM_CMD_TRIGGER_ORIGIN:
     case EMM_CMD_INTERRUPT_ORIGIN:
@@ -171,6 +174,37 @@ uint16_t EmmProto_PackReadConfig(uint8_t *out_buf, uint8_t addr)
     out_buf[2] = 0x6CU;
     out_buf[3] = MOTOR_CHECKSUM_FIXED;
     return 4U;
+}
+
+uint16_t EmmProto_PackReadPid(uint8_t *out_buf, uint8_t addr)
+{
+    out_buf[0] = addr;
+    out_buf[1] = EMM_CMD_READ_PID;
+    out_buf[2] = MOTOR_CHECKSUM_FIXED;
+    return 3U;
+}
+
+uint16_t EmmProto_PackModifyPid(uint8_t *out_buf, uint8_t addr, uint8_t save_flash,
+                                uint32_t kp, uint32_t ki, uint32_t kd)
+{
+    out_buf[0]  = addr;
+    out_buf[1]  = EMM_CMD_MODIFY_PID;
+    out_buf[2]  = 0xC3U;
+    out_buf[3]  = (save_flash != 0U) ? 0x01U : 0x00U;
+    out_buf[4]  = (uint8_t)(kp >> 24);
+    out_buf[5]  = (uint8_t)(kp >> 16);
+    out_buf[6]  = (uint8_t)(kp >> 8);
+    out_buf[7]  = (uint8_t)(kp & 0xFFU);
+    out_buf[8]  = (uint8_t)(ki >> 24);
+    out_buf[9]  = (uint8_t)(ki >> 16);
+    out_buf[10] = (uint8_t)(ki >> 8);
+    out_buf[11] = (uint8_t)(ki & 0xFFU);
+    out_buf[12] = (uint8_t)(kd >> 24);
+    out_buf[13] = (uint8_t)(kd >> 16);
+    out_buf[14] = (uint8_t)(kd >> 8);
+    out_buf[15] = (uint8_t)(kd & 0xFFU);
+    out_buf[16] = MOTOR_CHECKSUM_FIXED;
+    return 17U;
 }
 
 uint16_t EmmProto_PackReadOriginConfig(uint8_t *out_buf, uint8_t addr)

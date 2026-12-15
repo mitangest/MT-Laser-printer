@@ -629,6 +629,20 @@ int main(void)
     /* 3. FluidNC 起辉死区线性化：200‰ 低功率起步不跌破 45‰ 死区，且严格低于巡航满功率 200‰ */
     assert(cruise_pwm >= 195U && low_speed_pwm >= PRINT_DIODE_THRESH_PERMILLE && low_speed_pwm < 150U);
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve, Y-corner 100ms damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 10. 20 mm/s (30 RPM) 水平雕刻也必须受 ZV 100 ms 整形保护 (acc ≈ 189)，彻底杜绝固定 acc=232 踩中 14.2 Hz 半周期峰 */
+    reset_env();
+    PrintJob_t job_20 = { .job_id = 71U, .total_segments = 1U };
+    assert(PrintControl_Begin(&job_20) == PRINT_RESULT_OK);
+    PrintSegment_t x20 = make_seg(71U, 1U, 10000, 0, 0, 20000U, 600U, 1U);
+    assert(PrintControl_Submit(&x20) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(71U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(71U) == PRINT_RESULT_OK);
+    now = 8000U;
+    tick_10ms_with_isr(&now, 100U);
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_curve_rec_cnt == 1U);
+    assert(g_curve_rpms[0] == 30U && g_curve_accs[0] >= 187U && g_curve_accs[0] <= 192U);
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 20mm/s), Y-corner 100ms damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }

@@ -760,39 +760,38 @@ static uint8_t SelectZvShapedCurveAcc(float motor_dist_mm, uint16_t dom_rpm,
         return (uint8_t)acc;
     }
 
-    /* 雕刻段：低速段 (<22 RPM ≈ 14.7 mm/s) 动能极低、实测零波浪，保持 232 敏捷起步 */
+    /* 雕刻段：低速段 (<22 RPM ≈ 14.7 mm/s) 动能极低、实测零波浪，保持 232 敏捷起步；
+     * >=22 RPM（覆盖 20/30/40 mm/s 全部中高档，彻底消除 20 mm/s 固定 acc=232 时 t_acc=36 ms
+     * 恰好踩中 14.2 Hz 半周期共振峰的波浪）统一启用连续时间 ZV 零振动斜坡整形。
+     */
     if (dom_rpm < 22U)
     {
         return PRINT_VEC_CURVE_ACC;
     }
 
-    /* 中高速含 Y 雕刻（驱动重型 X 龙门）及 >=38 RPM (>=25 mm/s) 水平雕刻：启用连续时间 ZV 零振动斜坡整形 */
-    if ((has_y != 0U) || (dom_rpm >= 38U))
     {
         float v_mm_ms   = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
         float t_target  = PRINT_ZV_SHAPER_PERIOD_MS; /* 100.0 ms = 1.0 * T0 零点 */
-        /* 极短雕刻段 (< 5 mm) 防止加减速占满全段，适当收紧但不落入 42..58 ms 半周期共振峰 */
+        /* 极短雕刻段 (< 5 mm) 防止加减速占满全段，适当收紧但不落入 32..62 ms 半周期共振峰 */
         if (motor_dist_mm > 0.1f)
         {
             float t_cap = (0.76f * motor_dist_mm) / v_mm_ms; /* d_acc <= 0.38 * L */
             if (t_cap < t_target)
             {
                 t_target = t_cap;
-                if ((t_target > 36.0f) && (t_target < 62.0f))
+                if ((t_target > 30.0f) && (t_target < 62.0f))
                 {
-                    t_target = 36.0f;
+                    t_target = 30.0f;
                 }
             }
         }
         if (t_target < 20.0f) t_target = 20.0f;
         float delta_f = t_target / (0.05f * (float)dom_rpm);
         int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
-        if (acc < 192) acc = 192;
+        if (acc < 180) acc = 180;
         if (acc > 240) acc = 240;
         return (uint8_t)acc;
     }
-
-    return PRINT_VEC_CURVE_ACC;
 }
 
 /* 启动当前活动段的单次长目标 0xFD 原生曲线运动 */

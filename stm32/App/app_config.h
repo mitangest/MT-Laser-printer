@@ -159,6 +159,11 @@ extern "C" {
 #define XY_OC_MAX_MS                200U
 #define XY_OC_BLANK_MS              200U    /* XY 起步/换向加速电流屏蔽窗，防启动尖峰误触 */
 
+/* CoreXY 正交斜切软件补偿（Klipper [skew_correction] 原理，单位 1e-5：±10000 对应 ±0.10000 ≈ ±5.71°） */
+#define XY_SKEW_DEFAULT_E5          0       /* 默认 0.0000（无斜切补偿） */
+#define XY_SKEW_MIN_E5              (-10000)
+#define XY_SKEW_MAX_E5              10000
+
 /* 左上角常开限位（PB1=X、PB0=Y，低电平触发）双段自动回零参数 */
 #define HOME_LIMIT_DEBOUNCE_MS      5U      /* 限位 1 kHz 采样连续 5 ms 消抖 */
 #define HOME_STEP_DT_MS             10U     /* 回零步进周期 10 ms (100 Hz) */

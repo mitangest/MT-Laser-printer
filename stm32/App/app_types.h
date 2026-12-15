@@ -63,6 +63,13 @@ typedef struct
     uint32_t         pos_ack_seq;
     int32_t          rt_pos_raw;
     int16_t          rt_speed_rpm;
+    uint32_t         pid_kp;
+    uint32_t         pid_ki;
+    uint32_t         pid_kd;
+    uint8_t          pid_valid;
+    uint32_t         pid_seq;
+    uint8_t          pid_write_status;
+    uint32_t         pid_write_seq;
     uint8_t          last_cmd;
     uint8_t          last_status;
     uint32_t         rx_frames;
@@ -185,6 +192,7 @@ typedef struct
 {
     uint16_t oc_ma;             /* XY 双电机过流防撞相电流阈值 (mA) */
     uint16_t oc_ms;             /* XY 过流连续确认时间 (ms) */
+    int16_t  skew_e5;           /* XY 正交斜切补偿系数 (单位 1e-5，正值抵消左下↔右上 BD>AC 拉长) */
 } XYOvercurrentConfig_t;
 
 typedef struct

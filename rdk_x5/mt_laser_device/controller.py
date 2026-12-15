@@ -33,6 +33,20 @@ DEFAULT_Z_CONFIG = {
     "XYMS": 80,
     "PITCH": 12.0,
     "NVM": 0,
+    "SKEW": 0.0,
+}
+
+DEFAULT_MOTOR_PID = {
+    "M1MS": 64,
+    "M2MS": 64,
+    "M1V": 0,
+    "M1KP": 62000,
+    "M1KI": 100,
+    "M1KD": 62000,
+    "M2V": 0,
+    "M2KP": 62000,
+    "M2KI": 100,
+    "M2KD": 62000,
 }
 
 Z_CFG_INT_BOUNDS = {
@@ -52,7 +66,59 @@ Z_CFG_FLOAT_BOUNDS = {
     "HBACK": (0.0, 20.0),
     "PMAX": (5.0, 300.0),
     "PRET": (0.0, 50.0),
+    "SKEW": (-0.1000, 0.1000),
 }
+
+Z_CFG_FLOAT_DECIMALS = {
+    "SKEW": 4,
+}
+
+
+def calc_skew_from_diagonals(ac_mm, bd_mm, width_mm=None, height_mm=None):
+    """Klipper 风格对角线正交斜切反推公式。
+
+    参数：
+      ac_mm: 左上→右下对角线实测长度 (mm)
+      bd_mm: 左下→右上对角线实测长度 (mm)
+      width_mm, height_mm: 可选，若测量对象为矩形则传入理论宽与高；缺省按正方形精确求解。
+    返回：
+      (skew_xy, angle_deg)，正值表示左下↔右上 (BD>AC) 拉长。
+    """
+    ac = float(ac_mm)
+    bd = float(bd_mm)
+    if not (math.isfinite(ac) and math.isfinite(bd) and ac > 1.0 and bd > 1.0):
+        raise ValueError("对角线 AC/BD 长度必须大于 1 mm")
+    if width_mm is not None and height_mm is not None:
+        w = float(width_mm)
+        h = float(height_mm)
+        if not (math.isfinite(w) and math.isfinite(h) and w > 1.0 and h > 1.0):
+            raise ValueError("矩形宽高必须大于 1 mm")
+        sin_th = (bd * bd - ac * ac) / (4.0 * w * h)
+        if abs(sin_th) >= 0.5:
+            raise ValueError("实测对角线差值过大，请核对测量数据")
+        th = math.asin(sin_th)
+        skew = math.tan(th)
+    else:
+        # 正方形精确化简：sin(θ)=(BD²-AC²)/(BD²+AC²), tan(θ)=(BD²-AC²)/(2*AC*BD)
+        skew = (bd * bd - ac * ac) / (2.0 * ac * bd)
+        th = math.atan(skew)
+    if not (-0.1000 <= skew <= 0.1000):
+        raise ValueError(f"计算斜切量 {skew:+.4f} 超出软件安全补偿上限 (±0.1000 ≈ ±5.7°)，请先机械调正皮带")
+    return round(skew, 4), round(math.degrees(th), 2)
+
+
+def parse_motor_pid_fields(raw, base=None):
+    """解析 STM32 ACK 中的 MPID 细分与位置环 PID 字段。"""
+    result = dict(DEFAULT_MOTOR_PID if base is None else base)
+    if not isinstance(raw, dict):
+        return result
+    for key in DEFAULT_MOTOR_PID:
+        if key in raw:
+            try:
+                result[key] = int(round(float(raw[key])))
+            except (TypeError, ValueError):
+                pass
+    return result
 
 
 def parse_z_config_fields(raw, base=None):
@@ -66,12 +132,13 @@ def parse_z_config_fields(raw, base=None):
                 result[key] = int(round(float(raw[key])))
             except (TypeError, ValueError):
                 pass
-    for key in ("HBACK", "PMAX", "PRET", "PITCH"):
+    for key in ("HBACK", "PMAX", "PRET", "PITCH", "SKEW"):
         if key in raw:
             try:
                 val = float(raw[key])
                 if math.isfinite(val):
-                    result[key] = round(val, 1)
+                    dec = Z_CFG_FLOAT_DECIMALS.get(key, 1)
+                    result[key] = round(val, dec)
             except (TypeError, ValueError):
                 pass
     if "NVM" in raw:
@@ -137,6 +204,7 @@ class DeviceController:
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
                           z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=0,
+                          motor_pid=dict(DEFAULT_MOTOR_PID), motor_pid_seq=0,
                           inhibited=False, busy=False, progress=0, upgrade_done=False,
                           sleeping=False, local_maintenance_lock=False)
         self.log = deque(maxlen=300)
@@ -508,14 +576,15 @@ class DeviceController:
                 tokens.append(f"{key}={iv}")
             elif key in Z_CFG_FLOAT_BOUNDS:
                 lo, hi = Z_CFG_FLOAT_BOUNDS[key]
+                dec = Z_CFG_FLOAT_DECIMALS.get(key, 1)
                 if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                     self._message(f"Z 轴参数 {key} 数值无效")
                     return False
-                fv = round(float(val), 1)
+                fv = round(float(val), dec)
                 if not lo <= fv <= hi:
-                    self._message(f"Z 轴参数 {key} 超出范围 ({lo:.1f}..{hi:.1f})")
+                    self._message(f"Z 轴参数 {key} 超出范围 ({lo:.{dec}f}..{hi:.{dec}f})")
                     return False
-                tokens.append(f"{key}={fv:.1f}")
+                tokens.append(f"{key}={fv:.{dec}f}")
             else:
                 self._message(f"未知的 Z 轴参数：{key}")
                 return False
@@ -529,6 +598,54 @@ class DeviceController:
                 return False
             if self.state["telemetry"].get("STATE") != "IDLE" or self.state["telemetry"].get("ZS") != "IDLE":
                 self._message("电机运动中，无法修改阈值参数")
+                return False
+            self.pending = (cmd, self.clock())
+            return True
+
+    def query_motor_pid(self):
+        with self.lock:
+            if (self.state["connection"] != "ready" or self.state["busy"] or self.state["sleeping"]
+                    or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE):
+                self._message("当前不可读取电机 PID")
+                return False
+            if self.state["info"].get("MPID") != "1":
+                self._message("当前 STM32 固件不支持电机 PID 读取，请先升级固件")
+                return False
+            if self.state["telemetry"].get("STATE") != "IDLE":
+                self._message("电机运动中，无法读取 PID")
+                return False
+            if self.pending is not None or self.urgent is not None:
+                self._message("上一条指令尚未完成")
+                return False
+            self.pending = ("MPID", self.clock())
+            return True
+
+    def set_motor_pid(self, kp, ki, kd, save=False, target="XY"):
+        try:
+            kp_i = int(round(float(kp)))
+            ki_i = int(round(float(ki)))
+            kd_i = int(round(float(kd)))
+        except (TypeError, ValueError):
+            self._message("PID 参数数值无效")
+            return False
+        if not (1000 <= kp_i <= 200000 and 0 <= ki_i <= 10000 and 1000 <= kd_i <= 200000):
+            self._message("PID 参数超出安全范围（Kp/Kd: 1000..200000, Ki: 0..10000）")
+            return False
+        tgt = str(target or "XY").upper()
+        if tgt not in ("XY", "1", "2"):
+            self._message("目标电机无效，仅支持 XY / 1 / 2")
+            return False
+        save_i = 1 if save else 0
+        cmd = f"MPID=KP={kp_i},KI={ki_i},KD={kd_i},SAVE={save_i},M={tgt}"
+        with self.lock:
+            if not self._can_control() or self.hold or self.urgent:
+                self._message("当前不可修改电机 PID，或上一条指令尚未完成")
+                return False
+            if self.state["info"].get("MPID") != "1":
+                self._message("当前 STM32 固件不支持电机 PID 调优，请先升级固件")
+                return False
+            if self.state["telemetry"].get("STATE") != "IDLE":
+                self._message("电机运动中，无法修改 PID 参数")
                 return False
             self.pending = (cmd, self.clock())
             return True
@@ -1126,6 +1243,19 @@ class DeviceController:
                             self._message("阈值参数已从设备读取" + ("（Flash 已保存）" if parsed.get("NVM") else ""))
                         else:
                             self._message("阈值已应用并写入 Flash（掉电不丢失）" if parsed.get("NVM") else "阈值已应用")
+                    elif pending[0] == "MPID" or pending[0].startswith("MPID="):
+                        parsed_pid = parse_motor_pid_fields(fields(reply[3:]) if reply and len(reply) > 3 else {},
+                                                            self.state.get("motor_pid"))
+                        with self.lock:
+                            self.state["motor_pid"] = parsed_pid
+                            self.state["motor_pid_seq"] = self.state.get("motor_pid_seq", 0) + 1
+                        if pending[0] == "MPID":
+                            self._message(
+                                f"已读取 XY 电机 PID（M1:{parsed_pid['M1KP']}/{parsed_pid['M1KI']}/{parsed_pid['M1KD']}, "
+                                f"M2:{parsed_pid['M2KP']}/{parsed_pid['M2KI']}/{parsed_pid['M2KD']}）"
+                            )
+                        else:
+                            self._message("XY 电机位置环 PID 已更新并回读确认")
                     else:
                         self._message("操作已应答")
             finally:

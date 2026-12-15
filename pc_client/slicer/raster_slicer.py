@@ -9,7 +9,7 @@ from PIL import Image
 from pc_client import ensure_shared_mt_job
 from .svg_parser import VectorPath
 
-DEFAULT_OVERSCAN_MM = 5.0
+DEFAULT_OVERSCAN_MM = 6.0
 DEFAULT_LINE_INTERVAL_MM = 0.15
 
 
@@ -173,6 +173,7 @@ def slice_raster_rows(
     speed_mm_s: float = 70.0,
     sweep_mode: int = 0,
     rotation_deg: float = 0.0,
+    bidirectional: bool = True,
 ) -> tuple[list, dict]:
     """将位图切片为 STM32 硬件光栅引擎原生 `RasterRow` 列表与 `raster_cfg` 参数。
 
@@ -239,7 +240,7 @@ def slice_raster_rows(
                 x0_um=x0_um,
                 pw_um=pw_um,
                 levels=row_levels,
-                direction=(scan_idx & 1),
+                direction=((scan_idx & 1) if bidirectional else 0),
                 fmt=fmt,
             )
         )

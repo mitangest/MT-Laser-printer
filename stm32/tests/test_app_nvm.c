@@ -49,6 +49,7 @@ static void make_default_cfg(ZCurrentConfig_t *z, XYOvercurrentConfig_t *xy)
     z->probe_retract_mm = Z_PROBE_DEFAULT_RETRACT_MM;
     xy->oc_ma           = XY_OC_DEFAULT_MA;
     xy->oc_ms           = XY_OC_DEFAULT_MS;
+    xy->skew_e5         = XY_SKEW_DEFAULT_E5;
 }
 
 int main(void)
@@ -78,6 +79,7 @@ int main(void)
     z_in.probe_retract_mm = 3.5f;
     xy_in.oc_ma     = 955U;
     xy_in.oc_ms     = 63U;
+    xy_in.skew_e5   = 2800; /* +0.0280 */
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 1U);
     assert(erase_cnt == 0U && word_writes == 16U && AppNvm_GetSeq() == 1UL);
 
@@ -87,7 +89,7 @@ int main(void)
     assert(z_out.home_sl_ma == 347U && z_out.home_sl_ms == 7U);
     assert(z_out.probe_ma == 223U && z_out.probe_ms == 1U);
     assert(fabsf(z_out.probe_retract_mm - 3.5f) < 0.01f);
-    assert(xy_out.oc_ma == 955U && xy_out.oc_ms == 63U);
+    assert(xy_out.oc_ma == 955U && xy_out.oc_ms == 63U && xy_out.skew_e5 == 2800);
 
     /* 3. 相同参数重复保存：零 Flash 写入、零磨损 */
     unsigned w_before = word_writes;
@@ -106,15 +108,23 @@ int main(void)
     xy_in.oc_ms = 0U; /* 低于 1 */
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
     xy_in.oc_ms = 63U;
+    xy_in.skew_e5 = 10001; /* 超出 ±0.1000 */
+    assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
+    xy_in.skew_e5 = -10001;
+    assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
+    xy_in.skew_e5 = -1500; /* 负向斜切补偿合法 */
+    assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 1U);
+    assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U && xy_out.skew_e5 == -1500);
+    xy_in.skew_e5 = 2800;
 
-    /* 5. 模拟写入槽 1 时中途断电（只写前 12 字节）：重启自动回退到槽 0 完整记录，下次保存跳过脏槽写槽 2 */
-    memset(sim_flash + APP_NVM_SLOT_SIZE, 0x00, 12U);
+    /* 5. 模拟写入槽 2 时中途断电（只写前 12 字节）：重启自动回退到槽 1 完整记录，下次保存跳过脏槽写槽 3 */
+    memset(sim_flash + (2U * APP_NVM_SLOT_SIZE), 0x00, 12U);
     assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U);
-    assert(AppNvm_GetSeq() == 1UL && z_out.home_sl_ma == 347U && xy_out.oc_ma == 955U);
+    assert(AppNvm_GetSeq() == 2UL && z_out.home_sl_ma == 347U && xy_out.oc_ma == 955U && xy_out.skew_e5 == -1500);
     xy_in.oc_ma = 888U;
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 1U);
-    assert(erase_cnt == 0U && AppNvm_GetSeq() == 2UL);
-    assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U && xy_out.oc_ma == 888U);
+    assert(erase_cnt == 0U && AppNvm_GetSeq() == 3UL);
+    assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U && xy_out.oc_ma == 888U && xy_out.skew_e5 == 2800);
 
     /* 6. 继续追加写满全部 8 槽后，下一次保存自动触发 1 次整扇区滚动擦除并写入槽 0 */
     for (int i = 0; i < 6; i++)
@@ -124,7 +134,7 @@ int main(void)
     }
     assert(erase_cnt == 1U);
     assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U);
-    assert(xy_out.oc_ma == 875U && AppNvm_GetSeq() == 8UL);
+    assert(xy_out.oc_ma == 875U && xy_out.skew_e5 == 2800 && AppNvm_GetSeq() == 9UL);
 
     puts("app_nvm: Sector 7 append-only CRC32 storage, dedup, torn-write recovery & rollover erase passed");
     return 0;

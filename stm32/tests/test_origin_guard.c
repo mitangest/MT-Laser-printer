@@ -59,6 +59,9 @@ static uint8_t  enforce_strict_xy_uart_gap;
 static uint8_t  m1_reject_fd_cnt;
 static uint8_t  m1_drop_fd_cnt;
 static uint8_t  m1_always_drop_fd;
+static uint32_t drv_pid_kp[MOTOR_COUNT] = { 62000UL, 62000UL, 62000UL };
+static uint32_t drv_pid_ki[MOTOR_COUNT] = { 100UL, 100UL, 100UL };
+static uint32_t drv_pid_kd[MOTOR_COUNT] = { 62000UL, 62000UL, 62000UL };
 
 uint32_t HAL_GetTick(void) { return sim_tick; }
 void HAL_Delay(uint32_t ms) { sim_tick += ms; }
@@ -219,6 +222,26 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
             else fl |= EMM_ORIGIN_FLAG_HOMING;
         }
         uint8_t r[4] = { 0x01U, cmd, fl, 0x6BU };
+        push_rx(id, r, 4U);
+    }
+    else if (cmd == EMM_CMD_READ_PID)
+    {
+        uint32_t kp = drv_pid_kp[id], ki = drv_pid_ki[id], kd = drv_pid_kd[id];
+        uint8_t r[15] = {
+            0x01U, cmd,
+            (uint8_t)(kp >> 24), (uint8_t)(kp >> 16), (uint8_t)(kp >> 8), (uint8_t)(kp & 0xFFU),
+            (uint8_t)(ki >> 24), (uint8_t)(ki >> 16), (uint8_t)(ki >> 8), (uint8_t)(ki & 0xFFU),
+            (uint8_t)(kd >> 24), (uint8_t)(kd >> 16), (uint8_t)(kd >> 8), (uint8_t)(kd & 0xFFU),
+            0x6BU
+        };
+        push_rx(id, r, 15U);
+    }
+    else if ((cmd == EMM_CMD_MODIFY_PID) && (len == 17U) && (buf[2] == 0xC3U))
+    {
+        drv_pid_kp[id] = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
+        drv_pid_ki[id] = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) | ((uint32_t)buf[10] << 8) | buf[11];
+        drv_pid_kd[id] = ((uint32_t)buf[12] << 24) | ((uint32_t)buf[13] << 16) | ((uint32_t)buf[14] << 8) | buf[15];
+        uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
         push_rx(id, r, 4U);
     }
     else if (cmd == EMM_CMD_READ_PHASE_CUR)
@@ -792,6 +815,47 @@ int main(void)
     Motion_UpdateTemperature(500, 1U, sim_tick + 1000U);
     assert(Motion_IsOverTemp() == 0U);
 
-    puts("origin_guard: XYZ one-click homing, boot-first-homing gap & 0xFD ACK retry/fail-fast, smooth 0xFD, AIM/Z_GOTO/PRINT/OVER_TEMP guards passed");
+    /* 13. Klipper 风格 XY 正交斜切补偿 (skew_xy = +0.0280) + 回零自动旁路 + Emm42 0x21/0x4A PID 闭环验证 */
+    {
+        XYOvercurrentConfig_t xy_skew = { .oc_ma = 900U, .oc_ms = 80U, .skew_e5 = 2800 }; /* +0.0280 */
+        assert(Motion_SetXYOvercurrentConfig(&xy_skew) == HAL_OK);
+        assert(fabsf(CoreXYKin_GetSkewXY() - 0.0280f) < 1e-5f);
+
+        /* 带非零 skew_xy 执行 XY 回零：必须自动旁路斜切补偿，精准归零至物理 (0,0) */
+        MotionCmd_t rehome = { .type = MOTION_CMD_HOME, .param_u8 = (uint8_t)HOME_AXES_XY, .from_remote = 1U };
+        assert(Motion_DispatchCmd(&rehome, sim_tick) == HAL_OK);
+        step_all(12000U);
+        Motion_GetSnapshot(&snap);
+        assert(snap.origin_valid == 1U && fabsf(snap.x_mm) < 0.05f && fabsf(snap.y_mm) < 0.05f);
+        float base_x = phys_x;
+        float base_y = phys_y;
+
+        /* 命令纯向下 (+Y = 100 mm, X = 10 mm) -> 物理 X 增量应自动补偿为 10 + 0.028*100 = 12.80 mm */
+        MotionCmd_t go_sk = { .type = MOTION_CMD_GOTO_ABS, .x = 10.0f, .y = 100.0f, .rpm = 60U, .from_remote = 1U };
+        assert(Motion_DispatchCmd(&go_sk, sim_tick) == HAL_OK);
+        step_all(6000U);
+        assert(fabsf((phys_y - base_y) - 100.0f) < 0.15f);
+        assert(fabsf((phys_x - base_x) - 12.80f) < 0.15f);
+
+        /* 负向斜切在 X=0 边缘必须严格钳位 >= base_x，绝不越过已校准原点撞限位 */
+        xy_skew.skew_e5 = -3000;
+        assert(Motion_SetXYOvercurrentConfig(&xy_skew) == HAL_OK);
+        MotionCmd_t go_edge = { .type = MOTION_CMD_GOTO_ABS, .x = 0.0f, .y = 100.0f, .rpm = 60U, .from_remote = 1U };
+        assert(Motion_DispatchCmd(&go_edge, sim_tick) == HAL_OK);
+        step_all(4000U);
+        assert((phys_x - base_x) >= -0.10f);
+
+        /* 恢复 skew=0 并校验 0x21 / 0x4A PID 读写 */
+        xy_skew.skew_e5 = 0;
+        assert(Motion_SetXYOvercurrentConfig(&xy_skew) == HAL_OK);
+        MotorPidSnapshot_t pid_snap;
+        assert(Motion_ReadXYPid(&pid_snap) == HAL_OK);
+        assert(pid_snap.m1_pid_valid == 1U && pid_snap.m1_kp == 62000UL && pid_snap.m2_kd == 62000UL);
+        assert(Motion_SetXYPid(0x03U, 0U, 30000UL, 50UL, 45000UL, &pid_snap) == HAL_OK);
+        assert(pid_snap.m1_kp == 30000UL && pid_snap.m1_ki == 50UL && pid_snap.m1_kd == 45000UL);
+        assert(pid_snap.m2_kp == 30000UL && pid_snap.m2_ki == 50UL && pid_snap.m2_kd == 45000UL);
+    }
+
+    puts("origin_guard: XYZ homing, skew compensation, Emm42 PID, smooth 0xFD, AIM/Z_GOTO/PRINT/OVER_TEMP guards passed");
     return 0;
 }

@@ -216,6 +216,7 @@ static uint8_t IsRecordValid(const NvmThresholdRecord_t *rec)
 
     if ((rec->xy_oc_ma < XY_OC_MIN_MA) || (rec->xy_oc_ma > XY_OC_MAX_MA)) return 0U;
     if ((rec->xy_oc_ms < XY_OC_MIN_MS) || (rec->xy_oc_ms > XY_OC_MAX_MS)) return 0U;
+    if ((rec->xy_skew_e5 < XY_SKEW_MIN_E5) || (rec->xy_skew_e5 > XY_SKEW_MAX_E5)) return 0U;
 
     return 1U;
 }
@@ -240,6 +241,7 @@ static void PackRecord(NvmThresholdRecord_t *out, uint32_t seq,
     out->z_probe_retract_dmm = MmToDeciMm(z_cfg->probe_retract_mm);
     out->xy_oc_ma            = xy_cfg->oc_ma;
     out->xy_oc_ms            = xy_cfg->oc_ms;
+    out->xy_skew_e5          = xy_cfg->skew_e5;
     out->crc32               = Crc32_Calc((const uint8_t *)out, sizeof(*out) - sizeof(out->crc32));
 }
 
@@ -257,7 +259,8 @@ static uint8_t IsSamePayload(const NvmThresholdRecord_t *a, const NvmThresholdRe
             (a->z_probe_max_dmm     == b->z_probe_max_dmm) &&
             (a->z_probe_retract_dmm == b->z_probe_retract_dmm) &&
             (a->xy_oc_ma            == b->xy_oc_ma) &&
-            (a->xy_oc_ms            == b->xy_oc_ms)) ? 1U : 0U;
+            (a->xy_oc_ms            == b->xy_oc_ms) &&
+            (a->xy_skew_e5          == b->xy_skew_e5)) ? 1U : 0U;
 }
 
 static uint8_t ScanLatest(NvmThresholdRecord_t *out_rec, uint32_t *out_next_free_slot)
@@ -332,8 +335,9 @@ uint8_t AppNvm_LoadThresholds(ZCurrentConfig_t *out_z, XYOvercurrentConfig_t *ou
     }
     if (out_xy != NULL)
     {
-        out_xy->oc_ma = rec.xy_oc_ma;
-        out_xy->oc_ms = rec.xy_oc_ms;
+        out_xy->oc_ma   = rec.xy_oc_ma;
+        out_xy->oc_ms   = rec.xy_oc_ms;
+        out_xy->skew_e5 = rec.xy_skew_e5;
     }
     return 1U;
 }

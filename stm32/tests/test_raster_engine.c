@@ -200,8 +200,10 @@ int main(void)
     assert(saw_mid_gray == 1U && saw_full_pwr == 1U);
     assert(strstr(g_evt_log, "PRINT_DONE:JOB=1,DONE=2;") != NULL);
 
-    /* 2b. ZV 零振动斜坡整形验证（实测 52 RPM = 35 mm/s 必须选中 acc≈218 使 t_acc≈99 ms 彻底避开 52 ms 半周期峰，
-     *     且行间 0.20 mm 微步换行必须使用极柔和 <= 25 RPM 而非暴力 90 RPM！） */
+    /* 2b. ZV/EI 宽带零振动斜坡整形验证：
+     *     - 4.0 mm 窄过冲 @ 52 RPM (35 mm/s)：t_acc_max=196 ms < 200 ms -> 回落锁定 100 ms ZV 零振 (acc≈218)；
+     *     - 5.0 mm 充裕过冲 @ 52 RPM (35 mm/s)：t_acc_max=245 ms >= 200 ms -> 启用 200 ms 双周期宽带 EI 零振 (acc≈179)，同时归零 10 Hz & 15 Hz 双峰；
+     *     - 行间 0.20 mm 微步换行必须使用极柔和 <= 25 RPM 而非暴力 90 RPM！ */
     reset_env();
     g_cur_x_mm = 20.0f; g_cur_y_mm = 30.0f;
     RasterSessionCfg_t zv_cfg = {
@@ -232,6 +234,29 @@ int main(void)
     assert(g_move_rpms[0] == 52U && g_move_accs[0] >= 216U && g_move_accs[0] <= 220U);
     assert(g_move_rpms[1] <= RASTER_MICRO_STEP_RPM);
     assert(g_move_rpms[2] == 52U && g_move_accs[2] >= 216U && g_move_accs[2] <= 220U);
+
+    /* 2c. 5.0 mm 过冲 @ 52 RPM -> 自动激活 200 ms 宽带 EI 双峰零振 (acc ≈ 179) */
+    reset_env();
+    g_cur_x_mm = 20.0f; g_cur_y_mm = 30.0f;
+    RasterSessionCfg_t ei_cfg = {
+        .job_id = 13U, .total_rows = 1U, .rpm = 52U, .max_permille = 600U,
+        .overscan_um = 5000UL, .backlash_um = 0UL, .sweep_mode = RASTER_SWEEP_SINGLE_SHOT
+    };
+    assert(RasterEngine_Begin(&ei_cfg) == PRINT_RESULT_OK);
+    RasterRowHeader_t ei_r1 = {
+        .job_id = 13U, .row_id = 1U, .y_um = 30000, .x0_um = 25000,
+        .pw_um = 150UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    assert(RasterEngine_SubmitRow(&ei_r1, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(RasterEngine_FinishInput(13U) == PRINT_RESULT_OK);
+    for (unsigned step = 0U; step < 200U; step++)
+    {
+        step_10ms(1U);
+        RasterEngine_GetPrintStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED && g_move_rec_cnt == 1U);
+    assert(g_move_rpms[0] == 52U && g_move_accs[0] >= 177U && g_move_accs[0] <= 181U);
 
     /* 3. 双向回差补偿 (backlash_um = 500 -> 0.5 mm) 1 kHz 精确时序验证：
      *    60 RPM = 40 mm/s = 0.04 mm/ms，R->L 扫描有 0.5 mm 回差时首次开光时刻必须比无回差延迟 12~13 ms */

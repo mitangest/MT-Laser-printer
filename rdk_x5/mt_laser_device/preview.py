@@ -3,7 +3,10 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from .controller import DeviceController, DEFAULT_Z_CONFIG, Z_CFG_INT_BOUNDS, Z_CFG_FLOAT_BOUNDS
+from .controller import (
+    DeviceController, DEFAULT_Z_CONFIG, DEFAULT_MOTOR_PID,
+    Z_CFG_INT_BOUNDS, Z_CFG_FLOAT_BOUNDS, Z_CFG_FLOAT_DECIMALS,
+)
 from .wifi import Network
 
 
@@ -71,7 +74,8 @@ class PreviewController(DeviceController):
                      info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
                            "LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
                            "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0",
-                           "PRINT": "1", "PQUEUE": "64", "PVER": "1", "AIM": "1"},
+                           "PRINT": "1", "PQUEUE": "64", "PVER": "2", "AIM": "1",
+                           "RASTER": "1", "RQUEUE": "16", "SKEW": "1", "MPID": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.0", "ZM": "0.0", "ORG": "1",
                                 "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
@@ -80,6 +84,7 @@ class PreviewController(DeviceController):
                                 "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE",
                                 "TEMP": "24.6", "PR": "IDLE", "AIM": "0"},
                      z_config={**DEFAULT_Z_CONFIG, "NVM": 1}, z_config_seq=1,
+                     motor_pid={**DEFAULT_MOTOR_PID, "M1V": 1, "M2V": 1}, motor_pid_seq=1,
                      telemetry_at=time.monotonic(), message="预览模式 · 不连接硬件")
 
     def _sync_preview_rgb(self):
@@ -200,7 +205,8 @@ class PreviewController(DeviceController):
                 updated[key] = iv
             elif key in Z_CFG_FLOAT_BOUNDS:
                 lo, hi = Z_CFG_FLOAT_BOUNDS[key]
-                fv = round(float(val), 1)
+                dec = Z_CFG_FLOAT_DECIMALS.get(key, 1)
+                fv = round(float(val), dec)
                 if not lo <= fv <= hi:
                     return False
                 updated[key] = fv
@@ -211,6 +217,28 @@ class PreviewController(DeviceController):
             self.state["z_config"] = updated
             self.state["z_config_seq"] = self.state.get("z_config_seq", 0) + 1
         self._message("预览操作：阈值已应用并写入 Flash（掉电不丢失）")
+        return True
+
+    def query_motor_pid(self):
+        with self.lock:
+            self.state["motor_pid_seq"] = self.state.get("motor_pid_seq", 0) + 1
+        self._message("预览操作：已读取 XY 电机 PID")
+        return True
+
+    def set_motor_pid(self, kp, ki, kd, save=False, target="XY"):
+        kp_i, ki_i, kd_i = int(round(float(kp))), int(round(float(ki))), int(round(float(kd)))
+        if not (1000 <= kp_i <= 200000 and 0 <= ki_i <= 10000 and 1000 <= kd_i <= 200000):
+            return False
+        tgt = str(target or "XY").upper()
+        with self.lock:
+            mp = dict(self.state.get("motor_pid") or DEFAULT_MOTOR_PID)
+            if tgt in ("XY", "1"):
+                mp["M1V"], mp["M1KP"], mp["M1KI"], mp["M1KD"] = 1, kp_i, ki_i, kd_i
+            if tgt in ("XY", "2"):
+                mp["M2V"], mp["M2KP"], mp["M2KI"], mp["M2KD"] = 1, kp_i, ki_i, kd_i
+            self.state["motor_pid"] = mp
+            self.state["motor_pid_seq"] = self.state.get("motor_pid_seq", 0) + 1
+        self._message(f"预览操作：XY 电机 PID 已设为 {kp_i}/{ki_i}/{kd_i}" + ("（写入 Flash）" if save else "（临时生效）"))
         return True
 
     def set_fan(self, enabled):

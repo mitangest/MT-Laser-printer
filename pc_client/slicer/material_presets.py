@@ -39,7 +39,7 @@ MATERIAL_PRESETS: dict[str, dict[str, MaterialProcess]] = {
         "score_halfcut": MaterialProcess("3mm 椴木板", 3.0, "score_halfcut", 20.0, 850, 0, 1000, 1, 0.0, 20),
         "vector_engrave": MaterialProcess("3mm 椴木板", 3.0, "vector_engrave", 35.0, 650, 0, 1000, 1, 0.0, 20),
         "fill_engrave": MaterialProcess("3mm 椴木板", 3.0, "fill_engrave", 40.0, 700, 0, 1000, 1, 0.0, 20),
-        "raster_engrave": MaterialProcess("3mm 椴木板", 3.0, "raster_engrave", 50.0, 600, 0, 1000, 1, 0.0, 20),
+        "raster_engrave": MaterialProcess("3mm 椴木板", 3.0, "raster_engrave", 30.0, 550, 0, 1000, 1, 0.0, 20),
     },
     "5mm 椴木/胶合板": {
         "through_cut": MaterialProcess("5mm 椴木/胶合板", 5.0, "through_cut", 10.0, 1000, 0, 1000, 2, 1.5, 30),

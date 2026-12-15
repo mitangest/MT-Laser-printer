@@ -48,10 +48,11 @@ typedef struct __attribute__((packed))
     uint16_t z_probe_ms;
     uint16_t z_probe_max_dmm;       /* 0.1 mm */
     uint16_t z_probe_retract_dmm;   /* 0.1 mm */
-    /* XY 轴双电机过流防撞保护 (0x27) */
+    /* XY 轴双电机过流防撞保护 (0x27) 与正交斜切补偿 (向后兼容旧版全零预留槽) */
     uint16_t xy_oc_ma;
     uint16_t xy_oc_ms;
-    uint16_t reserved[10];
+    int16_t  xy_skew_e5;            /* XY 正交斜切补偿 (1e-5，范围 [-10000, +10000]，旧槽为 0 自动兼容) */
+    uint16_t reserved[9];
     uint32_t crc32;                 /* 前 60 字节 IEEE CRC32 */
 } NvmThresholdRecord_t;
 

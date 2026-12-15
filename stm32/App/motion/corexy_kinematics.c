@@ -234,12 +234,37 @@ uint8_t CoreXYKin_CheckCoordDispChanged(void)
 static void CalcTargetPulses(float rel_x_mm, float rel_y_mm,
                              int32_t *out_p1, int32_t *out_p2)
 {
+    /* Klipper [skew_correction] 风格 XY 正交斜切软件补偿：
+     *   当物理机器打印件沿左下↔右上 (BD>AC) 拉长、左上内角 TL>90° 时，skew_xy = +tan(Δθ) > 0；
+     *   在 +Y 向下移动时反向叠加 +skew_xy * rel_y_mm 的 X 补偿，抵消机械平行四边形斜切。
+     *   已校准原点时严格钳位补偿后物理 X ∈ [0, COREXY_MAX_X_MM]，绝不越界撞限位。
+     */
+    float comp_rel_x = rel_x_mm;
+    if ((s_kin.skew_bypass == 0U) && (fabsf(s_kin.skew_xy) > 1e-6f))
+    {
+        comp_rel_x = rel_x_mm + (s_kin.skew_xy * rel_y_mm);
+#if (COREXY_SOFT_LIMIT_ENABLE != 0U)
+        if (s_kin.x_homed_ok != 0U)
+        {
+            float phys_x = s_kin.abs_anchor_x_mm + comp_rel_x;
+            if (phys_x < 0.0f)
+            {
+                comp_rel_x = -s_kin.abs_anchor_x_mm;
+            }
+            else if (phys_x > COREXY_MAX_X_MM)
+            {
+                comp_rel_x = COREXY_MAX_X_MM - s_kin.abs_anchor_x_mm;
+            }
+        }
+#endif
+    }
+
     /* 依据 COREXY_INVERT_X / COREXY_INVERT_Y 统一映射工作台正交位移到双电机绝对脉冲：
      * COREXY_INVERT_X=1, COREXY_INVERT_Y=0 时：
      *   右(+X): M1=-1, M2=-1 | 左(-X): M1=+1, M2=+1
      *   下(+Y): M1=-1, M2=+1 | 上(-Y): M1=+1, M2=-1
      */
-    float eff_x = (COREXY_INVERT_X != 0U) ? (-rel_x_mm) : rel_x_mm;
+    float eff_x = (COREXY_INVERT_X != 0U) ? (-comp_rel_x) : comp_rel_x;
     float eff_y = (COREXY_INVERT_Y != 0U) ? (-rel_y_mm) : rel_y_mm;
 
     uint32_t ppr1 = Emm42Motor_GetPulsesPerRev(MOTOR_1);
@@ -445,4 +470,27 @@ HAL_StatusTypeDef CoreXYKin_DualMoveAngleDeg(uint8_t dir1, float angle1_deg,
     }
 
     return ((r1 == HAL_OK) && (r2 == HAL_OK)) ? HAL_OK : HAL_ERROR;
+}
+
+void CoreXYKin_SetSkewXY(float skew_xy)
+{
+    if (!isfinite(skew_xy))
+    {
+        s_kin.skew_xy = 0.0f;
+        return;
+    }
+    float lim = (float)XY_SKEW_MAX_E5 * 1e-5f;
+    if (skew_xy > lim) skew_xy = lim;
+    if (skew_xy < -lim) skew_xy = -lim;
+    s_kin.skew_xy = skew_xy;
+}
+
+float CoreXYKin_GetSkewXY(void)
+{
+    return s_kin.skew_xy;
+}
+
+void CoreXYKin_SetSkewBypass(uint8_t bypass)
+{
+    s_kin.skew_bypass = (bypass != 0U) ? 1U : 0U;
 }

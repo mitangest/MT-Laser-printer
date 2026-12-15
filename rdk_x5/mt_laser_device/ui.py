@@ -13,9 +13,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QGridLayout, QStackedWidget, QButtonGroup, QListWidget,
     QListWidgetItem, QLineEdit, QDialog, QDialogButtonBox, QFileDialog,
     QMessageBox, QProgressBar, QPlainTextEdit, QSizePolicy, QTabWidget, QSlider,
+    QCheckBox,
 )
 from .camera_view import CameraView
-from .controller import parse_rgb_telemetry, DEFAULT_Z_CONFIG
+from .controller import (
+    parse_rgb_telemetry, DEFAULT_Z_CONFIG, DEFAULT_MOTOR_PID,
+    Z_CFG_FLOAT_DECIMALS, calc_skew_from_diagonals,
+)
 from .print_ui import MaterialHeightDialog, PrintPageWidget, RegionCalibDialog
 from .timelapse import TimelapseController
 from .wifi import NetworkManager
@@ -274,23 +278,25 @@ class Keyboard(QDialog):
 
 
 class ThresholdInputDialog(QDialog):
-    """触屏与键盘双支持的参数直接输入弹窗（含范围提示、个位微调与合法性校验）。"""
+    """触屏与键盘双支持的参数直接输入弹窗（含范围提示、个位/高精度微调与正负号支持）。"""
 
-    def __init__(self, title, value, lo, hi, unit, is_float=False, parent=None):
+    def __init__(self, title, value, lo, hi, unit, is_float=False, parent=None, decimals=1):
         super().__init__(parent)
         self.lo = float(lo)
         self.hi = float(hi)
         self.unit = unit
         self.is_float = bool(is_float)
-        self.init_value = round(float(value), 1) if self.is_float else int(round(float(value)))
+        self.decimals = int(decimals) if self.is_float else 0
+        self.allow_neg = self.lo < 0.0
+        self.init_value = round(float(value), self.decimals) if self.is_float else int(round(float(value)))
         self.parsed_value = None
 
         self.setWindowTitle(f"设置 {title}")
         self.setFixedSize(450, 512)
 
-        lo_s = f"{self.lo:.1f}" if self.is_float else str(int(self.lo))
-        hi_s = f"{self.hi:.1f}" if self.is_float else str(int(self.hi))
-        self.range_text = f"{lo_s} – {hi_s} {unit}"
+        lo_s = f"{self.lo:.{self.decimals}f}" if self.is_float else str(int(self.lo))
+        hi_s = f"{self.hi:.{self.decimals}f}" if self.is_float else str(int(self.hi))
+        self.range_text = f"{lo_s} – {hi_s}" + (f" {unit}" if unit else "")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
@@ -304,16 +310,17 @@ class ThresholdInputDialog(QDialog):
 
         edit_row = QHBoxLayout()
         edit_row.setSpacing(8)
-        init_txt = f"{self.init_value:.1f}" if self.is_float else str(int(self.init_value))
+        init_txt = f"{self.init_value:.{self.decimals}f}" if self.is_float else str(int(self.init_value))
         self.edit = QLineEdit(init_txt)
-        self.edit.setMaxLength(8)
+        self.edit.setMaxLength(10)
         self.edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.edit.setStyleSheet("font-size: 22px; font-weight: 700; padding: 6px 10px; min-height: 44px;")
         self.edit.selectAll()
         edit_row.addWidget(self.edit, 1)
-        unit_lbl = label(unit, "cardTitle")
-        unit_lbl.setMinimumWidth(42)
-        edit_row.addWidget(unit_lbl)
+        if unit:
+            unit_lbl = label(unit, "cardTitle")
+            unit_lbl.setMinimumWidth(42)
+            edit_row.addWidget(unit_lbl)
         layout.addLayout(edit_row)
 
         self.err_label = label("点击数字直接覆盖输入，或使用下方个位微调", "muted")
@@ -322,9 +329,12 @@ class ThresholdInputDialog(QDialog):
 
         quick = QHBoxLayout()
         quick.setSpacing(6)
-        deltas = [(-1.0, "−1.0"), (-0.1, "−0.1"), (0.1, "+0.1"), (1.0, "+1.0")] if self.is_float else [
-            (-10, "−10"), (-1, "−1"), (1, "+1"), (10, "+10"),
-        ]
+        if self.is_float and self.decimals >= 4:
+            deltas = [(-0.0050, "−0.005"), (-0.0010, "−0.001"), (0.0010, "+0.001"), (0.0050, "+0.005")]
+        elif self.is_float:
+            deltas = [(-1.0, "−1.0"), (-0.1, "−0.1"), (0.1, "+0.1"), (1.0, "+1.0")]
+        else:
+            deltas = [(-10, "−10"), (-1, "−1"), (1, "+1"), (10, "+10")]
         self.quick_buttons = []
         for delta, text in deltas:
             btn = button(text, lambda checked=False, d=delta: self._step(d), "numQuickBtn")
@@ -363,6 +373,10 @@ class ThresholdInputDialog(QDialog):
         cancel_btn = button("取消", self.reject)
         cancel_btn.setFocusPolicy(Qt.NoFocus)
         actions.addWidget(cancel_btn, 1)
+        if self.allow_neg:
+            sign_btn = button("±", self._toggle_sign)
+            sign_btn.setFocusPolicy(Qt.NoFocus)
+            actions.addWidget(sign_btn, 1)
         if self.is_float:
             clear_btn = button("清空", self._clear)
             clear_btn.setFocusPolicy(Qt.NoFocus)
@@ -379,13 +393,23 @@ class ThresholdInputDialog(QDialog):
         self.err_label.setText("点击数字直接覆盖输入，或使用下方个位微调")
         self.err_label.setStyleSheet("")
 
+    def _toggle_sign(self):
+        txt = self.edit.text().strip()
+        if txt.startswith("-"):
+            self.edit.setText(txt[1:])
+        elif txt:
+            self.edit.setText("-" + txt)
+        else:
+            self.edit.setText("-")
+        self._reset_hint()
+
     def _insert_char(self, ch):
         if ch == ".":
             cur = self.edit.text()
             sel = self.edit.selectedText()
             if "." in cur and "." not in sel:
                 return
-            if not cur or cur == sel:
+            if not cur or cur == sel or cur == "-":
                 self.edit.insert("0.")
                 self._reset_hint()
                 return
@@ -410,7 +434,7 @@ class ThresholdInputDialog(QDialog):
             cur = float(self.init_value)
         nxt = max(self.lo, min(self.hi, cur + delta))
         if self.is_float:
-            self.edit.setText(f"{round(nxt, 1):.1f}")
+            self.edit.setText(f"{round(nxt, self.decimals):.{self.decimals}f}")
         else:
             self.edit.setText(str(int(round(nxt))))
         self._reset_hint()
@@ -423,13 +447,13 @@ class ThresholdInputDialog(QDialog):
                 if self.is_float:
                     parsed = float(txt)
                     if math.isfinite(parsed):
-                        val = round(parsed, 1)
+                        val = round(parsed, self.decimals)
                 else:
                     if "." not in txt:
                         val = int(txt)
             except ValueError:
                 val = None
-        if val is None or val < self.lo or val > self.hi:
+        if val is None or val < self.lo - 1e-9 or val > self.hi + 1e-9:
             kind = "数值" if self.is_float else "整数"
             self.err_label.setText(f"超出范围：请输入 {self.range_text} 之间的{kind}")
             self.err_label.setStyleSheet("color: #b33d42; font-weight: 600;")
@@ -439,6 +463,192 @@ class ThresholdInputDialog(QDialog):
         self.parsed_value = val
         self.accept()
         return True
+
+
+class SkewCalibDialog(QDialog):
+    """Klipper 风格 XY 正交斜切对角线自动换算弹窗（量 AC 左上→右下 与 BD 左下→右上）。"""
+
+    def __init__(self, current_skew=0.0, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("XY 正交斜切对角线换算")
+        self.setFixedSize(480, 390)
+        self.computed_skew = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+        lay.addWidget(label("输入测试方框 / 网格的两条实测对角线 (mm)", "cardTitle"))
+        lay.addWidget(label("提示：BD > AC 表示左下↔右上拉长，软件将算出正值 SKEW 抵消。", "muted", True))
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self.ac_edit = QLineEdit("138.2")
+        self.bd_edit = QLineEdit("142.0")
+        self.w_edit = QLineEdit("")
+        self.h_edit = QLineEdit("")
+        self.w_edit.setPlaceholderText("正方形留空；矩形填宽 mm")
+        self.h_edit.setPlaceholderText("正方形留空；矩形填高 mm")
+        for ed in (self.ac_edit, self.bd_edit, self.w_edit, self.h_edit):
+            ed.setMinimumHeight(38)
+            ed.textChanged.connect(self._recalc)
+
+        grid.addWidget(label("AC（左上→右下）:", "muted"), 0, 0)
+        grid.addWidget(self.ac_edit, 0, 1)
+        grid.addWidget(label("BD（左下→右上）:", "muted"), 1, 0)
+        grid.addWidget(self.bd_edit, 1, 1)
+        grid.addWidget(label("理论宽 W（可选）:", "muted"), 2, 0)
+        grid.addWidget(self.w_edit, 2, 1)
+        grid.addWidget(label("理论高 H（可选）:", "muted"), 3, 0)
+        grid.addWidget(self.h_edit, 3, 1)
+        lay.addLayout(grid)
+
+        self.result_lbl = label("", "zLiveVal", True)
+        self.result_lbl.setMinimumHeight(44)
+        lay.addWidget(self.result_lbl)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        zero_btn = button("清零 (0.0000)", self._accept_zero)
+        cancel_btn = button("取消", self.reject)
+        self.ok_btn = button("填入补偿值", self._accept_calc, "primary")
+        btns.addWidget(zero_btn)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(self.ok_btn, 1)
+        lay.addLayout(btns)
+        self._recalc()
+
+    def _recalc(self):
+        try:
+            ac = float(self.ac_edit.text().strip())
+            bd = float(self.bd_edit.text().strip())
+            wt = self.w_edit.text().strip()
+            ht = self.h_edit.text().strip()
+            w = float(wt) if wt else None
+            h = float(ht) if ht else None
+            if (w is None) != (h is None):
+                raise ValueError("矩形模式需同时填写理论宽 W 与高 H，正方形请同时留空")
+            skew, deg = calc_skew_from_diagonals(ac, bd, w, h)
+            self.computed_skew = skew
+            self.result_lbl.setText(f"计算结果：SKEW = {skew:+.4f}（偏角 {deg:+.2f}°）\n填入后请点击「保存并应用」写入 Flash。")
+            self.result_lbl.setStyleSheet("color: #136954; font-weight: 700;")
+            self.ok_btn.setEnabled(True)
+        except Exception as exc:
+            self.computed_skew = None
+            self.result_lbl.setText(f"无法计算：{exc}")
+            self.result_lbl.setStyleSheet("color: #b33d42; font-weight: 600;")
+            self.ok_btn.setEnabled(False)
+
+    def _accept_zero(self):
+        self.computed_skew = 0.0
+        self.accept()
+
+    def _accept_calc(self):
+        if self.computed_skew is not None:
+            self.accept()
+
+
+class MotorPidDialog(QDialog):
+    """XY 双电机 Emm42 V5.0 细分核验与位置环 PID 弹性皮带阻尼调优弹窗。"""
+
+    def __init__(self, controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self.setWindowTitle("XY 电机位置环阻尼 (Emm42 PID)")
+        self.setFixedSize(520, 440)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+        lay.addWidget(label("Emm42 V5.0 双电机位置环 PID（缓解弹性皮带巡航波浪）", "cardTitle"))
+
+        self.live_lbl = label("正在读取 M1/M2 当前细分与 PID…", "zHintBox", True)
+        self.live_lbl.setMinimumHeight(56)
+        lay.addWidget(self.live_lbl)
+
+        presets = QHBoxLayout()
+        presets.setSpacing(6)
+        presets.addWidget(button("皮带阻尼(推荐)", lambda: self._fill_pid(30000, 50, 45000)))
+        presets.addWidget(button("柔和低增益", lambda: self._fill_pid(22000, 40, 38000)))
+        presets.addWidget(button("出厂默认", lambda: self._fill_pid(62000, 100, 62000)))
+        lay.addLayout(presets)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        self.kp_edit = QLineEdit("30000")
+        self.ki_edit = QLineEdit("50")
+        self.kd_edit = QLineEdit("45000")
+        for ed in (self.kp_edit, self.ki_edit, self.kd_edit):
+            ed.setMinimumHeight(36)
+        grid.addWidget(label("Kp (刚性 1000–200000):", "muted"), 0, 0)
+        grid.addWidget(self.kp_edit, 0, 1)
+        grid.addWidget(label("Ki (积分 0–10000):", "muted"), 1, 0)
+        grid.addWidget(self.ki_edit, 1, 1)
+        grid.addWidget(label("Kd (阻尼 1000–200000):", "muted"), 2, 0)
+        grid.addWidget(self.kd_edit, 2, 1)
+        lay.addLayout(grid)
+
+        self.save_chk = QCheckBox("写入电机内部 Flash（掉电保留；建议先不勾选测试效果）")
+        self.save_chk.setChecked(False)
+        lay.addWidget(self.save_chk)
+
+        self.msg_lbl = label("提示：默认仅写入电机 RAM，断电自动恢复出厂值，零风险。", "muted", True)
+        lay.addWidget(self.msg_lbl)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        read_btn = button("重新读取", self._read_now)
+        apply_btn = button("下发到 XY 电机", self._apply_now, "primary")
+        close_btn = button("关闭", self.accept)
+        btns.addWidget(read_btn)
+        btns.addWidget(apply_btn, 1)
+        btns.addWidget(close_btn)
+        lay.addLayout(btns)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(150)
+        self._poll_timer.timeout.connect(self._sync_live)
+        self._poll_timer.start()
+        self._sync_live()
+        self._read_now()
+
+    def _fill_pid(self, kp, ki, kd):
+        self.kp_edit.setText(str(kp))
+        self.ki_edit.setText(str(ki))
+        self.kd_edit.setText(str(kd))
+
+    def _read_now(self):
+        ok = self.controller.query_motor_pid()
+        if not ok:
+            self.msg_lbl.setText(self.controller.snapshot().get("message") or "当前不可读取 PID")
+
+    def _apply_now(self):
+        try:
+            kp = int(self.kp_edit.text().strip())
+            ki = int(self.ki_edit.text().strip())
+            kd = int(self.kd_edit.text().strip())
+        except ValueError:
+            self.msg_lbl.setText("请输入整数 Kp / Ki / Kd")
+            return
+        ok = self.controller.set_motor_pid(kp, ki, kd, save=self.save_chk.isChecked(), target="XY")
+        if ok:
+            mode = "并写入 Flash" if self.save_chk.isChecked() else "（临时生效）"
+            self.msg_lbl.setText(f"已下发 Kp={kp}, Ki={ki}, Kd={kd} {mode}")
+        else:
+            self.msg_lbl.setText(self.controller.snapshot().get("message") or "下发失败")
+
+    def _sync_live(self):
+        snap = self.controller.snapshot()
+        mp = snap.get("motor_pid") or DEFAULT_MOTOR_PID
+        m1_ok = mp.get("M1V", 0) != 0
+        m2_ok = mp.get("M2V", 0) != 0
+        m1_s = f"{mp['M1KP']}/{mp['M1KI']}/{mp['M1KD']}" if m1_ok else "未读取"
+        m2_s = f"{mp['M2KP']}/{mp['M2KI']}/{mp['M2KD']}" if m2_ok else "未读取"
+        self.live_lbl.setText(
+            f"M1（{mp.get('M1MS', 64)} 细分）：Kp/Ki/Kd = {m1_s}\n"
+            f"M2（{mp.get('M2MS', 64)} 细分）：Kp/Ki/Kd = {m2_s}"
+        )
 
 
 class ChoiceDialog(QDialog):
@@ -902,6 +1112,7 @@ class MainWindow(QMainWindow):
             "PMAX": (5.0, 300.0, "mm", True),
             "XYMA": (50, 1000, "mA", False),
             "XYMS": (1, 200, "ms", False),
+            "SKEW": (-0.1000, 0.1000, "", True),
         }
         self.z_cfg_values = dict(DEFAULT_Z_CONFIG)
         if isinstance(saved_thresholds, dict):
@@ -909,7 +1120,8 @@ class MainWindow(QMainWindow):
                 if k in self.z_cfg_specs and isinstance(v, (int, float)) and not isinstance(v, bool):
                     lo, hi, _u, is_f = self.z_cfg_specs[k]
                     clamped = max(lo, min(hi, float(v)))
-                    self.z_cfg_values[k] = round(clamped, 1) if is_f else int(round(clamped))
+                    dec = Z_CFG_FLOAT_DECIMALS.get(k, 1)
+                    self.z_cfg_values[k] = round(clamped, dec) if is_f else int(round(clamped))
         self.z_cfg_values.update(init_snap.get("z_config") or {})
         self.z_cfg_seq = init_snap.get("z_config_seq", 0)
         self.z_cfg_dirty = False
@@ -1276,11 +1488,21 @@ class MainWindow(QMainWindow):
         xy_card, xy_lay = card()
         xy_lay.setContentsMargins(10, 8, 10, 8)
         xy_lay.setSpacing(5)
-        xy_lay.addWidget(label("XY 过流防撞（双电机）", "zCardTitle"))
+        xy_lay.addWidget(label("XY 防撞与正交校准", "zCardTitle"))
         self._add_threshold_stepper(xy_lay, "XYMA", "过流电流", 50, 1000, 1, "mA", False)
         self._add_threshold_stepper(xy_lay, "XYMS", "确认时间", 1, 200, 1, "ms", False)
+        self._add_threshold_stepper(xy_lay, "SKEW", "正交斜切", -0.1000, 0.1000, 0.0010, "", True)
+        xy_tools = QHBoxLayout()
+        xy_tools.setSpacing(6)
+        self.skew_calc_btn = button("对角线换算", self._open_skew_calc_dialog)
+        self.motor_pid_btn = button("电机阻尼PID", self._open_motor_pid_dialog)
+        for b in (self.skew_calc_btn, self.motor_pid_btn):
+            b.setFixedHeight(34)
+        xy_tools.addWidget(self.skew_calc_btn, 1)
+        xy_tools.addWidget(self.motor_pid_btn, 1)
+        xy_lay.addLayout(xy_tools)
         self.xy_cfg_status_box = label(
-            "点击数值可直接输入，± 按个位微调。\n撞框即关光急停，参数存 Flash 不丢。",
+            "正值 SKEW 抵消左下↔右上拉长；参数存 Flash 不丢。",
             "zHintBox",
             True,
         )
@@ -1583,13 +1805,15 @@ class MainWindow(QMainWindow):
     def _nudge_z_cfg(self, key, delta, lo, hi, is_float):
         cur = float(self.z_cfg_values.get(key, lo))
         nxt = max(lo, min(hi, cur + delta))
-        self.z_cfg_values[key] = round(nxt, 1) if is_float else int(round(nxt))
+        dec = Z_CFG_FLOAT_DECIMALS.get(key, 1)
+        self.z_cfg_values[key] = round(nxt, dec) if is_float else int(round(nxt))
         self.z_cfg_dirty = True
         self._sync_z_cfg_labels()
 
     def _edit_z_cfg_direct(self, key, title, lo, hi, unit, is_float):
         cur = self.z_cfg_values.get(key, lo)
-        dialog = ThresholdInputDialog(title, cur, lo, hi, unit, is_float, self)
+        dec = Z_CFG_FLOAT_DECIMALS.get(key, 1)
+        dialog = ThresholdInputDialog(title, cur, lo, hi, unit, is_float, self, decimals=dec)
         accepted = dialog.exec() == QDialog.Accepted and dialog.parsed_value is not None
         value = dialog.parsed_value
         dialog.deleteLater()
@@ -1600,10 +1824,33 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def _open_skew_calc_dialog(self):
+        cur = float(self.z_cfg_values.get("SKEW", 0.0))
+        dlg = SkewCalibDialog(cur, self)
+        accepted = dlg.exec() == QDialog.Accepted and dlg.computed_skew is not None
+        val = dlg.computed_skew
+        dlg.deleteLater()
+        if accepted:
+            self.z_cfg_values["SKEW"] = round(float(val), 4)
+            self.z_cfg_dirty = True
+            self._sync_z_cfg_labels()
+            return True
+        return False
+
+    def _open_motor_pid_dialog(self):
+        dlg = MotorPidDialog(self.controller, self)
+        dlg.exec()
+        dlg.deleteLater()
+
     def _sync_z_cfg_labels(self):
         for key, (lbl, unit, is_float) in self.z_cfg_labels.items():
             val = self.z_cfg_values.get(key, 0)
-            lbl.setText(f"{float(val):.1f} {unit}" if is_float else f"{int(round(val))} {unit}")
+            if is_float:
+                dec = Z_CFG_FLOAT_DECIMALS.get(key, 1)
+                txt = f"{float(val):+.{dec}f}" if key == "SKEW" else f"{float(val):.{dec}f}"
+                lbl.setText(f"{txt} {unit}".strip())
+            else:
+                lbl.setText(f"{int(round(val))} {unit}".strip())
         if hasattr(self, "z_cfg_apply_btn"):
             self.z_cfg_apply_btn.setText("保存并应用*" if self.z_cfg_dirty else "保存并应用")
 
@@ -1615,8 +1862,9 @@ class MainWindow(QMainWindow):
     def apply_z_config(self):
         snap = self.controller.snapshot()
         has_xy_oc = snap["info"].get("XY_OC") == "1"
+        has_skew = snap["info"].get("SKEW") == "1"
         payload = {k: self.z_cfg_values[k] for k in self.z_cfg_specs
-                   if has_xy_oc or k not in ("XYMA", "XYMS")}
+                   if (has_xy_oc or k not in ("XYMA", "XYMS")) and (has_skew or k != "SKEW")}
         ok = self.controller.set_z_config(**payload)
         if ok:
             self.z_cfg_dirty = False
@@ -2240,6 +2488,9 @@ class MainWindow(QMainWindow):
         self.z_cfg_apply_btn.setEnabled(allowed and idle and has_z_cur)
         self.z_cfg_home_btn.setEnabled(allowed and idle and has_z_cur)
         self.z_cfg_probe_btn.setEnabled(allowed and idle and has_z_cur)
+        has_mpid = state["info"].get("MPID") == "1"
+        if hasattr(self, "motor_pid_btn"):
+            self.motor_pid_btn.setEnabled(allowed and idle and has_mpid)
         self.goto_button.setEnabled(allowed and idle and tel.get("ORG") == "1")
         if ready and (has_laser or has_fan):
             self.laser_fan_status.setText(f"激光 {laser_permille / 10:.1f}% · 风扇 {'开' if fan_on else '关'}")

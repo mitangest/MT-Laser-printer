@@ -19,7 +19,11 @@ def _clean_thresholds(raw):
             continue
         if not math.isfinite(v):
             continue
-        cleaned[k.upper()] = round(float(v), 1) if isinstance(v, float) else int(v)
+        ku = k.upper()
+        if isinstance(v, float):
+            cleaned[ku] = round(float(v), 4 if ku == "SKEW" else 1)
+        else:
+            cleaned[ku] = int(v)
     return cleaned
 
 

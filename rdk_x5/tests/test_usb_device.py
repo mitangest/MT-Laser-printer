@@ -59,9 +59,11 @@ class Port:
         if command == "HELLO":
             extra = ",PROTO=3,WINDOW=1"
         elif command == "INFO":
-            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0"
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0,SKEW=1,MPID=1"
         elif command == "Z_CFG" or command.startswith("Z_CFG="):
-            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1"
+            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1,SKEW=0.0280"
+        elif command == "MPID" or command.startswith("MPID="):
+            extra = ",M1MS=64,M2MS=64,M1V=1,M1KP=30000,M1KI=50,M1KD=45000,M2V=1,M2KP=30000,M2KI=50,M2KD=45000"
         op = command.split("=", 1)[0]
         self.data += frame(f"ACK,{seq},{op}{extra}")
         self.data += frame("TEL,X=10,Y=20,ZT=0,ZM=0.0,EN=1,ORG=1,XH=1,YH=1,XL=0,YL=0,STATE=IDLE,ZS=IDLE,ZH=0,ZC=345,ZP=NA,M1C=120,M2C=115,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE,TEMP=24.6")
@@ -178,7 +180,8 @@ class ControllerTests(unittest.TestCase):
         self.controller.connected_at = self.clock()
         self.controller._update(connection="ready",
                                 info={"LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
-                                      "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0"},
+                                      "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0",
+                                      "SKEW": "1", "MPID": "1"},
                                 telemetry={"ORG": "1", "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                            "STATE": "IDLE", "ZS": "IDLE", "ZM": "0.0", "ZH": "0",
                                            "ZC": "345", "ZP": "NA", "M1C": "120", "M2C": "115",
@@ -517,9 +520,25 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(snap["z_config"]["XYMS"], 63)
         self.assertEqual(snap["z_config"]["NVM"], 1)
         self.assertEqual(snap["z_config"]["PRET"], 3.0)
-        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17))
+        self.assertAlmostEqual(snap["z_config"]["SKEW"], 0.0280, places=4)
+        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17, SKEW=0.028))
         self.controller._cycle()
-        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17")
+        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17,SKEW=0.0280")
+        self.assertFalse(self.controller.set_z_config(SKEW=0.15))
+        self.assertFalse(self.controller.set_z_config(SKEW=-0.12))
+        # 验证对角线换算公式与 MPID 读写
+        from mt_laser_device.controller import calc_skew_from_diagonals
+        sk_sq, deg_sq = calc_skew_from_diagonals(138.22, 142.00)
+        self.assertAlmostEqual(sk_sq, 0.0270, places=3)
+        self.assertGreater(deg_sq, 1.4)
+        self.assertTrue(self.controller.query_motor_pid())
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "MPID")
+        self.assertEqual(self.controller.snapshot()["motor_pid"]["M1KP"], 30000)
+        self.assertTrue(self.controller.set_motor_pid(30000, 50, 45000, save=False, target="XY"))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "MPID=KP=30000,KI=50,KD=45000,SAVE=0,M=XY")
+        self.assertFalse(self.controller.set_motor_pid(500, 50, 45000))
         self.assertFalse(self.controller.set_z_config(HMA=49))
         self.assertFalse(self.controller.set_z_config(HMA=1001))
         self.assertFalse(self.controller.set_z_config(PMA=49))

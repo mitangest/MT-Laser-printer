@@ -28,6 +28,8 @@ typedef struct
     uint8_t  x_homed_ok;
     uint8_t  y_homed_ok;
     uint8_t  origin_valid;
+    float    skew_xy;        /* XY 正交斜切补偿系数 tan(Δθ)，正值抵消左下↔右上 BD>AC 拉长 */
+    uint8_t  skew_bypass;    /* 1=回零寻限位期间临时旁路斜切补偿，避免单轴寻零误触另一轴限位 */
 } CoreXYKinState_t;
 
 void CoreXYKin_Init(void);
@@ -71,6 +73,11 @@ uint32_t CoreXYKin_GetLastTxMs(void);
 HAL_StatusTypeDef CoreXYKin_DualMoveAngleDeg(uint8_t dir1, float angle1_deg,
                                              uint8_t dir2, float angle2_deg,
                                              uint16_t rpm, uint8_t acc);
+
+/* XY 正交斜切补偿参数读写与回零旁路控制 */
+void  CoreXYKin_SetSkewXY(float skew_xy);
+float CoreXYKin_GetSkewXY(void);
+void  CoreXYKin_SetSkewBypass(uint8_t bypass);
 
 #ifdef __cplusplus
 }

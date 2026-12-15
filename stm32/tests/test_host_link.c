@@ -154,11 +154,33 @@ HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg) {
 void Motion_GetXYOvercurrentConfig(XYOvercurrentConfig_t *out_cfg) { if (out_cfg) *out_cfg = xy_oc_cfg; }
 uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg) {
     return (cfg && cfg->oc_ma >= XY_OC_MIN_MA && cfg->oc_ma <= XY_OC_MAX_MA &&
-            cfg->oc_ms >= XY_OC_MIN_MS && cfg->oc_ms <= XY_OC_MAX_MS) ? 1U : 0U;
+            cfg->oc_ms >= XY_OC_MIN_MS && cfg->oc_ms <= XY_OC_MAX_MS &&
+            cfg->skew_e5 >= XY_SKEW_MIN_E5 && cfg->skew_e5 <= XY_SKEW_MAX_E5) ? 1U : 0U;
 }
 HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg) {
     if (!Motion_ValidateXYOvercurrentConfig(cfg)) return HAL_ERROR;
     xy_oc_cfg = *cfg;
+    return HAL_OK;
+}
+static MotorPidSnapshot_t stub_pid = {
+    .m1_microsteps = 64U, .m2_microsteps = 64U,
+    .m1_pid_valid = 1U, .m1_kp = 62000UL, .m1_ki = 100UL, .m1_kd = 62000UL,
+    .m2_pid_valid = 1U, .m2_kp = 62000UL, .m2_ki = 100UL, .m2_kd = 62000UL
+};
+static uint8_t stub_pid_last_mask = 0U, stub_pid_last_save = 0U;
+HAL_StatusTypeDef Motion_ReadXYPid(MotorPidSnapshot_t *out) {
+    if (!out) return HAL_ERROR;
+    *out = stub_pid;
+    return HAL_OK;
+}
+HAL_StatusTypeDef Motion_SetXYPid(uint8_t mask, uint8_t save_flash,
+                                  uint32_t kp, uint32_t ki, uint32_t kd,
+                                  MotorPidSnapshot_t *out) {
+    stub_pid_last_mask = mask;
+    stub_pid_last_save = save_flash;
+    if (mask & 1U) { stub_pid.m1_kp = kp; stub_pid.m1_ki = ki; stub_pid.m1_kd = kd; }
+    if (mask & 2U) { stub_pid.m2_kp = kp; stub_pid.m2_ki = ki; stub_pid.m2_kd = kd; }
+    if (out) *out = stub_pid;
     return HAL_OK;
 }
 uint8_t AppNvm_HasValidRecord(void) { return nvm_valid_flag; }
@@ -284,26 +306,30 @@ int main(void) {
     clear_output(); send_command(44,"Z_HOME"); assert(strstr(output,"ACK,44,Z_HOME,RPM=40,MA=300,MS=60") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
     clear_output(); send_command(45,"LASER=250"); assert(laser_duty==250);
     clear_output(); send_command(46,"Z_PROBE"); assert(strstr(output,"ACK,46,Z_PROBE,RPM=25,MA=250,MS=60,RET=2.0") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_PROBE);
-    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0"));
-    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1") && nvm_save_calls==1);
+    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000"));
+    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199,SKEW=0.0280"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1,SKEW=0.0280") && nvm_save_calls==1);
     clear_output(); send_command(49,"Z_CFG=HMA=1001"); assert(strstr(output,"NAK,49,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(50,"Z_CFG=XYMA=49"); assert(strstr(output,"NAK,50,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(51,"Z_CFG=XYMS=201"); assert(strstr(output,"NAK,51,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(52,"Z_CFG=HMS=0"); assert(strstr(output,"NAK,52,Z_CFG,3,Z_CFG_RANGE"));
-    clear_output(); send_command(53,"Z_CFG=HRPM=65576"); assert(strstr(output,"NAK,53,Z_CFG,3,Z_CFG_RANGE"));
+    clear_output(); send_command(53,"Z_CFG=SKEW=0.1500"); assert(strstr(output,"NAK,53,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(54,"Z_CFG=BADKEY=10"); assert(strstr(output,"NAK,54,Z_CFG,3,UNKNOWN_Z_KEY"));
-    clear_output(); send_command(55,"HOME=XYZ"); assert(strstr(output,"ACK,55,HOME,AXES=XYZ") && laser_duty==0 && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XYZ);
-    clear_output(); send_command(56,"HOME"); assert(strstr(output,"ACK,56,HOME,AXES=XYZ") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XYZ);
-    clear_output(); send_command(57,"HOME=XY"); assert(strstr(output,"ACK,57,HOME,AXES=XY") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
-    clear_output(); send_command(58,"HOME=X"); assert(strstr(output,"ACK,58,HOME,AXES=X") && last_motion.param_u8==HOME_AXES_X);
-    clear_output(); send_command(59,"LASER=300"); assert(laser_duty==300 && fan_state==1);
+    clear_output(); send_command(55,"Z_CFG=SKEW=-0.0150"); assert(strstr(output,"ACK,55,Z_CFG,") && strstr(output,"SKEW=-0.0150") && xy_oc_cfg.skew_e5==-1500);
+    clear_output(); send_command(56,"MPID"); assert(strstr(output,"ACK,56,MPID,M1MS=64,M2MS=64,M1V=1,M1KP=62000,M1KI=100,M1KD=62000,M2V=1,M2KP=62000,M2KI=100,M2KD=62000"));
+    clear_output(); send_command(57,"MPID=KP=30000,KI=50,KD=45000,SAVE=0,M=XY"); assert(strstr(output,"ACK,57,MPID,") && strstr(output,"M1KP=30000,M1KI=50,M1KD=45000") && stub_pid_last_mask==3U && stub_pid_last_save==0U);
+    clear_output(); send_command(58,"MPID=KP=500,KI=50,KD=45000"); assert(strstr(output,"NAK,58,MPID,3,MPID_RANGE"));
+    clear_output(); send_command(59,"HOME=XYZ"); assert(strstr(output,"ACK,59,HOME,AXES=XYZ") && laser_duty==0 && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XYZ);
+    clear_output(); send_command(60,"HOME"); assert(strstr(output,"ACK,60,HOME,AXES=XYZ") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XYZ);
+    clear_output(); send_command(61,"HOME=XY"); assert(strstr(output,"ACK,61,HOME,AXES=XY") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XY);
+    clear_output(); send_command(62,"HOME=X"); assert(strstr(output,"ACK,62,HOME,AXES=X") && last_motion.param_u8==HOME_AXES_X);
+    clear_output(); send_command(63,"LASER=300"); assert(laser_duty==300 && fan_state==1);
     tick+=1000; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
     {
         AppRgbSnapshot_t rs;
         AppRgb_GetSnapshot(&rs);
         assert(rs.estop_latched==1U);
     }
-    send_command(60,"HELLO"); send_command(61,"FAN=1"); send_command(62,"LASER=150");
+    send_command(64,"HELLO"); send_command(65,"FAN=1"); send_command(66,"LASER=150");
     assert(laser_duty==150 && fan_state==1);
     disconnect_event=1; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
 

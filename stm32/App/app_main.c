@@ -77,10 +77,14 @@ void App_Init(void)
         }
     }
 
-    /* 4. 预读三路电机真实细分配置 */
+    /* 4. 预读三路电机真实细分配置及 XY 双电机位置环 PID */
     (void)Emm42Motor_ReadConfig(MOTOR_1);
     (void)Emm42Motor_ReadConfig(MOTOR_2);
     (void)Emm42Motor_ReadConfig(MOTOR_3);
+    HAL_Delay(15U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+    (void)Emm42Motor_ReadPid(MOTOR_1);
+    (void)Emm42Motor_ReadPid(MOTOR_2);
     HAL_Delay(15U);
     Emm42Motor_ProcessAllRx(HAL_GetTick());
 

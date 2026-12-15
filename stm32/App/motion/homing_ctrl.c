@@ -173,6 +173,7 @@ static void FailHoming(const char *reason)
     s_home.phase          = HOME_ST_IDLE;
     s_home.cur_axis       = HOME_AXIS_NONE;
     s_home.stage_cmd_sent = 0U;
+    CoreXYKin_SetSkewBypass(0U);
     HookEvent("HOME_FAIL", reason);
     HookUrgent();
 }
@@ -181,6 +182,7 @@ static void BeginAxis(HomeAxisId_t axis, uint32_t now)
 {
     (void)now;
     CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
+    CoreXYKin_SetSkewBypass(1U);
     s_home.cur_axis        = axis;
     s_home.stage_cmd_sent  = 0U;
     s_home.stage_ack_ok    = 0U;
@@ -393,6 +395,7 @@ static void CompleteCurrentAxis(uint32_t now)
     s_home.phase          = HOME_ST_IDLE;
     s_home.cur_axis       = HOME_AXIS_NONE;
     s_home.stage_cmd_sent = 0U;
+    CoreXYKin_SetSkewBypass(0U);
     HookSetRpm(0U);
 
     const char *detail = (s_home.req_axes == HOME_AXES_X) ? "X" :
@@ -653,6 +656,7 @@ void Homing_Update(uint32_t now)
     default:
         s_home.active = 0U;
         s_home.phase  = HOME_ST_IDLE;
+        CoreXYKin_SetSkewBypass(0U);
         return;
     }
 }
@@ -692,6 +696,7 @@ void Homing_Abort(uint8_t emit_event, const char *reason)
     s_home.phase          = HOME_ST_IDLE;
     s_home.cur_axis       = HOME_AXIS_NONE;
     s_home.stage_cmd_sent = 0U;
+    CoreXYKin_SetSkewBypass(0U);
     HookSetRpm(0U);
     if (emit_event != 0U)
     {

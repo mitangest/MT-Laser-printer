@@ -405,6 +405,20 @@ class SlicerTests(unittest.TestCase):
             self.assertFalse(loaded_meta["timelapse"]["enabled"])
             self.assertEqual(len(loaded_segs), meta["total_segments"])
 
+    def test_raster_rows_unidirectional_and_6mm_default_overscan(self):
+        from PIL import Image
+        from pc_client.slicer.raster_slicer import slice_raster_rows, DEFAULT_OVERSCAN_MM
+
+        self.assertAlmostEqual(DEFAULT_OVERSCAN_MM, 6.0, places=2)
+        img = Image.new("L", (40, 20), color=60)
+        bi_rows, bi_cfg = slice_raster_rows(img, 10.0, 10.0, 20.0, 10.0, line_interval_mm=0.5, bidirectional=True)
+        uni_rows, uni_cfg = slice_raster_rows(img, 10.0, 10.0, 20.0, 10.0, line_interval_mm=0.5, bidirectional=False)
+        self.assertGreater(len(bi_rows), 4)
+        self.assertEqual(len(bi_rows), len(uni_rows))
+        self.assertEqual({r.direction for r in bi_rows}, {0, 1})
+        self.assertEqual({r.direction for r in uni_rows}, {0})
+        self.assertAlmostEqual(uni_cfg["overscan_mm"], 6.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
