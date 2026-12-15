@@ -460,7 +460,7 @@ class PcMainWindow(QMainWindow):
         self.design_name = f"40W_测试网格_{mat}"
         self.canvas.set_design_paths(paths, reset_transform=True)
         self._set_status_msg(
-            f"已生成测试网格（{mat}）：功率 {p_str}‰ × 速度 {s_str} mm/s（共 {len(paths)} 条路径）"
+            f"已生成测试网格（{mat}）：左→右功率 {p_str}‰ ｜ 上→下速度 {s_str} mm/s（右上最慢最强，左下最快最弱）"
         )
 
     def _build_current_layers(self) -> list[SliceLayerSpec]:

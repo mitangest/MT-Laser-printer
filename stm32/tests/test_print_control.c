@@ -381,9 +381,10 @@ int main(void)
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 4U);
     assert(g_laser_permille == 0U && g_fan_en == 1U && g_z_goto_calls == 1U);
-    /* 核心防抖断言：3 段 XY 直线/空移仅发射 3 次单次长目标 0xFD，切割段用 VEC_ACC、空移段用柔和 RAPID_ACC */
+    /* 核心防抖断言：3 段 XY 直线/空移仅发射 3 次单次长目标 0xFD，40 mm/s 切割段自动选用 ZV 零振 acc (~223)，纯 X 空移用柔和 RAPID_ACC */
     assert(g_move_curve_calls == 3U && g_move_xy_calls == 0U && g_curve_rec_cnt == 3U);
-    assert(g_curve_accs[0] == PRINT_VEC_CURVE_ACC && g_curve_accs[1] == PRINT_VEC_CURVE_ACC);
+    assert(g_curve_accs[0] >= 218U && g_curve_accs[0] <= 228U);
+    assert(g_curve_accs[1] >= 218U && g_curve_accs[1] <= 228U);
     assert(g_curve_accs[2] == PRINT_RAPID_CURVE_ACC);
     assert(fabsf(g_cur_z_mm - (-12.5f)) < 0.01f);
     assert(max_cruise_pwm >= 750U && min_corner_pwm >= 160U && min_corner_pwm < 500U);
@@ -552,7 +553,9 @@ int main(void)
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 2U);
     assert(g_move_curve_calls == 2U && g_poll_flags_calls >= 1U);
-    assert(g_curve_accs[0] == PRINT_RAPID_CURVE_ACC && g_curve_accs[1] == PRINT_VEC_CURVE_ACC);
+    /* 含 Y 空移与 40 mm/s 切割均启用连续时间 ZV 零振动 acc 整形（t_acc ≈ 100 ms，避开 50 ms 半周期峰） */
+    assert(g_curve_accs[0] >= 200U && g_curve_accs[0] <= 232U);
+    assert(g_curve_accs[1] >= 218U && g_curve_accs[1] <= 228U);
     /* 含显著 Y 空移 (dy=10 mm >= 0.8 mm) 必须触发 100 ms Y 向阻尼稳定窗，且前 2 ms UART 对齐期间严禁出光 */
     assert(rapid_done_ms > 0U && first_laser_on_ms >= rapid_done_ms + PRINT_RAPID_Y_SETTLE_MS);
     assert(g_isr_trace_cnt >= PRINT_UART_ALIGN_MS);
@@ -563,14 +566,16 @@ int main(void)
     assert(g_isr_laser_writes > 400U); /* 1 kHz ISR 精确驱动单次曲线调光 */
     assert(g_laser_permille == 0U);
 
-    /* 9. 纯 Y 高速空移限速 + 0x27 让道标志 IsSingleShotMoving + 恒定线能量密度 M4 (min_power=0) 验证 */
+    /* 9. 纯 Y 高速空移限速 + ZV 零振 acc + 高速竖边拐角 100 ms Y 阻尼窗 + FluidNC 二极管起辉死区线性化验证 */
     reset_env();
-    PrintJob_t job_m4 = { .job_id = 70U, .total_segments = 2U };
+    PrintJob_t job_m4 = { .job_id = 70U, .total_segments = 3U };
     assert(PrintControl_Begin(&job_m4) == PRINT_RESULT_OK);
     assert(PrintControl_SetMinPower(0U) == PRINT_RESULT_OK);
-    PrintSegment_t y_rap = make_seg(70U, 1U, 0, 10000, 0, 80000U, 0U, 1U);     /* 纯 Y 80 mm/s 空移，应柔和限速至 <=45 mm/s */
-    PrintSegment_t x_cut = make_seg(70U, 2U, 10000, 10000, 0, 40000U, 800U, 1U); /* X 10 mm 雕刻 @ 40 mm/s, 800‰ */
+    PrintSegment_t y_rap = make_seg(70U, 1U, 0, 10000, 0, 80000U, 0U, 1U);       /* 纯 Y 80 mm/s 空移 -> 柔和限速 <=45 mm/s + ZV acc */
+    PrintSegment_t y_cut = make_seg(70U, 2U, 0, 20000, 0, 40000U, 800U, 1U);     /* 高速竖边 ON(0,+10mm) @ 40 mm/s -> ZV acc=223 (t_acc=99 ms) */
+    PrintSegment_t x_cut = make_seg(70U, 3U, 10000, 20000, 0, 40000U, 200U, 1U); /* 90° 拐角底边 @ 40 mm/s, 200‰ -> 应等 100 ms 阻尼 + 二极管死区线性化 */
     assert(PrintControl_Submit(&y_rap) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&y_cut) == PRINT_RESULT_OK);
     assert(PrintControl_Submit(&x_cut) == PRINT_RESULT_OK);
     assert(PrintControl_FinishInput(70U) == PRINT_RESULT_OK);
     assert(PrintControl_Start(70U) == PRINT_RESULT_OK);
@@ -578,9 +583,11 @@ int main(void)
     now = 7000U;
     uint8_t saw_ss_moving = 0U;
     uint8_t saw_settle_not_moving = 0U;
+    uint32_t y_cut_done_ms = 0U;
+    uint32_t x_cut_first_on_ms = 0U;
     uint16_t low_speed_pwm = 1000U;
     uint16_t cruise_pwm = 0U;
-    for (unsigned step = 0U; step < 200U; step++)
+    for (unsigned step = 0U; step < 300U; step++)
     {
         tick_10ms_with_isr(&now, 1U);
         PrintControl_GetStatus(&st);
@@ -592,11 +599,19 @@ int main(void)
         {
             saw_settle_not_moving = 1U;
         }
-        if ((st.completed_segment_id == 1U) && (g_cur_x_mm > 0.1f) && (g_cur_x_mm < 0.8f) && (g_laser_permille > 0U))
+        if ((st.completed_segment_id == 2U) && (y_cut_done_ms == 0U))
+        {
+            y_cut_done_ms = now;
+        }
+        if ((st.completed_segment_id == 2U) && (g_laser_permille > 0U) && (x_cut_first_on_ms == 0U))
+        {
+            x_cut_first_on_ms = now;
+        }
+        if ((st.completed_segment_id == 2U) && (g_cur_x_mm > 0.1f) && (g_cur_x_mm < 1.2f) && (g_laser_permille > 0U))
         {
             if (g_laser_permille < low_speed_pwm) low_speed_pwm = g_laser_permille;
         }
-        if ((st.completed_segment_id == 1U) && (g_cur_x_mm > 3.5f) && (g_cur_x_mm < 6.5f))
+        if ((st.completed_segment_id == 2U) && (g_cur_x_mm > 4.0f) && (g_cur_x_mm < 6.0f))
         {
             if (g_laser_permille > cruise_pwm) cruise_pwm = g_laser_permille;
         }
@@ -604,12 +619,16 @@ int main(void)
     }
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED);
-    /* 纯 Y 80 mm/s 空移被柔和限速至 <=45 mm/s (<=68 RPM) 且采用 RAPID_ACC */
-    assert(g_curve_rec_cnt == 2U && g_curve_accs[0] == PRINT_RAPID_CURVE_ACC && g_curve_rpms[0] <= 70U);
+    /* 1. 纯 Y 80 mm/s 空移被柔和限速至 <=45 mm/s (<=68 RPM) 且 40 mm/s 竖边/横边均选用 ZV 零振 acc (t_acc≈99 ms) */
+    assert(g_curve_rec_cnt == 3U && g_curve_rpms[0] <= 70U);
+    assert(g_curve_accs[1] >= 220U && g_curve_accs[1] <= 226U);
+    assert(g_curve_accs[2] >= 220U && g_curve_accs[2] <= 226U);
+    /* 2. 高速竖边 (40 mm/s) 90° 拐角转底边同样触发 100 ms Y 阻尼窗 */
+    assert(y_cut_done_ms > 0U && x_cut_first_on_ms >= y_cut_done_ms + PRINT_RAPID_Y_SETTLE_MS);
     assert(saw_ss_moving == 1U && saw_settle_not_moving == 1U);
-    /* M4 恒定线能量密度：低速起步段功率严格按速度比例降至巡航一半以下，巡航段达到满指令功率 */
-    assert(cruise_pwm >= 780U && low_speed_pwm > 0U && low_speed_pwm < 420U);
+    /* 3. FluidNC 起辉死区线性化：200‰ 低功率起步不跌破 45‰ 死区，且严格低于巡航满功率 200‰ */
+    assert(cruise_pwm >= 195U && low_speed_pwm >= PRINT_DIODE_THRESH_PERMILLE && low_speed_pwm < 150U);
 
-    puts("print_control: 64-slot queue, single-shot 0xFD curve, Y-damping settle, UART-align M4 PWM, 0x27 yield, pause/resume & faults passed");
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve, Y-corner 100ms damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }

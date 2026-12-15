@@ -35,11 +35,11 @@ class MaterialProcess:
 #   - 木材/亚克力/铝开放 1000‰ 满功率上限；易燃牛皮纸/卡纸保留 500~600‰ 防火护栏
 MATERIAL_PRESETS: dict[str, dict[str, MaterialProcess]] = {
     "3mm 椴木板": {
-        "through_cut": MaterialProcess("3mm 椴木板", 3.0, "through_cut", 12.0, 950, 0, 1000, 1, 0.0, 25),
-        "score_halfcut": MaterialProcess("3mm 椴木板", 3.0, "score_halfcut", 25.0, 750, 0, 1000, 1, 0.0, 20),
-        "vector_engrave": MaterialProcess("3mm 椴木板", 3.0, "vector_engrave", 45.0, 550, 0, 1000, 1, 0.0, 20),
-        "fill_engrave": MaterialProcess("3mm 椴木板", 3.0, "fill_engrave", 50.0, 550, 0, 1000, 1, 0.0, 20),
-        "raster_engrave": MaterialProcess("3mm 椴木板", 3.0, "raster_engrave", 55.0, 500, 0, 1000, 1, 0.0, 20),
+        "through_cut": MaterialProcess("3mm 椴木板", 3.0, "through_cut", 10.0, 1000, 0, 1000, 1, 0.0, 25),
+        "score_halfcut": MaterialProcess("3mm 椴木板", 3.0, "score_halfcut", 20.0, 850, 0, 1000, 1, 0.0, 20),
+        "vector_engrave": MaterialProcess("3mm 椴木板", 3.0, "vector_engrave", 35.0, 650, 0, 1000, 1, 0.0, 20),
+        "fill_engrave": MaterialProcess("3mm 椴木板", 3.0, "fill_engrave", 40.0, 700, 0, 1000, 1, 0.0, 20),
+        "raster_engrave": MaterialProcess("3mm 椴木板", 3.0, "raster_engrave", 50.0, 600, 0, 1000, 1, 0.0, 20),
     },
     "5mm 椴木/胶合板": {
         "through_cut": MaterialProcess("5mm 椴木/胶合板", 5.0, "through_cut", 10.0, 1000, 0, 1000, 2, 1.5, 30),
@@ -154,9 +154,9 @@ def generate_power_speed_test_grid(
         cut_v = mat_map["through_cut"].speed_mm_s
         eng_v = mat_map["vector_engrave"].speed_mm_s
         s_lo = max(10.0, round(min(cut_v, eng_v) / 5.0) * 5.0)
-        s_hi = min(70.0, max(s_lo + 30.0, round(max(cut_v, eng_v) * 1.2 / 5.0) * 5.0))
+        s_hi = min(50.0, max(s_lo + 30.0, round(max(cut_v, eng_v) * 1.15 / 5.0) * 5.0))
         speeds = [round((s_lo + (s_hi - s_lo) * (i / 3.0)) / 5.0) * 5.0 for i in range(4)]
-        # 保证 4 档速度严格递增且末档对齐 s_hi
+        # 保证 4 档速度严格递增且末档对齐 s_hi（如 3mm 椴木板 -> 10/20/30/40 mm/s，全部落入清晰可见实用区）
         speeds[-1] = s_hi
 
     paths: list[VectorPath] = []

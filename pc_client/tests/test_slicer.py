@@ -211,7 +211,8 @@ class SlicerTests(unittest.TestCase):
         wood = resolve_process("3mm 椴木板", "vector_engrave", power_override=999)
         self.assertEqual(wood.power_permille, 999)
         wood_def = resolve_process("3mm 椴木板", "vector_engrave")
-        self.assertEqual(wood_def.power_permille, 550)
+        self.assertEqual(wood_def.power_permille, 650)
+        self.assertEqual(wood_def.speed_mm_s, 35.0)
         self.assertEqual(wood_def.min_power_permille, 0)
 
         # 验证 40W 测试网格：5 功率 × 4 速度 = 20 格，每格 3 横线 + 1 外框 = 80 条路径
@@ -227,10 +228,12 @@ class SlicerTests(unittest.TestCase):
         self.assertEqual({p.speed_mm_s for p in grid}, {20.0, 50.0})
         self.assertTrue(all(p.min_power_permille == 0 for p in grid))
 
-        # 验证 3mm 椴木板默认测试网格覆盖 200..1000‰ 满量程且导出时不因图层工艺被截断或混入非零 min_power
+        # 验证 3mm 椴木板默认测试网格覆盖 200..1000‰ 满量程 × 10..40 mm/s 有效区且导出不被截断或混入非零 min_power
         wood_grid = generate_power_speed_test_grid(material_name="3mm 椴木板")
         wood_pwrs = sorted({p.power_permille for p in wood_grid})
+        wood_spds = sorted({p.speed_mm_s for p in wood_grid})
         self.assertEqual(wood_pwrs, [200, 400, 600, 800, 1000])
+        self.assertEqual(wood_spds, [10.0, 20.0, 30.0, 40.0])
         g_segs, g_sum = build_segments_from_layers(
             [SliceLayerSpec(layer_id="g", content_type="raster_engrave", paths=wood_grid, min_power_override=120)],
             material_name="牛皮纸 / 卡纸",
@@ -354,8 +357,8 @@ class SlicerTests(unittest.TestCase):
         segs, _ = build_segments_from_layers([cut_layer, vec_layer, ras_layer], material_name="3mm 椴木板")
         # 找到各类激光开启段的首个索引
         first_ras = next(i for i, s in enumerate(segs) if s.laser_permille > 0 and (s.flags & mt_job.SEG_FLAG_RASTER_RLE))
-        first_vec = next(i for i, s in enumerate(segs) if s.laser_permille == 550)
-        first_cut = next(i for i, s in enumerate(segs) if s.laser_permille == 950)
+        first_vec = next(i for i, s in enumerate(segs) if s.laser_permille == 650)
+        first_cut = next(i for i, s in enumerate(segs) if s.laser_permille == 1000)
         self.assertLess(first_ras, first_vec)
         self.assertLess(first_vec, first_cut)
 

@@ -28,7 +28,8 @@
 #define PRINT_JUNCTION_DEV_MM       0.05f   /* 拐角衔接偏差 (mm) */
 #define PRINT_LASER_CUTOFF_MM_S     1.5f    /* 低于阈值速度时瞬时关光防起止点过烧 */
 #define PRINT_RAPID_Y_MAX_MMS       45.0f   /* 含 Y 分量空移最大线速度 (mm/s)，防重型 X 横梁激起 Y 向悬臂共振 */
-#define PRINT_RAPID_Y_SETTLE_TH_MM  0.8f    /* 空移 |dy| >= 0.8 mm 时启用 100 ms Y 向阻尼稳定窗 */
+#define PRINT_RAPID_Y_SETTLE_TH_MM  0.8f    /* Y 向位移 >= 0.8 mm 触发 Y 向阻尼稳定窗的行程门槛 */
+#define PRINT_CORNER_Y_DAMP_V_MMS   15.0f   /* 竖边雕刻 Y 速 >= 15 mm/s 拐角转向横线时启用完整 100 ms Y 阻尼窗 */
 #define PRINT_MIN_MOVE_V_MM_S       1.5f    /* 连续微曲线段逼近终点最低速度 */
 #define PRINT_SMOOTH_COS_TH         0.9063f /* cos(25°) — 小于 25° 视为平滑微曲线可连续衔接 */
 #define PRINT_SHARP_COS_TH          0.8192f /* cos(35°) — 大于 35° 视为锐角拐角需机械稳定窗 */
@@ -101,12 +102,13 @@ typedef struct {
     uint32_t            last_tick_ms;
     uint8_t             tick_primed;
 
-    /* 上一段结束特征（用于自动判断是否需要空移/锐角机械阻尼稳定窗） */
+    /* 上一段结束特征（用于自动判断是否需要空移/锐角/Y向动能阻尼稳定窗） */
     uint8_t             has_prev_xy;
     uint8_t             prev_was_laser_on;
     float               prev_ux;
     float               prev_uy;
     float               prev_abs_dy_mm;
+    float               prev_abs_vy_mms;
 
     /* 单次长目标 0xFD 闭环执行状态 */
     uint8_t             ss_active;
@@ -560,10 +562,13 @@ static void RecalcLookahead(void)
     }
 }
 
-/* 40W 恒定线能量密度（GRBL M4）动态 PWM：
+/* 40W 恒定线能量密度（GRBL M4 + FluidNC speed_map 二极管起辉死区线性化）动态 PWM：
  *   - 速度低于 cutoff（max(1.5 mm/s, 6% 巡航速)）时瞬时灭光，杜绝起止与拐角积热黑点；
- *   - 正常运行时按 P = cmd * (v_cur / v_nom) 严格保持 E/mm 恒定；
- *   - 若显式配置了非零 min_floor，仅作极低速起辉托底 max(min_floor, P_prop)，绝不抬高整段加减速坡道。
+ *   - 默认 M4 模式（min_floor == 0）下，针对蓝光二极管 ~4.5% (45‰) 起辉死区做真实光功率线性映射：
+ *       PWM = P_th + (cmd - P_th) * (v_cur / v_nom)  (cmd > P_th)
+ *     使真实光学功率 P_opt ∝ (PWM - P_th) 严格与速度成正比：起止点有效烧灼力趋近 0（零黑点），
+ *     同时避免低功率高速加减速段跌破起辉阈值导致断线发虚；
+ *   - 若显式配置了非零 min_floor，仅作极低速托底 max(min_floor, cmd * ratio)，绝不抬高整段坡道。
  */
 static float CalcLaserCutoffSpeed(float v_nom)
 {
@@ -591,11 +596,27 @@ static uint16_t CalcDynamicLaserPwmWithFloor(uint16_t cmd_permille, uint16_t min
     if (ratio < 0.0f) ratio = 0.0f;
     if (ratio > 1.0f) ratio = 1.0f;
 
-    float p_f = (float)cmd_permille * ratio;
-    uint16_t p_min = (min_floor < cmd_permille) ? min_floor : cmd_permille;
-    if (p_f < (float)p_min)
+    float p_f;
+    if (min_floor == 0U)
     {
-        p_f = (float)p_min;
+        if (cmd_permille > PRINT_DIODE_THRESH_PERMILLE)
+        {
+            p_f = (float)PRINT_DIODE_THRESH_PERMILLE +
+                  ((float)(cmd_permille - PRINT_DIODE_THRESH_PERMILLE) * ratio);
+        }
+        else
+        {
+            p_f = (float)cmd_permille * ratio;
+        }
+    }
+    else
+    {
+        p_f = (float)cmd_permille * ratio;
+        uint16_t p_min = (min_floor < cmd_permille) ? min_floor : cmd_permille;
+        if (p_f < (float)p_min)
+        {
+            p_f = (float)p_min;
+        }
     }
     if (p_f > (float)cmd_permille)
     {
@@ -678,9 +699,10 @@ static uint8_t ShouldUseSingleShotCurve(const PrintBlock_t *blk)
 }
 
 /* 判断当前新弹出 XY 段前是否需要插入机械阻尼稳定窗：
- *   - 含显著 Y 向位移（>=0.8 mm）的空移后开光：100 ms（覆盖 ~1 个 9.7 Hz 悬臂点头周期，彻底消振）；
+ *   - 含显著 Y 向位移（>=0.8 mm）的空移后开光：100 ms（覆盖 ~1 个 10 Hz 悬臂点头周期，彻底消振）；
  *   - 常规短/纯 X 空移后开光：50 ms；
- *   - 锐角（>35°，含 90° 拐角）连续开光：35 ms。
+ *   - 锐角（>35°，含 90° 拐角）连续开光：若上一段含高速 Y 轴位移（>=0.8 mm 且 |vy|>=15 mm/s，如方框右边转底边）
+ *     则同样等待 100 ms 充分消散重型 X 龙门刹车余振，慢速切割拐角保持 35 ms。
  */
 static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
 {
@@ -701,9 +723,76 @@ static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
     float dot = (s_p.prev_ux * next_blk->ux) + (s_p.prev_uy * next_blk->uy);
     if (dot < PRINT_SHARP_COS_TH)
     {
+        if ((s_p.prev_abs_dy_mm >= PRINT_RAPID_Y_SETTLE_TH_MM) &&
+            (s_p.prev_abs_vy_mms >= PRINT_CORNER_Y_DAMP_V_MMS))
+        {
+            return PRINT_RAPID_Y_SETTLE_MS;
+        }
         return PRINT_CORNER_SETTLE_MS;
     }
     return 0U;
+}
+
+/* 连续时间 ZV 零振动斜坡整形（借鉴 Klipper Input Shaper 底层 Sinc 传递零点定理）：
+ *   - 令加减速斜坡时长 t_acc = (256 - acc) * 0.05 * dom_rpm 精确贴合实测 Y 主共振周期 T0 = 100 ms，
+ *     使斜坡前后半段激发的 10 Hz 振铃 180° 反相抵消 (sin(pi * f0 * t_acc) = 0)，彻底避开 t_acc≈50 ms 的最大激振峰；
+ *   - 低速段（<22 RPM）动能极微保持敏捷响应，中高速含 Y 或 >=40 RPM 水平段启用 ZV 整形并限制加速占比防短段过慢。
+ */
+static uint8_t SelectZvShapedCurveAcc(float motor_dist_mm, uint16_t dom_rpm,
+                                      uint8_t is_rapid, uint8_t has_y)
+{
+    if (dom_rpm == 0U)
+    {
+        return (is_rapid != 0U) ? PRINT_RAPID_CURVE_ACC : PRINT_VEC_CURVE_ACC;
+    }
+
+    if (is_rapid != 0U)
+    {
+        if (has_y == 0U)
+        {
+            return PRINT_RAPID_CURVE_ACC;
+        }
+        /* 含 Y 空移：按 T0=100 ms 动态求解 ZV 零振 acc，钳位在 [200, 232] */
+        float delta_f = PRINT_ZV_SHAPER_PERIOD_MS / (0.05f * (float)dom_rpm);
+        int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
+        if (acc < 200) acc = 200;
+        if (acc > 232) acc = 232;
+        return (uint8_t)acc;
+    }
+
+    /* 雕刻段：低速段 (<22 RPM ≈ 14.7 mm/s) 动能极低、实测零波浪，保持 232 敏捷起步 */
+    if (dom_rpm < 22U)
+    {
+        return PRINT_VEC_CURVE_ACC;
+    }
+
+    /* 中高速含 Y 雕刻（驱动重型 X 龙门）及 >=38 RPM (>=25 mm/s) 水平雕刻：启用连续时间 ZV 零振动斜坡整形 */
+    if ((has_y != 0U) || (dom_rpm >= 38U))
+    {
+        float v_mm_ms   = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+        float t_target  = PRINT_ZV_SHAPER_PERIOD_MS; /* 100.0 ms = 1.0 * T0 零点 */
+        /* 极短雕刻段 (< 5 mm) 防止加减速占满全段，适当收紧但不落入 42..58 ms 半周期共振峰 */
+        if (motor_dist_mm > 0.1f)
+        {
+            float t_cap = (0.76f * motor_dist_mm) / v_mm_ms; /* d_acc <= 0.38 * L */
+            if (t_cap < t_target)
+            {
+                t_target = t_cap;
+                if ((t_target > 36.0f) && (t_target < 62.0f))
+                {
+                    t_target = 36.0f;
+                }
+            }
+        }
+        if (t_target < 20.0f) t_target = 20.0f;
+        float delta_f = t_target / (0.05f * (float)dom_rpm);
+        int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
+        if (acc < 192) acc = 192;
+        if (acc > 240) acc = 240;
+        return (uint8_t)acc;
+    }
+
+    return PRINT_VEC_CURVE_ACC;
 }
 
 /* 启动当前活动段的单次长目标 0xFD 原生曲线运动 */
@@ -716,8 +805,9 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
     }
 
     uint8_t is_rapid = (s_p.active.seg.laser_permille == 0U) ? 1U : 0U;
+    uint8_t has_y    = (fabsf(s_p.active.uy) > 0.25f) ? 1U : 0U;
     float target_v_mms = s_p.active.nominal_v_mms;
-    if ((is_rapid != 0U) && (fabsf(s_p.active.uy) > 0.25f) && (target_v_mms > PRINT_RAPID_Y_MAX_MMS))
+    if ((is_rapid != 0U) && (has_y != 0U) && (target_v_mms > PRINT_RAPID_Y_MAX_MMS))
     {
         /* 含 Y 分量的空移段主动柔和限速，防止重型 X 龙门急停猛踹 40W 悬臂激光头 */
         target_v_mms = PRINT_RAPID_Y_MAX_MMS;
@@ -726,7 +816,7 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
     float mscale = CalcMotorScale(s_p.active.ux, s_p.active.uy);
     uint16_t dom_rpm = SpeedToCoreXYRpm(target_v_mms * mscale);
     float actual_v_mms = (((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60.0f) / mscale;
-    uint8_t acc = (is_rapid != 0U) ? PRINT_RAPID_CURVE_ACC : PRINT_VEC_CURVE_ACC;
+    uint8_t acc = SelectZvShapedCurveAcc(rem_mm * mscale, dom_rpm, is_rapid, has_y);
     uint32_t total_ms = CalcCurveMoveMs(rem_mm * mscale, dom_rpm, acc);
     if (total_ms < 1U) total_ms = 1U;
     float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)dom_rpm;
@@ -779,6 +869,8 @@ static void CompleteActiveXYSegment(uint32_t now_ms, uint8_t keep_beam_running)
     s_p.prev_ux           = s_p.active.ux;
     s_p.prev_uy           = s_p.active.uy;
     s_p.prev_abs_dy_mm    = fabsf(s_p.active.end_y_mm - s_p.active.start_y_mm);
+    s_p.prev_abs_vy_mms   = ((s_p.ss_actual_v_mms > 0.0f) ? s_p.ss_actual_v_mms : s_p.active.nominal_v_mms) *
+                            fabsf(s_p.active.uy);
 
     s_p.completed_segment_id = s_p.active.seg.segment_id;
     s_p.has_active           = 0U;
@@ -951,6 +1043,7 @@ PrintResult_t PrintControl_Begin(const PrintJob_t *job)
     s_p.has_prev_xy          = 0U;
     s_p.prev_was_laser_on    = 0U;
     s_p.prev_abs_dy_mm       = 0.0f;
+    s_p.prev_abs_vy_mms      = 0.0f;
     s_p.ss_active            = 0U;
     s_p.ss_inpos_polled      = 0U;
     s_p.settling_inter       = 0U;
