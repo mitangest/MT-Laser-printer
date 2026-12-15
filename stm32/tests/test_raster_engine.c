@@ -15,6 +15,9 @@ static uint8_t  g_in_pos = 1U;
 static unsigned g_move_calls = 0U;
 static unsigned g_stop_calls = 0U;
 static unsigned g_poll_calls = 0U;
+static uint16_t g_move_rpms[16];
+static uint8_t  g_move_accs[16];
+static unsigned g_move_rec_cnt = 0U;
 static char     g_evt_log[512];
 
 /* 记录 1 kHz ISR 烧录采样 */
@@ -39,8 +42,14 @@ static void stub_get_pos(int32_t *x, int32_t *y, int32_t *z)
 static void stub_sync_pos(float x, float y) { g_cur_x_mm = x; g_cur_y_mm = y; }
 static uint8_t stub_move_curve(float tx, float ty, uint16_t rpm, uint8_t acc, uint8_t force_send)
 {
-    (void)tx; (void)ty; (void)rpm; (void)acc; (void)force_send;
+    (void)tx; (void)ty; (void)force_send;
     g_move_calls++;
+    if (g_move_rec_cnt < 16U)
+    {
+        g_move_rpms[g_move_rec_cnt] = rpm;
+        g_move_accs[g_move_rec_cnt] = acc;
+        g_move_rec_cnt++;
+    }
     return 1U;
 }
 static uint8_t stub_in_pos(void) { return g_in_pos; }
@@ -83,6 +92,7 @@ static void reset_env(void)
     g_move_calls   = 0U;
     g_stop_calls   = 0U;
     g_poll_calls   = 0U;
+    g_move_rec_cnt = 0U;
     g_evt_log[0]   = '\0';
     g_burn_cnt     = 0U;
     g_now_ms       = 1000U;
@@ -183,11 +193,45 @@ int main(void)
     assert(g_move_calls == 4U);
     for (unsigned i = 0U; i < g_burn_cnt; i++)
     {
-        if ((g_burn_log[i].pm >= 150U) && (g_burn_log[i].pm <= 170U)) saw_mid_gray = 1U;
+        /* 16 级灰度经 45‰ 二极管起辉死区线性化：nib=8 @ 300‰ -> 45 + 8*(300-45)/15 = 181‰ */
+        if ((g_burn_log[i].pm >= 175U) && (g_burn_log[i].pm <= 190U)) saw_mid_gray = 1U;
         if (g_burn_log[i].pm == 300U) saw_full_pwr = 1U;
     }
     assert(saw_mid_gray == 1U && saw_full_pwr == 1U);
     assert(strstr(g_evt_log, "PRINT_DONE:JOB=1,DONE=2;") != NULL);
+
+    /* 2b. ZV 零振动斜坡整形验证（实测 52 RPM = 35 mm/s 必须选中 acc≈218 使 t_acc≈99 ms 彻底避开 52 ms 半周期峰，
+     *     且行间 0.20 mm 微步换行必须使用极柔和 <= 25 RPM 而非暴力 90 RPM！） */
+    reset_env();
+    g_cur_x_mm = 20.0f; g_cur_y_mm = 30.0f;
+    RasterSessionCfg_t zv_cfg = {
+        .job_id = 12U, .total_rows = 2U, .rpm = 52U, .max_permille = 750U,
+        .overscan_um = 4000UL, .backlash_um = 0UL, .sweep_mode = RASTER_SWEEP_SINGLE_SHOT
+    };
+    assert(RasterEngine_Begin(&zv_cfg) == PRINT_RESULT_OK);
+    RasterRowHeader_t zv_r1 = {
+        .job_id = 12U, .row_id = 1U, .y_um = 30000, .x0_um = 24000,
+        .pw_um = 200UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    RasterRowHeader_t zv_r2 = {
+        .job_id = 12U, .row_id = 2U, .y_um = 30200, .x0_um = 24000,
+        .pw_um = 200UL, .npix = 20U, .dir = 1U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    assert(RasterEngine_SubmitRow(&zv_r1, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(RasterEngine_SubmitRow(&zv_r2, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(RasterEngine_FinishInput(12U) == PRINT_RESULT_OK);
+    for (unsigned step = 0U; step < 200U; step++)
+    {
+        step_10ms(1U);
+        RasterEngine_GetPrintStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED);
+    /* 首行已在 (20,30) 过冲起点无空移 -> move[0]=row1 sweep, move[1]=row2 0.2mm micro-step rapid, move[2]=row2 sweep */
+    assert(g_move_rec_cnt == 3U);
+    assert(g_move_rpms[0] == 52U && g_move_accs[0] >= 216U && g_move_accs[0] <= 220U);
+    assert(g_move_rpms[1] <= RASTER_MICRO_STEP_RPM);
+    assert(g_move_rpms[2] == 52U && g_move_accs[2] >= 216U && g_move_accs[2] <= 220U);
 
     /* 3. 双向回差补偿 (backlash_um = 500 -> 0.5 mm) 1 kHz 精确时序验证：
      *    60 RPM = 40 mm/s = 0.04 mm/ms，R->L 扫描有 0.5 mm 回差时首次开光时刻必须比无回差延迟 12~13 ms */
@@ -320,6 +364,6 @@ int main(void)
     RasterEngine_GetPrintStatus(&st);
     assert(st.state == PRINT_STATE_FAULT && st.fault_code == (uint32_t)PRINT_FAULT_OVER_TEMP);
 
-    puts("raster_engine: 16-row ring, binary/16-level gray multi-chunk, 1kHz sub-pixel PWM, backlash align, linear fallback, pause mask & faults passed");
+    puts("raster_engine: 16-row ring, ZV-shaped 0xFD sweep, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");
     return 0;
 }

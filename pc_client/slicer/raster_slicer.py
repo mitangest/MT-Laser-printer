@@ -9,7 +9,7 @@ from PIL import Image
 from pc_client import ensure_shared_mt_job
 from .svg_parser import VectorPath
 
-DEFAULT_OVERSCAN_MM = 4.0
+DEFAULT_OVERSCAN_MM = 5.0
 DEFAULT_LINE_INTERVAL_MM = 0.15
 
 

@@ -254,13 +254,15 @@ class PcMainWindow(QMainWindow):
         self.line_interval_spin.setValue(0.15)
         self.line_interval_spin.setPrefix("行距 ")
         self.line_interval_spin.setSuffix(" mm")
+        self.line_interval_spin.setToolTip("光栅行距：细字/动漫线稿建议 0.10~0.15 mm")
 
         self.overscan_spin = QDoubleSpinBox()
         self.overscan_spin.setRange(1.0, 15.0)
         self.overscan_spin.setSingleStep(0.5)
-        self.overscan_spin.setValue(4.0)
+        self.overscan_spin.setValue(5.0)
         self.overscan_spin.setPrefix("过冲 ")
         self.overscan_spin.setSuffix(" mm")
+        self.overscan_spin.setToolTip("行首/行尾关光过冲跑道，推荐 5.0 mm 以完整容纳 100 ms ZV 零振加速段")
 
         self.backlash_spin = QDoubleSpinBox()
         self.backlash_spin.setRange(0.0, 3.0)

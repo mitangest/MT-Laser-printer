@@ -1253,9 +1253,10 @@ void Motion_SafetyTick(uint32_t now)
     uint8_t xy_poll_yield = ((RasterEngine_IsSweeping() != 0U) ||
                              (RasterEngine_IsPollingFlags() != 0U) ||
                              (PrintControl_IsPollingFlags() != 0U)) ? 1U : 0U;
-    uint8_t vec_ss_moving = PrintControl_IsSingleShotMoving();
-    uint32_t xy_tx_guard  = (vec_ss_moving != 0U) ? 20U : 4U;
-    uint32_t xy_poll_iv   = (vec_ss_moving != 0U) ? XY_CUR_POLL_PRINT_MS : XY_CUR_POLL_MOTION_MS;
+    uint8_t ss_curve_moving = ((PrintControl_IsSingleShotMoving() != 0U) ||
+                               (RasterEngine_IsRapidMoving() != 0U)) ? 1U : 0U;
+    uint32_t xy_tx_guard  = (ss_curve_moving != 0U) ? 20U : 4U;
+    uint32_t xy_poll_iv   = (ss_curve_moving != 0U) ? XY_CUR_POLL_PRINT_MS : XY_CUR_POLL_MOTION_MS;
     uint8_t xy_tx_clear = ((CoreXYKin_HasTxTimestamp() == 0U) ||
                            ((uint32_t)(now - CoreXYKin_GetLastTxMs()) >= xy_tx_guard)) ? 1U : 0U;
     if ((xy_moving != 0U) && (xy_poll_yield == 0U))

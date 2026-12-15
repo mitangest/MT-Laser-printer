@@ -23,7 +23,7 @@
 #define RASTER_MAX_X_UM       ((int32_t)(COREXY_MAX_X_MM * 1000.0f + 0.5f))
 #define RASTER_MAX_Y_UM       ((int32_t)(COREXY_MAX_Y_MM * 1000.0f + 0.5f))
 #define RASTER_PREFILL_ROWS   4U
-#define RASTER_UART_ALIGN_MS  1U /* 13B 0xFD @ 115200bps 串口传输耗时约 1.13 ms */
+#define RASTER_UART_ALIGN_MS  2U /* 13B 0xFD @ 115200bps (1.13 ms) + Emm42 起转响应对齐，与矢量引擎一致 */
 
 typedef enum
 {
@@ -95,6 +95,7 @@ typedef struct
     float              sweep_end_x;
     float              sweep_dist_mm;
     uint8_t            sweep_acc;
+    uint32_t           row_settle_ms;
     uint32_t           phase_start_ms;
     uint32_t           phase_est_ms;
     uint32_t           last_tick_ms;
@@ -409,7 +410,11 @@ static int32_t DecodeHexChunk(RasterRowSlot_t *dst, uint8_t fmt, uint16_t start_
     return (int32_t)(px - start_px);
 }
 
-/* 根据当前行过冲区物理余量自适应选择 Emm42 曲线加减速档位，确保在首像素前完成加速 */
+/* 连续时间 ZV 零振动斜坡整形（与矢量引擎共享 Sinc(f0 * t_acc) = 0 原理）：
+ *   - 针对实测 10.0 Hz (T0 = 100 ms) 主共振模态，按 t_acc = 100 ms 动态求解最优 Emm42 acc 档位，
+ *     彻底根治固定 acc=236 在 52 RPM (35 mm/s) 时 t_acc=52 ms 精准踩中半周期最大激振峰导致全图波浪纹的问题；
+ *   - 若贴近工作台边缘导致可用过冲窄，自动收紧 t_acc 并主动避开 38..62 ms 半周期最大激振禁区。
+ */
 static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t rpm)
 {
     float v_mm_ms = ((float)rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
@@ -418,25 +423,55 @@ static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t rpm)
         return RASTER_SWEEP_CURVE_ACC;
     }
 
-    /* 默认 acc=236 (delta=20 -> 1.0 ms/RPM)，若边际过冲窄（贴近机床边缘）则自动收紧加速窗 */
-    uint32_t target_delta = 256U - (uint32_t)RASTER_SWEEP_CURVE_ACC;
+    /* 极低速段 (<22 RPM) 动能极低，保持温和加速即可 */
+    if (rpm < 22U)
+    {
+        return RASTER_SWEEP_CURVE_ACC;
+    }
+
+    float t_target = RASTER_ZV_SHAPER_PERIOD_MS; /* 100.0 ms = 1.0 * T0 零振点 */
     if (avail_margin_mm > 0.25f)
     {
-        float t_acc_max = (1.7f * avail_margin_mm) / v_mm_ms;
-        float delta_max = t_acc_max / (0.05f * (float)rpm);
-        if (delta_max < (float)target_delta)
+        /* 保证加速距离 d_acc = 0.5 * v * t_acc <= 0.85 * avail_margin，在首像素前彻底停振进入稳态巡航 */
+        float t_acc_max = (1.70f * avail_margin_mm) / v_mm_ms;
+        if (t_acc_max < t_target)
         {
-            int32_t d = (int32_t)delta_max;
-            if (d < 8) d = 8; /* acc <= 248 (0.4 ms/RPM)，兼顾防冲击与窄边际 */
-            target_delta = (uint32_t)d;
+            t_target = t_acc_max;
+            /* 窄过冲无法达到 100 ms 时，主动跳过 38..62 ms 半周期共振峰禁区 */
+            if ((t_target > 38.0f) && (t_target < 62.0f))
+            {
+                t_target = 36.0f;
+            }
         }
     }
     else
     {
-        target_delta = 8U;
+        t_target = 25.0f;
     }
-    if (target_delta > 46U) target_delta = 46U; /* acc >= 210 */
-    return (uint8_t)(256U - target_delta);
+    if (t_target < 20.0f) t_target = 20.0f;
+
+    float delta_f = t_target / (0.05f * (float)rpm);
+    int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
+    if (acc < 192) acc = 192;
+    if (acc > 246) acc = 246;
+    return (uint8_t)acc;
+}
+
+static uint8_t SelectRapidCurveAcc(uint16_t dom_rpm, uint8_t has_y)
+{
+    if (dom_rpm == 0U)
+    {
+        return RASTER_RAPID_CURVE_ACC;
+    }
+    if (has_y == 0U)
+    {
+        return RASTER_RAPID_CURVE_ACC;
+    }
+    float delta_f = RASTER_ZV_SHAPER_PERIOD_MS / (0.05f * (float)dom_rpm);
+    int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
+    if (acc < 200) acc = 200;
+    if (acc > 232) acc = 232;
+    return (uint8_t)acc;
 }
 
 static void PrepareActiveRowGeometry(void)
@@ -482,6 +517,9 @@ static uint8_t StartRowRapid(uint32_t now_ms)
 
     s_r.phase_start_ms = now_ms;
     s_r.inpos_polled   = 0U;
+    s_r.row_settle_ms  = ((dist >= 1.5f) || (fabsf(dy) >= 0.8f))
+                             ? RASTER_RAPID_BIG_SETTLE_MS
+                             : RASTER_SETTLE_MS;
 
     if (dist < 0.01f)
     {
@@ -496,21 +534,37 @@ static uint8_t StartRowRapid(uint32_t now_ms)
     float ux = dx / dist;
     float uy = dy / dist;
     float mscale = CalcMotorScale(ux, uy);
-    uint16_t rapid_rpm = s_r.cfg.rpm;
-    if (rapid_rpm < 90U) rapid_rpm = 90U;
-    if (rapid_rpm > RASTER_RAPID_MAX_RPM) rapid_rpm = RASTER_RAPID_MAX_RPM;
+    uint8_t has_y = (fabsf(uy) > 0.25f) ? 1U : 0U;
+
+    uint16_t rapid_rpm;
+    uint8_t  rapid_acc;
+    if (dist <= 0.50f)
+    {
+        /* 95%+ 常规光栅行间微小步进 (dy=0.10~0.25 mm)：极柔和微步换向，绝不猛踹悬臂 */
+        rapid_rpm = RASTER_MICRO_STEP_RPM;
+        rapid_acc = 210U;
+    }
+    else
+    {
+        rapid_rpm = s_r.cfg.rpm;
+        if (rapid_rpm < 45U) rapid_rpm = 45U;
+        uint16_t cap_rpm = (has_y != 0U) ? RASTER_RAPID_Y_MAX_RPM : RASTER_RAPID_MAX_RPM;
+        if (rapid_rpm > cap_rpm) rapid_rpm = cap_rpm;
+        rapid_acc = SelectRapidCurveAcc(rapid_rpm, has_y);
+    }
+
     float dom_rpm_f = (float)rapid_rpm * mscale;
     if (dom_rpm_f > (float)RASTER_MAX_RPM) dom_rpm_f = (float)RASTER_MAX_RPM;
     uint16_t dom_rpm = (uint16_t)(dom_rpm_f + 0.5f);
     if (dom_rpm < RASTER_MIN_RPM) dom_rpm = RASTER_MIN_RPM;
 
-    if (HookMoveXYCurve(s_r.sweep_start_x, s_r.active.y_mm, dom_rpm, RASTER_RAPID_CURVE_ACC, 1U) == 0U)
+    if (HookMoveXYCurve(s_r.sweep_start_x, s_r.active.y_mm, dom_rpm, rapid_acc, 1U) == 0U)
     {
         RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_RAPID_TX");
         return 0U;
     }
 
-    s_r.phase_est_ms = CalcCurveMoveMs(dist * mscale, dom_rpm, RASTER_RAPID_CURVE_ACC);
+    s_r.phase_est_ms = CalcCurveMoveMs(dist * mscale, dom_rpm, rapid_acc);
     HookUpdateRtRpm(dom_rpm);
     s_r.phase = RASTER_PH_ROW_RAPID;
     return 1U;
@@ -632,7 +686,17 @@ static uint16_t EvalPixelPowerAtX(float x_mm)
     {
         return 0U;
     }
-    uint32_t pm = (((uint32_t)nib * (uint32_t)s_r.isr_max_pm) + 7UL) / 15UL;
+    uint32_t pm;
+    if (s_r.isr_max_pm > RASTER_DIODE_THRESH_PERMILLE)
+    {
+        /* 蓝光二极管起辉死区线性化：1..15 灰度级线性映射到真实出光区 [45‰ .. max_pm]，0 级严格灭光 */
+        uint32_t span = (uint32_t)s_r.isr_max_pm - (uint32_t)RASTER_DIODE_THRESH_PERMILLE;
+        pm = (uint32_t)RASTER_DIODE_THRESH_PERMILLE + (((uint32_t)nib * span + 7UL) / 15UL);
+    }
+    else
+    {
+        pm = (((uint32_t)nib * (uint32_t)s_r.isr_max_pm) + 7UL) / 15UL;
+    }
     if (pm > 1000UL) pm = 1000UL;
     return (uint16_t)pm;
 }
@@ -698,6 +762,12 @@ uint8_t RasterEngine_IsSweeping(void)
 {
     return ((s_r.state == PRINT_STATE_RUNNING) &&
             (s_r.phase == RASTER_PH_ROW_SWEEP)) ? 1U : 0U;
+}
+
+uint8_t RasterEngine_IsRapidMoving(void)
+{
+    return ((s_r.state == PRINT_STATE_RUNNING) &&
+            (s_r.phase == RASTER_PH_ROW_RAPID)) ? 1U : 0U;
 }
 
 uint8_t RasterEngine_IsPollingFlags(void)
@@ -1278,11 +1348,12 @@ void RasterEngine_Tick(uint32_t now_ms)
         return;
     }
 
-    /* 5. 行首机械阻尼稳定窗（25 ms，激光严格关闭，期间允许 0x27 过流轮询） */
+    /* 5. 行首机械阻尼稳定窗（微步换行 45 ms / 跨区大跳变 100 ms，激光严格关闭，期间允许 0x27 过流轮询） */
     if (s_r.phase == RASTER_PH_ROW_SETTLE)
     {
         DisarmIsrAndLaserOff();
-        if ((uint32_t)(now_ms - s_r.phase_start_ms) >= RASTER_SETTLE_MS)
+        uint32_t need_ms = (s_r.row_settle_ms > 0U) ? s_r.row_settle_ms : RASTER_SETTLE_MS;
+        if ((uint32_t)(now_ms - s_r.phase_start_ms) >= need_ms)
         {
             (void)EnterRowSweep(now_ms);
         }

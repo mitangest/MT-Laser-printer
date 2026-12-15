@@ -30,12 +30,17 @@ extern "C" {
 #define RASTER_MIN_OVERSCAN_UM    1000UL  /* 1.0 mm 最小过冲 */
 #define RASTER_MAX_OVERSCAN_UM    15000UL /* 15.0 mm 最大过冲 */
 #define RASTER_MAX_BACKLASH_UM    3000UL  /* 3.0 mm 最大双向回差补偿 */
-#define RASTER_SETTLE_MS          25U     /* 每行空移到达后的机械阻尼稳定窗 (ms) */
-#define RASTER_FINAL_SETTLE_MS    60U     /* 末行完成后机械到位稳态窗 (ms) */
-#define RASTER_INPOS_WAIT_MAX_MS  120U    /* 单次 0xFD 到位确认上限超时 (ms) */
-#define RASTER_SWEEP_CURVE_ACC    236U    /* 扫描默认曲线加减速档位 (1.0 ms/RPM) */
-#define RASTER_RAPID_CURVE_ACC    224U    /* 空移曲线加减速档位 (1.6 ms/RPM) */
-#define RASTER_RAPID_MAX_RPM      150U    /* 空移最大转速 (100 mm/s) */
+#define RASTER_SETTLE_MS             45U     /* 常规微步换行后的机械阻尼稳定窗 (ms) */
+#define RASTER_RAPID_BIG_SETTLE_MS   100U    /* 跨区/大跳变空移后的完整周期阻尼窗 (ms，覆盖 ~1 个 10 Hz 周期) */
+#define RASTER_FINAL_SETTLE_MS       60U     /* 末行完成后机械到位稳态窗 (ms) */
+#define RASTER_INPOS_WAIT_MAX_MS     120U    /* 单次 0xFD 到位确认上限超时 (ms) */
+#define RASTER_SWEEP_CURVE_ACC       236U    /* 扫描基准/兜底曲线加减速档位 (低速回退) */
+#define RASTER_RAPID_CURVE_ACC       216U    /* 空移默认柔和曲线加减速档位 (2.0 ms/RPM) */
+#define RASTER_MICRO_STEP_RPM        25U     /* 常规微小换行 (<=0.5 mm) 极柔和转速 (16.7 mm/s)，零悬臂冲击 */
+#define RASTER_RAPID_Y_MAX_RPM       68U     /* 含 Y 分量跨区空移转速上限 (45 mm/s) */
+#define RASTER_RAPID_MAX_RPM         100U    /* 纯 X 跨区空移最大转速 (66.7 mm/s) */
+#define RASTER_ZV_SHAPER_PERIOD_MS   100.0f  /* 连续时间 ZV 零振动输入整形目标周期 T0 (实测 Y 主共振 ~10 Hz) */
+#define RASTER_DIODE_THRESH_PERMILLE 45U     /* 40W 蓝光二极管起辉死区线性化偏置 (4.5%，16 级灰度过渡更细腻) */
 
 typedef enum
 {
@@ -114,6 +119,7 @@ void    RasterEngine_GetPrintStatus(PrintStatus_t *out);
 uint8_t RasterEngine_IsActive(void);
 uint8_t RasterEngine_IsExecuting(void);
 uint8_t RasterEngine_IsSweeping(void);
+uint8_t RasterEngine_IsRapidMoving(void);
 uint8_t RasterEngine_IsPollingFlags(void);
 
 #ifdef __cplusplus
