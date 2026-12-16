@@ -578,15 +578,48 @@ class UiTests(unittest.TestCase):
             dlg.deleteLater()
 
     def test_phase_lag_calib_dialog_and_rbl_apply(self):
-        from mt_laser_device.ui import PhaseLagCalibDialog
+        from mt_laser_device.ui import PhaseLagCalibDialog, SkewCalibDialog, MotorPidDialog, TouchInput
         self.window.change_page(3)
         self.window.tabs.setCurrentIndex(3)
         self.app.processEvents()
         self.window.refresh()
+        # 校验三大校准/调参弹窗所有输入框均为 TouchInput，点击可弹出触屏虚拟数字键盘
+        sdlg = SkewCalibDialog(0.0, self.window)
+        mdlg = MotorPidDialog(self.controller, self.window)
+        try:
+            for ed in (sdlg.ac_edit, sdlg.bd_edit, sdlg.w_edit, sdlg.h_edit,
+                       mdlg.kp_edit, mdlg.ki_edit, mdlg.kd_edit):
+                self.assertIsInstance(ed, TouchInput)
+                self.assertTrue(ed.isReadOnly())
+        finally:
+            sdlg.close(); sdlg.deleteLater()
+            mdlg.close(); mdlg.deleteLater()
+
+        # 验证虚拟数字键盘按钮均为 NoFocus，点按首数字自动覆盖已选中的初始值
+        kb = Keyboard("30", True, False, self.window, title="低速 v1")
+        try:
+            self.assertIn("低速 v1", kb.windowTitle())
+            for btn, _ in kb.keys:
+                self.assertEqual(btn.focusPolicy(), Qt.NoFocus)
+            kb.keys[0][0].click()  # 点击 '7' 应直接覆盖已全选的 "30" -> "7"
+            self.assertEqual(kb.edit.text(), "7")
+        finally:
+            kb.close()
+            kb.deleteLater()
+
         dlg = PhaseLagCalibDialog(current_rlag=2.0, current_rbl=0.0, parent=self.window)
         try:
             self.assertLessEqual(dlg.width(), 720)
             self.assertLessEqual(dlg.height(), 440)
+            for ed in (dlg.v1_edit, dlg.d1_edit, dlg.v2_edit, dlg.d2_edit, dlg.rlag_edit, dlg.rbl_edit):
+                self.assertIsInstance(ed, TouchInput)
+                self.assertTrue(ed.isReadOnly())
+            # 模拟触屏点击输入框触发 open_keyboard
+            opened = []
+            dlg.d1_edit.open_keyboard = lambda: opened.append("d1")
+            QTest.mousePress(dlg.d1_edit, Qt.LeftButton)
+            self.assertEqual(opened, ["d1"])
+
             dlg.mode_chk.setChecked(False)
             dlg.v1_edit.setText("30")
             dlg.d1_edit.setText("0.64")

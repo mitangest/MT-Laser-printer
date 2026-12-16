@@ -208,9 +208,9 @@ def card():
 class TouchInput(QLineEdit):
     changed = Signal(str)
 
-    def __init__(self, value="", parent=None, numeric=True, secret=False):
+    def __init__(self, value="", parent=None, numeric=True, secret=False, title=""):
         super().__init__(value, parent)
-        self.numeric, self.secret = numeric, secret
+        self.numeric, self.secret, self.title = numeric, secret, title
         self.setReadOnly(True)
         if secret:
             self.setEchoMode(QLineEdit.Password)
@@ -221,7 +221,7 @@ class TouchInput(QLineEdit):
             self.open_keyboard()
 
     def open_keyboard(self):
-        dialog = Keyboard(self.text(), self.numeric, self.secret, self.window())
+        dialog = Keyboard(self.text(), self.numeric, self.secret, self.window(), title=self.title)
         if dialog.exec() == QDialog.Accepted:
             self.setText(dialog.edit.text())
             self.changed.emit(self.text())
@@ -230,9 +230,9 @@ class TouchInput(QLineEdit):
 
 
 class Keyboard(QDialog):
-    def __init__(self, value, numeric, secret, parent):
+    def __init__(self, value, numeric, secret, parent, title=""):
         super().__init__(parent)
-        self.setWindowTitle("输入数值" if numeric else "输入 Wi-Fi 密码")
+        self.setWindowTitle(f"输入 {title}" if title else ("输入数值" if numeric else "输入 Wi-Fi 密码"))
         self.setFixedSize(450 if numeric else 900, 460)
         self.upper = False
         self.symbols = False
@@ -241,6 +241,7 @@ class Keyboard(QDialog):
         self.edit.setEchoMode(QLineEdit.Password if secret else QLineEdit.Normal)
         self.edit.setMaxLength(12 if numeric else 64)
         layout.addWidget(self.edit)
+        self.edit.setFocus()
         self.edit.selectAll()
         grid = QGridLayout()
         rows = ["789", "456", "123", "-0."] if numeric else ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
@@ -249,26 +250,36 @@ class Keyboard(QDialog):
             for col, char in enumerate(chars):
                 key = button(char)
                 key.setMinimumHeight(40)
+                key.setFocusPolicy(Qt.NoFocus)
                 key.clicked.connect(lambda checked=False, k=key: self.edit.insert(k.text()))
                 grid.addWidget(key, row, col)
                 self.keys.append((key, char))
         layout.addLayout(grid)
         tools = QHBoxLayout()
         if not numeric:
-            tools.addWidget(button("大小写", self.toggle_case))
-            tools.addWidget(button("符号", self.toggle_symbols))
-            tools.addWidget(button("空格", lambda: self.edit.insert(" ")))
+            for lbl_txt, cb in (("大小写", self.toggle_case), ("符号", self.toggle_symbols),
+                                ("空格", lambda: self.edit.insert(" "))):
+                tb = button(lbl_txt, cb)
+                tb.setFocusPolicy(Qt.NoFocus)
+                tools.addWidget(tb)
         if secret:
             show = button("显示密码")
             show.setCheckable(True)
+            show.setFocusPolicy(Qt.NoFocus)
             show.toggled.connect(lambda on: self.edit.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
             tools.addWidget(show)
-        tools.addWidget(button("退格", self.edit.backspace))
-        tools.addWidget(button("清空", self.edit.clear))
+        for lbl_txt, cb in (("退格", self.edit.backspace), ("清空", self.edit.clear)):
+            tb = button(lbl_txt, cb)
+            tb.setFocusPolicy(Qt.NoFocus)
+            tools.addWidget(tb)
         layout.addLayout(tools)
         actions = QHBoxLayout()
-        actions.addWidget(button("取消", self.reject))
-        actions.addWidget(button("确定", self.accept, "primary"))
+        cancel_btn = button("取消", self.reject)
+        ok_btn = button("确定", self.accept, "primary")
+        cancel_btn.setFocusPolicy(Qt.NoFocus)
+        ok_btn.setFocusPolicy(Qt.NoFocus)
+        actions.addWidget(cancel_btn)
+        actions.addWidget(ok_btn)
         layout.addLayout(actions)
         self.edit.returnPressed.connect(self.accept)
 
@@ -492,13 +503,14 @@ class SkewCalibDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
-        self.ac_edit = QLineEdit("138.2")
-        self.bd_edit = QLineEdit("142.0")
-        self.w_edit = QLineEdit("")
-        self.h_edit = QLineEdit("")
+        self.ac_edit = TouchInput("138.2", title="AC 对角线 (mm)")
+        self.bd_edit = TouchInput("142.0", title="BD 对角线 (mm)")
+        self.w_edit = TouchInput("", title="理论宽 W (mm)")
+        self.h_edit = TouchInput("", title="理论高 H (mm)")
         self.w_edit.setPlaceholderText("正方形留空；矩形填宽 mm")
         self.h_edit.setPlaceholderText("正方形留空；矩形填高 mm")
         for ed in (self.ac_edit, self.bd_edit, self.w_edit, self.h_edit):
+            ed.setObjectName("compactInput")
             ed.setMinimumHeight(38)
             ed.textChanged.connect(self._recalc)
 
@@ -581,13 +593,14 @@ class PhaseLagCalibDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(6)
-        self.v1_edit = QLineEdit("30")
-        self.d1_edit = QLineEdit("0.0")
-        self.v2_edit = QLineEdit("60")
-        self.d2_edit = QLineEdit("0.0")
-        self.rlag_edit = QLineEdit(f"{self.base_rlag:.1f}")
-        self.rbl_edit = QLineEdit(f"{self.base_rbl:.2f}")
+        self.v1_edit = TouchInput("30", title="低速 v1 (mm/s)")
+        self.d1_edit = TouchInput("0.0", title="低速齐平档 d1 (mm)")
+        self.v2_edit = TouchInput("60", title="高速 v2 (mm/s)")
+        self.d2_edit = TouchInput("0.0", title="高速齐平档 d2 (mm)")
+        self.rlag_edit = TouchInput(f"{self.base_rlag:.1f}", title="纯时间 RLAG (ms)")
+        self.rbl_edit = TouchInput(f"{self.base_rbl:.2f}", title="机械回差 RBL (mm)")
         for ed in (self.v1_edit, self.d1_edit, self.v2_edit, self.d2_edit, self.rlag_edit, self.rbl_edit):
+            ed.setObjectName("compactInput")
             ed.setMinimumHeight(34)
 
         self.mode_chk = QCheckBox("基于当前设备参数叠加（在现有 RLAG/RBL 下测残余错位）")
@@ -630,7 +643,27 @@ class PhaseLagCalibDialog(QDialog):
 
         for ed in (self.v1_edit, self.d1_edit, self.v2_edit, self.d2_edit):
             ed.textChanged.connect(self._recalc)
+        for ed in (self.rlag_edit, self.rbl_edit):
+            ed.changed.connect(self._preview_manual)
         self._recalc()
+
+    def _preview_manual(self):
+        try:
+            lag = round(float(self.rlag_edit.text().strip()), 1)
+            bl = round(float(self.rbl_edit.text().strip()), 2)
+            if not (0.0 <= lag <= 25.0 and 0.0 <= bl <= 3.0):
+                raise ValueError("RLAG 须在 0.0..25.0 ms 且 RBL 须在 0.00..3.00 mm")
+            eff30 = lag + (500.0 * bl / 30.0)
+            eff60 = lag + (500.0 * bl / 60.0)
+            self.result_lbl.setText(
+                f"手动设定：RLAG = {lag:.1f} ms，RBL = {bl:.2f} mm\n"
+                f"全速生效预览：30 mm/s → {eff30:.1f} ms · 60 mm/s → {eff60:.1f} ms（确认后点「保存并应用」）"
+            )
+            self.result_lbl.setStyleSheet("color: #136954; font-weight: 700;")
+            self.ok_btn.setEnabled(True)
+        except Exception as exc:
+            self.result_lbl.setText(f"参数无效：{exc}")
+            self.result_lbl.setStyleSheet("color: #b33d42; font-weight: 600;")
 
     def _recalc(self):
         try:
@@ -735,10 +768,11 @@ class MotorPidDialog(QDialog):
 
         edit_grid = QHBoxLayout()
         edit_grid.setSpacing(8)
-        self.kp_edit = QLineEdit("18000")
-        self.ki_edit = QLineEdit("10")
-        self.kd_edit = QLineEdit("18000")
+        self.kp_edit = TouchInput("18000", title="位置环 Kp")
+        self.ki_edit = TouchInput("10", title="位置环 Ki")
+        self.kd_edit = TouchInput("18000", title="位置环 Kd")
         for ed in (self.kp_edit, self.ki_edit, self.kd_edit):
+            ed.setObjectName("compactInput")
             ed.setFixedHeight(34)
         edit_grid.addWidget(label("Kp:", "muted"))
         edit_grid.addWidget(self.kp_edit, 1)
