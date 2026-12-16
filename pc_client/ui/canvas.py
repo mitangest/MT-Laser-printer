@@ -42,6 +42,8 @@ class WorkspaceCanvas(QGraphicsView):
 
         self.raw_paths: list[VectorPath] = []
         self.raw_raster_image: Image.Image | None = None
+        self.preset_raster_rows: list = []
+        self.preset_raster_cfg: dict = {}
         self.raster_base_w_mm: float = 60.0
         self.raster_base_h_mm: float = 60.0
         self.raster_item: QGraphicsPixmapItem | None = None
@@ -146,6 +148,8 @@ class WorkspaceCanvas(QGraphicsView):
         self.raw_paths = list(paths)
         if not keep_raster:
             self.raw_raster_image = None
+            self.preset_raster_rows = []
+            self.preset_raster_cfg = {}
             if self.raster_item is not None:
                 self.scene.removeItem(self.raster_item)
                 self.raster_item = None
@@ -183,6 +187,8 @@ class WorkspaceCanvas(QGraphicsView):
             raise ValueError("位图尺寸无效")
         if not keep_vectors:
             self.raw_paths = []
+        self.preset_raster_rows = []
+        self.preset_raster_cfg = {}
         self.raw_raster_image = img
         self.raster_base_w_mm = max(2.0, float(width_mm))
         self.raster_base_h_mm = max(2.0, self.raster_base_w_mm * src_h / src_w)
@@ -197,8 +203,95 @@ class WorkspaceCanvas(QGraphicsView):
             self.offset_y_mm = 20.0
         self.rebuild_and_validate()
 
+    def set_preset_raster(
+        self,
+        raster_rows: Sequence,
+        raster_cfg: dict,
+        label_paths: Sequence[VectorPath] = (),
+    ) -> None:
+        """加载预构造硬件光栅图稿（如双向对齐校准标尺）及配套矢量刻度，支持拖拽平移并锁定 1:1 精密刻度。"""
+        self.raw_raster_image = None
+        if self.raster_item is not None:
+            self.scene.removeItem(self.raster_item)
+            self.raster_item = None
+
+        rows = list(raster_rows)
+        labels = [
+            VectorPath(
+                points=list(vp.points),
+                closed=vp.closed,
+                layer_id=vp.layer_id,
+                content_type=vp.content_type,
+                power_permille=vp.power_permille,
+                speed_mm_s=vp.speed_mm_s,
+                min_power_permille=vp.min_power_permille,
+                is_raster=vp.is_raster,
+                meta=dict(vp.meta),
+            )
+            for vp in label_paths
+        ]
+        if not rows:
+            self.preset_raster_rows = []
+            self.preset_raster_cfg = {}
+            self.raw_paths = labels
+            self.rebuild_and_validate()
+            return
+
+        scan_axis = self.mt_job.normalize_raster_scan_axis((raster_cfg or {}).get("scan_axis", "x"))
+        xs: list[float] = []
+        ys: list[float] = []
+        for r in rows:
+            (sx, sy), (ex, ey) = r.burn_segment_mm(scan_axis)
+            xs.extend((sx, ex))
+            ys.extend((sy, ey))
+        for vp in labels:
+            for px, py in vp.points:
+                xs.append(px)
+                ys.append(py)
+
+        min_x = min(xs)
+        min_y = min(ys)
+        max_x = max(xs)
+        max_y = max(ys)
+        dx_um = int(round(min_x * 1000.0))
+        dy_um = int(round(min_y * 1000.0))
+
+        RasterRow = self.mt_job.RasterRow
+        self.preset_raster_rows = [
+            RasterRow(
+                y_um=r.y_um - dy_um,
+                x0_um=r.x0_um - dx_um,
+                pw_um=r.pw_um,
+                npix=r.npix,
+                direction=r.direction,
+                fmt=r.fmt,
+                pixels=r.pixels,
+            )
+            for r in rows
+        ]
+        self.preset_raster_cfg = dict(raster_cfg or {})
+        for vp in labels:
+            vp.points = [(p[0] - min_x, p[1] - min_y) for p in vp.points]
+        self.raw_paths = labels
+
+        w_mm = max(1.0, max_x - min_x)
+        h_mm = max(1.0, max_y - min_y)
+        self.scale_factor = 1.0
+        self.rotation_deg = 0.0
+        if self.region_polygon:
+            cx, cy = self.mt_job.polygon_centroid(self.region_polygon)
+            self.offset_x_mm = round(max(10.0, cx - w_mm * 0.5), 2)
+            self.offset_y_mm = round(max(10.0, cy - h_mm * 0.5), 2)
+        else:
+            self.offset_x_mm = 25.0
+            self.offset_y_mm = 25.0
+        self.rebuild_and_validate()
+
+    def has_preset_raster(self) -> bool:
+        return bool(self.preset_raster_rows)
+
     def has_raster_image(self) -> bool:
-        return self.raw_raster_image is not None
+        return (self.raw_raster_image is not None) or bool(self.preset_raster_rows)
 
     def get_raster_effective_size_mm(self) -> tuple[float, float]:
         w = self.raster_base_w_mm * self.scale_factor
@@ -206,6 +299,25 @@ class WorkspaceCanvas(QGraphicsView):
         rad = math.radians(self.rotation_deg)
         co, si = abs(math.cos(rad)), abs(math.sin(rad))
         return (max(1.0, w * co + h * si), max(1.0, w * si + h * co))
+
+    def _get_shifted_preset_rows(self) -> list:
+        if not self.preset_raster_rows:
+            return []
+        ox_um = int(round(self.offset_x_mm * 1000.0))
+        oy_um = int(round(self.offset_y_mm * 1000.0))
+        RasterRow = self.mt_job.RasterRow
+        return [
+            RasterRow(
+                y_um=r.y_um + oy_um,
+                x0_um=r.x0_um + ox_um,
+                pw_um=r.pw_um,
+                npix=r.npix,
+                direction=r.direction,
+                fmt=r.fmt,
+                pixels=r.pixels,
+            )
+            for r in self.preset_raster_rows
+        ]
 
     def get_transformed_raster_rows(
         self,
@@ -216,8 +328,19 @@ class WorkspaceCanvas(QGraphicsView):
         power_permille: int = 140,
         speed_mm_s: float = 70.0,
         bidirectional: bool = True,
+        scan_axis: str = "x",
     ) -> tuple[list, dict]:
         """按当前画布排版位置、缩放与旋转实时切片生成原生 RasterRow 列表与 raster_cfg。"""
+        if self.preset_raster_rows:
+            shifted = self._get_shifted_preset_rows()
+            cfg = dict(self.preset_raster_cfg)
+            rpm = max(15, min(220, int(round(float(speed_mm_s) * 60.0 / 40.0))))
+            cfg["rpm"] = rpm
+            cfg["max_permille"] = max(60, min(1000, int(power_permille)))
+            cfg["overscan_mm"] = round(max(1.0, min(15.0, float(overscan_mm))), 2)
+            # 校准标尺内部自带 0.0..1.6 mm 游标阶梯，导出时强制保持 backlash=0 以免双重叠加干扰读数
+            cfg["backlash_mm"] = 0.0
+            return shifted, cfg
         if self.raw_raster_image is None:
             return [], {}
         from pc_client.slicer.raster_slicer import slice_raster_rows
@@ -237,19 +360,41 @@ class WorkspaceCanvas(QGraphicsView):
             speed_mm_s=speed_mm_s,
             rotation_deg=self.rotation_deg,
             bidirectional=bidirectional,
+            scan_axis=scan_axis,
         )
 
     def set_transform(self, offset_x: float, offset_y: float, scale_factor: float, rotation_deg: float) -> None:
         self.offset_x_mm = float(offset_x)
         self.offset_y_mm = float(offset_y)
-        self.scale_factor = max(0.05, min(20.0, float(scale_factor)))
-        self.rotation_deg = float(rotation_deg)
+        if self.preset_raster_rows:
+            # 预设校准标尺锁定 1:1 毫米刻度与 0° 方向，避免误缩放导致读数失准
+            self.scale_factor = 1.0
+            self.rotation_deg = 0.0
+        else:
+            self.scale_factor = max(0.05, min(20.0, float(scale_factor)))
+            self.rotation_deg = float(rotation_deg)
         self.rebuild_and_validate()
 
     def get_transformed_paths(self) -> list[VectorPath]:
         """返回应用当前平移、缩放、旋转后的毫米级轨迹副本。"""
         if not self.raw_paths:
             return []
+        if self.preset_raster_rows:
+            # 与预置光栅共享同一 (0, 0) 左上基准，严格保持 1:1 纯平移对齐
+            return [
+                VectorPath(
+                    points=[(px + self.offset_x_mm, py + self.offset_y_mm) for px, py in vp.points],
+                    closed=vp.closed,
+                    layer_id=vp.layer_id,
+                    content_type=vp.content_type,
+                    power_permille=vp.power_permille,
+                    speed_mm_s=vp.speed_mm_s,
+                    min_power_permille=vp.min_power_permille,
+                    is_raster=vp.is_raster,
+                    meta=dict(vp.meta),
+                )
+                for vp in self.raw_paths
+            ]
         xs = [pt[0] for vp in self.raw_paths for pt in vp.points]
         ys = [pt[1] for vp in self.raw_paths for pt in vp.points]
         if not xs or not ys:
@@ -316,7 +461,8 @@ class WorkspaceCanvas(QGraphicsView):
 
         transformed = self.get_transformed_paths()
         has_raster = self.raw_raster_image is not None
-        if not transformed and not has_raster:
+        has_preset = bool(self.preset_raster_rows)
+        if not transformed and not has_raster and not has_preset:
             val = self.mt_job.ValidationResult(
                 ok=False,
                 violations=(),
@@ -332,7 +478,44 @@ class WorkspaceCanvas(QGraphicsView):
         all_x = [p[0] for vp in transformed for p in vp.points]
         all_y = [p[1] for vp in transformed for p in vp.points]
         check_segs = []
+        shifted_preset_rows = self._get_shifted_preset_rows() if has_preset else []
         JobSegment = self.mt_job.JobSegment
+
+        # 若加载了预置校准光栅，逐行绘制正/反向双色预览并纳入联合围栏校验
+        if shifted_preset_rows:
+            p_axis = self.mt_job.normalize_raster_scan_axis(self.preset_raster_cfg.get("scan_axis", "x"))
+            fwd_qp = QPainterPath()
+            rev_qp = QPainterPath()
+            px_all: list[float] = []
+            py_all: list[float] = []
+            for r in shifted_preset_rows:
+                (sx, sy), (ex, ey) = r.burn_segment_mm(p_axis)
+                px_all.extend((sx, ex))
+                py_all.extend((sy, ey))
+                target_qp = rev_qp if r.direction != 0 else fwd_qp
+                target_qp.moveTo(sx * SCENE_SCALE, sy * SCENE_SCALE)
+                target_qp.lineTo(ex * SCENE_SCALE, ey * SCENE_SCALE)
+            if px_all and py_all:
+                all_x.extend((min(px_all), max(px_all)))
+                all_y.extend((min(py_all), max(py_all)))
+                border_qp = QPainterPath()
+                border_qp.addRect(
+                    min(px_all) * SCENE_SCALE,
+                    min(py_all) * SCENE_SCALE,
+                    max(0.5, max(px_all) - min(px_all)) * SCENE_SCALE,
+                    max(0.5, max(py_all) - min(py_all)) * SCENE_SCALE,
+                )
+                b_item = self.scene.addPath(border_qp, QPen(QColor("#fb923c"), 1.0, Qt.DashLine))
+                b_item.setZValue(8)
+                self.path_items.append(b_item)
+            if not fwd_qp.isEmpty():
+                f_item = self.scene.addPath(fwd_qp, QPen(QColor("#38bdf8"), 1.0))
+                f_item.setZValue(9)
+                self.path_items.append(f_item)
+            if not rev_qp.isEmpty():
+                r_item = self.scene.addPath(rev_qp, QPen(QColor("#fb923c"), 1.0))
+                r_item.setZValue(9)
+                self.path_items.append(r_item)
 
         # 若加载了原生位图，绘制灰度图预览并采样扫描线纳入实时围栏校验
         if has_raster and self.raw_raster_image is not None:
@@ -408,7 +591,15 @@ class WorkspaceCanvas(QGraphicsView):
                 if ex_um != check_segs[-1].x_um or ey_um != check_segs[-1].y_um:
                     check_segs.append(JobSegment(ex_um, ey_um, 0, 30000, vp.power_permille or 500))
 
-        val = self.mt_job.validate_segments_against_region(check_segs, region_polygon=self.region_polygon)
+        if shifted_preset_rows:
+            val = self.mt_job.validate_job_content(
+                check_segs,
+                shifted_preset_rows,
+                region_polygon=self.region_polygon,
+                raster_cfg=self.preset_raster_cfg,
+            )
+        else:
+            val = self.mt_job.validate_segments_against_region(check_segs, region_polygon=self.region_polygon)
         self.last_validation = val
 
         # 精确加粗标红所有越界子线段！
@@ -434,7 +625,7 @@ class WorkspaceCanvas(QGraphicsView):
         self.scale(factor, factor)
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and (self.raw_paths or self.raw_raster_image is not None):
+        if event.button() == Qt.LeftButton and (self.raw_paths or self.raw_raster_image is not None or bool(self.preset_raster_rows)):
             sp = self.mapToScene(event.position().toPoint())
             self._dragging_design = True
             self._drag_last_mm = (sp.x() / SCENE_SCALE, sp.y() / SCENE_SCALE)

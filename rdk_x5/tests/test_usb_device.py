@@ -63,9 +63,9 @@ class Port:
         if command == "HELLO":
             extra = ",PROTO=3,WINDOW=1"
         elif command == "INFO":
-            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0,SKEW=1,MPID=1,MDRV=1,SHZ=1"
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0,SKEW=1,MPID=1,MDRV=1,SHZ=1,RLAG=1"
         elif command == "Z_CFG" or command.startswith("Z_CFG="):
-            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1,SKEW=0.0280,SHZ=14.0"
+            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1,SKEW=0.0280,SHZ=14.0,RLAG=7.5"
         elif command == "MPID" or command.startswith("MPID="):
             if command.startswith("MPID="):
                 kv = dict(tok.split("=", 1) for tok in command[5:].split(",") if "=" in tok)
@@ -208,7 +208,7 @@ class ControllerTests(unittest.TestCase):
         self.controller._update(connection="ready",
                                 info={"LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
                                       "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0",
-                                      "SKEW": "1", "MPID": "1", "MDRV": "1", "SHZ": "1"},
+                                      "SKEW": "1", "MPID": "1", "MDRV": "1", "SHZ": "1", "RLAG": "1"},
                                 telemetry={"ORG": "1", "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                            "STATE": "IDLE", "ZS": "IDLE", "ZM": "0.0", "ZH": "0",
                                            "ZC": "345", "ZP": "NA", "M1C": "120", "M2C": "115",
@@ -549,13 +549,16 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(snap["z_config"]["PRET"], 3.0)
         self.assertAlmostEqual(snap["z_config"]["SKEW"], 0.0280, places=4)
         self.assertAlmostEqual(snap["z_config"]["SHZ"], 14.0, places=1)
-        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17, SKEW=0.028, SHZ=14.5))
+        self.assertAlmostEqual(snap["z_config"]["RLAG"], 7.5, places=1)
+        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17, SKEW=0.028, SHZ=14.5, RLAG=8.5))
         self.controller._cycle()
-        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17,SKEW=0.0280,SHZ=14.5")
+        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17,SKEW=0.0280,SHZ=14.5,RLAG=8.5")
         self.assertFalse(self.controller.set_z_config(SKEW=0.15))
         self.assertFalse(self.controller.set_z_config(SKEW=-0.12))
         self.assertFalse(self.controller.set_z_config(SHZ=4.9))
         self.assertFalse(self.controller.set_z_config(SHZ=30.5))
+        self.assertFalse(self.controller.set_z_config(RLAG=-0.1))
+        self.assertFalse(self.controller.set_z_config(RLAG=25.1))
         # 验证对角线换算公式与 MPID 读写（含 Kd=0 低微分测试）
         from mt_laser_device.controller import calc_skew_from_diagonals
         sk_sq, deg_sq = calc_skew_from_diagonals(138.22, 142.00)

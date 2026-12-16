@@ -118,9 +118,10 @@ typedef struct {
     float               ss_total_dist_mm;
     float               ss_actual_v_mms;
     float               ss_t_acc_ms;
+    float               ss_lag_ms;
     uint16_t            ss_cmd_rpm;
 
-    /* 段间机械阻尼稳定窗（空移->开光 25 ms，>35° 锐角 15 ms，期间严禁出光） */
+    /* 段间机械阻尼稳定窗（空移->开光 50/100 ms，>35° 锐角 35/100 ms，期间严禁出光） */
     uint8_t             settling_inter;
     uint32_t            inter_settle_start_ms;
     uint32_t            inter_settle_dur_ms;
@@ -130,10 +131,10 @@ typedef struct {
     uint8_t             settling_done;
     uint32_t            settle_start_ms;
 
-    /* TIM6 1 kHz ISR 共享曲线动态调光上下文 */
+    /* TIM6 1 kHz ISR 共享曲线动态调光上下文（含 RLAG 相位滞后对齐与拐角起辉/收口保持） */
     volatile uint8_t    isr_armed;
     volatile uint8_t    isr_seen;
-    volatile uint8_t    isr_delay_ms;
+    volatile float      isr_lag_ms;
     volatile uint32_t   isr_elapsed_ms;
     volatile float      isr_total_ms;
     volatile float      isr_total_dist_mm;
@@ -144,7 +145,8 @@ typedef struct {
 } PrintCtx_t;
 
 static PrintCtx_t s_p;
-static float      s_shaper_hz = (1000.0f / PRINT_ZV_SHAPER_PERIOD_MS); /* 默认 10.0 Hz，独立于会话重置 */
+static float      s_shaper_hz  = (1000.0f / PRINT_ZV_SHAPER_PERIOD_MS); /* 默认 10.0 Hz，独立于会话重置 */
+static float      s_vec_lag_ms = (float)PRINT_UART_ALIGN_MS;            /* 默认 2.0 ms，与 RLAG 联动，独立于会话重置 */
 
 void PrintControl_SetShaperFreqHz(float hz)
 {
@@ -161,6 +163,61 @@ void PrintControl_SetShaperFreqHz(float hz)
 float PrintControl_GetShaperFreqHz(void)
 {
     return s_shaper_hz;
+}
+
+void PrintControl_SetPhaseLagMs(float lag_ms)
+{
+    if (!isfinite(lag_ms))
+    {
+        s_vec_lag_ms = (float)PRINT_UART_ALIGN_MS;
+        return;
+    }
+    if (lag_ms < 0.0f)  lag_ms = 0.0f;
+    if (lag_ms > 25.0f) lag_ms = 25.0f;
+    s_vec_lag_ms = lag_ms;
+}
+
+#define PRINT_LAG_UART_BASE_MS      2.0f   /* 纯串口发射+帧解析固定底数 (ms) */
+#define PRINT_LAG_REF_SPEED_MMS     40.0f  /* 基准相位延迟标定参考速度 (60 RPM = 40.0 mm/s) */
+#define PRINT_LAG_SERVO_FRAC        0.70f  /* 伺服闭环纯时间常数滞后占比 (跨速度恒定) */
+#define PRINT_LAG_MECH_FRAC         0.30f  /* 机械弹性/起转死区空间占比 (时间上按 1/v 自适应) */
+#define PRINT_LAG_MIN_SPEED_MMS     10.0f  /* 自适应缩放速度下限，防止极低速 1/v 发散 */
+#define PRINT_LAG_MAX_SPEED_MMS     100.0f /* 自适应缩放速度上限 */
+
+float PrintControl_GetPhaseLagMs(void)
+{
+    return s_vec_lag_ms;
+}
+
+float PrintControl_CalcEffectiveLagMs(float speed_mms)
+{
+    float base = s_vec_lag_ms;
+    if (!isfinite(base) || (base <= 0.0f))
+    {
+        return 0.0f;
+    }
+    if (base <= PRINT_LAG_UART_BASE_MS)
+    {
+        return base;
+    }
+
+    float v = speed_mms;
+    if (!isfinite(v) || (v < PRINT_LAG_MIN_SPEED_MMS))
+    {
+        v = PRINT_LAG_MIN_SPEED_MMS;
+    }
+    else if (v > PRINT_LAG_MAX_SPEED_MMS)
+    {
+        v = PRINT_LAG_MAX_SPEED_MMS;
+    }
+
+    float excess    = base - PRINT_LAG_UART_BASE_MS;
+    float time_part = PRINT_LAG_UART_BASE_MS + (PRINT_LAG_SERVO_FRAC * excess);
+    float mech_part = (PRINT_LAG_MECH_FRAC * excess) * (PRINT_LAG_REF_SPEED_MMS / v);
+    float eff       = time_part + mech_part;
+    if (eff < 0.0f)  eff = 0.0f;
+    if (eff > 25.0f) eff = 25.0f;
+    return eff;
 }
 
 static float CalcShaperT0Ms(void)
@@ -664,6 +721,31 @@ static uint16_t CalcDynamicLaserPwm(uint16_t cmd_permille, float v_cur, float v_
     return CalcDynamicLaserPwmWithFloor(cmd_permille, s_p.job_min_power, v_cur, v_nom);
 }
 
+/* 拐角与起止点起辉/收口温和功率：
+ * 高于 40W 二极管+料板起燃阈值且不超过巡航功率的 45%（或显式 min_floor），
+ * 确保 90° 拐角与 0.3~2.0 mm 短字模清晰闭合且绝不过烧发黑。 */
+static uint16_t CalcCornerHoldPwm(uint16_t cmd_permille, uint16_t min_floor)
+{
+    if (cmd_permille == 0U)
+    {
+        return 0U;
+    }
+    float hold_f = (float)cmd_permille * 0.45f;
+    if (hold_f < (float)PRINT_DIODE_THRESH_PERMILLE)
+    {
+        hold_f = (float)PRINT_DIODE_THRESH_PERMILLE;
+    }
+    if ((min_floor > 0U) && (hold_f < (float)min_floor))
+    {
+        hold_f = (float)min_floor;
+    }
+    if (hold_f > (float)cmd_permille)
+    {
+        hold_f = (float)cmd_permille;
+    }
+    return (uint16_t)(hold_f + 0.5f);
+}
+
 static uint16_t SpeedToCoreXYRpm(float speed_mms)
 {
     float rpm_f = (speed_mms * 60.0f) / COREXY_BELT_MM_PER_REV;
@@ -871,6 +953,7 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
     s_p.ss_total_dist_mm = rem_mm;
     s_p.ss_actual_v_mms  = actual_v_mms;
     s_p.ss_t_acc_ms      = t_acc_ms;
+    s_p.ss_lag_ms        = PrintControl_CalcEffectiveLagMs(actual_v_mms);
     s_p.ss_cmd_rpm       = dom_rpm;
 
     HookUpdateRtRpm(dom_rpm);
@@ -881,7 +964,7 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
         uint32_t pm;
         PRINT_IRQ_SAVE(pm);
         s_p.isr_seen          = 0U;
-        s_p.isr_delay_ms      = PRINT_UART_ALIGN_MS;
+        s_p.isr_lag_ms        = s_p.ss_lag_ms;
         s_p.isr_elapsed_ms    = 0UL;
         s_p.isr_total_ms      = (float)total_ms;
         s_p.isr_total_dist_mm = rem_mm;
@@ -1254,10 +1337,12 @@ PrintResult_t PrintControl_Pause(uint32_t job_id)
 
     if ((s_p.has_active != 0U) && (s_p.ss_active != 0U))
     {
-        /* 单次长目标 0xFD 中途暂停：锁存已走距离并截断为剩余子段，急停电机，续打绝不重烧 */
-        float elapsed_ms = (s_p.isr_seen != 0U)
-                               ? (float)s_p.isr_elapsed_ms
-                               : (float)(uint32_t)(s_p.last_tick_ms - s_p.ss_start_ms);
+        /* 单次长目标 0xFD 中途暂停：扣除相位滞后后锁存已走距离并截断为剩余子段，急停电机，续打绝不重烧 */
+        float raw_elapsed_ms = (s_p.isr_seen != 0U)
+                                   ? (float)s_p.isr_elapsed_ms
+                                   : (float)(uint32_t)(s_p.last_tick_ms - s_p.ss_start_ms);
+        float elapsed_ms = raw_elapsed_ms - s_p.ss_lag_ms;
+        if (elapsed_ms < 0.0f) elapsed_ms = 0.0f;
         float dist_now = 0.0f, vel_now = 0.0f;
         EvalCurveDistVel(elapsed_ms, s_p.ss_total_dist_mm, (float)s_p.ss_total_ms,
                          s_p.ss_actual_v_mms, s_p.ss_t_acc_ms, &dist_now, &vel_now);
@@ -1433,20 +1518,29 @@ void PrintControl_Isr1kHz(void)
         return;
     }
     s_p.isr_seen = 1U;
-    if (s_p.isr_delay_ms > 0U)
+    s_p.isr_elapsed_ms++;
+
+    float t = (float)s_p.isr_elapsed_ms - s_p.isr_lag_ms;
+    if (t <= 0.0f)
     {
-        /* 等待 0xFD 串口帧传输及 Emm42 响应起转，避免起笔静止烧焦黑点 */
-        s_p.isr_delay_ms--;
+        /* 等待 0xFD 串口帧传输及 Emm42/皮带物理起转滞后 (RLAG)，消除起笔错位与终点提前关光 */
         HookSetLaserIsr(0U);
         return;
     }
-    s_p.isr_elapsed_ms++;
 
-    float t = (float)s_p.isr_elapsed_ms;
-    if (t >= s_p.isr_total_ms)
+    float off_end_ms = s_p.isr_total_ms + (float)PRINT_LASER_OFF_HOLD_MS;
+    if (t >= off_end_ms)
     {
         s_p.isr_armed = 0U;
         HookSetLaserIsr(0U);
+        return;
+    }
+
+    uint16_t hold_pm = CalcCornerHoldPwm(s_p.isr_cmd_permille, s_p.isr_min_power);
+    if (t >= s_p.isr_total_ms)
+    {
+        /* 拐角/终点收口保持等待 (PRINT_LASER_OFF_HOLD_MS)：物理头已到达角点，温和收口闭合 90° 拐角再灭光 */
+        HookSetLaserIsr(hold_pm);
         return;
     }
 
@@ -1456,6 +1550,12 @@ void PrintControl_Isr1kHz(void)
     (void)dist;
     uint16_t pm = CalcDynamicLaserPwmWithFloor(s_p.isr_cmd_permille, s_p.isr_min_power,
                                                vel, s_p.isr_cruise_v_mms);
+    /* 起笔起辉等待 (前 PRINT_LASER_ON_DWELL_MS) 与进角减速/短笔画段均以温和起燃功率 hold_pm 托底，
+     * 防止 40W 二极管与纸木起燃门槛造成拐角缺口或小字模发白断笔 */
+    if (pm < hold_pm)
+    {
+        pm = hold_pm;
+    }
     HookSetLaserIsr(pm);
 }
 
@@ -1639,7 +1739,9 @@ void PrintControl_Tick(uint32_t now_ms)
         }
 
         uint32_t elapsed = (uint32_t)(now_ms - s_p.ss_start_ms);
-        float t_eval = (s_p.isr_seen != 0U) ? (float)s_p.isr_elapsed_ms : (float)elapsed;
+        float raw_t = (s_p.isr_seen != 0U) ? (float)s_p.isr_elapsed_ms : (float)elapsed;
+        float t_eval = raw_t - s_p.ss_lag_ms;
+        if (t_eval < 0.0f) t_eval = 0.0f;
         float dist_now = 0.0f, vel_now = 0.0f;
         EvalCurveDistVel(t_eval, s_p.ss_total_dist_mm, (float)s_p.ss_total_ms,
                          s_p.ss_actual_v_mms, s_p.ss_t_acc_ms, &dist_now, &vel_now);
@@ -1651,12 +1753,18 @@ void PrintControl_Tick(uint32_t now_ms)
         s_p.cur_v_mms = vel_now;
         HookSyncPos(s_p.cur_x_mm, s_p.cur_y_mm);
 
-        /* 若宿主机单测未驱动 1 kHz ISR，在 10 ms Tick 同步执行同一曲线动态 PWM 公式 */
+        uint32_t lag_ceil_ms = (uint32_t)ceilf(s_p.ss_lag_ms);
+        uint32_t hold_ms = (s_p.active.seg.laser_permille > 0U) ? (uint32_t)PRINT_LASER_OFF_HOLD_MS : 0U;
+        uint32_t end_wait_ms = s_p.ss_total_ms + lag_ceil_ms + hold_ms;
+
+        /* 若宿主机单测未驱动 1 kHz ISR，在 10 ms Tick 同步执行同一曲线动态 PWM + 拐角收口保底公式 */
         if (s_p.isr_seen == 0U)
         {
-            if ((s_p.active.seg.laser_permille > 0U) && (elapsed < s_p.ss_total_ms))
+            if ((s_p.active.seg.laser_permille > 0U) && (t_eval > 0.0f) && (elapsed < end_wait_ms))
             {
-                HookSetLaser(CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_actual_v_mms));
+                uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_actual_v_mms);
+                uint16_t hold_pm = CalcCornerHoldPwm(s_p.active.seg.laser_permille, s_p.job_min_power);
+                HookSetLaser((pm < hold_pm) ? hold_pm : pm);
             }
             else
             {
@@ -1664,7 +1772,7 @@ void PrintControl_Tick(uint32_t now_ms)
             }
         }
 
-        if (elapsed >= (s_p.ss_total_ms + PRINT_UART_ALIGN_MS))
+        if (elapsed >= end_wait_ms)
         {
             DisarmIsrAndLaserOff();
             uint8_t arrived = HookIsXYInPosition();
@@ -1673,7 +1781,7 @@ void PrintControl_Tick(uint32_t now_ms)
                 s_p.ss_inpos_polled = 1U;
                 HookPollXYFlags();
             }
-            if ((arrived != 0U) || (elapsed >= (s_p.ss_total_ms + PRINT_UART_ALIGN_MS + PRINT_INPOS_WAIT_MAX_MS)))
+            if ((arrived != 0U) || (elapsed >= (end_wait_ms + PRINT_INPOS_WAIT_MAX_MS)))
             {
                 s_p.active.done_mm = s_p.active.length_mm;
                 s_p.cur_x_mm       = s_p.active.end_x_mm;

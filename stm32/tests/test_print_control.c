@@ -217,6 +217,7 @@ static void reset_env(void)
     };
     PrintControl_SetHooks(&hooks);
     PrintControl_SetShaperFreqHz(10.0f);
+    PrintControl_SetPhaseLagMs((float)PRINT_UART_ALIGN_MS);
     PrintControl_Init();
 }
 
@@ -676,6 +677,91 @@ int main(void)
     /* Y 阻尼稳态窗随 T0 自适应缩短至 ~67 ms（10 ms 步长下落在 60..90 ms） */
     assert(sy_done_ms > 0U && sx_on_ms >= sy_done_ms + 60U && sx_on_ms <= sy_done_ms + 90U);
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 20mm/s & dynamic SHZ), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 12. 矢量相位延迟 RLAG 同步 + 90° 短字模拐角起辉/终点收口保持 (PRINT_LASER_OFF_HOLD_MS) 验证 */
+    reset_env();
+    PrintControl_SetPhaseLagMs(-2.0f);
+    assert(fabsf(PrintControl_GetPhaseLagMs() - 0.0f) < 0.01f);
+    PrintControl_SetPhaseLagMs(50.0f);
+    assert(fabsf(PrintControl_GetPhaseLagMs() - 25.0f) < 0.01f);
+    PrintControl_SetPhaseLagMs(9.5f);
+    assert(fabsf(PrintControl_GetPhaseLagMs() - 9.5f) < 0.01f);
+
+    PrintJob_t job_corner_hold = { .job_id = 73U, .total_segments = 2U };
+    assert(PrintControl_Begin(&job_corner_hold) == PRINT_RESULT_OK);
+    assert(PrintControl_SetMinPower(0U) == PRINT_RESULT_OK);
+    /* 复现 1.1 mm × 2.0 mm 标尺数字折角：35 mm/s, 200‰ */
+    PrintSegment_t ch1 = make_seg(73U, 1U, 1100, 0, 0, 35000U, 200U, 1U);
+    PrintSegment_t ch2 = make_seg(73U, 2U, 1100, 2000, 0, 35000U, 200U, 1U);
+    assert(PrintControl_Submit(&ch1) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&ch2) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(73U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(73U) == PRINT_RESULT_OK);
+
+    now = 10000U;
+    uint32_t seg1_launch_ms = 0U, seg1_first_on_ms = 0U, seg1_last_on_ms = 0U;
+    uint16_t seg1_min_on_pm = 1000U;
+    unsigned seg1_on_ms_cnt = 0U;
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+            if ((seg1_launch_ms > 0U) && (g_move_curve_calls == 1U) && (g_laser_permille > 0U))
+            {
+                if (seg1_first_on_ms == 0U) seg1_first_on_ms = now;
+                seg1_last_on_ms = now;
+                seg1_on_ms_cnt++;
+                if (g_laser_permille < seg1_min_on_pm) seg1_min_on_pm = g_laser_permille;
+            }
+        }
+        unsigned prev_calls = g_move_curve_calls;
+        PrintControl_Tick(now);
+        if ((prev_calls == 0U) && (g_move_curve_calls == 1U))
+        {
+            seg1_launch_ms = now;
+        }
+        PrintControl_GetStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_move_curve_calls == 2U && g_laser_permille == 0U);
+    /* 1) RLAG = 9.5 ms @ 35 mm/s -> 自适应有效延迟 9.82 ms：发 0xFD 后前 9 ms 严格灭光，第 10 ms 精确点火 */
+    assert(fabsf(PrintControl_CalcEffectiveLagMs(40.0f) - 9.50f) < 0.01f);
+    assert(fabsf(PrintControl_CalcEffectiveLagMs(20.0f) - 11.75f) < 0.01f);
+    assert(fabsf(PrintControl_CalcEffectiveLagMs(80.0f) - 8.375f) < 0.01f);
+    assert(seg1_launch_ms > 0U && seg1_first_on_ms == seg1_launch_ms + 10U);
+    /* 2) 起笔与拐角减速/终点收口保持期间全程不跌破 45% 起燃基线 (200‰ -> 90‰)，且含至少 PRINT_LASER_OFF_HOLD_MS 收口时长 */
+    assert(seg1_min_on_pm >= 85U && seg1_min_on_pm <= 100U);
+    assert(seg1_on_ms_cnt >= 60U && seg1_last_on_ms > seg1_first_on_ms + 55U);
+
+    /* 12b. 慢速 20 mm/s 下矢量自动加大有效相位延迟至 11.75 ms（前 11 ms 灭光，第 12 ms 点火） */
+    reset_env();
+    PrintControl_SetPhaseLagMs(9.5f);
+    PrintJob_t job_slow_lag = { .job_id = 74U, .total_segments = 1U };
+    assert(PrintControl_Begin(&job_slow_lag) == PRINT_RESULT_OK);
+    PrintSegment_t sl1 = make_seg(74U, 1U, 10000, 0, 0, 20000U, 400U, 1U);
+    assert(PrintControl_Submit(&sl1) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(74U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(74U) == PRINT_RESULT_OK);
+    now = 12000U;
+    uint32_t slow_launch = 0U, slow_first_on = 0U;
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+            if ((slow_launch > 0U) && (slow_first_on == 0U) && (g_laser_permille > 0U)) slow_first_on = now;
+        }
+        unsigned prev_calls = g_move_curve_calls;
+        PrintControl_Tick(now);
+        if ((prev_calls == 0U) && (g_move_curve_calls == 1U)) slow_launch = now;
+        PrintControl_GetStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED && slow_launch > 0U && slow_first_on == slow_launch + 12U);
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }

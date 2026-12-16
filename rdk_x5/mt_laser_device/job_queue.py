@@ -197,7 +197,7 @@ class JobQueueManager:
             )
             segs = [seg for _, seg in iter_mtjob_segments(tmp_file)]
             rows = [row for _, row in iter_mtjob_raster_rows(tmp_file)]
-            val = validate_job_content(segs, rows, region_polygon=region_poly)
+            val = validate_job_content(segs, rows, region_polygon=region_poly, raster_cfg=meta.get("raster_cfg"))
             if not val.ok:
                 raise JobValidationError(val.summary, details=val.to_dict())
 

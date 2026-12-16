@@ -207,6 +207,7 @@ typedef struct
     uint16_t oc_ms;             /* XY 过流连续确认时间 (ms) */
     int16_t  skew_e5;           /* XY 正交斜切补偿系数 (单位 1e-5，正值抵消左下↔右上 BD>AC 拉长) */
     uint16_t shaper_hz_x10;     /* ZV/EI 输入整形共振频率 (0.1 Hz 单位，范围 50..300 即 5.0..30.0 Hz) */
+    uint16_t raster_lag_x10;    /* 光栅扫描相位延迟补偿 (0.1 ms 单位，范围 0..250 即 0.0..25.0 ms) */
 } XYOvercurrentConfig_t;
 
 typedef struct

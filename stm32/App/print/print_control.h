@@ -27,7 +27,9 @@ extern "C" {
 #define PRINT_RAPID_CURVE_ACC       216U      /* 空移段默认柔和曲线加减速档位 (2.0 ms/RPM，抑制 Y 龙门急停悬臂冲击) */
 #define PRINT_ZV_SHAPER_PERIOD_MS   100.0f    /* 连续时间 ZV 零振动输入整形目标周期 T0 (实测 Y 向主共振 ~10.0 Hz) */
 #define PRINT_DIODE_THRESH_PERMILLE 45U       /* 40W 蓝光二极管起辉死区线性化偏置 (4.5%，借鉴 FluidNC speed_map) */
-#define PRINT_UART_ALIGN_MS         2U        /* 0xFD 串口发射+Emm42 起转响应对齐延时 (ms，消除起笔静止黑点) */
+#define PRINT_UART_ALIGN_MS         2U        /* 默认 0xFD 串口发射+Emm42 起转响应对齐延时 (ms，可通过 RLAG 实时覆盖) */
+#define PRINT_LASER_ON_DWELL_MS     4U        /* 矢量起笔/出角激光起辉预热等待 (ms，防止电光延迟导致起笔虚断) */
+#define PRINT_LASER_OFF_HOLD_MS     6U        /* 矢量终点/拐角收口保持等待 (ms，确保物理头到位闭合 90° 拐角再灭光) */
 #define PRINT_INPOS_WAIT_MAX_MS     120U      /* 闭环到位标志 in_position_flag 等待上限 (ms) */
 
 typedef enum {
@@ -139,6 +141,9 @@ uint8_t PrintControl_IsPollingFlags(void);
 PrintResult_t PrintControl_SetMinPower(uint16_t min_power_permille);
 void  PrintControl_SetShaperFreqHz(float hz);
 float PrintControl_GetShaperFreqHz(void);
+void  PrintControl_SetPhaseLagMs(float lag_ms);
+float PrintControl_GetPhaseLagMs(void);
+float PrintControl_CalcEffectiveLagMs(float speed_mms);
 void PrintControl_NotifyFault(PrintFaultCode_t fault, const char *detail);
 const char *PrintControl_StateName(PrintState_t state);
 const char *PrintControl_FaultName(PrintFaultCode_t fault);

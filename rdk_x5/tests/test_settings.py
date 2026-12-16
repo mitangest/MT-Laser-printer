@@ -41,10 +41,10 @@ class SettingsTests(unittest.TestCase):
             self.assertTrue(settings.save({
                 "sleep_minutes": 5,
                 "camera_tier": "T2",
-                "thresholds": {"hma": 340, "pma": 220, "xyma": 1100, "hback": 2.5, "skew": 0.0283, "shz": 14.5, "bad": True, "str": "x"},
+                "thresholds": {"hma": 340, "pma": 220, "xyma": 1100, "hback": 2.5, "skew": 0.0283, "shz": 14.5, "rlag": 7.5, "bad": True, "str": "x"},
             }, path))
             loaded = settings.load(path)["thresholds"]
-            self.assertEqual(loaded, {"HMA": 340, "PMA": 220, "XYMA": 1100, "HBACK": 2.5, "SKEW": 0.0283, "SHZ": 14.5})
+            self.assertEqual(loaded, {"HMA": 340, "PMA": 220, "XYMA": 1100, "HBACK": 2.5, "SKEW": 0.0283, "SHZ": 14.5, "RLAG": 7.5})
 
 
 if __name__ == "__main__":

@@ -152,8 +152,9 @@ def format_eng_begin(
     overscan_um: int,
     backlash_um: int = 0,
     sweep_mode: int = 0,
+    scan_axis: int = 0,
 ) -> str:
-    """构建 STM32 硬件光栅引擎 ENG_BEGIN 会话启动命令。"""
+    """构建 STM32 硬件光栅引擎 ENG_BEGIN 会话启动命令（scan_axis: 0=X横向, 1=Y纵向）。"""
     if job_id <= 0 or total_rows <= 0:
         raise ValueError("job_id and total_rows must be positive")
     if not 15 <= int(rpm) <= 220:
@@ -166,10 +167,14 @@ def format_eng_begin(
         raise ValueError("backlash_um must be in 0..3000")
     if int(sweep_mode) not in (0, 1):
         raise ValueError("sweep_mode must be 0 or 1")
+    if int(scan_axis) not in (0, 1):
+        raise ValueError("scan_axis must be 0 (X) or 1 (Y)")
     cmd = (
         f"ENG_BEGIN={int(job_id)},{int(total_rows)},{int(rpm)},{int(max_permille)},"
         f"{int(overscan_um)},{int(backlash_um)},{int(sweep_mode)}"
     )
+    if int(scan_axis) == 1:
+        cmd += ",1"
     if len(cmd) > MAX_COMMAND:
         raise ValueError("ENG_BEGIN exceeds MAX_COMMAND=191")
     return cmd

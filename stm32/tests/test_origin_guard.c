@@ -871,7 +871,8 @@ int main(void)
     {
         XYOvercurrentConfig_t xy_skew = {
             .oc_ma = 900U, .oc_ms = 80U, .skew_e5 = 2800,
-            .shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10
+            .shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10,
+            .raster_lag_x10 = XY_RASTER_LAG_DEFAULT_X10
         }; /* +0.0280 */
         assert(Motion_SetXYOvercurrentConfig(&xy_skew) == HAL_OK);
         assert(fabsf(CoreXYKin_GetSkewXY() - 0.0280f) < 1e-5f);
@@ -952,13 +953,16 @@ int main(void)
         assert(Motion_SetXYLoopMode(1U, 0U, 0U, &drv) == HAL_OK);
         assert(drv.m1_pul_mode == 2U && drv.m2_pul_mode == 2U);
 
-        /* 14d. SHZ 共振频率修改同步下发至矢量/光栅双引擎 */
+        /* 14d. SHZ 共振频率与 RLAG 光栅相位延迟修改同步下发至矢量/光栅引擎 */
         XYOvercurrentConfig_t xy_shz;
         Motion_GetXYOvercurrentConfig(&xy_shz);
         xy_shz.shaper_hz_x10 = 140U; /* 14.0 Hz */
+        xy_shz.raster_lag_x10 = 85U; /* 8.5 ms */
         assert(Motion_SetXYOvercurrentConfig(&xy_shz) == HAL_OK);
         assert(fabsf(PrintControl_GetShaperFreqHz() - 14.0f) < 0.01f);
         assert(fabsf(RasterEngine_GetShaperFreqHz() - 14.0f) < 0.01f);
+        assert(fabsf(PrintControl_GetPhaseLagMs() - 8.5f) < 0.01f);
+        assert(fabsf(RasterEngine_GetPhaseLagMs() - 8.5f) < 0.01f);
     }
 
     puts("origin_guard: XYZ homing, skew compensation, Emm42 PID/MDRV/SHZ, smooth 0xFD, AIM/Z_GOTO/PRINT/OVER_TEMP guards passed");

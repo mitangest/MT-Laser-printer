@@ -44,6 +44,7 @@ from pc_client.slicer import (
     CONTENT_TYPES,
     SliceLayerSpec,
     export_mtjob_file,
+    generate_bidir_calibration_pattern,
     generate_power_speed_test_grid,
     get_material_names,
     parse_gcode_file,
@@ -131,7 +132,10 @@ class PcMainWindow(QMainWindow):
         self.import_gc_btn.clicked.connect(self._import_gcode)
         self.test_grid_btn = QPushButton("40W 测试网格")
         self.test_grid_btn.clicked.connect(self.load_test_grid)
-        for b in (self.import_svg_btn, self.import_img_btn, self.import_gc_btn, self.test_grid_btn):
+        self.bidir_calib_btn = QPushButton("双向对齐标尺")
+        self.bidir_calib_btn.setToolTip("生成约 15 秒的 9 档（0.0~1.6 mm）双向游标对齐标尺，快速实测相位延迟 RLAG / 回差")
+        self.bidir_calib_btn.clicked.connect(self.load_bidir_calibration)
+        for b in (self.import_svg_btn, self.import_img_btn, self.import_gc_btn, self.test_grid_btn, self.bidir_calib_btn):
             top.addWidget(b)
         top.addStretch()
 
@@ -276,13 +280,35 @@ class PcMainWindow(QMainWindow):
             ras_row.addWidget(sp)
         rform.addRow(ras_row)
 
+        self.raster_scan_axis_combo = QComboBox()
+        self.raster_scan_axis_combo.addItem("沿 X 轴横向扫描 (默认)", "x")
+        self.raster_scan_axis_combo.addItem("沿 Y 轴纵向扫描 (抑制 X 轴微振)", "y")
+        self.raster_scan_axis_combo.setToolTip(
+            "沿 Y 轴纵向逐列扫描、X 轴逐列微步进给，可避开 X 轴高速往复微振（需 STM32 最新固件 RY=1）"
+        )
+        self.raster_scan_axis_combo.currentIndexChanged.connect(self._on_scan_axis_changed)
+        rform.addRow("扫描轴向:", self.raster_scan_axis_combo)
+
         self.raster_scan_dir_combo = QComboBox()
         self.raster_scan_dir_combo.addItem("单向高精度 (消波浪/零回差 · 推荐)", False)
         self.raster_scan_dir_combo.addItem("双向扫描 (更快)", True)
         self.raster_scan_dir_combo.setToolTip(
-            "单向扫描使所有相邻扫描行同相位且双向回差严格归零，显著消除光栅波浪条纹与竖边毛刺"
+            "单向扫描使所有相邻扫描行/列同相位且双向回差严格归零，显著消除光栅波浪条纹与边缘毛刺"
         )
+        self.raster_scan_dir_combo.currentIndexChanged.connect(self._update_raster_ghost_hint)
+        self.backlash_spin.valueChanged.connect(self._update_raster_ghost_hint)
         rform.addRow("扫描方向:", self.raster_scan_dir_combo)
+
+        self.raster_ghost_hint = QLabel(
+            "提示：当前为「双向扫描」且回差为 0.00 mm。若实机出现重影，请先点击顶部「双向对齐标尺」"
+            "测出齐平档位 d mm，并在 RDK 设置调大「相位延迟 RLAG」（或填回差=d）；精细图推荐切回「单向高精度」。"
+        )
+        self.raster_ghost_hint.setWordWrap(True)
+        self.raster_ghost_hint.setStyleSheet(
+            "background:#451a03; color:#fde68a; border:1px solid #d97706; border-radius:5px; padding:5px 8px; font-size:11px;"
+        )
+        self.raster_ghost_hint.setVisible(False)
+        rform.addRow(self.raster_ghost_hint)
         lay.addWidget(ras_box)
 
         # 2. 打印前选项：料高模式 + 本次延时摄影开关（严格默认关闭）
@@ -456,6 +482,34 @@ class PcMainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "G-code 导入失败", str(exc))
 
+    def _update_raster_ghost_hint(self) -> None:
+        is_bidir = bool(self.raster_scan_dir_combo.currentData())
+        zero_backlash = self.backlash_spin.value() < 0.005
+        self.raster_ghost_hint.setVisible(is_bidir and zero_backlash)
+
+    def _on_scan_axis_changed(self) -> None:
+        if self.canvas.has_preset_raster():
+            self.load_bidir_calibration()
+
+    def load_bidir_calibration(self) -> None:
+        axis = self.raster_scan_axis_combo.currentData() or "y"
+        spd = max(10.0, min(100.0, float(self.spd_spin.value())))
+        pwr = max(80, min(1000, int(self.pwr_spin.value())))
+        rows, cfg, labels = generate_bidir_calibration_pattern(
+            origin_x_mm=25.0,
+            origin_y_mm=25.0,
+            scan_axis=axis,
+            speed_mm_s=spd,
+            power_permille=pwr,
+            overscan_mm=self.overscan_spin.value(),
+        )
+        self.design_name = f"双向对齐标尺_{str(axis).upper()}扫_{spd:g}mms"
+        self.canvas.set_preset_raster(rows, cfg, label_paths=labels)
+        self._set_status_msg(
+            f"已生成 {str(axis).upper()} 轴双向对齐标尺（0.0~1.6 mm，{spd:g} mm/s / {pwr}‰）："
+            f"推荐 40 mm/s 标定一次基准 RLAG（齐平档 d mm -> 增 d/80×1000 ms），其余速度固件自动自适应"
+        )
+
     def load_test_grid(self) -> None:
         mat = self.mat_combo.currentText()
         paths = generate_power_speed_test_grid(
@@ -480,6 +534,7 @@ class PcMainWindow(QMainWindow):
         for vp in paths:
             by_layer.setdefault(vp.layer_id, []).append(vp)
         specs = []
+        is_preset = self.canvas.has_preset_raster()
         for lid, plist in by_layer.items():
             eff_type = "raster_engrave" if all(p.is_raster for p in plist) else ctype
             specs.append(
@@ -490,8 +545,8 @@ class PcMainWindow(QMainWindow):
                     power_override=self.pwr_spin.value(),
                     speed_override=self.spd_spin.value(),
                     min_power_override=self.min_pwr_spin.value(),
-                    passes_override=self.passes_spin.value(),
-                    z_step_override=self.z_step_spin.value(),
+                    passes_override=1 if is_preset else self.passes_spin.value(),
+                    z_step_override=0.0 if is_preset else self.z_step_spin.value(),
                 )
             )
         return specs
@@ -515,6 +570,7 @@ class PcMainWindow(QMainWindow):
             power_permille=self.pwr_spin.value(),
             speed_mm_s=self.spd_spin.value(),
             bidirectional=bool(self.raster_scan_dir_combo.currentData()),
+            scan_axis=self.raster_scan_axis_combo.currentData() or "x",
         )
 
     def _export_local_mtjob(self) -> None:
@@ -539,7 +595,8 @@ class PcMainWindow(QMainWindow):
             )
             r_cnt = int(meta.get("total_raster_rows", 0))
             v_cnt = int(meta.get("total_segments", 0))
-            self._set_status_msg(f"已导出 {Path(out).name}（光栅 {r_cnt} 行 / 矢量 {v_cnt} 段，预估 {meta['est_seconds']} s）")
+            axis_tag = "列·Y扫" if (meta.get("raster_cfg") or {}).get("scan_axis") == "y" else "行·X扫"
+            self._set_status_msg(f"已导出 {Path(out).name}（光栅 {r_cnt} {axis_tag} / 矢量 {v_cnt} 段，预估 {meta['est_seconds']} s）")
         except Exception as exc:
             QMessageBox.warning(self, "切片导出被拦截", str(exc))
 

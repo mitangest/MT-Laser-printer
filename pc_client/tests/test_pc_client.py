@@ -248,6 +248,56 @@ class PcClientEndToEndTests(unittest.TestCase):
             r_rows, r_cfg = win._build_current_raster()
             self.assertGreater(len(r_rows), 20)
             self.assertGreaterEqual(r_cfg["rpm"], 15)
+            self.assertEqual(r_cfg["scan_axis"], "x")
+
+            # 切换「扫描轴向」为沿 Y 轴纵向扫描并验证切片输出
+            self.assertEqual(win.raster_scan_axis_combo.currentData(), "x")
+            win.raster_scan_axis_combo.setCurrentIndex(1)
+            self.assertEqual(win.raster_scan_axis_combo.currentData(), "y")
+            y_rows, y_cfg = win._build_current_raster()
+            self.assertEqual(y_cfg["scan_axis"], "y")
+            self.assertGreater(len(y_rows), 20)
+            # Y 轴扫描时每列固定 X 递增，烧录段落在 Y 区间 [15, 35] mm 内
+            self.assertLess(y_rows[0].x0_mm, y_rows[-1].x0_mm)
+            self.assertTrue(all(14.9 <= r.y_mm and r.y1_mm <= 35.1 for r in y_rows))
+
+            # 6. 验证双向零回差重影防呆提示：单向隐藏、双向+0回差显示、填入回差后隐藏
+            self.assertFalse(win.raster_ghost_hint.isVisibleTo(win))
+            win.raster_scan_dir_combo.setCurrentIndex(1)  # 切到双向扫描
+            self._app.processEvents()
+            self.assertTrue(win.raster_ghost_hint.isVisibleTo(win))
+            win.backlash_spin.setValue(0.60)
+            self._app.processEvents()
+            self.assertFalse(win.raster_ghost_hint.isVisibleTo(win))
+            win.backlash_spin.setValue(0.00)
+            win.raster_scan_dir_combo.setCurrentIndex(0)
+            self._app.processEvents()
+
+            # 7. 一键加载「双向对齐标尺」（Y 扫）：验证 144 列预置光栅 + 矢量刻度、强制 backlash=0 & 单遍、以及越界拦截
+            win.raster_scan_axis_combo.setCurrentIndex(1)
+            win.passes_spin.setValue(3)
+            win.backlash_spin.setValue(0.50)
+            win.load_bidir_calibration()
+            self._app.processEvents()
+            self.assertTrue(win.canvas.has_preset_raster())
+            c_rows, c_cfg = win._build_current_raster()
+            c_layers = win._build_current_layers()
+            self.assertEqual(len(c_rows), 9 * 16)
+            self.assertEqual(c_cfg["scan_axis"], "y")
+            self.assertEqual(c_cfg["backlash_mm"], 0.0)
+            self.assertEqual(len(c_layers), 1)
+            self.assertEqual(c_layers[0].passes_override, 1)
+            # 移至 L 型围栏上方合法区 [15..67, 15..31] -> 通过；移入右下凹口 -> 标红拦截
+            win.canvas.set_transform(offset_x=15.0, offset_y=15.0, scale_factor=2.0, rotation_deg=45.0)
+            self._app.processEvents()
+            self.assertAlmostEqual(win.canvas.scale_factor, 1.0, places=3)
+            self.assertTrue(win.canvas.last_validation.ok)
+            self.assertTrue(win.auto_print_btn.isEnabled())
+            win.canvas.set_transform(offset_x=55.0, offset_y=55.0, scale_factor=1.0, rotation_deg=0.0)
+            self._app.processEvents()
+            self.assertFalse(win.canvas.last_validation.ok)
+            self.assertGreater(len(win.canvas.oob_items), 0)
+            self.assertFalse(win.auto_print_btn.isEnabled())
         finally:
             win.close()
             self._app.processEvents()

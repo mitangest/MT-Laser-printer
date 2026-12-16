@@ -104,20 +104,29 @@ QSlider::sub-page:horizontal:disabled { background: #c5d1d4; }
 #rgbHardwareTag { color: #4b6770; background: #e8f1f3; border-radius: 8px; padding: 4px 8px; font-size: 12px; }
 #zCurPill { background: #eaf4f1; color: #136954; border: 1px solid #b5dcd1;
             border-radius: 10px; padding: 2px 9px; font-size: 13px; font-weight: 700; }
-QPushButton#stepBtn { min-height: 26px; max-height: 28px; min-width: 28px; max-width: 28px;
+QPushButton#stepBtn { min-height: 28px; max-height: 30px; min-width: 30px; max-width: 30px;
                       padding: 0px; font-size: 16px; font-weight: 700; }
 #zLiveBar { background: #101c21; border: 1px solid #2b4249; border-radius: 11px; }
 #zLiveVal { color: #ffffff; font-size: 14px; font-weight: 700; }
 #zLiveSub { color: #9eb7bb; font-size: 12px; }
 #zStepVal { font-size: 13px; font-weight: 700; color: #1b4c53; }
 QPushButton#zStepValBtn {
-    min-height: 26px; max-height: 28px;
+    min-height: 28px; max-height: 30px;
     background: #f5f9fa; color: #1b4c53;
     border: 1px solid #c5d6da; border-radius: 6px;
     padding: 0px 4px; font-size: 13px; font-weight: 700;
 }
 QPushButton#zStepValBtn:pressed { background: #dff1ec; border-color: #247c69; }
 QPushButton#zStepValBtn:disabled { background: #f2f4f4; color: #96a4a8; border-color: #e2e8ea; }
+QPushButton#zToolBtn {
+    min-height: 30px; max-height: 32px;
+    padding: 2px 12px; font-size: 13px; font-weight: 600;
+    border-radius: 8px;
+}
+#zHintInline {
+    background: #f4f8f9; border: 1px solid #dce5e7; border-radius: 8px;
+    padding: 4px 10px; font-size: 12px; color: #526870;
+}
 QPushButton#numQuickBtn {
     min-height: 36px; max-height: 38px; padding: 2px 6px; font-size: 13px; font-weight: 700;
     background: #eef5f6; color: #1b4c53; border: 1px solid #c7d9dd; border-radius: 8px;
@@ -1299,6 +1308,7 @@ class MainWindow(QMainWindow):
             "XYMS": (1, 200, "ms", False),
             "SKEW": (-0.1000, 0.1000, "", True),
             "SHZ": (5.0, 30.0, "Hz", True),
+            "RLAG": (0.0, 25.0, "ms", True),
         }
         self.z_cfg_values = dict(DEFAULT_Z_CONFIG)
         if isinstance(saved_thresholds, dict):
@@ -1649,13 +1659,13 @@ class MainWindow(QMainWindow):
     def threshold_panel(self):
         panel = QWidget()
         outer = QVBoxLayout(panel)
-        outer.setContentsMargins(10, 8, 10, 8)
-        outer.setSpacing(8)
+        outer.setContentsMargins(10, 6, 10, 6)
+        outer.setSpacing(6)
 
         # 顶部单行实时监测条（XY 双电机 + Z 相电流 + 料板测高）
         live_bar = QFrame()
         live_bar.setObjectName("zLiveBar")
-        live_bar.setFixedHeight(42)
+        live_bar.setFixedHeight(38)
         lb = QHBoxLayout(live_bar)
         lb.setContentsMargins(12, 4, 12, 4)
         lb.setSpacing(12)
@@ -1667,38 +1677,26 @@ class MainWindow(QMainWindow):
         lb.addWidget(self.z_cfg_probe_label, 1)
         outer.addWidget(live_bar)
 
-        # 中部三栏卡片：XY 过流防撞 + Z 向上碰撞回零 + Z 向下测料板高度
+        # 中部三栏对称卡片（每栏均恰好 1 标题 + 5 行步进器，彻底消除卡片内按钮挤压重叠）
         cols = QHBoxLayout()
         cols.setSpacing(8)
 
         xy_card, xy_lay = card()
-        xy_lay.setContentsMargins(10, 8, 10, 8)
+        self.xy_cfg_card = xy_card
+        xy_lay.setContentsMargins(10, 7, 10, 7)
         xy_lay.setSpacing(5)
         xy_lay.addWidget(label("XY 防撞与正交校准", "zCardTitle"))
         self._add_threshold_stepper(xy_lay, "XYMA", "过流电流", 50, 1000, 1, "mA", False)
         self._add_threshold_stepper(xy_lay, "XYMS", "确认时间", 1, 200, 1, "ms", False)
         self._add_threshold_stepper(xy_lay, "SKEW", "正交斜切", -0.1000, 0.1000, 0.0010, "", True)
         self._add_threshold_stepper(xy_lay, "SHZ", "整形频率", 5.0, 30.0, 0.5, "Hz", True)
-        xy_tools = QHBoxLayout()
-        xy_tools.setSpacing(6)
-        self.skew_calc_btn = button("对角线换算", self._open_skew_calc_dialog)
-        self.motor_pid_btn = button("电机阻尼/诊断", self._open_motor_pid_dialog)
-        for b in (self.skew_calc_btn, self.motor_pid_btn):
-            b.setFixedHeight(32)
-        xy_tools.addWidget(self.skew_calc_btn, 1)
-        xy_tools.addWidget(self.motor_pid_btn, 1)
-        xy_lay.addLayout(xy_tools)
-        self.xy_cfg_status_box = label(
-            "12–16 Hz 可让 60mm/s+6mm 过冲落入双周期零振；参数存 Flash。",
-            "zHintBox",
-            True,
-        )
-        self.xy_cfg_status_box.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        xy_lay.addWidget(self.xy_cfg_status_box, 1)
+        self._add_threshold_stepper(xy_lay, "RLAG", "相位延迟", 0.0, 25.0, 0.5, "ms", True)
+        xy_lay.addStretch(1)
         cols.addWidget(xy_card, 1)
 
         home_card, home_lay = card()
-        home_lay.setContentsMargins(10, 8, 10, 8)
+        self.home_cfg_card = home_card
+        home_lay.setContentsMargins(10, 7, 10, 7)
         home_lay.setSpacing(5)
         home_lay.addWidget(label("Z 向上回零（0x9A）", "zCardTitle"))
         self._add_threshold_stepper(home_lay, "HRPM", "回零转速", 10, 200, 1, "RPM", False)
@@ -1710,7 +1708,8 @@ class MainWindow(QMainWindow):
         cols.addWidget(home_card, 1)
 
         probe_card, probe_lay = card()
-        probe_lay.setContentsMargins(10, 8, 10, 8)
+        self.probe_cfg_card = probe_card
+        probe_lay.setContentsMargins(10, 7, 10, 7)
         probe_lay.setSpacing(5)
         probe_lay.addWidget(label("Z 向下测高（0x27）", "zCardTitle"))
         self._add_threshold_stepper(probe_lay, "PRPM", "测高转速", 8, 150, 1, "RPM", False)
@@ -1722,6 +1721,25 @@ class MainWindow(QMainWindow):
         cols.addWidget(probe_card, 1)
 
         outer.addLayout(cols, 1)
+
+        # 独立 XY 校准辅助工具条（脱离卡片，与参数步进器完全分离、绝不重叠）
+        xy_tools = QHBoxLayout()
+        xy_tools.setSpacing(8)
+        self.skew_calc_btn = button("对角线换算", self._open_skew_calc_dialog, "zToolBtn")
+        self.motor_pid_btn = button("电机阻尼/诊断", self._open_motor_pid_dialog, "zToolBtn")
+        self.skew_calc_btn.setFixedHeight(32)
+        self.motor_pid_btn.setFixedHeight(32)
+        self.xy_cfg_status_box = label(
+            "相位延迟为 40 mm/s 基准，打印时按实际速度自动自适应补偿（光栅/矢量同步），存 Flash。",
+            "zHintInline",
+            False,
+        )
+        self.xy_cfg_status_box.setFixedHeight(32)
+        self.xy_cfg_status_box.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        xy_tools.addWidget(self.skew_calc_btn)
+        xy_tools.addWidget(self.motor_pid_btn)
+        xy_tools.addWidget(self.xy_cfg_status_box, 1)
+        outer.addLayout(xy_tools)
 
         # 底部操作行
         actions = QHBoxLayout()
@@ -1741,6 +1759,7 @@ class MainWindow(QMainWindow):
         outer.addLayout(actions)
 
         self._sync_z_cfg_labels()
+        self.threshold_panel_widget = panel
         return panel
 
     def wifi_panel(self):
@@ -2051,10 +2070,12 @@ class MainWindow(QMainWindow):
         has_xy_oc = snap["info"].get("XY_OC") == "1"
         has_skew = snap["info"].get("SKEW") == "1"
         has_shz = snap["info"].get("SHZ") == "1"
+        has_rlag = snap["info"].get("RLAG") == "1"
         payload = {k: self.z_cfg_values[k] for k in self.z_cfg_specs
                    if (has_xy_oc or k not in ("XYMA", "XYMS"))
                    and (has_skew or k != "SKEW")
-                   and (has_shz or k != "SHZ")}
+                   and (has_shz or k != "SHZ")
+                   and (has_rlag or k != "RLAG")}
         ok = self.controller.set_z_config(**payload)
         if ok:
             self.z_cfg_dirty = False
