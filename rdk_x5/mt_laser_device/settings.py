@@ -21,7 +21,7 @@ def _clean_thresholds(raw):
             continue
         ku = k.upper()
         if isinstance(v, float):
-            cleaned[ku] = round(float(v), 4 if ku == "SKEW" else 1)
+            cleaned[ku] = round(float(v), 4 if ku == "SKEW" else (2 if ku == "RBL" else 1))
         else:
             cleaned[ku] = int(v)
     return cleaned

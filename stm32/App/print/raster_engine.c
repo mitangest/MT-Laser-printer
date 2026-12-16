@@ -105,6 +105,7 @@ typedef struct
     uint32_t           phase_start_ms;
     uint32_t           phase_est_ms;
     uint32_t           last_tick_ms;
+    uint32_t           last_inpos_poll_ms;
     uint8_t            tick_primed;
     uint8_t            inpos_polled;
 
@@ -129,7 +130,8 @@ typedef struct
 
 static RasterCtx_t s_r;
 static float       s_raster_shaper_hz = (1000.0f / RASTER_ZV_SHAPER_PERIOD_MS); /* 默认 10.0 Hz，独立于会话重置 */
-static float       s_raster_lag_ms    = (float)RASTER_UART_ALIGN_MS;            /* 默认 2.0 ms，独立于会话重置 */
+static float       s_raster_lag_ms    = (float)RASTER_UART_ALIGN_MS;            /* 纯时间相位延迟 (ms)，独立于会话重置 */
+static float       s_raster_bl_mm     = 0.0f;                                   /* 机械双向回差 (mm)，独立于会话重置 */
 
 void RasterEngine_SetPhaseLagMs(float lag_ms)
 {
@@ -143,28 +145,47 @@ void RasterEngine_SetPhaseLagMs(float lag_ms)
     s_raster_lag_ms = lag_ms;
 }
 
-#define RASTER_LAG_UART_BASE_MS     2.0f   /* 纯串口发射+帧解析固定底数 (ms) */
-#define RASTER_LAG_REF_SPEED_MMS    40.0f  /* 基准相位延迟标定参考速度 (60 RPM = 40.0 mm/s) */
-#define RASTER_LAG_SERVO_FRAC       0.70f  /* 伺服闭环纯时间常数滞后占比 (跨速度恒定) */
-#define RASTER_LAG_MECH_FRAC        0.30f  /* 机械弹性/起转死区空间占比 (时间上按 1/v 自适应) */
+void RasterEngine_SetMechBacklashMm(float bl_mm)
+{
+    if (!isfinite(bl_mm))
+    {
+        s_raster_bl_mm = 0.0f;
+        return;
+    }
+    if (bl_mm < 0.0f) bl_mm = 0.0f;
+    if (bl_mm > 3.0f) bl_mm = 3.0f;
+    s_raster_bl_mm = bl_mm;
+}
+
+float RasterEngine_GetMechBacklashMm(void)
+{
+    return s_raster_bl_mm;
+}
+
 #define RASTER_LAG_MIN_SPEED_MMS    10.0f  /* 自适应缩放速度下限，防止极低速 1/v 发散 */
 #define RASTER_LAG_MAX_SPEED_MMS    100.0f /* 自适应缩放速度上限 */
+#define RASTER_LAG_EFF_MAX_MS       40.0f  /* 合成有效相位延迟上限 (ms) */
+#define RASTER_INPOS_REPOLL_MS      20U    /* 0x3A 到位状态复询周期 (ms)，避免首次未到位死等 120 ms 超时 */
 
 float RasterEngine_GetPhaseLagMs(void)
 {
     return s_raster_lag_ms;
 }
 
+/* 精确双参数跨速度相位延迟模型：
+ *   - 双向扫描总错位 D(v) = RBL_mm + 2 * RLAG_ms * v_mm_ms；
+ *   - 折算为单向等效相位时间延迟：t_eff(v) = RLAG_ms + (500.0 * RBL_mm) / v_mms；
+ *   - 当仅单速标定 (RBL=0) 时保持纯恒定时间 RLAG；双速标定分离 (RLAG, RBL) 后在 10..100 mm/s 全速域精确零重影。
+ */
 float RasterEngine_CalcEffectiveLagMs(float speed_mms)
 {
     float base = s_raster_lag_ms;
-    if (!isfinite(base) || (base <= 0.0f))
+    float bl   = s_raster_bl_mm;
+    if (!isfinite(base) || (base < 0.0f)) base = 0.0f;
+    if (!isfinite(bl)   || (bl   < 0.0f)) bl   = 0.0f;
+    if (bl <= 1e-5f)
     {
-        return 0.0f;
-    }
-    if (base <= RASTER_LAG_UART_BASE_MS)
-    {
-        return base;
+        return (base > RASTER_LAG_EFF_MAX_MS) ? RASTER_LAG_EFF_MAX_MS : base;
     }
 
     float v = speed_mms;
@@ -177,12 +198,9 @@ float RasterEngine_CalcEffectiveLagMs(float speed_mms)
         v = RASTER_LAG_MAX_SPEED_MMS;
     }
 
-    float excess    = base - RASTER_LAG_UART_BASE_MS;
-    float time_part = RASTER_LAG_UART_BASE_MS + (RASTER_LAG_SERVO_FRAC * excess);
-    float mech_part = (RASTER_LAG_MECH_FRAC * excess) * (RASTER_LAG_REF_SPEED_MMS / v);
-    float eff       = time_part + mech_part;
-    if (eff < 0.0f)  eff = 0.0f;
-    if (eff > 25.0f) eff = 25.0f;
+    float eff = base + ((500.0f * bl) / v);
+    if (eff < 0.0f) eff = 0.0f;
+    if (eff > RASTER_LAG_EFF_MAX_MS) eff = RASTER_LAG_EFF_MAX_MS;
     return eff;
 }
 
@@ -534,11 +552,11 @@ static int32_t DecodeHexChunk(RasterRowSlot_t *dst, uint8_t fmt, uint16_t start_
     return (int32_t)(px - start_px);
 }
 
-/* 连续时间宽带 EI / ZV 零振动斜坡整形（Sinc(f * t_acc) 多零点原理）：
- *   - 实测 CoreXY 在同步带弹性/张力微差下呈 9~10 Hz 与 14~15 Hz 分裂双峰；
- *   - 过冲充足时优先采用 200 ms 双周期宽带零振（同时命中 10 Hz sinc(2)=0 与 15 Hz sinc(3)=0，
- *     并在 9.5~16 Hz 全频带将最差残振压至 <=12.7%）；
- *   - 边缘过冲较窄时自动退至 100 ms 单周期 ZV 零振，若仍不足则避开 32..62 ms 半周期最大激振禁区。
+/* 跨速度一致单周期 ZV 零振动斜坡整形（Sinc(f * t_acc) 零点原理）：
+ *   - 全速域 (15..75 mm/s) 统一锁定单周期 1.0 * T0 零振斜坡（10 Hz -> 100 ms，14 Hz -> 71.4 ms），
+ *     彻底消除旧版 50↔60 mm/s 处 200 ms -> 100 ms 阶跃跳变导致的加减速相位突变；
+ *   - 强制加速段位移 d_acc <= 0.65 * avail_margin（6 mm 过冲下在 40/50/60 mm/s 均保留 3.0~4.0 mm
+ *     即 50~100 ms 纯匀速巡航稳态窗），确保 Emm42 FOC 位置环在首像素点火前彻底脱离加速暂态。
  */
 static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t dom_rpm, float v_scan_mm_ms)
 {
@@ -554,29 +572,20 @@ static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t dom_rpm, floa
     }
 
     float t0_ms    = CalcRasterShaperT0Ms();
-    float t_ei_ms  = 2.0f * t0_ms;
-    float t_target = t_ei_ms; /* 优先 2.0 * T0 双周期宽带零振点 */
+    float t_target = t0_ms; /* 跨速度统一锁定 1.0 * T0 单周期 ZV 零振点，兼顾全速相位一致性与过冲稳态余量 */
     if (avail_margin_mm > 0.25f)
     {
-        /* 保证加速距离 d_acc = 0.5 * v_scan * t_acc <= 0.85 * avail_margin，在首像素前彻底进入稳态巡航 */
-        float t_acc_max = (1.70f * avail_margin_mm) / v_scan_mm_ms;
+        /* 保证加速距离 d_acc = 0.5 * v_scan * t_acc <= 0.65 * avail_margin，预留 >=35% 过冲作纯匀速稳态窗 */
+        float t_acc_max = (1.30f * avail_margin_mm) / v_scan_mm_ms;
         if (t_acc_max < t_target)
         {
-            if (t_acc_max >= t0_ms)
+            t_target = t_acc_max;
+            /* 窄过冲无法达到 T0 时，主动跳过 [0.32, 0.62]*T0 半周期共振峰禁区 */
+            float lo_forbid = 0.32f * t0_ms;
+            float hi_forbid = 0.62f * t0_ms;
+            if ((t_target > lo_forbid) && (t_target < hi_forbid))
             {
-                /* 介于 1.0..2.0 * T0 时优先锁定 1.0 * T0 精确零振点，避开 1.5 * T0 旁瓣峰 */
-                t_target = t0_ms;
-            }
-            else
-            {
-                t_target = t_acc_max;
-                /* 窄过冲无法达到 T0 时，主动跳过 [0.32, 0.62]*T0 半周期共振峰禁区 */
-                float lo_forbid = 0.32f * t0_ms;
-                float hi_forbid = 0.62f * t0_ms;
-                if ((t_target > lo_forbid) && (t_target < hi_forbid))
-                {
-                    t_target = 0.30f * t0_ms;
-                }
+                t_target = 0.30f * t0_ms;
             }
         }
     }
@@ -1506,9 +1515,11 @@ void RasterEngine_Tick(uint32_t now_ms)
         if (elapsed >= s_r.phase_est_ms)
         {
             uint8_t arrived = HookIsXYInPosition();
-            if ((arrived == 0U) && (s_r.inpos_polled == 0U))
+            if ((arrived == 0U) &&
+                ((s_r.inpos_polled == 0U) || ((uint32_t)(now_ms - s_r.last_inpos_poll_ms) >= RASTER_INPOS_REPOLL_MS)))
             {
-                s_r.inpos_polled = 1U;
+                s_r.inpos_polled       = 1U;
+                s_r.last_inpos_poll_ms = now_ms;
                 HookPollXYFlags();
             }
             if ((arrived != 0U) || (elapsed >= (s_r.phase_est_ms + RASTER_INPOS_WAIT_MAX_MS)))
@@ -1556,9 +1567,11 @@ void RasterEngine_Tick(uint32_t now_ms)
             {
                 DisarmIsrAndLaserOff();
                 uint8_t arrived = HookIsXYInPosition();
-                if ((arrived == 0U) && (s_r.inpos_polled == 0U))
+                if ((arrived == 0U) &&
+                    ((s_r.inpos_polled == 0U) || ((uint32_t)(now_ms - s_r.last_inpos_poll_ms) >= RASTER_INPOS_REPOLL_MS)))
                 {
-                    s_r.inpos_polled = 1U;
+                    s_r.inpos_polled       = 1U;
+                    s_r.last_inpos_poll_ms = now_ms;
                     HookPollXYFlags();
                 }
                 if ((arrived != 0U) || (elapsed >= (s_r.phase_est_ms + lag_ceil_ms + RASTER_INPOS_WAIT_MAX_MS)))

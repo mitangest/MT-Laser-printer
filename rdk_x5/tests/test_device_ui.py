@@ -219,7 +219,8 @@ class UiTests(unittest.TestCase):
                     self.assertFalse(r1.intersects(xy_children[j].geometry()),
                                      f"XY 卡片内控件发生重叠: {w1.objectName()} {r1} vs {xy_children[j].objectName()} {xy_children[j].geometry()}")
             # 独立工具条按钮与卡片、底部操作行均不重叠且高度 >= 30 px
-            tool_widgets = (self.window.skew_calc_btn, self.window.motor_pid_btn, self.window.xy_cfg_status_box)
+            tool_widgets = (self.window.skew_calc_btn, self.window.phase_calib_btn,
+                            self.window.motor_pid_btn, self.window.xy_cfg_status_box)
             action_widgets = (self.window.z_cfg_read_btn, self.window.z_cfg_apply_btn,
                               self.window.z_cfg_home_btn, self.window.z_cfg_probe_btn)
             for tw in tool_widgets:
@@ -575,6 +576,41 @@ class UiTests(unittest.TestCase):
         finally:
             dlg.close()
             dlg.deleteLater()
+
+    def test_phase_lag_calib_dialog_and_rbl_apply(self):
+        from mt_laser_device.ui import PhaseLagCalibDialog
+        self.window.change_page(3)
+        self.window.tabs.setCurrentIndex(3)
+        self.app.processEvents()
+        self.window.refresh()
+        dlg = PhaseLagCalibDialog(current_rlag=2.0, current_rbl=0.0, parent=self.window)
+        try:
+            self.assertLessEqual(dlg.width(), 720)
+            self.assertLessEqual(dlg.height(), 440)
+            dlg.mode_chk.setChecked(False)
+            dlg.v1_edit.setText("30")
+            dlg.d1_edit.setText("0.64")
+            dlg.v2_edit.setText("60")
+            dlg.d2_edit.setText("1.00")
+            self.assertEqual(dlg.rlag_edit.text(), "6.0")
+            self.assertEqual(dlg.rbl_edit.text(), "0.28")
+            dlg._accept_values()
+            self.assertAlmostEqual(dlg.result_rlag, 6.0, places=1)
+            self.assertAlmostEqual(dlg.result_rbl, 0.28, places=2)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+        # 填入并应用后应写入 controller 并更新独立状态徽标
+        self.window.z_cfg_values["RLAG"] = 6.0
+        self.window.z_cfg_values["RBL"] = 0.28
+        self.window.z_cfg_dirty = True
+        self.assertTrue(self.window.apply_z_config())
+        self.window.refresh()
+        z_cfg = self.controller.snapshot()["z_config"]
+        self.assertAlmostEqual(z_cfg["RLAG"], 6.0, places=1)
+        self.assertAlmostEqual(z_cfg["RBL"], 0.28, places=2)
+        self.assertIn("回差 0.28 mm", self.window.xy_cfg_status_box.text())
 
 
 if __name__ == "__main__":

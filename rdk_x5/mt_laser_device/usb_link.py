@@ -47,7 +47,8 @@ def discover(pid=APP_PID, serial_number=None, port=None):
 
 def open_device(device):
     import serial
-    options = dict(baudrate=115200, timeout=0.015, write_timeout=0.10)
+    # 500 ms 写入超时：给高密度 256 级光栅分包突发留足 Linux cdc_acm 调度余量（仍远低于 STM32 1000 ms 心跳）
+    options = dict(baudrate=115200, timeout=0.015, write_timeout=0.50)
     if sys.platform.startswith("linux"):
         options["exclusive"] = True
     connection = serial.Serial(device.port, **options)
@@ -101,7 +102,28 @@ class UsbLink:
                     self.rx.clear()
                     self.discard = True
 
-    def request(self, command, cancel=lambda: False, timeout=0.18, retries=2):
+    @staticmethod
+    def _is_write_timeout(exc):
+        if type(exc).__name__ == "SerialTimeoutException":
+            return True
+        return "write timeout" in str(exc).lower()
+
+    def _wait_reply(self, expected, cancel, deadline):
+        while self.clock() < deadline:
+            if cancel():
+                raise Interrupted("操作已撤销")
+            self.poll()
+            while self.replies:
+                reply = self.replies.popleft()
+                if len(reply) < 3 or reply[1] != str(self.seq):
+                    continue
+                if reply[0] == "NAK":
+                    raise Rejected(",".join(reply))
+                if reply[2] == expected:
+                    return reply
+        return None
+
+    def request(self, command, cancel=lambda: False, timeout=0.25, retries=3):
         emergency = command == "ESTOP"
         if self.failed and not emergency:
             raise LinkError("上一条指令结果不明，需要重新连接并查询设备")
@@ -110,26 +132,39 @@ class UsbLink:
         expected = {"BOOT": "OTA_ENTER", "GOTO_STOP": "STOP"}.get(
             command.split("=", 1)[0], command.split("=", 1)[0])
         self.replies.clear()
+        need_line_flush = False
         try:
             for attempt in range(retries + 1):
                 if cancel():
                     raise Interrupted("操作已撤销")
-                if self.port.write(wire) != len(wire):
-                    raise LinkError("USB 发送不完整，执行结果未知")
                 self.retries += bool(attempt)
-                deadline = self.clock() + timeout
-                while self.clock() < deadline:
-                    if cancel():
-                        raise Interrupted("操作已撤销")
-                    self.poll()
-                    while self.replies:
-                        reply = self.replies.popleft()
-                        if len(reply) < 3 or reply[1] != str(self.seq):
-                            continue
-                        if reply[0] == "NAK":
-                            raise Rejected(",".join(reply))
-                        if reply[2] == expected:
-                            return reply
+                payload = (b"\n" + wire) if need_line_flush else wire
+                need_line_flush = False
+                try:
+                    written = self.port.write(payload)
+                except Exception as exc:
+                    if not self._is_write_timeout(exc):
+                        raise
+                    # Linux pyserial 可能在数据已入内核缓冲后因 select() 抖动抛出 Write timeout：
+                    # 先短等本序号 ACK；若未收到则补换行清残帧并以同序号幂等重发，避免误发急停中断长图打印
+                    reply = self._wait_reply(expected, cancel, self.clock() + min(timeout, 0.12))
+                    if reply is not None:
+                        return reply
+                    need_line_flush = True
+                    if attempt < retries:
+                        continue
+                    raise LinkError("USB 写入超时，执行结果未知；未重放运动") from exc
+                if written != len(payload):
+                    reply = self._wait_reply(expected, cancel, self.clock() + min(timeout, 0.08))
+                    if reply is not None:
+                        return reply
+                    need_line_flush = True
+                    if attempt < retries:
+                        continue
+                    raise LinkError("USB 发送不完整，执行结果未知")
+                reply = self._wait_reply(expected, cancel, self.clock() + timeout)
+                if reply is not None:
+                    return reply
             raise LinkError("USB 应答超时，执行结果未知；未重放运动")
         except Rejected:
             raise

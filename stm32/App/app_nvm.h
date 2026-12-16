@@ -54,7 +54,8 @@ typedef struct __attribute__((packed))
     int16_t  xy_skew_e5;            /* XY 正交斜切补偿 (1e-5，范围 [-10000, +10000]，旧槽为 0 自动兼容) */
     uint16_t xy_shaper_hz_x10;      /* ZV/EI 输入整形共振频率 (0.1 Hz，50..300；旧槽为 0 回退 100 即 10.0 Hz) */
     uint16_t xy_raster_lag_x10_p1;  /* 光栅扫描相位延迟+1 (0=旧槽回退 2.0 ms；1..251 对应 0.0..25.0 ms) */
-    uint16_t reserved[7];
+    uint16_t xy_raster_bl_um;       /* 机械双向回差补偿 (µm，0..3000 即 0.00..3.00 mm；旧槽为 0 自动兼容) */
+    uint16_t reserved[6];
     uint32_t crc32;                 /* 前 60 字节 IEEE CRC32 */
 } NvmThresholdRecord_t;
 

@@ -53,6 +53,7 @@ static void make_default_cfg(ZCurrentConfig_t *z, XYOvercurrentConfig_t *xy)
     xy->skew_e5         = XY_SKEW_DEFAULT_E5;
     xy->shaper_hz_x10   = XY_SHAPER_HZ_DEFAULT_X10;
     xy->raster_lag_x10  = XY_RASTER_LAG_DEFAULT_X10;
+    xy->raster_bl_um    = XY_RASTER_BL_DEFAULT_UM;
 }
 
 int main(void)
@@ -85,6 +86,7 @@ int main(void)
     xy_in.skew_e5   = 2800; /* +0.0280 */
     xy_in.shaper_hz_x10 = 145U; /* 14.5 Hz */
     xy_in.raster_lag_x10 = 75U; /* 7.5 ms */
+    xy_in.raster_bl_um = 280U;  /* 0.28 mm */
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 1U);
     assert(erase_cnt == 0U && word_writes == 16U && AppNvm_GetSeq() == 1UL);
 
@@ -95,7 +97,7 @@ int main(void)
     assert(z_out.probe_ma == 223U && z_out.probe_ms == 1U);
     assert(fabsf(z_out.probe_retract_mm - 3.5f) < 0.01f);
     assert(xy_out.oc_ma == 955U && xy_out.oc_ms == 63U && xy_out.skew_e5 == 2800 &&
-           xy_out.shaper_hz_x10 == 145U && xy_out.raster_lag_x10 == 75U);
+           xy_out.shaper_hz_x10 == 145U && xy_out.raster_lag_x10 == 75U && xy_out.raster_bl_um == 280U);
 
     /* 3. 相同参数重复保存：零 Flash 写入、零磨损 */
     unsigned w_before = word_writes;
@@ -126,6 +128,10 @@ int main(void)
     xy_in.shaper_hz_x10 = 145U;
     xy_in.raster_lag_x10 = 251U; /* 高于 25.0 ms */
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
+    xy_in.raster_lag_x10 = 75U;
+    xy_in.raster_bl_um = 3001U; /* 高于 3.00 mm */
+    assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
+    xy_in.raster_bl_um = 280U;
     xy_in.raster_lag_x10 = 0U; /* 显式 0.0 ms 合法，绝不能与旧槽 0 混淆 */
     xy_in.skew_e5 = -1500; /* 负向斜切补偿合法 */
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 1U);
@@ -152,23 +158,24 @@ int main(void)
     assert(erase_cnt == 1U);
     assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U);
     assert(xy_out.oc_ma == 875U && xy_out.skew_e5 == 2800 && xy_out.shaper_hz_x10 == 145U &&
-           xy_out.raster_lag_x10 == 75U && AppNvm_GetSeq() == 9UL);
+           xy_out.raster_lag_x10 == 75U && xy_out.raster_bl_um == 280U && AppNvm_GetSeq() == 9UL);
 
-    /* 7. 向后兼容测试：模拟旧固件写入的 Sector 7 槽（xy_shaper_hz_x10==0 且 xy_raster_lag_x10_p1==0 且 CRC32 合法），
-     * 读取应自动回退 10.0 Hz (100) 与 2.0 ms (20) */
+    /* 7. 向后兼容测试：模拟旧固件写入的 Sector 7 槽（xy_shaper_hz_x10==0、xy_raster_lag_x10_p1==0 且 xy_raster_bl_um==0 且 CRC32 合法），
+     * 读取应自动回退 10.0 Hz (100)、2.0 ms (20) 与 0.00 mm (0) */
     {
         NvmThresholdRecord_t legacy;
         memcpy(&legacy, sim_flash, sizeof(legacy));
         legacy.seq = 10UL;
         legacy.xy_shaper_hz_x10 = 0U;
         legacy.xy_raster_lag_x10_p1 = 0U;
+        legacy.xy_raster_bl_um = 0U;
         legacy.crc32 = Crc32_Calc((const uint8_t *)&legacy, sizeof(legacy) - sizeof(legacy.crc32));
         memcpy(sim_flash + APP_NVM_SLOT_SIZE, &legacy, sizeof(legacy));
 
         memset(&xy_out, 0, sizeof(xy_out));
         assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U);
         assert(AppNvm_GetSeq() == 10UL && xy_out.shaper_hz_x10 == XY_SHAPER_HZ_DEFAULT_X10 &&
-               xy_out.raster_lag_x10 == XY_RASTER_LAG_DEFAULT_X10);
+               xy_out.raster_lag_x10 == XY_RASTER_LAG_DEFAULT_X10 && xy_out.raster_bl_um == 0U);
     }
 
     puts("app_nvm: Sector 7 append-only CRC32 storage, dedup, torn-write recovery, SHZ/RLAG legacy compat & rollover erase passed");

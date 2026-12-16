@@ -720,8 +720,11 @@ static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg,
                    (unsigned long)(sk_mag / 10000UL),
                    (unsigned long)(sk_mag % 10000UL));
 
+    uint16_t rbl_cmm = (uint16_t)((xy_cfg->raster_bl_um + 5U) / 10U);
+    if (rbl_cmm > 300U) rbl_cmm = 300U;
+
     (void)snprintf(buf, sz,
-                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%s,PRPM=%u,PMA=%u,PMS=%u,PMAX=%s,PRET=%s,XYMA=%u,XYMS=%u,PITCH=%s,NVM=%u,SKEW=%s,SHZ=%u.%u,RLAG=%u.%u",
+                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%s,PRPM=%u,PMA=%u,PMS=%u,PMAX=%s,PRET=%s,XYMA=%u,XYMS=%u,PITCH=%s,NVM=%u,SKEW=%s,SHZ=%u.%u,RLAG=%u.%u,RBL=%u.%02u",
                    (unsigned)cfg->home_rpm,
                    (unsigned)cfg->home_sl_ma,
                    (unsigned)cfg->home_sl_ms,
@@ -741,7 +744,9 @@ static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg,
                    (unsigned)(xy_cfg->shaper_hz_x10 / 10U),
                    (unsigned)(xy_cfg->shaper_hz_x10 % 10U),
                    (unsigned)(xy_cfg->raster_lag_x10 / 10U),
-                   (unsigned)(xy_cfg->raster_lag_x10 % 10U));
+                   (unsigned)(xy_cfg->raster_lag_x10 % 10U),
+                   (unsigned)(rbl_cmm / 100U),
+                   (unsigned)(rbl_cmm % 100U));
 }
 
 static void Cmd_ZHome(uint32_t seq, const char *arg, uint32_t now)
@@ -829,6 +834,7 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
                 (klen == 4U && strncmp(p, "PRET", 4U) == 0) ||
                 (klen == 4U && strncmp(p, "SKEW", 4U) == 0) ||
                 (klen == 4U && strncmp(p, "RLAG", 4U) == 0) ||
+                (klen == 3U && strncmp(p, "RBL", 3U) == 0) ||
                 (klen == 3U && strncmp(p, "SHZ", 3U) == 0))
             {
                 float fval = 0.0f;
@@ -856,6 +862,23 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
                         return;
                     }
                     xy_cfg.raster_lag_x10 = (uint16_t)lag_i;
+                }
+                else if (klen == 3U && strncmp(p, "RBL", 3U) == 0)
+                {
+                    float scaled = fval * 1000.0f;
+                    if (!isfinite(scaled) || (scaled < -0.5f) ||
+                        (scaled > (float)XY_RASTER_BL_MAX_UM + 0.5f))
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+                        return;
+                    }
+                    int32_t bl_i = (int32_t)(scaled + 0.5f);
+                    if ((bl_i < 0) || (bl_i > (int32_t)XY_RASTER_BL_MAX_UM))
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+                        return;
+                    }
+                    xy_cfg.raster_bl_um = (uint16_t)bl_i;
                 }
                 else if (klen == 3U)
                 {
@@ -979,7 +1002,7 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
         saved_nvm = AppNvm_SaveThresholds(&cfg, &xy_cfg);
     }
 
-    char extra[256];
+    char extra[280];
     FormatZCfgSummary(extra, sizeof(extra), &cfg, &xy_cfg, saved_nvm);
     HostLink_SendAck(seq, "Z_CFG", extra);
 }

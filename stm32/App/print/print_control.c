@@ -146,7 +146,8 @@ typedef struct {
 
 static PrintCtx_t s_p;
 static float      s_shaper_hz  = (1000.0f / PRINT_ZV_SHAPER_PERIOD_MS); /* 默认 10.0 Hz，独立于会话重置 */
-static float      s_vec_lag_ms = (float)PRINT_UART_ALIGN_MS;            /* 默认 2.0 ms，与 RLAG 联动，独立于会话重置 */
+static float      s_vec_lag_ms = (float)PRINT_UART_ALIGN_MS;            /* 纯时间相位延迟 (ms)，与 RLAG 联动，独立于会话重置 */
+static float      s_vec_bl_mm  = 0.0f;                                  /* 机械双向回差 (mm)，与 RBL 联动，独立于会话重置 */
 
 void PrintControl_SetShaperFreqHz(float hz)
 {
@@ -177,12 +178,26 @@ void PrintControl_SetPhaseLagMs(float lag_ms)
     s_vec_lag_ms = lag_ms;
 }
 
-#define PRINT_LAG_UART_BASE_MS      2.0f   /* 纯串口发射+帧解析固定底数 (ms) */
-#define PRINT_LAG_REF_SPEED_MMS     40.0f  /* 基准相位延迟标定参考速度 (60 RPM = 40.0 mm/s) */
-#define PRINT_LAG_SERVO_FRAC        0.70f  /* 伺服闭环纯时间常数滞后占比 (跨速度恒定) */
-#define PRINT_LAG_MECH_FRAC         0.30f  /* 机械弹性/起转死区空间占比 (时间上按 1/v 自适应) */
+void PrintControl_SetMechBacklashMm(float bl_mm)
+{
+    if (!isfinite(bl_mm))
+    {
+        s_vec_bl_mm = 0.0f;
+        return;
+    }
+    if (bl_mm < 0.0f) bl_mm = 0.0f;
+    if (bl_mm > 3.0f) bl_mm = 3.0f;
+    s_vec_bl_mm = bl_mm;
+}
+
+float PrintControl_GetMechBacklashMm(void)
+{
+    return s_vec_bl_mm;
+}
+
 #define PRINT_LAG_MIN_SPEED_MMS     10.0f  /* 自适应缩放速度下限，防止极低速 1/v 发散 */
 #define PRINT_LAG_MAX_SPEED_MMS     100.0f /* 自适应缩放速度上限 */
+#define PRINT_LAG_EFF_MAX_MS        40.0f  /* 合成有效相位延迟上限 (ms) */
 
 float PrintControl_GetPhaseLagMs(void)
 {
@@ -192,13 +207,12 @@ float PrintControl_GetPhaseLagMs(void)
 float PrintControl_CalcEffectiveLagMs(float speed_mms)
 {
     float base = s_vec_lag_ms;
-    if (!isfinite(base) || (base <= 0.0f))
+    float bl   = s_vec_bl_mm;
+    if (!isfinite(base) || (base < 0.0f)) base = 0.0f;
+    if (!isfinite(bl)   || (bl   < 0.0f)) bl   = 0.0f;
+    if (bl <= 1e-5f)
     {
-        return 0.0f;
-    }
-    if (base <= PRINT_LAG_UART_BASE_MS)
-    {
-        return base;
+        return (base > PRINT_LAG_EFF_MAX_MS) ? PRINT_LAG_EFF_MAX_MS : base;
     }
 
     float v = speed_mms;
@@ -211,12 +225,9 @@ float PrintControl_CalcEffectiveLagMs(float speed_mms)
         v = PRINT_LAG_MAX_SPEED_MMS;
     }
 
-    float excess    = base - PRINT_LAG_UART_BASE_MS;
-    float time_part = PRINT_LAG_UART_BASE_MS + (PRINT_LAG_SERVO_FRAC * excess);
-    float mech_part = (PRINT_LAG_MECH_FRAC * excess) * (PRINT_LAG_REF_SPEED_MMS / v);
-    float eff       = time_part + mech_part;
-    if (eff < 0.0f)  eff = 0.0f;
-    if (eff > 25.0f) eff = 25.0f;
+    float eff = base + ((500.0f * bl) / v);
+    if (eff < 0.0f) eff = 0.0f;
+    if (eff > PRINT_LAG_EFF_MAX_MS) eff = PRINT_LAG_EFF_MAX_MS;
     return eff;
 }
 

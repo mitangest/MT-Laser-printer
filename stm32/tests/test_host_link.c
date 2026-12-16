@@ -31,7 +31,8 @@ static XYOvercurrentConfig_t xy_oc_cfg = {
     .oc_ms = XY_OC_DEFAULT_MS,
     .skew_e5 = XY_SKEW_DEFAULT_E5,
     .shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10,
-    .raster_lag_x10 = XY_RASTER_LAG_DEFAULT_X10
+    .raster_lag_x10 = XY_RASTER_LAG_DEFAULT_X10,
+    .raster_bl_um = XY_RASTER_BL_DEFAULT_UM
 };
 static ZCurrentConfig_t z_cfg = {
     .home_rpm = Z_HOME_DEFAULT_RPM,
@@ -160,7 +161,8 @@ uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg) {
             cfg->oc_ms >= XY_OC_MIN_MS && cfg->oc_ms <= XY_OC_MAX_MS &&
             cfg->skew_e5 >= XY_SKEW_MIN_E5 && cfg->skew_e5 <= XY_SKEW_MAX_E5 &&
             cfg->shaper_hz_x10 >= XY_SHAPER_HZ_MIN_X10 && cfg->shaper_hz_x10 <= XY_SHAPER_HZ_MAX_X10 &&
-            cfg->raster_lag_x10 <= XY_RASTER_LAG_MAX_X10) ? 1U : 0U;
+            cfg->raster_lag_x10 <= XY_RASTER_LAG_MAX_X10 &&
+            cfg->raster_bl_um <= XY_RASTER_BL_MAX_UM) ? 1U : 0U;
 }
 HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg) {
     if (!Motion_ValidateXYOvercurrentConfig(cfg)) return HAL_ERROR;
@@ -347,8 +349,8 @@ int main(void) {
     clear_output(); send_command(44,"Z_HOME"); assert(strstr(output,"ACK,44,Z_HOME,RPM=40,MA=300,MS=60") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
     clear_output(); send_command(45,"LASER=250"); assert(laser_duty==250);
     clear_output(); send_command(46,"Z_PROBE"); assert(strstr(output,"ACK,46,Z_PROBE,RPM=25,MA=250,MS=60,RET=2.0") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_PROBE);
-    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000,SHZ=10.0,RLAG=2.0"));
-    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199,SKEW=0.0280,SHZ=14.5,RLAG=7.5"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1,SKEW=0.0280,SHZ=14.5,RLAG=7.5") && xy_oc_cfg.shaper_hz_x10==145U && xy_oc_cfg.raster_lag_x10==75U && nvm_save_calls==1);
+    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000,SHZ=10.0,RLAG=2.0,RBL=0.00") && strlen(output) < HOST_FRAME_CAPACITY);
+    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199,SKEW=0.0280,SHZ=14.5,RLAG=7.5,RBL=0.28"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1,SKEW=0.0280,SHZ=14.5,RLAG=7.5,RBL=0.28") && xy_oc_cfg.shaper_hz_x10==145U && xy_oc_cfg.raster_lag_x10==75U && xy_oc_cfg.raster_bl_um==280U && nvm_save_calls==1 && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(49,"Z_CFG=HMA=1001"); assert(strstr(output,"NAK,49,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(50,"Z_CFG=XYMA=49"); assert(strstr(output,"NAK,50,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(51,"Z_CFG=XYMS=201"); assert(strstr(output,"NAK,51,Z_CFG,3,Z_CFG_RANGE"));
@@ -489,6 +491,12 @@ int main(void) {
     clear_output(); send_command(50,"PRINT_ABORT");
     assert(strstr(output,"ACK,50,PRINT_ABORT,ST=ABORTED") && !RasterEngine_IsActive());
 
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*(X+Y+G8)/MDRV/SHZ/RLAG & OTA abort passed");
+    /* RBL 0.00..3.00 mm 持久化双向回差设置、帧长上限与越界拦截 */
+    clear_output(); send_command(51,"Z_CFG=RBL=0.00"); assert(strstr(output,"ACK,51,Z_CFG,") && strstr(output,"RBL=0.00") && xy_oc_cfg.raster_bl_um==0U);
+    clear_output(); send_command(52,"Z_CFG=RBL=3.05"); assert(strstr(output,"NAK,52,Z_CFG,3,Z_CFG_RANGE"));
+    clear_output(); send_command(53,"Z_CFG=RBL=-0.10"); assert(strstr(output,"NAK,53,Z_CFG,3,Z_CFG_RANGE"));
+    clear_output(); send_command(54,"Z_CFG=RBL=0.42"); assert(strstr(output,"ACK,54,Z_CFG,") && strstr(output,"RBL=0.42") && xy_oc_cfg.raster_bl_um==420U && strlen(output) < HOST_FRAME_CAPACITY);
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*(X+Y+G8)/MDRV/SHZ/RLAG/RBL & OTA abort passed");
     return 0;
 }

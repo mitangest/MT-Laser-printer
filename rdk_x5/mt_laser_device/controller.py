@@ -36,6 +36,7 @@ DEFAULT_Z_CONFIG = {
     "SKEW": 0.0,
     "SHZ": 10.0,
     "RLAG": 2.0,
+    "RBL": 0.0,
 }
 
 DEFAULT_MOTOR_PID = {
@@ -92,11 +93,49 @@ Z_CFG_FLOAT_BOUNDS = {
     "SKEW": (-0.1000, 0.1000),
     "SHZ": (5.0, 30.0),
     "RLAG": (0.0, 25.0),
+    "RBL": (0.0, 3.0),
 }
 
 Z_CFG_FLOAT_DECIMALS = {
     "SKEW": 4,
+    "RBL": 2,
 }
+
+
+def calc_phase_lag_two_speed(v1_mms, d1_mm, v2_mms, d2_mm, base_rlag_ms=0.0, base_rbl_mm=0.0):
+    """由两组不同扫描速度下的双向标尺齐平档读数，精确分离纯时间延迟 RLAG(ms) 与机械双向回差 RBL(mm)。
+
+    物理模型：双向总错位 D(v) = RBL + 2 * (RLAG / 1000) * v
+      - ΔRLAG_ms = (d2 - d1) / (2 * (v2 - v1)) * 1000
+      - ΔRBL_mm  = (v2 * d1 - v1 * d2) / (v2 - v1)
+    支持传入当前设备参数 (base_rlag_ms, base_rbl_mm) 直接叠加，无需先清零。
+    """
+    v1, d1 = float(v1_mms), float(d1_mm)
+    v2, d2 = float(v2_mms), float(d2_mm)
+    b_lag, b_bl = float(base_rlag_ms), float(base_rbl_mm)
+    if not all(math.isfinite(x) for x in (v1, d1, v2, d2, b_lag, b_bl)):
+        raise ValueError("输入数值必须为有效数字")
+    if v1 < 10.0 or v2 < 10.0 or v1 > 100.0 or v2 > 100.0:
+        raise ValueError("标定速度须在 10..100 mm/s 范围内")
+    if abs(v2 - v1) < 5.0:
+        raise ValueError("两组标定速度差须至少 5 mm/s（推荐 30 与 60 mm/s）")
+
+    delta_lag_ms = ((d2 - d1) / (2.0 * (v2 - v1))) * 1000.0
+    delta_bl_mm = (v2 * d1 - v1 * d2) / (v2 - v1)
+    new_lag = b_lag + delta_lag_ms
+    new_bl = b_bl + delta_bl_mm
+
+    # 若受微小测量误差影响算出负机械回差，则钳位 RBL=0 并按两点最小二乘重算纯时间延迟 RLAG
+    if new_bl < 0.0:
+        new_bl = 0.0
+        # 最小化 sum((2*v_i*(new_lag/1000) - D_i)^2)，其中 D_i = d_i + b_bl + 2*v_i*(b_lag/1000)
+        tot1 = d1 + b_bl + 2.0 * v1 * (b_lag * 0.001)
+        tot2 = d2 + b_bl + 2.0 * v2 * (b_lag * 0.001)
+        new_lag = ((v1 * tot1 + v2 * tot2) / (2.0 * (v1 * v1 + v2 * v2))) * 1000.0
+
+    new_lag = max(0.0, min(25.0, new_lag))
+    new_bl = max(0.0, min(3.0, new_bl))
+    return round(new_lag, 1), round(new_bl, 2)
 
 
 def calc_skew_from_diagonals(ac_mm, bd_mm, width_mm=None, height_mm=None):
@@ -171,7 +210,7 @@ def parse_z_config_fields(raw, base=None):
                 result[key] = int(round(float(raw[key])))
             except (TypeError, ValueError):
                 pass
-    for key in ("HBACK", "PMAX", "PRET", "PITCH", "SKEW", "SHZ", "RLAG"):
+    for key in ("HBACK", "PMAX", "PRET", "PITCH", "SKEW", "SHZ", "RLAG", "RBL"):
         if key in raw:
             try:
                 val = float(raw[key])

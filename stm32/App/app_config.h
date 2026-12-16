@@ -169,10 +169,12 @@ extern "C" {
 #define XY_SHAPER_HZ_MIN_X10        50U     /* 最低 5.0 Hz */
 #define XY_SHAPER_HZ_MAX_X10        300U    /* 最高 30.0 Hz */
 
-/* 硬件光栅扫描相位时间滞后补偿（单位 0.1 ms：0..250 对应 0.0..25.0 ms，对称消除双向重影与速度滞后） */
+/* 硬件光栅扫描相位时间滞后与机械双向回差补偿（精确双参数跨速公式：lag_eff(v) = RLAG + 500*RBL/v） */
 #define XY_RASTER_LAG_DEFAULT_X10   20U     /* 默认 2.0 ms（与既有 UART 对齐值兼容） */
 #define XY_RASTER_LAG_MIN_X10       0U      /* 最低 0.0 ms */
 #define XY_RASTER_LAG_MAX_X10       250U    /* 最高 25.0 ms */
+#define XY_RASTER_BL_DEFAULT_UM     0U      /* 默认 0.00 mm（无额外机械双向回差） */
+#define XY_RASTER_BL_MAX_UM         3000U   /* 最高 3.00 mm */
 
 /* 左上角常开限位（PB1=X、PB0=Y，低电平触发）双段自动回零参数 */
 #define HOME_LIMIT_DEBOUNCE_MS      5U      /* 限位 1 kHz 采样连续 5 ms 消抖 */

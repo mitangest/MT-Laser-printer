@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from .camera_view import CameraView
 from .controller import (
     parse_rgb_telemetry, DEFAULT_Z_CONFIG, DEFAULT_MOTOR_PID, DEFAULT_MOTOR_DRV,
-    Z_CFG_FLOAT_DECIMALS, calc_skew_from_diagonals,
+    Z_CFG_FLOAT_DECIMALS, calc_skew_from_diagonals, calc_phase_lag_two_speed,
 )
 from .print_ui import MaterialHeightDialog, PrintPageWidget, RegionCalibDialog
 from .timelapse import TimelapseController
@@ -555,6 +555,126 @@ class SkewCalibDialog(QDialog):
     def _accept_calc(self):
         if self.computed_skew is not None:
             self.accept()
+
+
+class PhaseLagCalibDialog(QDialog):
+    """双速双向重影精确标定弹窗：联立解算纯时间相位延迟 RLAG (ms) 与机械双向回差 RBL (mm)。"""
+
+    def __init__(self, current_rlag=2.0, current_rbl=0.0, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("双速相位延迟与机械回差标定")
+        self.setFixedSize(530, 420)
+        self.base_rlag = float(current_rlag)
+        self.base_rbl = float(current_rbl)
+        self.result_rlag = None
+        self.result_rbl = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(7)
+        lay.addWidget(label("输入两组不同速度下的双向标尺齐平档，自动分离 RLAG(ms) 与 RBL(mm)", "cardTitle"))
+        lay.addWidget(label(
+            f"当前参数：RLAG = {self.base_rlag:.1f} ms，RBL = {self.base_rbl:.2f} mm（也可直接修改下方结果值）",
+            "muted", True,
+        ))
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        self.v1_edit = QLineEdit("30")
+        self.d1_edit = QLineEdit("0.0")
+        self.v2_edit = QLineEdit("60")
+        self.d2_edit = QLineEdit("0.0")
+        self.rlag_edit = QLineEdit(f"{self.base_rlag:.1f}")
+        self.rbl_edit = QLineEdit(f"{self.base_rbl:.2f}")
+        for ed in (self.v1_edit, self.d1_edit, self.v2_edit, self.d2_edit, self.rlag_edit, self.rbl_edit):
+            ed.setMinimumHeight(34)
+
+        self.mode_chk = QCheckBox("基于当前设备参数叠加（在现有 RLAG/RBL 下测残余错位）")
+        self.mode_chk.setChecked(True)
+        self.mode_chk.toggled.connect(self._recalc)
+
+        grid.addWidget(label("低速 v1 (mm/s):", "muted"), 0, 0)
+        grid.addWidget(self.v1_edit, 0, 1)
+        grid.addWidget(label("齐平档 d1 (mm):", "muted"), 0, 2)
+        grid.addWidget(self.d1_edit, 0, 3)
+        grid.addWidget(label("高速 v2 (mm/s):", "muted"), 1, 0)
+        grid.addWidget(self.v2_edit, 1, 1)
+        grid.addWidget(label("齐平档 d2 (mm):", "muted"), 1, 2)
+        grid.addWidget(self.d2_edit, 1, 3)
+        grid.addWidget(self.mode_chk, 2, 0, 1, 4)
+
+        solve_btn = button("双速自动求解 RLAG + RBL", self._recalc)
+        solve_btn.setFixedHeight(34)
+        grid.addWidget(solve_btn, 3, 0, 1, 4)
+
+        grid.addWidget(label("纯时间 RLAG (ms):", "muted"), 4, 0)
+        grid.addWidget(self.rlag_edit, 4, 1)
+        grid.addWidget(label("机械回差 RBL (mm):", "muted"), 4, 2)
+        grid.addWidget(self.rbl_edit, 4, 3)
+        lay.addLayout(grid)
+
+        self.result_lbl = label("", "zLiveVal", True)
+        self.result_lbl.setMinimumHeight(46)
+        lay.addWidget(self.result_lbl)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        reset_btn = button("回差清零", self._zero_rbl)
+        cancel_btn = button("取消", self.reject)
+        self.ok_btn = button("填入参数", self._accept_values, "primary")
+        btns.addWidget(reset_btn)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(self.ok_btn, 1)
+        lay.addLayout(btns)
+
+        for ed in (self.v1_edit, self.d1_edit, self.v2_edit, self.d2_edit):
+            ed.textChanged.connect(self._recalc)
+        self._recalc()
+
+    def _recalc(self):
+        try:
+            v1 = float(self.v1_edit.text().strip())
+            d1 = float(self.d1_edit.text().strip())
+            v2 = float(self.v2_edit.text().strip())
+            d2 = float(self.d2_edit.text().strip())
+            b_lag = self.base_rlag if self.mode_chk.isChecked() else 0.0
+            b_bl = self.base_rbl if self.mode_chk.isChecked() else 0.0
+            lag, bl = calc_phase_lag_two_speed(v1, d1, v2, d2, b_lag, b_bl)
+            self.rlag_edit.blockSignals(True)
+            self.rbl_edit.blockSignals(True)
+            self.rlag_edit.setText(f"{lag:.1f}")
+            self.rbl_edit.setText(f"{bl:.2f}")
+            self.rlag_edit.blockSignals(False)
+            self.rbl_edit.blockSignals(False)
+            eff30 = lag + (500.0 * bl / 30.0)
+            eff60 = lag + (500.0 * bl / 60.0)
+            self.result_lbl.setText(
+                f"解算结果：RLAG = {lag:.1f} ms，RBL = {bl:.2f} mm\n"
+                f"全速生效预览：30 mm/s → {eff30:.1f} ms · 60 mm/s → {eff60:.1f} ms（确认后点「保存并应用」）"
+            )
+            self.result_lbl.setStyleSheet("color: #136954; font-weight: 700;")
+            self.ok_btn.setEnabled(True)
+        except Exception as exc:
+            self.result_lbl.setText(f"无法解算：{exc}")
+            self.result_lbl.setStyleSheet("color: #b33d42; font-weight: 600;")
+
+    def _zero_rbl(self):
+        self.rbl_edit.setText("0.00")
+        self.result_lbl.setText("已将机械回差 RBL 清零，点击「填入参数」并「保存并应用」生效。")
+
+    def _accept_values(self):
+        try:
+            lag = round(float(self.rlag_edit.text().strip()), 1)
+            bl = round(float(self.rbl_edit.text().strip()), 2)
+            if not (0.0 <= lag <= 25.0 and 0.0 <= bl <= 3.0):
+                raise ValueError("RLAG 须在 0.0..25.0 ms 且 RBL 须在 0.00..3.00 mm")
+            self.result_rlag = lag
+            self.result_rbl = bl
+            self.accept()
+        except Exception as exc:
+            self.result_lbl.setText(f"参数无效：{exc}")
+            self.result_lbl.setStyleSheet("color: #b33d42; font-weight: 600;")
 
 
 class MotorPidDialog(QDialog):
@@ -1309,6 +1429,7 @@ class MainWindow(QMainWindow):
             "SKEW": (-0.1000, 0.1000, "", True),
             "SHZ": (5.0, 30.0, "Hz", True),
             "RLAG": (0.0, 25.0, "ms", True),
+            "RBL": (0.0, 3.0, "mm", True),
         }
         self.z_cfg_values = dict(DEFAULT_Z_CONFIG)
         if isinstance(saved_thresholds, dict):
@@ -1726,17 +1847,21 @@ class MainWindow(QMainWindow):
         xy_tools = QHBoxLayout()
         xy_tools.setSpacing(8)
         self.skew_calc_btn = button("对角线换算", self._open_skew_calc_dialog, "zToolBtn")
+        self.phase_calib_btn = button("双速相位/回差", self._open_phase_calib_dialog, "zToolBtn")
         self.motor_pid_btn = button("电机阻尼/诊断", self._open_motor_pid_dialog, "zToolBtn")
         self.skew_calc_btn.setFixedHeight(32)
+        self.phase_calib_btn.setFixedHeight(32)
         self.motor_pid_btn.setFixedHeight(32)
         self.xy_cfg_status_box = label(
-            "相位延迟为 40 mm/s 基准，打印时按实际速度自动自适应补偿（光栅/矢量同步），存 Flash。",
+            "延迟 2.0 ms · 回差 0.00 mm（全速自适应）",
             "zHintInline",
             False,
         )
+        self.xy_cfg_status_box.setMinimumWidth(0)
         self.xy_cfg_status_box.setFixedHeight(32)
         self.xy_cfg_status_box.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         xy_tools.addWidget(self.skew_calc_btn)
+        xy_tools.addWidget(self.phase_calib_btn)
         xy_tools.addWidget(self.motor_pid_btn)
         xy_tools.addWidget(self.xy_cfg_status_box, 1)
         outer.addLayout(xy_tools)
@@ -2043,6 +2168,21 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def _open_phase_calib_dialog(self):
+        cur_lag = float(self.z_cfg_values.get("RLAG", 2.0))
+        cur_bl = float(self.z_cfg_values.get("RBL", 0.0))
+        dlg = PhaseLagCalibDialog(cur_lag, cur_bl, self)
+        accepted = dlg.exec() == QDialog.Accepted and dlg.result_rlag is not None
+        rlag_val, rbl_val = dlg.result_rlag, dlg.result_rbl
+        dlg.deleteLater()
+        if accepted:
+            self.z_cfg_values["RLAG"] = round(float(rlag_val), 1)
+            self.z_cfg_values["RBL"] = round(float(rbl_val), 2)
+            self.z_cfg_dirty = True
+            self._sync_z_cfg_labels()
+            return True
+        return False
+
     def _open_motor_pid_dialog(self):
         dlg = MotorPidDialog(self.controller, self)
         dlg.exec()
@@ -2057,6 +2197,12 @@ class MainWindow(QMainWindow):
                 lbl.setText(f"{txt} {unit}".strip())
             else:
                 lbl.setText(f"{int(round(val))} {unit}".strip())
+        if hasattr(self, "xy_cfg_status_box"):
+            rbl = float(self.z_cfg_values.get("RBL", 0.0))
+            rlag = float(self.z_cfg_values.get("RLAG", 2.0))
+            self.xy_cfg_status_box.setText(
+                f"延迟 {rlag:.1f} ms · 回差 {rbl:.2f} mm（全速自适应）"
+            )
         if hasattr(self, "z_cfg_apply_btn"):
             self.z_cfg_apply_btn.setText("保存并应用*" if self.z_cfg_dirty else "保存并应用")
 
@@ -2075,7 +2221,7 @@ class MainWindow(QMainWindow):
                    if (has_xy_oc or k not in ("XYMA", "XYMS"))
                    and (has_skew or k != "SKEW")
                    and (has_shz or k != "SHZ")
-                   and (has_rlag or k != "RLAG")}
+                   and (has_rlag or k not in ("RLAG", "RBL"))}
         ok = self.controller.set_z_config(**payload)
         if ok:
             self.z_cfg_dirty = False

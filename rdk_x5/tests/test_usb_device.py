@@ -65,7 +65,7 @@ class Port:
         elif command == "INFO":
             extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0,SKEW=1,MPID=1,MDRV=1,SHZ=1,RLAG=1"
         elif command == "Z_CFG" or command.startswith("Z_CFG="):
-            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1,SKEW=0.0280,SHZ=14.0,RLAG=7.5"
+            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1,SKEW=0.0280,SHZ=14.0,RLAG=7.5,RBL=0.28"
         elif command == "MPID" or command.startswith("MPID="):
             if command.startswith("MPID="):
                 kv = dict(tok.split("=", 1) for tok in command[5:].split(",") if "=" in tok)
@@ -171,6 +171,68 @@ class UsbTests(unittest.TestCase):
         link = UsbLink(port, events.append)
         link.request("PING")
         self.assertEqual([f[0] for f in events], ["ACK", "TEL"])
+
+    def test_write_timeout_recovers_without_false_estop(self):
+        class SerialTimeoutException(OSError):
+            pass
+
+        # 场景 A：Linux pyserial 已写入内核但 select 抖动抛 Write timeout，紧接着收到同 seq ACK -> 零重发零故障直接恢复
+        class DeliveredWriteTimeoutPort(Port):
+            def __init__(self, clock):
+                super().__init__(clock)
+                self.raise_once = True
+
+            def write(self, wire):
+                super().write(wire)
+                if self.raise_once:
+                    self.raise_once = False
+                    raise SerialTimeoutException("Write timeout")
+                return len(wire)
+
+        clock = Clock()
+        port_a = DeliveredWriteTimeoutPort(clock)
+        link_a = UsbLink(port_a, clock=clock)
+        reply = link_a.request("PING", timeout=0.1, retries=2)
+        self.assertEqual(reply[0], "ACK")
+        self.assertEqual(reply[2], "PING")
+        self.assertFalse(link_a.failed)
+        self.assertEqual(len(port_a.writes), 1)
+
+        # 场景 B：首包写超时未送达 -> 补前导 \n 清残帧并以相同 seq 幂等重发恢复，绝不误触发断连急停
+        class DroppedWriteTimeoutPort(Port):
+            def __init__(self, clock):
+                super().__init__(clock)
+                self.timeout_left = 1
+
+            def write(self, wire):
+                if self.timeout_left > 0:
+                    self.timeout_left -= 1
+                    self.writes.append(wire)
+                    raise SerialTimeoutException("Write timeout")
+                self.writes.append(wire)
+                clean = wire.lstrip(b"\n")
+                decoded = p.decode_text(clean)
+                seq, command = decoded[1], ",".join(decoded[2:])
+                op = command.split("=", 1)[0]
+                self.data += frame(f"ACK,{seq},{op}")
+                return len(wire)
+
+        port_b = DroppedWriteTimeoutPort(clock)
+        link_b = UsbLink(port_b, clock=clock)
+        reply_b = link_b.request("PING", timeout=0.05, retries=2)
+        self.assertEqual(reply_b[0], "ACK")
+        self.assertEqual(reply_b[2], "PING")
+        self.assertFalse(link_b.failed)
+        self.assertEqual(len(port_b.writes), 2)
+        self.assertTrue(port_b.writes[1].startswith(b"\n@3,CMD,1,PING"))
+
+        # 场景 C：持续写超时耗尽重试次数 -> 正确上抛 LinkError 并置 failed=True
+        port_c = DroppedWriteTimeoutPort(clock)
+        port_c.timeout_left = 10
+        link_c = UsbLink(port_c, clock=clock)
+        with self.assertRaises(LinkError):
+            link_c.request("PING", timeout=0.01, retries=1)
+        self.assertTrue(link_c.failed)
 
     def test_upgrade_crc_and_ack_offsets(self):
         image = struct.pack("<II", 0x2001FFC0, 0x08010101) + bytes(1016)
@@ -550,15 +612,27 @@ class ControllerTests(unittest.TestCase):
         self.assertAlmostEqual(snap["z_config"]["SKEW"], 0.0280, places=4)
         self.assertAlmostEqual(snap["z_config"]["SHZ"], 14.0, places=1)
         self.assertAlmostEqual(snap["z_config"]["RLAG"], 7.5, places=1)
-        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17, SKEW=0.028, SHZ=14.5, RLAG=8.5))
+        self.assertAlmostEqual(snap["z_config"]["RBL"], 0.28, places=2)
+        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17, SKEW=0.028, SHZ=14.5, RLAG=8.5, RBL=0.35))
         self.controller._cycle()
-        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17,SKEW=0.0280,SHZ=14.5,RLAG=8.5")
+        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17,SKEW=0.0280,SHZ=14.5,RLAG=8.5,RBL=0.35")
         self.assertFalse(self.controller.set_z_config(SKEW=0.15))
         self.assertFalse(self.controller.set_z_config(SKEW=-0.12))
         self.assertFalse(self.controller.set_z_config(SHZ=4.9))
         self.assertFalse(self.controller.set_z_config(SHZ=30.5))
         self.assertFalse(self.controller.set_z_config(RLAG=-0.1))
         self.assertFalse(self.controller.set_z_config(RLAG=25.1))
+        self.assertFalse(self.controller.set_z_config(RBL=-0.01))
+        self.assertFalse(self.controller.set_z_config(RBL=3.01))
+        # 验证双速相位/回差精确联立求解器（零基准、当前值叠加、负回差钳位与速差校验）
+        from mt_laser_device.controller import calc_phase_lag_two_speed
+        self.assertEqual(calc_phase_lag_two_speed(30, 0.64, 60, 1.00), (6.0, 0.28))
+        self.assertEqual(calc_phase_lag_two_speed(30, 0.30, 60, 0.42, base_rlag_ms=4.0, base_rbl_mm=0.10), (6.0, 0.28))
+        neg_lag, neg_bl = calc_phase_lag_two_speed(30, 0.28, 60, 0.62)
+        self.assertEqual(neg_bl, 0.0)
+        self.assertGreater(neg_lag, 4.5)
+        with self.assertRaises(ValueError):
+            calc_phase_lag_two_speed(40, 0.4, 42, 0.5)
         # 验证对角线换算公式与 MPID 读写（含 Kd=0 低微分测试）
         from mt_laser_device.controller import calc_skew_from_diagonals
         sk_sq, deg_sq = calc_skew_from_diagonals(138.22, 142.00)

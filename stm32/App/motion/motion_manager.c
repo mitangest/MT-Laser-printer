@@ -1068,6 +1068,7 @@ void Motion_Init(const MotionHooks_t *hooks)
     s_mgr.xy_oc_cfg.skew_e5        = XY_SKEW_DEFAULT_E5;
     s_mgr.xy_oc_cfg.shaper_hz_x10  = XY_SHAPER_HZ_DEFAULT_X10;
     s_mgr.xy_oc_cfg.raster_lag_x10 = XY_RASTER_LAG_DEFAULT_X10;
+    s_mgr.xy_oc_cfg.raster_bl_um   = XY_RASTER_BL_DEFAULT_UM;
     s_mgr.user_touched_enable     = 1U;
     s_mgr.last_guard_tick     = HAL_GetTick();
     s_mgr.last_cfg_retry_tick = s_mgr.last_guard_tick;
@@ -1124,6 +1125,8 @@ void Motion_Init(const MotionHooks_t *hooks)
     RasterEngine_SetShaperFreqHz((float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f);
     PrintControl_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
     RasterEngine_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
+    PrintControl_SetMechBacklashMm((float)s_mgr.xy_oc_cfg.raster_bl_um * 0.001f);
+    RasterEngine_SetMechBacklashMm((float)s_mgr.xy_oc_cfg.raster_bl_um * 0.001f);
 
     RasterHooks_t r_hooks = {
         .check_interlock    = Bridge_RasterCheckInterlock,
@@ -1281,7 +1284,7 @@ void Motion_SafetyTick(uint32_t now)
             CoreXYKin_NoteTx(now);
         }
     }
-    else if ((s_mgr.home_xyz_stage == 0U) && (xy_tx_clear != 0U) &&
+    else if ((xy_moving == 0U) && (s_mgr.home_xyz_stage == 0U) && (xy_tx_clear != 0U) &&
              ((uint32_t)(now - s_mgr.last_xy_cur_poll_ms) >= XY_CUR_POLL_IDLE_MS) &&
              (BspUart_IsTxReady(BSP_UART_M1) != 0U) &&
              (BspUart_IsTxReady(BSP_UART_M2) != 0U))
@@ -1932,6 +1935,7 @@ uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg)
     if ((cfg->skew_e5 < XY_SKEW_MIN_E5) || (cfg->skew_e5 > XY_SKEW_MAX_E5)) return 0U;
     if ((cfg->shaper_hz_x10 < XY_SHAPER_HZ_MIN_X10) || (cfg->shaper_hz_x10 > XY_SHAPER_HZ_MAX_X10)) return 0U;
     if (cfg->raster_lag_x10 > XY_RASTER_LAG_MAX_X10) return 0U;
+    if (cfg->raster_bl_um > XY_RASTER_BL_MAX_UM) return 0U;
     return 1U;
 }
 
@@ -1957,6 +1961,8 @@ HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg
     RasterEngine_SetShaperFreqHz(shz);
     PrintControl_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
     RasterEngine_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
+    PrintControl_SetMechBacklashMm((float)s_mgr.xy_oc_cfg.raster_bl_um * 0.001f);
+    RasterEngine_SetMechBacklashMm((float)s_mgr.xy_oc_cfg.raster_bl_um * 0.001f);
     AppOs_UnlockMotion();
     return HAL_OK;
 }

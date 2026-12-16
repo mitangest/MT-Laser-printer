@@ -18,7 +18,7 @@
 #define USB_TX_RING_SIZE        2048U
 #define USB_TX_RING_MASK        (USB_TX_RING_SIZE - 1U)
 #define USB_TX_CHUNK_MAX        256U
-#define USB_TX_STALL_TIMEOUT_MS 80U
+#define USB_TX_STALL_TIMEOUT_MS 250U
 
 extern USBD_HandleTypeDef hUsbDeviceFS;
 

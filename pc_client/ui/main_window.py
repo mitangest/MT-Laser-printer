@@ -808,7 +808,7 @@ class PcMainWindow(QMainWindow):
         self.canvas.set_preset_raster(rows, cfg, label_paths=labels, name=self.design_name)
         self._set_status_msg(
             f"已生成 {str(axis).upper()} 轴双向对齐标尺（0.0~1.6 mm，{spd:g} mm/s / {pwr}‰）："
-            f"推荐 40 mm/s 标定一次基准 RLAG（齐平档 d mm -> 增 d/80×1000 ms），其余速度固件自动自适应"
+            f"在 30 与 60 mm/s 各测一次并填入 RDK「双速相位/回差」即可精确分离 RLAG(ms) 与 RBL(mm)，全速零重影"
         )
 
     def load_test_grid(self) -> None:

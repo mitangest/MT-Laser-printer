@@ -112,6 +112,8 @@ void  RasterEngine_SetShaperFreqHz(float hz);
 float RasterEngine_GetShaperFreqHz(void);
 void  RasterEngine_SetPhaseLagMs(float lag_ms);
 float RasterEngine_GetPhaseLagMs(void);
+void  RasterEngine_SetMechBacklashMm(float bl_mm);
+float RasterEngine_GetMechBacklashMm(void);
 float RasterEngine_CalcEffectiveLagMs(float speed_mms);
 PrintResult_t RasterEngine_Begin(const RasterSessionCfg_t *cfg);
 PrintResult_t RasterEngine_SubmitRow(const RasterRowHeader_t *hdr, const char *hex_data,

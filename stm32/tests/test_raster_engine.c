@@ -12,6 +12,7 @@ static uint16_t g_laser_pm = 0U;
 static uint8_t  g_fan_en = 0U;
 static uint16_t g_rt_rpm = 0U;
 static uint8_t  g_in_pos = 1U;
+static unsigned g_inpos_delay_polls = 0U;
 static unsigned g_move_calls = 0U;
 static unsigned g_stop_calls = 0U;
 static unsigned g_poll_calls = 0U;
@@ -56,10 +57,29 @@ static uint8_t stub_move_curve(float tx, float ty, uint16_t rpm, uint8_t acc, ui
         g_move_tys[g_move_rec_cnt]  = ty;
         g_move_rec_cnt++;
     }
+    if (g_inpos_delay_polls > 0U)
+    {
+        g_in_pos = 0U;
+    }
     return 1U;
 }
 static uint8_t stub_in_pos(void) { return g_in_pos; }
-static void stub_poll_flags(void) { g_poll_calls++; g_in_pos = 1U; }
+static void stub_poll_flags(void)
+{
+    g_poll_calls++;
+    if (g_inpos_delay_polls > 0U)
+    {
+        g_inpos_delay_polls--;
+        if (g_inpos_delay_polls == 0U)
+        {
+            g_in_pos = 1U;
+        }
+    }
+    else
+    {
+        g_in_pos = 1U;
+    }
+}
 static void stub_stop_all(uint32_t now_ms) { (void)now_ms; g_stop_calls++; }
 static void stub_set_laser(uint16_t pm) { g_laser_pm = pm; }
 static void stub_set_laser_isr(uint16_t pm)
@@ -97,6 +117,7 @@ static void reset_env(void)
     g_fan_en       = 0U;
     g_rt_rpm       = 0U;
     g_in_pos       = 1U;
+    g_inpos_delay_polls = 0U;
     g_move_calls   = 0U;
     g_stop_calls   = 0U;
     g_poll_calls   = 0U;
@@ -125,6 +146,7 @@ static void reset_env(void)
     RasterEngine_SetHooks(&hooks);
     RasterEngine_SetShaperFreqHz(10.0f);
     RasterEngine_SetPhaseLagMs(2.0f);
+    RasterEngine_SetMechBacklashMm(0.0f);
     RasterEngine_Init();
 }
 
@@ -247,28 +269,36 @@ int main(void)
     assert(g_move_rpms[1] <= RASTER_MICRO_STEP_RPM);
     assert(g_move_rpms[2] == 52U && g_move_accs[2] >= 216U && g_move_accs[2] <= 220U);
 
-    /* 2c. 5.0 mm 过冲 @ 52 RPM -> 自动激活 200 ms 宽带 EI 双峰零振 (acc ≈ 179) */
-    reset_env();
-    g_cur_x_mm = 20.0f; g_cur_y_mm = 30.0f;
-    RasterSessionCfg_t ei_cfg = {
-        .job_id = 13U, .total_rows = 1U, .rpm = 52U, .max_permille = 600U,
-        .overscan_um = 5000UL, .backlash_um = 0UL, .sweep_mode = RASTER_SWEEP_SINGLE_SHOT
-    };
-    assert(RasterEngine_Begin(&ei_cfg) == PRINT_RESULT_OK);
-    RasterRowHeader_t ei_r1 = {
-        .job_id = 13U, .row_id = 1U, .y_um = 30000, .x0_um = 25000,
-        .pw_um = 150UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
-    };
-    assert(RasterEngine_SubmitRow(&ei_r1, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
-    assert(RasterEngine_FinishInput(13U) == PRINT_RESULT_OK);
-    for (unsigned step = 0U; step < 200U; step++)
+    /* 2c. 跨速度无 200ms->100ms 悬崖验证：40/50/60 mm/s (60/75/90 RPM) + 6 mm 过冲 @ 10 Hz
+     *     统一锁定单周期 ZV (t_acc ≈ 100 ms)，且保证加速距 <= 65% 过冲，彻底消除 50<->60 mm/s 加速时间腰斩跳变 */
     {
-        step_10ms(1U);
-        RasterEngine_GetPrintStatus(&st);
-        if (st.state == PRINT_STATE_COMPLETED) break;
+        const uint16_t cliff_rpms[3] = { 60U, 75U, 90U };
+        for (unsigned ci = 0U; ci < 3U; ci++)
+        {
+            reset_env();
+            g_cur_x_mm = 14.0f; g_cur_y_mm = 30.0f;
+            RasterSessionCfg_t c_cfg = {
+                .job_id = 13U + ci, .total_rows = 1U, .rpm = cliff_rpms[ci], .max_permille = 600U,
+                .overscan_um = 6000UL, .backlash_um = 0UL, .sweep_mode = RASTER_SWEEP_SINGLE_SHOT
+            };
+            assert(RasterEngine_Begin(&c_cfg) == PRINT_RESULT_OK);
+            RasterRowHeader_t c_r1 = {
+                .job_id = 13U + ci, .row_id = 1U, .y_um = 30000, .x0_um = 20000,
+                .pw_um = 150UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+            };
+            assert(RasterEngine_SubmitRow(&c_r1, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+            assert(RasterEngine_FinishInput(13U + ci) == PRINT_RESULT_OK);
+            for (unsigned step = 0U; step < 200U; step++)
+            {
+                step_10ms(1U);
+                RasterEngine_GetPrintStatus(&st);
+                if (st.state == PRINT_STATE_COMPLETED) break;
+            }
+            assert(st.state == PRINT_STATE_COMPLETED && g_move_rec_cnt == 1U && g_move_rpms[0] == cliff_rpms[ci]);
+            float t_acc_ms = (float)(256U - (uint32_t)g_move_accs[0]) * 0.05f * (float)cliff_rpms[ci];
+            assert(t_acc_ms >= 96.0f && t_acc_ms <= 104.0f);
+        }
     }
-    assert(st.state == PRINT_STATE_COMPLETED && g_move_rec_cnt == 1U);
-    assert(g_move_rpms[0] == 52U && g_move_accs[0] >= 177U && g_move_accs[0] <= 181U);
 
     /* 3. 双向回差补偿 (backlash_um = 500 -> 0.5 mm) 1 kHz 精确时序验证：
      *    60 RPM = 40 mm/s = 0.04 mm/ms，R->L 扫描有 0.5 mm 回差时首次开光时刻必须比无回差延迟 12~13 ms */
@@ -401,9 +431,9 @@ int main(void)
     RasterEngine_GetPrintStatus(&st);
     assert(st.state == PRINT_STATE_FAULT && st.fault_code == (uint32_t)PRINT_FAULT_OVER_TEMP);
 
-    /* 6. 动态 SHZ 宽带 EI 整形：60 mm/s (90 RPM) + 6 mm 过冲 (t_acc_max=170 ms)
-     *    - 10.0 Hz 时 2*T0=200 ms > 170 ms，回落 100 ms ZV (acc ≈ 234)；
-     *    - 14.0 Hz 时 2*T0=142.9 ms <= 170 ms，成功落入双周期宽带 EI 零振区 (acc ≈ 224) */
+    /* 6. 动态 SHZ 单周期 ZV 整形：60 mm/s (90 RPM) + 6 mm 过冲
+     *    - 10.0 Hz 时 T0=100.0 ms -> acc ≈ 234；
+     *    - 14.0 Hz 时 T0=71.43 ms -> acc ≈ 240 */
     uint8_t acc_10hz = 0U, acc_14hz = 0U;
     for (unsigned pass = 0U; pass < 2U; pass++)
     {
@@ -432,7 +462,7 @@ int main(void)
         else            acc_14hz = g_move_accs[0];
     }
     assert(acc_10hz >= 232U && acc_10hz <= 236U);
-    assert(acc_14hz >= 222U && acc_14hz <= 226U);
+    assert(acc_14hz >= 238U && acc_14hz <= 242U);
 
     /* 7. 沿 Y 轴纵向光栅扫描全路径验证：行程边界、双向列扫、0.2mm X 微步柔和换列、1kHz 灰度、斜切转速对齐与暂停不重烧 */
     reset_env();
@@ -593,29 +623,52 @@ int main(void)
             assert(delta_ms >= 6 && delta_ms <= 7);
         }
 
-        /* 8b. 速度自适应相位延迟：以 40 mm/s 为校准基准 (9.5 ms)，低速自动加大、高速自动收紧且极低速不发散 */
+        /* 8b. 精确双参数速度自适应相位延迟：t_eff(v) = RLAG + (500 * RBL) / v
+         *     - RBL=0 时退化为严格纯恒定时间 RLAG；
+         *     - RBL>0 (RLAG=6.0 ms, RBL=0.28 mm) 时在 20/40/50/60/80 mm/s 精确按 1/v 缩放，极低速钳位 10 mm/s 且上限 <= 40 ms */
+        RasterEngine_SetMechBacklashMm(-1.0f);
+        assert(fabsf(RasterEngine_GetMechBacklashMm() - 0.0f) < 1e-4f);
+        RasterEngine_SetMechBacklashMm(9.0f);
+        assert(fabsf(RasterEngine_GetMechBacklashMm() - 3.0f) < 1e-4f);
+        RasterEngine_SetMechBacklashMm(0.0f);
         RasterEngine_SetPhaseLagMs(0.0f);
         assert(fabsf(RasterEngine_CalcEffectiveLagMs(20.0f) - 0.0f) < 1e-4f);
-        RasterEngine_SetPhaseLagMs(2.0f);
-        assert(fabsf(RasterEngine_CalcEffectiveLagMs(20.0f) - 2.0f) < 1e-4f);
-        assert(fabsf(RasterEngine_CalcEffectiveLagMs(80.0f) - 2.0f) < 1e-4f);
-        RasterEngine_SetPhaseLagMs(9.5f);
-        assert(fabsf(RasterEngine_CalcEffectiveLagMs(40.0f) - 9.50f) < 0.01f);
-        assert(fabsf(RasterEngine_CalcEffectiveLagMs(20.0f) - 11.75f) < 0.01f);
-        assert(fabsf(RasterEngine_CalcEffectiveLagMs(80.0f) - 8.375f) < 0.01f);
-        assert(fabsf(RasterEngine_CalcEffectiveLagMs(5.0f)  - 16.25f) < 0.01f);
+        RasterEngine_SetPhaseLagMs(6.0f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(20.0f) - 6.0f) < 1e-4f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(80.0f) - 6.0f) < 1e-4f);
 
-        /* 实跑 1 kHz 验证低速 (20 mm/s=30 RPM) 与高速 (80 mm/s=120 RPM) 自适应延时差值 */
+        RasterEngine_SetPhaseLagMs(6.0f);
+        RasterEngine_SetMechBacklashMm(0.28f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(20.0f) - 13.00f) < 0.01f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(40.0f) - 9.50f) < 0.01f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(50.0f) - 8.80f) < 0.01f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(60.0f) - 8.333f) < 0.01f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(80.0f) - 7.75f) < 0.01f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(5.0f)  - 20.00f) < 0.01f);
+        RasterEngine_SetPhaseLagMs(25.0f);
+        RasterEngine_SetMechBacklashMm(3.0f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(10.0f) - 40.00f) < 0.01f);
+
+        /* 实跑 1 kHz 验证双参数模型在低速 (20 mm/s=30 RPM) 与高速 (80 mm/s=120 RPM) 的精确延时差值 */
         const uint16_t test_rpms[2] = { 30U, 120U };
-        const int32_t  exp_min[2]   = { 9, 6 };   /* 11.75-2.0=9.75 ms ; 8.375-2.0=6.375 ms */
-        const int32_t  exp_max[2]   = { 11, 7 };
+        const int32_t  exp_min[2]   = { 10, 5 };   /* 13.0-2.0=11.0 ms ; 7.75-2.0=5.75 ms */
+        const int32_t  exp_max[2]   = { 12, 7 };
         for (unsigned sidx = 0U; sidx < 2U; sidx++)
         {
             uint32_t t_on[2] = { 0U, 0U };
             for (unsigned pass = 0U; pass < 2U; pass++)
             {
                 reset_env();
-                RasterEngine_SetPhaseLagMs(pass == 0U ? 2.0f : 9.5f);
+                if (pass == 0U)
+                {
+                    RasterEngine_SetPhaseLagMs(2.0f);
+                    RasterEngine_SetMechBacklashMm(0.0f);
+                }
+                else
+                {
+                    RasterEngine_SetPhaseLagMs(6.0f);
+                    RasterEngine_SetMechBacklashMm(0.28f);
+                }
                 g_cur_x_mm = 30.0f;
                 g_cur_y_mm = 14.0f;
                 RasterSessionCfg_t sc = {
@@ -698,6 +751,51 @@ int main(void)
         assert(saw_fine_low == 1U && saw_full == 1U && seen_n >= 5U);
     }
 
-    puts("raster_engine: 16-row ring, X/Y-axis ZV/EI dynamic SHZ 0xFD sweep, 0.1ms adaptive RLAG, 256-level 8-bit grayscale, skew alignment, soft micro-step rapid, backlash & faults passed");
+    /* 10. 0x3A 到位标志 20 ms 周期复询验证：首次查询未到位时应于 20 ms 后二次复询并在 ~30 ms 内提前收口，不死等 120 ms 超时 */
+    {
+        uint32_t dur_instant = 0U, dur_repoll = 0U;
+        for (unsigned pass = 0U; pass < 2U; pass++)
+        {
+            reset_env();
+            g_cur_x_mm = 16.0f; g_cur_y_mm = 20.0f;
+            if (pass == 1U)
+            {
+                g_inpos_delay_polls = 2U; /* 需要两次 0x3A 复询才到位 */
+            }
+            RasterSessionCfg_t rp_cfg = {
+                .job_id = 75U + pass, .total_rows = 1U, .rpm = 60U, .max_permille = 300U,
+                .overscan_um = 4000UL, .backlash_um = 0UL,
+                .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_X
+            };
+            assert(RasterEngine_Begin(&rp_cfg) == PRINT_RESULT_OK);
+            RasterRowHeader_t rp_hdr = {
+                .job_id = rp_cfg.job_id, .row_id = 1U, .y_um = 20000, .x0_um = 20000,
+                .pw_um = 200UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+            };
+            assert(RasterEngine_SubmitRow(&rp_hdr, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+            assert(RasterEngine_FinishInput(rp_cfg.job_id) == PRINT_RESULT_OK);
+            uint32_t t_start = g_now_ms;
+            for (unsigned step = 0U; step < 200U; step++)
+            {
+                step_10ms(1U);
+                RasterEngine_GetPrintStatus(&st);
+                if (st.state == PRINT_STATE_COMPLETED) break;
+            }
+            assert(st.state == PRINT_STATE_COMPLETED);
+            if (pass == 0U)
+            {
+                dur_instant = g_now_ms - t_start;
+            }
+            else
+            {
+                dur_repoll = g_now_ms - t_start;
+                assert(g_poll_calls == 2U);
+            }
+        }
+        /* 两次复询额外耗时仅 ~30 ms，严格远小于原 120 ms 死等超时 */
+        assert((dur_repoll >= dur_instant + 20U) && (dur_repoll <= dur_instant + 50U));
+    }
+
+    puts("raster_engine: 16-row ring, X/Y-axis ZV dynamic SHZ 0xFD sweep, 2-param RLAG+RBL, 20ms 0x3A repoll, 256-level 8-bit grayscale & faults passed");
     return 0;
 }
