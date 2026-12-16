@@ -1122,6 +1122,7 @@ void Motion_Init(const MotionHooks_t *hooks)
     PrintControl_Init();
     PrintControl_SetShaperFreqHz((float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f);
     RasterEngine_SetShaperFreqHz((float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f);
+    PrintControl_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
     RasterEngine_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
 
     RasterHooks_t r_hooks = {
@@ -1954,6 +1955,7 @@ HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg
     float shz = (float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f;
     PrintControl_SetShaperFreqHz(shz);
     RasterEngine_SetShaperFreqHz(shz);
+    PrintControl_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
     RasterEngine_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
     AppOs_UnlockMotion();
     return HAL_OK;

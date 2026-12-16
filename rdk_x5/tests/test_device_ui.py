@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 try:
     from PySide6.QtCore import Qt, QEvent
     from PySide6.QtGui import QFocusEvent, QTouchEvent
-    from PySide6.QtWidgets import QApplication, QPushButton
+    from PySide6.QtWidgets import QApplication, QPushButton, QWidget
     from PySide6.QtTest import QTest
     from mt_laser_device.ui import MainWindow, HoldButton, Keyboard
     from mt_laser_device.preview import PreviewController, PreviewNetworkManager, PreviewCamera
@@ -192,6 +192,47 @@ class UiTests(unittest.TestCase):
             self.window.tabs.setCurrentIndex(3)
             self.app.processEvents()
             self.window.refresh()
+            self.app.processEvents()
+            # 0) 像素级防重叠几何校验：1024×600 下三张卡片、全部步进器与独立工具条严格零重叠且无裁切
+            self.assertLessEqual(self.window.width(), 1024)
+            self.assertLessEqual(self.window.height(), 600)
+            panel = self.window.threshold_panel_widget
+            cards = (self.window.xy_cfg_card, self.window.home_cfg_card, self.window.probe_cfg_card)
+            panel_rect = panel.rect()
+            for i, c in enumerate(cards):
+                g = c.geometry()
+                self.assertGreaterEqual(g.width(), 220)
+                self.assertGreaterEqual(g.height(), 190)
+                self.assertTrue(panel_rect.contains(g), f"card {i} 超出阈值面板边界: {g} vs {panel_rect}")
+                for j in range(i + 1, len(cards)):
+                    self.assertFalse(g.intersects(cards[j].geometry()), f"cards {i} & {j} 发生重叠")
+            # 检查 XY 卡片内部所有可见控件（标题 + 5 行步进器共 21 个控件）两两严格不重叠且完全落于卡片内部
+            xy_rect = self.window.xy_cfg_card.rect()
+            xy_children = [w for w in self.window.xy_cfg_card.findChildren(QWidget) if w.isVisible()]
+            self.assertGreaterEqual(len(xy_children), 16)
+            for i, w1 in enumerate(xy_children):
+                r1 = w1.geometry()
+                self.assertTrue(xy_rect.contains(r1), f"XY 控件超出卡片: {w1.objectName()} {r1} vs {xy_rect}")
+                if isinstance(w1, QPushButton):
+                    self.assertGreaterEqual(r1.height(), 26, f"XY 步进按钮高度不足: {r1}")
+                for j in range(i + 1, len(xy_children)):
+                    self.assertFalse(r1.intersects(xy_children[j].geometry()),
+                                     f"XY 卡片内控件发生重叠: {w1.objectName()} {r1} vs {xy_children[j].objectName()} {xy_children[j].geometry()}")
+            # 独立工具条按钮与卡片、底部操作行均不重叠且高度 >= 30 px
+            tool_widgets = (self.window.skew_calc_btn, self.window.motor_pid_btn, self.window.xy_cfg_status_box)
+            action_widgets = (self.window.z_cfg_read_btn, self.window.z_cfg_apply_btn,
+                              self.window.z_cfg_home_btn, self.window.z_cfg_probe_btn)
+            for tw in tool_widgets:
+                tg = tw.geometry()
+                self.assertGreaterEqual(tg.height(), 30)
+                self.assertTrue(panel_rect.contains(tg), f"工具条控件超出边界: {tg}")
+                for c in cards:
+                    self.assertFalse(tg.intersects(c.geometry()), f"工具条与卡片重叠: {tg} vs {c.geometry()}")
+                for aw in action_widgets:
+                    self.assertFalse(tg.intersects(aw.geometry()), f"工具条与底部按钮重叠: {tg} vs {aw.geometry()}")
+            for i, tw1 in enumerate(tool_widgets):
+                for j in range(i + 1, len(tool_widgets)):
+                    self.assertFalse(tw1.geometry().intersects(tool_widgets[j].geometry()), "工具条内部控件重叠")
             self.assertIn("185 mA", self.window.z_cfg_cur_label.text())
             self.assertIn("M1 120 / M2 115 mA", self.window.xy_cfg_cur_label.text())
             # 1) 个位数 ±1 步进微调

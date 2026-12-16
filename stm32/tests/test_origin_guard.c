@@ -961,6 +961,7 @@ int main(void)
         assert(Motion_SetXYOvercurrentConfig(&xy_shz) == HAL_OK);
         assert(fabsf(PrintControl_GetShaperFreqHz() - 14.0f) < 0.01f);
         assert(fabsf(RasterEngine_GetShaperFreqHz() - 14.0f) < 0.01f);
+        assert(fabsf(PrintControl_GetPhaseLagMs() - 8.5f) < 0.01f);
         assert(fabsf(RasterEngine_GetPhaseLagMs() - 8.5f) < 0.01f);
     }
 
