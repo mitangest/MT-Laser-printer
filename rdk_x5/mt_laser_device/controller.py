@@ -35,6 +35,7 @@ DEFAULT_Z_CONFIG = {
     "NVM": 0,
     "SKEW": 0.0,
     "SHZ": 10.0,
+    "RLAG": 2.0,
 }
 
 DEFAULT_MOTOR_PID = {
@@ -90,6 +91,7 @@ Z_CFG_FLOAT_BOUNDS = {
     "PRET": (0.0, 50.0),
     "SKEW": (-0.1000, 0.1000),
     "SHZ": (5.0, 30.0),
+    "RLAG": (0.0, 25.0),
 }
 
 Z_CFG_FLOAT_DECIMALS = {
@@ -169,7 +171,7 @@ def parse_z_config_fields(raw, base=None):
                 result[key] = int(round(float(raw[key])))
             except (TypeError, ValueError):
                 pass
-    for key in ("HBACK", "PMAX", "PRET", "PITCH", "SKEW", "SHZ"):
+    for key in ("HBACK", "PMAX", "PRET", "PITCH", "SKEW", "SHZ", "RLAG"):
         if key in raw:
             try:
                 val = float(raw[key])

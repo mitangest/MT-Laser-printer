@@ -1063,10 +1063,11 @@ void Motion_Init(const MotionHooks_t *hooks)
     }
 
     s_mgr.rem_hold_rpm            = COORD_HOLD_RPM;
-    s_mgr.xy_oc_cfg.oc_ma         = XY_OC_DEFAULT_MA;
-    s_mgr.xy_oc_cfg.oc_ms         = XY_OC_DEFAULT_MS;
-    s_mgr.xy_oc_cfg.skew_e5       = XY_SKEW_DEFAULT_E5;
-    s_mgr.xy_oc_cfg.shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10;
+    s_mgr.xy_oc_cfg.oc_ma          = XY_OC_DEFAULT_MA;
+    s_mgr.xy_oc_cfg.oc_ms          = XY_OC_DEFAULT_MS;
+    s_mgr.xy_oc_cfg.skew_e5        = XY_SKEW_DEFAULT_E5;
+    s_mgr.xy_oc_cfg.shaper_hz_x10  = XY_SHAPER_HZ_DEFAULT_X10;
+    s_mgr.xy_oc_cfg.raster_lag_x10 = XY_RASTER_LAG_DEFAULT_X10;
     s_mgr.user_touched_enable     = 1U;
     s_mgr.last_guard_tick     = HAL_GetTick();
     s_mgr.last_cfg_retry_tick = s_mgr.last_guard_tick;
@@ -1121,6 +1122,7 @@ void Motion_Init(const MotionHooks_t *hooks)
     PrintControl_Init();
     PrintControl_SetShaperFreqHz((float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f);
     RasterEngine_SetShaperFreqHz((float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f);
+    RasterEngine_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
 
     RasterHooks_t r_hooks = {
         .check_interlock    = Bridge_RasterCheckInterlock,
@@ -1928,6 +1930,7 @@ uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg)
     if ((cfg->oc_ms < XY_OC_MIN_MS) || (cfg->oc_ms > XY_OC_MAX_MS)) return 0U;
     if ((cfg->skew_e5 < XY_SKEW_MIN_E5) || (cfg->skew_e5 > XY_SKEW_MAX_E5)) return 0U;
     if ((cfg->shaper_hz_x10 < XY_SHAPER_HZ_MIN_X10) || (cfg->shaper_hz_x10 > XY_SHAPER_HZ_MAX_X10)) return 0U;
+    if (cfg->raster_lag_x10 > XY_RASTER_LAG_MAX_X10) return 0U;
     return 1U;
 }
 
@@ -1951,6 +1954,7 @@ HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg
     float shz = (float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f;
     PrintControl_SetShaperFreqHz(shz);
     RasterEngine_SetShaperFreqHz(shz);
+    RasterEngine_SetPhaseLagMs((float)s_mgr.xy_oc_cfg.raster_lag_x10 * 0.1f);
     AppOs_UnlockMotion();
     return HAL_OK;
 }

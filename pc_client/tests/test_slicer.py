@@ -21,6 +21,7 @@ from pc_client.slicer import (
     build_segments_from_layers,
     export_mtjob_file,
     filter_and_merge_points,
+    generate_bidir_calibration_pattern,
     generate_power_speed_test_grid,
     get_material_names,
     optimize_vector_paths,
@@ -472,6 +473,58 @@ class SlicerTests(unittest.TestCase):
             self.assertEqual(meta["total_raster_rows"], 16)
             loaded = mt_job.read_mtjob_meta(out, verify_sha256=True)
             self.assertEqual(loaded["raster_cfg"]["scan_axis"], "y")
+
+    def test_bidir_calibration_pattern_x_and_y_axes_and_mtjob_export(self):
+        mt_job = ensure_shared_mt_job()
+        offsets = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6)
+        for axis in ("y", "x"):
+            rows, rcfg, labels = generate_bidir_calibration_pattern(
+                origin_x_mm=20.0,
+                origin_y_mm=20.0,
+                scan_axis=axis,
+                speed_mm_s=40.0,
+                power_permille=200,
+                overscan_mm=6.0,
+                offsets_mm=offsets,
+            )
+            self.assertEqual(len(rows), len(offsets) * 16)
+            self.assertEqual(rcfg["scan_axis"], axis)
+            self.assertEqual(rcfg["rpm"], 60)
+            self.assertEqual(rcfg["backlash_mm"], 0.0)
+            self.assertEqual(rcfg["max_permille"], 200)
+            self.assertGreater(len(labels), len(offsets) * 2)
+
+            # 逐档核对：dir=0 与 dir=1 严格交替，且 dir=1 精确负偏移 -off
+            for idx, off in enumerate(offsets):
+                blk = rows[idx * 16 : (idx + 1) * 16]
+                self.assertEqual([r.direction for r in blk], [j & 1 for j in range(16)])
+                if axis == "y":
+                    self.assertAlmostEqual(blk[0].y_mm - blk[1].y_mm, off, places=3)
+                else:
+                    self.assertAlmostEqual(blk[0].x0_mm - blk[1].x0_mm, off, places=3)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / f"bidir_calib_{axis}.mtjob"
+                lbl_layer = SliceLayerSpec(
+                    layer_id="bidir_calib_labels",
+                    content_type="vector_engrave",
+                    paths=labels,
+                    passes_override=1,
+                    z_step_override=0.0,
+                )
+                meta, val = export_mtjob_file(
+                    out,
+                    name=f"bidir_calib_{axis}",
+                    layers=[lbl_layer],
+                    material_name="3mm 椴木板",
+                    region_polygon=[[10, 10], [120, 10], [120, 120], [10, 120]],
+                    raster_rows=rows,
+                    raster_cfg=rcfg,
+                )
+                self.assertTrue(val.ok)
+                self.assertEqual(meta["total_raster_rows"], len(rows))
+                self.assertGreater(meta["total_segments"], 0)
+                self.assertEqual(meta["raster_cfg"]["scan_axis"], axis)
 
 
 if __name__ == "__main__":

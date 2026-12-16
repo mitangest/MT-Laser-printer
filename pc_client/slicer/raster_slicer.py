@@ -291,3 +291,181 @@ def slice_raster_rows(
         "scan_axis": mt_job.raster_scan_axis_name(axis),
     }
     return out_rows, raster_cfg
+
+
+# 简洁等宽折线矢量数字字模（单位坐标 [0..1] × [0..1]，用于校准标尺直接烧录毫米读数）
+_VECTOR_GLYPHS: dict[str, tuple[tuple[tuple[float, float], ...], ...]] = {
+    "0": (((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)),),
+    "1": (((0.5, 0.0), (0.5, 1.0)),),
+    "2": (((0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (0.0, 0.5), (0.0, 1.0), (1.0, 1.0)),),
+    "3": (((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)), ((0.1, 0.5), (1.0, 0.5))),
+    "4": (((0.0, 0.0), (0.0, 0.5), (1.0, 0.5)), ((1.0, 0.0), (1.0, 1.0))),
+    "5": (((1.0, 0.0), (0.0, 0.0), (0.0, 0.5), (1.0, 0.5), (1.0, 1.0), (0.0, 1.0)),),
+    "6": (((1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.5), (0.0, 0.5)),),
+    "7": (((0.0, 0.0), (1.0, 0.0), (1.0, 1.0)),),
+    "8": (
+        ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)),
+        ((0.0, 0.5), (1.0, 0.5)),
+    ),
+    "9": (((1.0, 1.0), (1.0, 0.0), (0.0, 0.0), (0.0, 0.5), (1.0, 0.5)),),
+    ".": (((0.45, 0.85), (0.55, 0.85), (0.55, 1.0), (0.45, 1.0), (0.45, 0.85)),),
+}
+
+
+def _build_vector_text_paths(
+    text: str,
+    x_mm: float,
+    y_mm: float,
+    char_w_mm: float = 1.1,
+    char_h_mm: float = 2.0,
+    gap_mm: float = 0.45,
+    power_permille: int = 200,
+    speed_mm_s: float = 35.0,
+    layer_id: str = "bidir_calib_labels",
+) -> list[VectorPath]:
+    """将短数字串转为清晰的单笔画折线 VectorPath，便于激光直接雕刻可读刻度。"""
+    paths: list[VectorPath] = []
+    cursor_x = float(x_mm)
+    for ch in str(text):
+        w = (char_w_mm * 0.35) if ch == "." else char_w_mm
+        strokes = _VECTOR_GLYPHS.get(ch, ())
+        for stroke in strokes:
+            pts = [(round(cursor_x + u * w, 3), round(y_mm + v * char_h_mm, 3)) for u, v in stroke]
+            if len(pts) >= 2:
+                paths.append(
+                    VectorPath(
+                        points=pts,
+                        closed=False,
+                        layer_id=layer_id,
+                        content_type="vector_engrave",
+                        power_permille=power_permille,
+                        speed_mm_s=speed_mm_s,
+                        min_power_permille=0,
+                        is_raster=False,
+                    )
+                )
+        cursor_x += w + gap_mm
+    return paths
+
+
+def generate_bidir_calibration_pattern(
+    origin_x_mm: float = 25.0,
+    origin_y_mm: float = 25.0,
+    scan_axis: str | int = "y",
+    speed_mm_s: float = 40.0,
+    power_permille: int = 200,
+    overscan_mm: float = DEFAULT_OVERSCAN_MM,
+    offsets_mm: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6),
+) -> tuple[list, dict, list[VectorPath]]:
+    """生成 9 档双向游标对齐校准标尺（约 15 秒实测双向相位滞后 RLAG / 回差）。
+
+    每个档位由 16 条交替正向(dir=0)/反向(dir=1)的 10 mm 光栅扫描线组成（间距 0.25 mm）：
+      - 正向扫描线固定在基准坐标；
+      - 反向扫描线沿扫描轴负方向预偏移 `off`（等价于 STM32 中 `backlash_mm = off` 或相位延迟增加 `off / (2*v)`）；
+      - 实机雕刻后，寻找边缘完全齐平无锯齿的一档读数 `d`（mm）：
+        * 若优先跨速度全局对齐：在 RDK「回零与阈值」中把相位延迟 `RLAG` 增加 `d / (2 * speed_mm_s) * 1000` ms；
+        * 若按单次切片补偿：在 PC 客户端将「回差」设为 `d` mm。
+    """
+    mt_job = ensure_shared_mt_job()
+    axis = mt_job.normalize_raster_scan_axis(scan_axis)
+    is_y_axis = axis == mt_job.RASTER_AXIS_Y
+
+    offs = tuple(round(max(0.0, float(v)), 3) for v in offsets_mm) or (0.0,)
+    max_off = max(offs)
+    ox = max(2.0, float(origin_x_mm))
+    oy = max(2.0, float(origin_y_mm))
+
+    lines_per_block = 16
+    line_pitch_mm = 0.25
+    block_step_mm = 6.0
+    block_width_mm = (lines_per_block - 1) * line_pitch_mm  # 3.75 mm
+    line_len_mm = 10.0
+    pw_um = 100
+    npix = int(round(line_len_mm * 1000.0 / pw_um))  # 100 px
+    solid_levels = [15] * npix
+
+    eff_pwr = max(60, min(1000, int(power_permille)))
+    eff_spd = max(10.0, min(100.0, float(speed_mm_s)))
+    label_spd = min(35.0, eff_spd)
+
+    rows: list = []
+    label_paths: list[VectorPath] = []
+
+    if is_y_axis:
+        # Y 轴纵向扫描：9 档沿 X 从左向右排列，数字标签位于每块上方
+        base_y = oy + 4.0 + max_off
+        for idx, off in enumerate(offs):
+            bx = ox + idx * block_step_mm
+            label = f"{off:.1f}"
+            # 3 字符宽度 ≈ 1.1 + 0.45 + 0.385 + 0.45 + 1.1 = 3.485 mm，居中对齐 3.75 mm 色块
+            label_x = bx + max(0.0, (block_width_mm - 3.485) * 0.5)
+            label_paths.extend(
+                _build_vector_text_paths(
+                    label,
+                    x_mm=label_x,
+                    y_mm=oy,
+                    char_w_mm=1.1,
+                    char_h_mm=2.0,
+                    gap_mm=0.45,
+                    power_permille=eff_pwr,
+                    speed_mm_s=label_spd,
+                )
+            )
+            for j in range(lines_per_block):
+                direction = j & 1
+                col_x = bx + j * line_pitch_mm
+                col_y = base_y if direction == 0 else (base_y - off)
+                rows.append(
+                    mt_job.RasterRow.from_levels(
+                        y_um=int(round(col_y * 1000.0)),
+                        x0_um=int(round(col_x * 1000.0)),
+                        pw_um=pw_um,
+                        levels=solid_levels,
+                        direction=direction,
+                        fmt=mt_job.RASTER_FMT_GRAY4,
+                    )
+                )
+    else:
+        # X 轴横向扫描：9 档沿 Y 从上向下排列，数字标签位于每块左侧
+        base_x = ox + 5.0 + max_off
+        for idx, off in enumerate(offs):
+            by = oy + idx * block_step_mm
+            label = f"{off:.1f}"
+            label_y = by + max(0.0, (block_width_mm - 2.0) * 0.5)
+            label_paths.extend(
+                _build_vector_text_paths(
+                    label,
+                    x_mm=ox,
+                    y_mm=label_y,
+                    char_w_mm=1.1,
+                    char_h_mm=2.0,
+                    gap_mm=0.45,
+                    power_permille=eff_pwr,
+                    speed_mm_s=label_spd,
+                )
+            )
+            for j in range(lines_per_block):
+                direction = j & 1
+                row_y = by + j * line_pitch_mm
+                row_x = base_x if direction == 0 else (base_x - off)
+                rows.append(
+                    mt_job.RasterRow.from_levels(
+                        y_um=int(round(row_y * 1000.0)),
+                        x0_um=int(round(row_x * 1000.0)),
+                        pw_um=pw_um,
+                        levels=solid_levels,
+                        direction=direction,
+                        fmt=mt_job.RASTER_FMT_GRAY4,
+                    )
+                )
+
+    rpm = max(15, min(220, int(round(eff_spd * 60.0 / 40.0))))
+    raster_cfg = {
+        "rpm": rpm,
+        "max_permille": eff_pwr,
+        "overscan_mm": round(max(1.0, min(15.0, float(overscan_mm))), 2),
+        "backlash_mm": 0.0,
+        "sweep_mode": 0,
+        "scan_axis": mt_job.raster_scan_axis_name(axis),
+    }
+    return rows, raster_cfg, label_paths

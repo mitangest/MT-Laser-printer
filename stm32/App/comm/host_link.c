@@ -238,7 +238,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[296];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)Z_LEAD_MM_PER_REV,
@@ -665,7 +665,7 @@ static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg,
                               const XYOvercurrentConfig_t *xy_cfg, uint8_t saved_nvm)
 {
     (void)snprintf(buf, sz,
-                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%.1f,PRPM=%u,PMA=%u,PMS=%u,PMAX=%.1f,PRET=%.1f,XYMA=%u,XYMS=%u,PITCH=%.1f,NVM=%u,SKEW=%.4f,SHZ=%.1f",
+                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%.1f,PRPM=%u,PMA=%u,PMS=%u,PMAX=%.1f,PRET=%.1f,XYMA=%u,XYMS=%u,PITCH=%.1f,NVM=%u,SKEW=%.4f,SHZ=%.1f,RLAG=%.1f",
                    (unsigned)cfg->home_rpm,
                    (unsigned)cfg->home_sl_ma,
                    (unsigned)cfg->home_sl_ms,
@@ -682,7 +682,8 @@ static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg,
                    (double)Z_LEAD_MM_PER_REV,
                    (unsigned)saved_nvm,
                    (double)((float)xy_cfg->skew_e5 * 1e-5f),
-                   (double)((float)xy_cfg->shaper_hz_x10 * 0.1f));
+                   (double)((float)xy_cfg->shaper_hz_x10 * 0.1f),
+                   (double)((float)xy_cfg->raster_lag_x10 * 0.1f));
 }
 
 static void Cmd_ZHome(uint32_t seq, const char *arg, uint32_t now)
@@ -767,6 +768,7 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
                 (klen == 4U && strncmp(p, "PMAX", 4U) == 0) ||
                 (klen == 4U && strncmp(p, "PRET", 4U) == 0) ||
                 (klen == 4U && strncmp(p, "SKEW", 4U) == 0) ||
+                (klen == 4U && strncmp(p, "RLAG", 4U) == 0) ||
                 (klen == 3U && strncmp(p, "SHZ", 3U) == 0))
             {
                 float fval = 0.0f;
@@ -778,6 +780,23 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
                 if (klen == 5U)                       cfg.home_backoff_mm  = fval;
                 else if (strncmp(p, "PMAX", 4U) == 0) cfg.probe_max_mm     = fval;
                 else if (strncmp(p, "PRET", 4U) == 0) cfg.probe_retract_mm = fval;
+                else if (strncmp(p, "RLAG", 4U) == 0)
+                {
+                    float scaled = fval * 10.0f;
+                    if (!isfinite(scaled) || (scaled < -0.5f) ||
+                        (scaled > (float)XY_RASTER_LAG_MAX_X10 + 0.5f))
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+                        return;
+                    }
+                    int32_t lag_i = (int32_t)(scaled + 0.5f);
+                    if ((lag_i < 0) || (lag_i > (int32_t)XY_RASTER_LAG_MAX_X10))
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+                        return;
+                    }
+                    xy_cfg.raster_lag_x10 = (uint16_t)lag_i;
+                }
                 else if (klen == 3U)
                 {
                     float scaled = fval * 10.0f;

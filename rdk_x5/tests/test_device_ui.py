@@ -238,6 +238,8 @@ class UiTests(unittest.TestCase):
             self.window.z_cfg_values["PMS"] = 199
             self.window._nudge_z_cfg("SHZ", 4.5, 5.0, 30.0, True)
             self.assertEqual(self.window.z_cfg_labels["SHZ"][0].text(), "14.5 Hz")
+            self.window._nudge_z_cfg("RLAG", 5.5, 0.0, 25.0, True)
+            self.assertEqual(self.window.z_cfg_labels["RLAG"][0].text(), "7.5 ms")
             self.window._sync_z_cfg_labels()
             self.assertTrue(self.window.z_cfg_dirty)
             self.assertTrue(self.window.apply_z_config())
@@ -250,11 +252,13 @@ class UiTests(unittest.TestCase):
             self.assertEqual(z_cfg["HMS"], 1)
             self.assertEqual(z_cfg["PMS"], 199)
             self.assertAlmostEqual(z_cfg["SHZ"], 14.5, places=1)
+            self.assertAlmostEqual(z_cfg["RLAG"], 7.5, places=1)
             saved = device_settings.load(self.window.settings_path)["thresholds"]
             self.assertEqual(saved["HMA"], 687)
             self.assertEqual(saved["XYMA"], 973)
             self.assertEqual(saved["XYMS"], 17)
             self.assertAlmostEqual(saved["SHZ"], 14.5, places=1)
+            self.assertAlmostEqual(saved["RLAG"], 7.5, places=1)
             self.window.confirm = lambda *_: True
             self.assertTrue(self.window.probe_z())
             self.window.refresh()

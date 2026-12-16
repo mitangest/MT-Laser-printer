@@ -30,7 +30,8 @@ static XYOvercurrentConfig_t xy_oc_cfg = {
     .oc_ma = XY_OC_DEFAULT_MA,
     .oc_ms = XY_OC_DEFAULT_MS,
     .skew_e5 = XY_SKEW_DEFAULT_E5,
-    .shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10
+    .shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10,
+    .raster_lag_x10 = XY_RASTER_LAG_DEFAULT_X10
 };
 static ZCurrentConfig_t z_cfg = {
     .home_rpm = Z_HOME_DEFAULT_RPM,
@@ -158,7 +159,8 @@ uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg) {
     return (cfg && cfg->oc_ma >= XY_OC_MIN_MA && cfg->oc_ma <= XY_OC_MAX_MA &&
             cfg->oc_ms >= XY_OC_MIN_MS && cfg->oc_ms <= XY_OC_MAX_MS &&
             cfg->skew_e5 >= XY_SKEW_MIN_E5 && cfg->skew_e5 <= XY_SKEW_MAX_E5 &&
-            cfg->shaper_hz_x10 >= XY_SHAPER_HZ_MIN_X10 && cfg->shaper_hz_x10 <= XY_SHAPER_HZ_MAX_X10) ? 1U : 0U;
+            cfg->shaper_hz_x10 >= XY_SHAPER_HZ_MIN_X10 && cfg->shaper_hz_x10 <= XY_SHAPER_HZ_MAX_X10 &&
+            cfg->raster_lag_x10 <= XY_RASTER_LAG_MAX_X10) ? 1U : 0U;
 }
 HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg) {
     if (!Motion_ValidateXYOvercurrentConfig(cfg)) return HAL_ERROR;
@@ -310,7 +312,7 @@ int main(void) {
     /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
     PrintControl_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1") && strlen(output) < HOST_FRAME_CAPACITY);
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1") && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -345,8 +347,8 @@ int main(void) {
     clear_output(); send_command(44,"Z_HOME"); assert(strstr(output,"ACK,44,Z_HOME,RPM=40,MA=300,MS=60") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
     clear_output(); send_command(45,"LASER=250"); assert(laser_duty==250);
     clear_output(); send_command(46,"Z_PROBE"); assert(strstr(output,"ACK,46,Z_PROBE,RPM=25,MA=250,MS=60,RET=2.0") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_PROBE);
-    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000,SHZ=10.0"));
-    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199,SKEW=0.0280,SHZ=14.5"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1,SKEW=0.0280,SHZ=14.5") && xy_oc_cfg.shaper_hz_x10==145U && nvm_save_calls==1);
+    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000,SHZ=10.0,RLAG=2.0"));
+    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199,SKEW=0.0280,SHZ=14.5,RLAG=7.5"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1,SKEW=0.0280,SHZ=14.5,RLAG=7.5") && xy_oc_cfg.shaper_hz_x10==145U && xy_oc_cfg.raster_lag_x10==75U && nvm_save_calls==1);
     clear_output(); send_command(49,"Z_CFG=HMA=1001"); assert(strstr(output,"NAK,49,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(50,"Z_CFG=XYMA=49"); assert(strstr(output,"NAK,50,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(51,"Z_CFG=XYMS=201"); assert(strstr(output,"NAK,51,Z_CFG,3,Z_CFG_RANGE"));
@@ -469,6 +471,11 @@ int main(void) {
     clear_output(); send_command(42,"PRINT_ABORT");
     assert(strstr(output,"ACK,42,PRINT_ABORT,ST=ABORTED") && !RasterEngine_IsActive());
 
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*(X+Y)/MDRV/SHZ & OTA abort passed");
+    /* RLAG 0.1 ms 连续相位延迟边界设置与越界拦截 */
+    clear_output(); send_command(43,"Z_CFG=RLAG=0.0"); assert(strstr(output,"ACK,43,Z_CFG,") && strstr(output,"RLAG=0.0") && xy_oc_cfg.raster_lag_x10==0U);
+    clear_output(); send_command(44,"Z_CFG=RLAG=25.5"); assert(strstr(output,"NAK,44,Z_CFG,3,Z_CFG_RANGE"));
+    clear_output(); send_command(45,"Z_CFG=RLAG=-0.5"); assert(strstr(output,"NAK,45,Z_CFG,3,Z_CFG_RANGE"));
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*(X+Y)/MDRV/SHZ/RLAG & OTA abort passed");
     return 0;
 }

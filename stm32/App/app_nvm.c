@@ -223,6 +223,11 @@ static uint8_t IsRecordValid(const NvmThresholdRecord_t *rec)
     {
         return 0U;
     }
+    /* 旧版 Flash 记录该预留槽为 0，读取时允许并回退 2.0 ms；新槽为 lag_x10 + 1 (1..251) */
+    if (rec->xy_raster_lag_x10_p1 > (XY_RASTER_LAG_MAX_X10 + 1U))
+    {
+        return 0U;
+    }
 
     return 1U;
 }
@@ -247,9 +252,10 @@ static void PackRecord(NvmThresholdRecord_t *out, uint32_t seq,
     out->z_probe_retract_dmm = MmToDeciMm(z_cfg->probe_retract_mm);
     out->xy_oc_ma            = xy_cfg->oc_ma;
     out->xy_oc_ms            = xy_cfg->oc_ms;
-    out->xy_skew_e5          = xy_cfg->skew_e5;
-    out->xy_shaper_hz_x10    = xy_cfg->shaper_hz_x10;
-    out->crc32               = Crc32_Calc((const uint8_t *)out, sizeof(*out) - sizeof(out->crc32));
+    out->xy_skew_e5            = xy_cfg->skew_e5;
+    out->xy_shaper_hz_x10      = xy_cfg->shaper_hz_x10;
+    out->xy_raster_lag_x10_p1  = (uint16_t)(xy_cfg->raster_lag_x10 + 1U);
+    out->crc32                 = Crc32_Calc((const uint8_t *)out, sizeof(*out) - sizeof(out->crc32));
 }
 
 static uint16_t EffectiveShaperHzX10(uint16_t raw)
@@ -257,6 +263,15 @@ static uint16_t EffectiveShaperHzX10(uint16_t raw)
     return ((raw >= XY_SHAPER_HZ_MIN_X10) && (raw <= XY_SHAPER_HZ_MAX_X10))
                ? raw
                : XY_SHAPER_HZ_DEFAULT_X10;
+}
+
+static uint16_t EffectiveRasterLagX10(uint16_t raw_p1)
+{
+    if ((raw_p1 == 0U) || (raw_p1 > (XY_RASTER_LAG_MAX_X10 + 1U)))
+    {
+        return XY_RASTER_LAG_DEFAULT_X10;
+    }
+    return (uint16_t)(raw_p1 - 1U);
 }
 
 static uint8_t IsSamePayload(const NvmThresholdRecord_t *a, const NvmThresholdRecord_t *b)
@@ -275,7 +290,8 @@ static uint8_t IsSamePayload(const NvmThresholdRecord_t *a, const NvmThresholdRe
             (a->xy_oc_ma            == b->xy_oc_ma) &&
             (a->xy_oc_ms            == b->xy_oc_ms) &&
             (a->xy_skew_e5          == b->xy_skew_e5) &&
-            (EffectiveShaperHzX10(a->xy_shaper_hz_x10) == EffectiveShaperHzX10(b->xy_shaper_hz_x10))) ? 1U : 0U;
+            (EffectiveShaperHzX10(a->xy_shaper_hz_x10) == EffectiveShaperHzX10(b->xy_shaper_hz_x10)) &&
+            (EffectiveRasterLagX10(a->xy_raster_lag_x10_p1) == EffectiveRasterLagX10(b->xy_raster_lag_x10_p1))) ? 1U : 0U;
 }
 
 static uint8_t ScanLatest(NvmThresholdRecord_t *out_rec, uint32_t *out_next_free_slot)
@@ -350,10 +366,11 @@ uint8_t AppNvm_LoadThresholds(ZCurrentConfig_t *out_z, XYOvercurrentConfig_t *ou
     }
     if (out_xy != NULL)
     {
-        out_xy->oc_ma         = rec.xy_oc_ma;
-        out_xy->oc_ms         = rec.xy_oc_ms;
-        out_xy->skew_e5       = rec.xy_skew_e5;
-        out_xy->shaper_hz_x10 = EffectiveShaperHzX10(rec.xy_shaper_hz_x10);
+        out_xy->oc_ma          = rec.xy_oc_ma;
+        out_xy->oc_ms          = rec.xy_oc_ms;
+        out_xy->skew_e5        = rec.xy_skew_e5;
+        out_xy->shaper_hz_x10  = EffectiveShaperHzX10(rec.xy_shaper_hz_x10);
+        out_xy->raster_lag_x10 = EffectiveRasterLagX10(rec.xy_raster_lag_x10_p1);
     }
     return 1U;
 }
@@ -365,7 +382,8 @@ uint8_t AppNvm_SaveThresholds(const ZCurrentConfig_t *z_cfg, const XYOvercurrent
         return 0U;
     }
     if ((xy_cfg->shaper_hz_x10 < XY_SHAPER_HZ_MIN_X10) ||
-        (xy_cfg->shaper_hz_x10 > XY_SHAPER_HZ_MAX_X10))
+        (xy_cfg->shaper_hz_x10 > XY_SHAPER_HZ_MAX_X10) ||
+        (xy_cfg->raster_lag_x10 > XY_RASTER_LAG_MAX_X10))
     {
         return 0U;
     }

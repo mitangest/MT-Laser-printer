@@ -1299,6 +1299,7 @@ class MainWindow(QMainWindow):
             "XYMS": (1, 200, "ms", False),
             "SKEW": (-0.1000, 0.1000, "", True),
             "SHZ": (5.0, 30.0, "Hz", True),
+            "RLAG": (0.0, 25.0, "ms", True),
         }
         self.z_cfg_values = dict(DEFAULT_Z_CONFIG)
         if isinstance(saved_thresholds, dict):
@@ -1672,13 +1673,14 @@ class MainWindow(QMainWindow):
         cols.setSpacing(8)
 
         xy_card, xy_lay = card()
-        xy_lay.setContentsMargins(10, 8, 10, 8)
-        xy_lay.setSpacing(5)
+        xy_lay.setContentsMargins(10, 6, 10, 6)
+        xy_lay.setSpacing(4)
         xy_lay.addWidget(label("XY 防撞与正交校准", "zCardTitle"))
         self._add_threshold_stepper(xy_lay, "XYMA", "过流电流", 50, 1000, 1, "mA", False)
         self._add_threshold_stepper(xy_lay, "XYMS", "确认时间", 1, 200, 1, "ms", False)
         self._add_threshold_stepper(xy_lay, "SKEW", "正交斜切", -0.1000, 0.1000, 0.0010, "", True)
         self._add_threshold_stepper(xy_lay, "SHZ", "整形频率", 5.0, 30.0, 0.5, "Hz", True)
+        self._add_threshold_stepper(xy_lay, "RLAG", "相位延迟", 0.0, 25.0, 0.5, "ms", True)
         xy_tools = QHBoxLayout()
         xy_tools.setSpacing(6)
         self.skew_calc_btn = button("对角线换算", self._open_skew_calc_dialog)
@@ -2051,10 +2053,12 @@ class MainWindow(QMainWindow):
         has_xy_oc = snap["info"].get("XY_OC") == "1"
         has_skew = snap["info"].get("SKEW") == "1"
         has_shz = snap["info"].get("SHZ") == "1"
+        has_rlag = snap["info"].get("RLAG") == "1"
         payload = {k: self.z_cfg_values[k] for k in self.z_cfg_specs
                    if (has_xy_oc or k not in ("XYMA", "XYMS"))
                    and (has_skew or k != "SKEW")
-                   and (has_shz or k != "SHZ")}
+                   and (has_shz or k != "SHZ")
+                   and (has_rlag or k != "RLAG")}
         ok = self.controller.set_z_config(**payload)
         if ok:
             self.z_cfg_dirty = False

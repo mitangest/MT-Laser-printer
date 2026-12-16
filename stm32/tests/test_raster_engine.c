@@ -124,6 +124,7 @@ static void reset_env(void)
     };
     RasterEngine_SetHooks(&hooks);
     RasterEngine_SetShaperFreqHz(10.0f);
+    RasterEngine_SetPhaseLagMs(2.0f);
     RasterEngine_Init();
 }
 
@@ -538,6 +539,61 @@ int main(void)
     }
     assert(y_resume_burn == 1U);
 
-    puts("raster_engine: 16-row ring, X/Y-axis ZV/EI dynamic SHZ 0xFD sweep, skew alignment, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");
+    /* 8. 可调 0.1 ms 连续相位延迟 RLAG (0..25 ms) 在正向(dir=0)与反向(dir=1)对称推迟出光并夹紧边界 */
+    {
+        RasterEngine_SetPhaseLagMs(-3.0f);
+        assert(fabsf(RasterEngine_GetPhaseLagMs() - 0.0f) < 1e-4f);
+        RasterEngine_SetPhaseLagMs(99.0f);
+        assert(fabsf(RasterEngine_GetPhaseLagMs() - 25.0f) < 1e-4f);
+
+        for (uint8_t dir = 0U; dir <= 1U; dir++)
+        {
+            uint32_t first_ms[2] = { 0U, 0U };
+            for (unsigned pass = 0U; pass < 2U; pass++)
+            {
+                reset_env();
+                RasterEngine_SetPhaseLagMs(pass == 0U ? 2.0f : 8.5f);
+                g_cur_x_mm = 30.0f;
+                g_cur_y_mm = (dir == 0U) ? 14.0f : 36.0f;
+                RasterSessionCfg_t lag_cfg = {
+                    .job_id = 40U + dir * 2U + pass, .total_rows = 1U, .rpm = 60U, .max_permille = 400U,
+                    .overscan_um = 6000UL, .backlash_um = 0UL,
+                    .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_Y
+                };
+                assert(RasterEngine_Begin(&lag_cfg) == PRINT_RESULT_OK);
+                RasterRowHeader_t lag_col = {
+                    .job_id = lag_cfg.job_id, .row_id = 1U, .y_um = 20000, .x0_um = 30000,
+                    .pw_um = 100UL, .npix = 100U, .dir = dir, .fmt = RASTER_FMT_GRAY_4BIT
+                };
+                assert(RasterEngine_SubmitRow(&lag_col, wide_hex, &row_done, &rx_px) == PRINT_RESULT_OK);
+                assert(RasterEngine_FinishInput(lag_cfg.job_id) == PRINT_RESULT_OK);
+
+                uint32_t first_burn_t = 0U;
+                for (unsigned step = 0U; step < 250U; step++)
+                {
+                    for (unsigned ms = 0U; ms < 10U; ms++)
+                    {
+                        g_now_ms++;
+                        RasterEngine_Isr1kHz();
+                        if ((first_burn_t == 0U) && (g_laser_pm > 0U))
+                        {
+                            first_burn_t = g_now_ms;
+                        }
+                    }
+                    RasterEngine_Tick(g_now_ms);
+                    RasterEngine_GetPrintStatus(&st);
+                    if (st.state == PRINT_STATE_COMPLETED) break;
+                }
+                assert(st.state == PRINT_STATE_COMPLETED);
+                assert(first_burn_t > 0U);
+                first_ms[pass] = first_burn_t;
+            }
+            /* RLAG 从 2.0 ms 增至 8.5 ms (+6.5 ms) -> 1 kHz 首次点火必须对称延后 6..7 ms */
+            int32_t delta_ms = (int32_t)first_ms[1] - (int32_t)first_ms[0];
+            assert(delta_ms >= 6 && delta_ms <= 7);
+        }
+    }
+
+    puts("raster_engine: 16-row ring, X/Y-axis ZV/EI dynamic SHZ 0xFD sweep, 0.1ms RLAG lag, skew alignment, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");
     return 0;
 }
