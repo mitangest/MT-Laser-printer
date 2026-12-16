@@ -952,8 +952,11 @@ class DeviceController:
         overscan_um: int,
         backlash_um: int = 0,
         sweep_mode: int = 0,
+        scan_axis: int = 0,
     ) -> dict:
-        cmd = format_eng_begin(job_id, total_rows, rpm, max_permille, overscan_um, backlash_um, sweep_mode)
+        cmd = format_eng_begin(
+            job_id, total_rows, rpm, max_permille, overscan_um, backlash_um, sweep_mode, scan_axis=scan_axis
+        )
         return self.execute_sync(cmd)
 
     def eng_row_packet(self, cmd: str) -> dict:

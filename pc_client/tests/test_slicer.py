@@ -418,6 +418,60 @@ class SlicerTests(unittest.TestCase):
         self.assertEqual({r.direction for r in bi_rows}, {0, 1})
         self.assertEqual({r.direction for r in uni_rows}, {0})
         self.assertAlmostEqual(uni_cfg["overscan_mm"], 6.0, places=2)
+        self.assertEqual(uni_cfg["scan_axis"], "x")
+
+    def test_y_axis_raster_slicing_orientation_and_mtjob_export(self):
+        mt_job = ensure_shared_mt_job()
+        # 构造非对称测试图 (30×20)：左上纯黑块 (y=2..8, x=4..12)，右下中灰块 (y=12..18, x=18..26)，其余全白
+        arr = np.full((20, 30), 255, dtype=np.uint8)
+        arr[2:8, 4:12] = 0
+        arr[12:18, 18:26] = 120
+        img = Image.fromarray(arr, mode="L")
+
+        cols, rcfg = slice_raster_rows(
+            img,
+            origin_x_mm=20.0,
+            origin_y_mm=10.0,
+            width_mm=30.0,
+            height_mm=20.0,
+            line_interval_mm=1.0,
+            dither_mode="grayscale_16",
+            overscan_mm=6.0,
+            power_permille=350,
+            speed_mm_s=45.0,
+            bidirectional=False,
+            scan_axis="y",
+        )
+        self.assertEqual(rcfg["scan_axis"], "y")
+        self.assertEqual({c.direction for c in cols}, {0})
+        # 中间空白列 x=12..18 被完全跳过，共 8 + 8 = 16 列
+        self.assertEqual(len(cols), 16)
+        # 左侧 8 列位于 x∈[24,32], y∈[12,18] 且全满功率 15；右侧 8 列位于 x∈[38,46], y∈[22,28] 且为中灰 (6..10)
+        left_cols = [c for c in cols if c.x0_mm < 35.0]
+        right_cols = [c for c in cols if c.x0_mm >= 35.0]
+        self.assertEqual(len(left_cols), 8)
+        self.assertEqual(len(right_cols), 8)
+        self.assertTrue(all(11.5 <= c.y_mm <= 12.5 and 17.5 <= c.y1_mm <= 18.5 for c in left_cols))
+        self.assertTrue(all(c.pixel_level(0) == 15 for c in left_cols))
+        self.assertTrue(all(21.5 <= c.y_mm <= 22.5 and 27.5 <= c.y1_mm <= 28.5 for c in right_cols))
+        self.assertTrue(all(6 <= c.pixel_level(0) <= 10 for c in right_cols))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "y_scan_export.mtjob"
+            meta, val = export_mtjob_file(
+                out,
+                name="y_scan_demo",
+                layers=[],
+                material_name="3mm 椴木板",
+                region_polygon=[[10, 5], [80, 5], [80, 50], [10, 50]],
+                raster_rows=cols,
+                raster_cfg=rcfg,
+            )
+            self.assertTrue(val.ok)
+            self.assertEqual(meta["raster_cfg"]["scan_axis"], "y")
+            self.assertEqual(meta["total_raster_rows"], 16)
+            loaded = mt_job.read_mtjob_meta(out, verify_sha256=True)
+            self.assertEqual(loaded["raster_cfg"]["scan_axis"], "y")
 
 
 if __name__ == "__main__":

@@ -1135,7 +1135,8 @@ void Motion_Init(const MotionHooks_t *hooks)
         .set_fan            = HookSetFan,
         .update_rt_rpm      = Bridge_UpdateRtRpm,
         .notify_event       = HookNotifyEvent,
-        .notify_urgent      = HookNotifyUrgent
+        .notify_urgent      = HookNotifyUrgent,
+        .get_skew_xy        = CoreXYKin_GetSkewXY
     };
     RasterEngine_SetHooks(&r_hooks);
     RasterEngine_Init();

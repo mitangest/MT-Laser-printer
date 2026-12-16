@@ -17,7 +17,10 @@ static unsigned g_stop_calls = 0U;
 static unsigned g_poll_calls = 0U;
 static uint16_t g_move_rpms[16];
 static uint8_t  g_move_accs[16];
+static float    g_move_txs[16];
+static float    g_move_tys[16];
 static unsigned g_move_rec_cnt = 0U;
+static float    g_skew_xy = 0.0f;
 static char     g_evt_log[512];
 
 /* 记录 1 kHz ISR 烧录采样 */
@@ -25,6 +28,7 @@ static char     g_evt_log[512];
 typedef struct {
     uint32_t t_ms;
     float    x_mm;
+    float    y_mm;
     uint16_t pm;
 } BurnSample_t;
 
@@ -42,12 +46,14 @@ static void stub_get_pos(int32_t *x, int32_t *y, int32_t *z)
 static void stub_sync_pos(float x, float y) { g_cur_x_mm = x; g_cur_y_mm = y; }
 static uint8_t stub_move_curve(float tx, float ty, uint16_t rpm, uint8_t acc, uint8_t force_send)
 {
-    (void)tx; (void)ty; (void)force_send;
+    (void)force_send;
     g_move_calls++;
     if (g_move_rec_cnt < 16U)
     {
         g_move_rpms[g_move_rec_cnt] = rpm;
         g_move_accs[g_move_rec_cnt] = acc;
+        g_move_txs[g_move_rec_cnt]  = tx;
+        g_move_tys[g_move_rec_cnt]  = ty;
         g_move_rec_cnt++;
     }
     return 1U;
@@ -63,10 +69,12 @@ static void stub_set_laser_isr(uint16_t pm)
     {
         g_burn_log[g_burn_cnt].t_ms = g_now_ms;
         g_burn_log[g_burn_cnt].x_mm = g_cur_x_mm;
+        g_burn_log[g_burn_cnt].y_mm = g_cur_y_mm;
         g_burn_log[g_burn_cnt].pm   = pm;
         g_burn_cnt++;
     }
 }
+static float stub_get_skew_xy(void) { return g_skew_xy; }
 static void stub_set_fan(uint8_t en) { g_fan_en = en; }
 static void stub_rt_rpm(uint16_t rpm) { g_rt_rpm = rpm; }
 static void stub_event(const char *code, const char *detail)
@@ -93,6 +101,7 @@ static void reset_env(void)
     g_stop_calls   = 0U;
     g_poll_calls   = 0U;
     g_move_rec_cnt = 0U;
+    g_skew_xy      = 0.0f;
     g_evt_log[0]   = '\0';
     g_burn_cnt     = 0U;
     g_now_ms       = 1000U;
@@ -110,7 +119,8 @@ static void reset_env(void)
         .set_fan            = stub_set_fan,
         .update_rt_rpm      = stub_rt_rpm,
         .notify_event       = stub_event,
-        .notify_urgent      = stub_urgent
+        .notify_urgent      = stub_urgent,
+        .get_skew_xy        = stub_get_skew_xy
     };
     RasterEngine_SetHooks(&hooks);
     RasterEngine_SetShaperFreqHz(10.0f);
@@ -423,6 +433,111 @@ int main(void)
     assert(acc_10hz >= 232U && acc_10hz <= 236U);
     assert(acc_14hz >= 222U && acc_14hz <= 226U);
 
-    puts("raster_engine: 16-row ring, ZV/EI dynamic SHZ 0xFD sweep, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");
+    /* 7. 沿 Y 轴纵向光栅扫描全路径验证：行程边界、双向列扫、0.2mm X 微步柔和换列、1kHz 灰度、斜切转速对齐与暂停不重烧 */
+    reset_env();
+    RasterSessionCfg_t bad_axis_cfg = {
+        .job_id = 30U, .total_rows = 2U, .rpm = 60U, .max_permille = 300U,
+        .overscan_um = 4000UL, .backlash_um = 0UL,
+        .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = 2U
+    };
+    assert(RasterEngine_Begin(&bad_axis_cfg) == PRINT_RESULT_BAD_ARGUMENT);
+
+    g_cur_x_mm = 50.0f; g_cur_y_mm = 16.0f;
+    RasterSessionCfg_t y_cfg = {
+        .job_id = 31U, .total_rows = 2U, .rpm = 60U, .max_permille = 300U,
+        .overscan_um = 4000UL, .backlash_um = 0UL,
+        .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_Y
+    };
+    assert(RasterEngine_Begin(&y_cfg) == PRINT_RESULT_OK);
+
+    /* Y 越界拦截（Y0=178 + 4 = 182 > 180 mm 必须拒绝） */
+    RasterRowHeader_t y_oob = {
+        .job_id = 31U, .row_id = 1U, .y_um = 178000, .x0_um = 50000,
+        .pw_um = 200UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    assert(RasterEngine_SubmitRow(&y_oob, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_BAD_ARGUMENT);
+
+    /* 列 1：X=50.0 mm，Y=20..24 mm (T->B)，前 10 像素灰度 8，后 10 像素灰度 F */
+    RasterRowHeader_t yc1 = {
+        .job_id = 31U, .row_id = 1U, .y_um = 20000, .x0_um = 50000,
+        .pw_um = 200UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    assert(RasterEngine_SubmitRow(&yc1, "8888888888FFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(row_done == 1U && rx_px == 20U);
+
+    /* 列 2：X=50.2 mm，Y=20..24 mm (B->T)，二值全亮 */
+    RasterRowHeader_t yc2 = {
+        .job_id = 31U, .row_id = 2U, .y_um = 20000, .x0_um = 50200,
+        .pw_um = 200UL, .npix = 20U, .dir = 1U, .fmt = RASTER_FMT_BINARY_1BIT
+    };
+    assert(RasterEngine_SubmitRow(&yc2, "FFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(RasterEngine_FinishInput(31U) == PRINT_RESULT_OK);
+    for (unsigned step = 0U; step < 300U; step++)
+    {
+        step_10ms(1U);
+        RasterEngine_GetPrintStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 2U);
+    /* 首列已在 (50.0, 16.0) 无空移 -> move[0]: 列1 Y扫 (50.0, 28.0)，move[1]: 0.2mm X微步 (50.2, 28.0) <= 25RPM，move[2]: 列2 Y扫 (50.2, 16.0) */
+    assert(g_move_rec_cnt == 3U);
+    assert(fabsf(g_move_txs[0] - 50.0f) < 0.01f && fabsf(g_move_tys[0] - 28.0f) < 0.01f);
+    assert(fabsf(g_move_txs[1] - 50.2f) < 0.01f && fabsf(g_move_tys[1] - 28.0f) < 0.01f && g_move_rpms[1] <= RASTER_MICRO_STEP_RPM);
+    assert(fabsf(g_move_txs[2] - 50.2f) < 0.01f && fabsf(g_move_tys[2] - 16.0f) < 0.01f);
+    uint8_t y_saw_mid = 0U, y_saw_full = 0U;
+    for (unsigned i = 0U; i < g_burn_cnt; i++)
+    {
+        if (g_burn_log[i].pm > 0U)
+        {
+            assert((g_burn_log[i].y_mm >= 19.2f) && (g_burn_log[i].y_mm <= 24.8f));
+        }
+        if ((g_burn_log[i].pm >= 175U) && (g_burn_log[i].pm <= 190U)) y_saw_mid = 1U;
+        if (g_burn_log[i].pm == 300U) y_saw_full = 1U;
+    }
+    assert(y_saw_mid == 1U && y_saw_full == 1U);
+
+    /* 7b. Y 轴扫描开启 CoreXY 斜切补偿 (skew=+0.05) 时主电机转速自动放大 1.05x (60 -> 63 RPM) 且暂停续扫不重烧 */
+    reset_env();
+    g_skew_xy = 0.05f;
+    g_cur_x_mm = 250.0f; g_cur_y_mm = 17.0f; /* X=250 mm (>180) 验证 Y 扫描 X 跨度支持到 280 mm */
+    RasterSessionCfg_t yp_cfg = {
+        .job_id = 32U, .total_rows = 1U, .rpm = 60U, .max_permille = 500U,
+        .overscan_um = 3000UL, .backlash_um = 0UL,
+        .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_Y
+    };
+    assert(RasterEngine_Begin(&yp_cfg) == PRINT_RESULT_OK);
+    RasterRowHeader_t yp_col = {
+        .job_id = 32U, .row_id = 1U, .y_um = 20000, .x0_um = 250000,
+        .pw_um = 400UL, .npix = 100U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+    };
+    assert(RasterEngine_SubmitRow(&yp_col, wide_hex, &row_done, &rx_px) == PRINT_RESULT_OK);
+    assert(RasterEngine_FinishInput(32U) == PRINT_RESULT_OK);
+    step_10ms(55U);
+    assert(g_move_rec_cnt >= 1U && g_move_rpms[0] == 63U);
+    assert(g_cur_y_mm > 30.0f && g_cur_y_mm < 50.0f && g_laser_pm > 0U);
+    assert(RasterEngine_Pause(32U) == PRINT_RESULT_OK);
+    float paused_y = g_cur_y_mm;
+    step_10ms(15U);
+    unsigned y_log_after_pause = g_burn_cnt;
+    assert(RasterEngine_Resume(32U) == PRINT_RESULT_OK);
+    for (unsigned step = 0U; step < 300U; step++)
+    {
+        step_10ms(1U);
+        RasterEngine_GetPrintStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED);
+    uint8_t y_resume_burn = 0U;
+    for (unsigned i = y_log_after_pause; i < g_burn_cnt; i++)
+    {
+        if (g_burn_log[i].pm > 0U)
+        {
+            assert(g_burn_log[i].y_mm >= paused_y - 0.6f);
+            y_resume_burn = 1U;
+        }
+    }
+    assert(y_resume_burn == 1U);
+
+    puts("raster_engine: 16-row ring, X/Y-axis ZV/EI dynamic SHZ 0xFD sweep, skew alignment, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");
     return 0;
 }

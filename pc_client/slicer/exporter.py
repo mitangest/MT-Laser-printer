@@ -183,6 +183,7 @@ def export_mtjob_file(
         r_list,
         region_polygon=region_polygon,
         start_pos_mm=(0.0, 0.0, max(mt_job.WORK_Z_MIN_MM, min(0.0, float(z_focus_mm)))),
+        raster_cfg=raster_cfg,
     )
     if not val.ok:
         raise mt_job.MtJobError(val.summary)

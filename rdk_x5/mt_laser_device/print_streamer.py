@@ -20,10 +20,12 @@ from typing import Callable
 from .mt_job import (
     JobSegment,
     MtJobError,
+    RASTER_AXIS_Y,
     SEG_FLAG_Z_ONLY,
     WORK_Z_MIN_MM,
     iter_mtjob_raster_rows,
     iter_mtjob_segments,
+    normalize_raster_scan_axis,
     read_mtjob_meta,
     validate_job_content,
 )
@@ -153,13 +155,19 @@ class PrintStreamer:
             raise RuntimeError("设备当前正在运动，请等待空闲后再打印")
         if total_raster_rows > 0 and info.get("RASTER") != "1":
             raise RuntimeError("当前 STM32 固件不支持硬件光栅扫描（RASTER=1），请先升级至最新固件")
+        raster_cfg = dict(meta.get("raster_cfg") or {})
+        scan_axis = normalize_raster_scan_axis(raster_cfg.get("scan_axis", 0)) if total_raster_rows > 0 else 0
+        if total_raster_rows > 0 and scan_axis == RASTER_AXIS_Y and info.get("RY") != "1":
+            raise RuntimeError("当前 STM32 固件不支持 Y 轴纵向光栅扫描（RY=1），请先升级至最新固件")
 
-        # 2. 二次硬校验：所有光栅行与矢量段必须 100% 满足物理行程与当前有效多边形围栏
+        # 2. 二次硬校验：所有光栅行/列与矢量段必须 100% 满足物理行程与当前有效多边形围栏
         if not skip_revalidation:
             region_poly = self.calibration.get_active_polygon() if self.calibration is not None else None
             segs_for_check = [seg for _, seg in iter_mtjob_segments(path)]
             rows_for_check = [row for _, row in iter_mtjob_raster_rows(path)]
-            val = validate_job_content(segs_for_check, rows_for_check, region_polygon=region_poly)
+            val = validate_job_content(
+                segs_for_check, rows_for_check, region_polygon=region_poly, raster_cfg=raster_cfg
+            )
             if not val.ok:
                 raise MtJobError(val.summary)
 
@@ -468,19 +476,22 @@ class PrintStreamer:
         overscan_um = max(1000, min(15000, int(round(float(rcfg.get("overscan_mm", 4.0)) * 1000.0))))
         backlash_um = max(0, min(3000, int(round(float(rcfg.get("backlash_mm", 0.0)) * 1000.0))))
         sweep_mode = 1 if int(rcfg.get("sweep_mode", 0)) == 1 else 0
+        scan_axis = normalize_raster_scan_axis(rcfg.get("scan_axis", 0))
+        axis_tag = "Y轴纵向" if scan_axis == RASTER_AXIS_Y else "X轴横向"
+        unit_name = "列" if scan_axis == RASTER_AXIS_Y else "行"
 
         self._done_evt.clear()
         self._set_state(
             stm_job_id=stm_job_id,
             status="prefilling",
-            message=f"正在启动硬件光栅扫描（共 {total_rows} 行，{rpm} RPM）…",
+            message=f"正在启动硬件光栅扫描（{axis_tag}，共 {total_rows} {unit_name}，{rpm} RPM）…",
         )
 
         ack_begin = None
         for attempt in range(5):
             try:
                 ack_begin = self.controller.eng_begin(
-                    stm_job_id, total_rows, rpm, max_pm, overscan_um, backlash_um, sweep_mode
+                    stm_job_id, total_rows, rpm, max_pm, overscan_um, backlash_um, sweep_mode, scan_axis=scan_axis
                 )
                 break
             except Rejected as exc:
@@ -492,7 +503,7 @@ class PrintStreamer:
                 raise
         assert ack_begin is not None
         queue_free = int(ack_begin.get("FREE", 16))
-        self._set_state(status="running", queue_free=queue_free, message=f"正在硬件光栅雕刻（0/{total_rows} 行）…")
+        self._set_state(status="running", queue_free=queue_free, message=f"正在硬件光栅雕刻（{axis_tag} 0/{total_rows} {unit_name}）…")
 
         submitted = 0
         fin_sent = False
@@ -532,7 +543,7 @@ class PrintStreamer:
                 self._set_state(
                     submitted_segments=progress_offset + submitted,
                     queue_free=queue_free,
-                    message=f"正在硬件光栅雕刻（{self.state['completed_segments'] - progress_offset}/{total_rows} 行）…",
+                    message=f"正在硬件光栅雕刻（{axis_tag} {self.state['completed_segments'] - progress_offset}/{total_rows} {unit_name}）…",
                 )
                 continue
 

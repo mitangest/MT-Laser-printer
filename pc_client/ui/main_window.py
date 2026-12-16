@@ -276,11 +276,19 @@ class PcMainWindow(QMainWindow):
             ras_row.addWidget(sp)
         rform.addRow(ras_row)
 
+        self.raster_scan_axis_combo = QComboBox()
+        self.raster_scan_axis_combo.addItem("沿 X 轴横向扫描 (默认)", "x")
+        self.raster_scan_axis_combo.addItem("沿 Y 轴纵向扫描 (抑制 X 轴微振)", "y")
+        self.raster_scan_axis_combo.setToolTip(
+            "沿 Y 轴纵向逐列扫描、X 轴逐列微步进给，可避开 X 轴高速往复微振（需 STM32 最新固件 RY=1）"
+        )
+        rform.addRow("扫描轴向:", self.raster_scan_axis_combo)
+
         self.raster_scan_dir_combo = QComboBox()
         self.raster_scan_dir_combo.addItem("单向高精度 (消波浪/零回差 · 推荐)", False)
         self.raster_scan_dir_combo.addItem("双向扫描 (更快)", True)
         self.raster_scan_dir_combo.setToolTip(
-            "单向扫描使所有相邻扫描行同相位且双向回差严格归零，显著消除光栅波浪条纹与竖边毛刺"
+            "单向扫描使所有相邻扫描行/列同相位且双向回差严格归零，显著消除光栅波浪条纹与边缘毛刺"
         )
         rform.addRow("扫描方向:", self.raster_scan_dir_combo)
         lay.addWidget(ras_box)
@@ -515,6 +523,7 @@ class PcMainWindow(QMainWindow):
             power_permille=self.pwr_spin.value(),
             speed_mm_s=self.spd_spin.value(),
             bidirectional=bool(self.raster_scan_dir_combo.currentData()),
+            scan_axis=self.raster_scan_axis_combo.currentData() or "x",
         )
 
     def _export_local_mtjob(self) -> None:
@@ -539,7 +548,8 @@ class PcMainWindow(QMainWindow):
             )
             r_cnt = int(meta.get("total_raster_rows", 0))
             v_cnt = int(meta.get("total_segments", 0))
-            self._set_status_msg(f"已导出 {Path(out).name}（光栅 {r_cnt} 行 / 矢量 {v_cnt} 段，预估 {meta['est_seconds']} s）")
+            axis_tag = "列·Y扫" if (meta.get("raster_cfg") or {}).get("scan_axis") == "y" else "行·X扫"
+            self._set_status_msg(f"已导出 {Path(out).name}（光栅 {r_cnt} {axis_tag} / 矢量 {v_cnt} 段，预估 {meta['est_seconds']} s）")
         except Exception as exc:
             QMessageBox.warning(self, "切片导出被拦截", str(exc))
 

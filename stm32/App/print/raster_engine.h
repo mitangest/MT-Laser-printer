@@ -55,6 +55,12 @@ typedef enum
     RASTER_SWEEP_LINEAR_10MS = 1U  /* 回退：10 ms 零前瞻绝对位置流式扫描（与 lc 方案一致） */
 } RasterSweepMode_t;
 
+typedef enum
+{
+    RASTER_AXIS_X = 0U, /* 默认：沿 X 轴横向逐行扫描，Y 轴微步换行 */
+    RASTER_AXIS_Y = 1U  /* 沿 Y 轴纵向逐列扫描，X 轴微步换列（抑制 X 轴微振） */
+} RasterScanAxis_t;
+
 typedef struct
 {
     uint32_t job_id;
@@ -64,17 +70,18 @@ typedef struct
     uint32_t overscan_um;
     uint32_t backlash_um;
     uint8_t  sweep_mode; /* RasterSweepMode_t */
+    uint8_t  scan_axis;  /* RasterScanAxis_t: 0=X横向, 1=Y纵向 */
 } RasterSessionCfg_t;
 
 typedef struct
 {
     uint32_t job_id;
     uint32_t row_id;   /* 1..total_rows */
-    int32_t  y_um;
-    int32_t  x0_um;
+    int32_t  y_um;     /* 物理 Y 坐标 (µm，[0..180000]；X 扫时为本行固定 Y，Y 扫时为本列起始 Y0) */
+    int32_t  x0_um;    /* 物理 X 坐标 (µm，[0..280000]；X 扫时为本行起始 X0，Y 扫时为本列固定 X) */
     uint32_t pw_um;
     uint16_t npix;
-    uint8_t  dir;      /* 0=L->R (+X), 1=R->L (-X) */
+    uint8_t  dir;      /* 0=+轴向(L->R 或 T->B), 1=-轴向(R->L 或 B->T) */
     uint8_t  fmt;      /* RasterPixelFmt_t */
 } RasterRowHeader_t;
 
@@ -94,6 +101,7 @@ typedef struct
     void     (*update_rt_rpm)(uint16_t rpm);
     void     (*notify_event)(const char *code, const char *detail);
     void     (*notify_urgent)(void);
+    float    (*get_skew_xy)(void); /* 可选：返回当前 CoreXY 斜切系数，用于 Y 扫主电机速度时间对齐 */
 } RasterHooks_t;
 
 /* 生命周期与会话流控 */

@@ -236,9 +236,9 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
     (void)now;
-    char extra[288];
+    char extra[296];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)Z_LEAD_MM_PER_REV,
@@ -1901,7 +1901,7 @@ static void Cmd_EngBegin(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     const char *p = arg;
     uint32_t job_id = 0UL, total_rows = 0UL, rpm = 0UL, max_pm = 0UL;
-    uint32_t overscan_um = 0UL, backlash_um = 0UL, sweep_mode = 0UL;
+    uint32_t overscan_um = 0UL, backlash_um = 0UL, sweep_mode = 0UL, scan_axis = 0UL;
 
     if ((ParseU32Field(&p, &job_id, 1U) == 0U) ||
         (ParseU32Field(&p, &total_rows, 1U) == 0U) ||
@@ -1916,7 +1916,21 @@ static void Cmd_EngBegin(uint32_t seq, const char *arg, uint32_t now)
     if (*p == ',')
     {
         p++;
-        if ((ParseU32Field(&p, &sweep_mode, 0U) == 0U) || (*p != '\0') || (sweep_mode > 1UL))
+        if ((ParseU32Field(&p, &sweep_mode, 0U) == 0U) || (sweep_mode > 1UL))
+        {
+            HostLink_SendNak(seq, "ENG_BEGIN", HOST_ERR_BAD_ARG, "BAD_ENG_MODE");
+            return;
+        }
+        if (*p == ',')
+        {
+            p++;
+            if ((ParseU32Field(&p, &scan_axis, 0U) == 0U) || (*p != '\0') || (scan_axis > 1UL))
+            {
+                HostLink_SendNak(seq, "ENG_BEGIN", HOST_ERR_BAD_ARG, "BAD_ENG_AXIS");
+                return;
+            }
+        }
+        else if (*p != '\0')
         {
             HostLink_SendNak(seq, "ENG_BEGIN", HOST_ERR_BAD_ARG, "BAD_ENG_MODE");
             return;
@@ -1935,7 +1949,8 @@ static void Cmd_EngBegin(uint32_t seq, const char *arg, uint32_t now)
         .max_permille = (uint16_t)max_pm,
         .overscan_um  = overscan_um,
         .backlash_um  = backlash_um,
-        .sweep_mode   = (uint8_t)sweep_mode
+        .sweep_mode   = (uint8_t)sweep_mode,
+        .scan_axis    = (uint8_t)scan_axis
     };
     PrintResult_t res = Motion_RasterBegin(&cfg);
     if (res != PRINT_RESULT_OK)

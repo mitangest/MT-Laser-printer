@@ -216,6 +216,7 @@ class WorkspaceCanvas(QGraphicsView):
         power_permille: int = 140,
         speed_mm_s: float = 70.0,
         bidirectional: bool = True,
+        scan_axis: str = "x",
     ) -> tuple[list, dict]:
         """按当前画布排版位置、缩放与旋转实时切片生成原生 RasterRow 列表与 raster_cfg。"""
         if self.raw_raster_image is None:
@@ -237,6 +238,7 @@ class WorkspaceCanvas(QGraphicsView):
             speed_mm_s=speed_mm_s,
             rotation_deg=self.rotation_deg,
             bidirectional=bidirectional,
+            scan_axis=scan_axis,
         )
 
     def set_transform(self, offset_x: float, offset_y: float, scale_factor: float, rotation_deg: float) -> None:

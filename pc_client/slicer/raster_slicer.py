@@ -174,15 +174,19 @@ def slice_raster_rows(
     sweep_mode: int = 0,
     rotation_deg: float = 0.0,
     bidirectional: bool = True,
+    scan_axis: str | int = "x",
 ) -> tuple[list, dict]:
     """将位图切片为 STM32 硬件光栅引擎原生 `RasterRow` 列表与 `raster_cfg` 参数。
 
     支持：
       - `grayscale_16`：4-bit 16级真灰度（0=不烧，15=满功率，配合 TIM6 1 kHz 亚像素实时 PWM）
       - `floyd_steinberg` / `atkinson` / `threshold`：1-bit 紧凑二值抖动
-      - 自动裁除每行首尾全白空区，生成双向 Zigzag 扫描行，严格受限于工作台尺寸与单行 2240 像素上限
+      - `scan_axis="x"`（默认横向逐行扫描）与 `scan_axis="y"`（纵向逐列扫描，抑制 X 轴微振）
+      - 自动裁除每行/每列首尾全白空区，生成单向或双向扫描轨迹，严格受限于工作台尺寸与单行/列 2240 像素上限
     """
     mt_job = ensure_shared_mt_job()
+    axis = mt_job.normalize_raster_scan_axis(scan_axis)
+    is_y_axis = axis == mt_job.RASTER_AXIS_Y
     img = image_source.convert("L") if isinstance(image_source, Image.Image) else Image.open(image_source).convert("L")
     if abs(float(rotation_deg)) > 1e-3:
         # 围绕中心旋转（白底填充，与 Qt 顺时针正角约定一致 -> PIL rotate 取负角）
@@ -195,10 +199,18 @@ def slice_raster_rows(
     h_mm = (w_mm * src_h / src_w) if height_mm is None else max(1.0, float(height_mm))
     step_mm = max(0.05, min(1.0, float(line_interval_mm)))
 
-    cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(w_mm / step_mm))))
-    rows_n = max(2, int(round(h_mm / step_mm)))
-    pw_um = max(mt_job.RASTER_MIN_PW_UM, min(mt_job.RASTER_MAX_PW_UM, int(round((w_mm / cols) * 1000.0))))
-    dy_mm = h_mm / rows_n
+    if is_y_axis:
+        cols = max(2, int(round(w_mm / step_mm)))
+        rows_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(h_mm / step_mm))))
+        pw_um = max(mt_job.RASTER_MIN_PW_UM, min(mt_job.RASTER_MAX_PW_UM, int(round((h_mm / rows_n) * 1000.0))))
+        dx_mm = w_mm / cols
+        dy_mm = h_mm / rows_n
+    else:
+        cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(w_mm / step_mm))))
+        rows_n = max(2, int(round(h_mm / step_mm)))
+        pw_um = max(mt_job.RASTER_MIN_PW_UM, min(mt_job.RASTER_MAX_PW_UM, int(round((w_mm / cols) * 1000.0))))
+        dx_mm = w_mm / cols
+        dy_mm = h_mm / rows_n
 
     resized = img.resize((cols, rows_n), Image.Resampling.BILINEAR)
     gray = np.asarray(resized, dtype=np.uint8)
@@ -224,27 +236,50 @@ def slice_raster_rows(
 
     out_rows = []
     scan_idx = 0
-    for r in range(rows_n):
-        line = levels_2d[r]
-        nz = np.nonzero(line)[0]
-        if nz.size == 0:
-            continue
-        c0 = int(nz[0])
-        c1 = int(nz[-1]) + 1
-        y_um = int(round((origin_y_mm + (r + 0.5) * dy_mm) * 1000.0))
-        x0_um = int(round(origin_x_mm * 1000.0)) + c0 * pw_um
-        row_levels = line[c0:c1].tolist()
-        out_rows.append(
-            mt_job.RasterRow.from_levels(
-                y_um=y_um,
-                x0_um=x0_um,
-                pw_um=pw_um,
-                levels=row_levels,
-                direction=((scan_idx & 1) if bidirectional else 0),
-                fmt=fmt,
+    if is_y_axis:
+        for c in range(cols):
+            col = levels_2d[:, c]
+            nz = np.nonzero(col)[0]
+            if nz.size == 0:
+                continue
+            r0 = int(nz[0])
+            r1 = int(nz[-1]) + 1
+            x0_um = int(round((origin_x_mm + (c + 0.5) * dx_mm) * 1000.0))
+            y_um = int(round(origin_y_mm * 1000.0)) + r0 * pw_um
+            col_levels = col[r0:r1].tolist()
+            out_rows.append(
+                mt_job.RasterRow.from_levels(
+                    y_um=y_um,
+                    x0_um=x0_um,
+                    pw_um=pw_um,
+                    levels=col_levels,
+                    direction=((scan_idx & 1) if bidirectional else 0),
+                    fmt=fmt,
+                )
             )
-        )
-        scan_idx += 1
+            scan_idx += 1
+    else:
+        for r in range(rows_n):
+            line = levels_2d[r]
+            nz = np.nonzero(line)[0]
+            if nz.size == 0:
+                continue
+            c0 = int(nz[0])
+            c1 = int(nz[-1]) + 1
+            y_um = int(round((origin_y_mm + (r + 0.5) * dy_mm) * 1000.0))
+            x0_um = int(round(origin_x_mm * 1000.0)) + c0 * pw_um
+            row_levels = line[c0:c1].tolist()
+            out_rows.append(
+                mt_job.RasterRow.from_levels(
+                    y_um=y_um,
+                    x0_um=x0_um,
+                    pw_um=pw_um,
+                    levels=row_levels,
+                    direction=((scan_idx & 1) if bidirectional else 0),
+                    fmt=fmt,
+                )
+            )
+            scan_idx += 1
 
     rpm = max(15, min(220, int(round(float(speed_mm_s) * 60.0 / 40.0))))
     raster_cfg = {
@@ -253,5 +288,6 @@ def slice_raster_rows(
         "overscan_mm": round(max(1.0, min(15.0, float(overscan_mm))), 2),
         "backlash_mm": round(max(0.0, min(3.0, float(backlash_mm))), 3),
         "sweep_mode": 1 if int(sweep_mode) == 1 else 0,
+        "scan_axis": mt_job.raster_scan_axis_name(axis),
     }
     return out_rows, raster_cfg

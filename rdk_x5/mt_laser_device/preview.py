@@ -76,7 +76,7 @@ class PreviewController(DeviceController):
                            "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0",
                            "PRINT": "1", "PQUEUE": "64", "PVER": "2", "AIM": "1",
                            "RASTER": "1", "RQUEUE": "16", "SKEW": "1", "MPID": "1",
-                           "MDRV": "1", "SHZ": "1"},
+                           "MDRV": "1", "SHZ": "1", "RY": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.0", "ZM": "0.0", "ORG": "1",
                                 "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",

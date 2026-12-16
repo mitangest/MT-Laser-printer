@@ -52,6 +52,8 @@ class FakePrintController:
         self.fan_history = []
         self.z_goto_history = []
         self.inhibited = False
+        self.support_ry = True
+        self.last_eng_scan_axis = None
         self._stop_sim = threading.Event()
         self._sim_thread = threading.Thread(target=self._sim_loop, daemon=True)
         self._sim_thread.start()
@@ -85,7 +87,11 @@ class FakePrintController:
                 "connection": "ready",
                 "inhibited": self.inhibited,
                 "local_maintenance_lock": self.local_lock,
-                "info": {"PRINT": "1", "PQUEUE": str(self.queue_cap), "AIM": "1", "FAN": "1", "Z_CUR": "1", "RASTER": "1", "RQUEUE": "16"},
+                "info": {
+                    "PRINT": "1", "PQUEUE": str(self.queue_cap), "AIM": "1", "FAN": "1",
+                    "Z_CUR": "1", "RASTER": "1", "RQUEUE": "16",
+                    **({"RY": "1"} if self.support_ry else {}),
+                },
                 "telemetry": {
                     "X": "10.0", "Y": "10.0", "ZT": "0.0", "ZM": "-20.0",
                     "ORG": "1", "XH": "1", "YH": "1", "ZH": "1",
@@ -186,7 +192,7 @@ class FakePrintController:
             }
 
     def eng_begin(self, job_id: int, total_rows: int, rpm: int, max_permille: int,
-                  overscan_um: int, backlash_um: int = 0, sweep_mode: int = 0):
+                  overscan_um: int, backlash_um: int = 0, sweep_mode: int = 0, scan_axis: int = 0):
         with self.lock:
             self.job_id = job_id
             self.total = total_rows
@@ -195,6 +201,7 @@ class FakePrintController:
             self.queued.clear()
             self.input_closed = False
             self.pr_state = "RUN"
+            self.last_eng_scan_axis = int(scan_axis)
             self.eng_packets = []
             return {"JOB": str(job_id), "CAP": "16", "FREE": "16", "ST": "BUF"}
 
@@ -496,6 +503,43 @@ class PrintStreamerTests(unittest.TestCase):
                 with self.assertRaises(job_queue.JobValidationError) as ctx:
                     jq.enqueue(oob_pkg, auto_start=False, source="lan")
                 self.assertGreater(ctx.exception.details["max_oob_mm"], 9.0)
+        finally:
+            ctrl.close()
+
+    def test_y_axis_raster_streaming_and_old_firmware_guard(self):
+        """验证 Y 轴纵向光栅推流透传 scan_axis=1，且旧固件缺少 RY=1 能力位时硬拦截。"""
+        ctrl = FakePrintController(queue_cap=64)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.commit_region(points=[[5, 5], [150, 120]], kind="rect", inset_mm=0.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal)
+                jq = job_queue.JobQueueManager(strm, calibration=cal, controller=ctrl, root=Path(tmp) / "jobs")
+
+                cols = [
+                    mt_job.RasterRow.from_levels(20000, 30000 + i * 200, 200, [12] * 50, direction=0)
+                    for i in range(4)
+                ]
+                y_pkg = Path(tmp) / "y_only.mtjob"
+                mt_job.write_mtjob(
+                    y_pkg,
+                    {"name": "y_scan_job", "fan_cooldown_s": 0},
+                    segments=(),
+                    raster_rows=cols,
+                    raster_cfg={"rpm": 75, "max_permille": 300, "overscan_mm": 6.0, "backlash_mm": 0.0, "scan_axis": "y"},
+                )
+                entry = jq.enqueue(y_pkg, auto_start=True, source="lan")
+                self.assertTrue(entry["auto_started"])
+                strm.join(timeout=8.0)
+                snap = strm.snapshot()
+                self.assertEqual(snap["status"], "completed", snap.get("error"))
+                self.assertEqual(ctrl.last_eng_scan_axis, 1)
+
+                # 旧固件未宣告 RY=1 时必须直接拒绝启动 Y 轴任务
+                ctrl.support_ry = False
+                with self.assertRaises(RuntimeError) as ctx:
+                    strm.start(y_pkg, skip_cooldown_for_test=True)
+                self.assertIn("RY=1", str(ctx.exception))
         finally:
             ctrl.close()
 

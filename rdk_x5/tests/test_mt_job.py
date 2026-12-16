@@ -204,6 +204,55 @@ class MtJobAndGeometryTests(unittest.TestCase):
         val_ok = mt_job.validate_raster_rows_against_region([ok_row], region_polygon=l_poly)
         self.assertTrue(val_ok.ok)
 
+    def test_raster_y_axis_pack_bounds_preview_and_concave_oob(self):
+        from mt_laser_device import protocol
+
+        # 1. ENG_BEGIN 编码：X 扫保持 7 参数向下兼容，Y 扫追加第 8 参数 ,1，非法值报错
+        self.assertEqual(
+            protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=0),
+            "ENG_BEGIN=5,100,90,300,6000,0,0",
+        )
+        self.assertEqual(
+            protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=1),
+            "ENG_BEGIN=5,100,90,300,6000,0,0,1",
+        )
+        with self.assertRaises(ValueError):
+            protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=2)
+
+        # 2. Y 轴纵向列打包、包围盒计算与竖向预览图渲染
+        c1 = mt_job.RasterRow.from_levels(20000, 30000, 500, [15] * 60, direction=0, fmt=mt_job.RASTER_FMT_GRAY4)  # x=30, y=20..50
+        c2 = mt_job.RasterRow.from_levels(25000, 35000, 500, [10] * 40, direction=1, fmt=mt_job.RASTER_FMT_GRAY4)  # x=35, y=25..45
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "y_scan.mtjob"
+            meta = mt_job.write_mtjob(
+                pkg,
+                {"name": "y_photo"},
+                segments=(),
+                raster_rows=[c1, c2],
+                raster_cfg={"rpm": 75, "max_permille": 250, "overscan_mm": 6.0, "backlash_mm": 0.0, "scan_axis": "y"},
+            )
+            self.assertEqual(meta["raster_cfg"]["scan_axis"], "y")
+            self.assertAlmostEqual(meta["bounds_mm"]["min_x"], 30.0, places=2)
+            self.assertAlmostEqual(meta["bounds_mm"]["max_x"], 35.0, places=2)
+            self.assertAlmostEqual(meta["bounds_mm"]["min_y"], 20.0, places=2)
+            self.assertAlmostEqual(meta["bounds_mm"]["max_y"], 50.0, places=2)
+            self.assertTrue(mt_job.read_mtjob_preview(pkg).startswith(b"\x89PNG"))
+
+        # 3. 凹 L 型围栏与 180 mm 物理 Y 上限校验
+        l_poly = [[10.0, 10.0], [60.0, 10.0], [60.0, 60.0], [120.0, 60.0], [120.0, 120.0], [10.0, 120.0]]
+        oob_col = mt_job.RasterRow.from_levels(40000, 80000, 1000, [15] * 40, direction=0)  # x=80, y=40..80 穿入右上凹口
+        val_oob = mt_job.validate_job_content((), [oob_col], region_polygon=l_poly, raster_cfg={"scan_axis": "y"})
+        self.assertFalse(val_oob.ok)
+        self.assertGreater(val_oob.max_oob_mm, 15.0)
+
+        ok_col = mt_job.RasterRow.from_levels(20000, 30000, 1000, [15] * 80, direction=0)   # x=30, y=20..100 全在 L 内
+        val_y_ok = mt_job.validate_job_content((), [ok_col], region_polygon=l_poly, raster_cfg={"scan_axis": "y"})
+        self.assertTrue(val_y_ok.ok)
+
+        tall_col = mt_job.RasterRow.from_levels(150000, 250000, 1000, [15] * 35, direction=0)  # y=150..185 > 180 mm 物理行程
+        val_tall = mt_job.validate_raster_rows_against_region([tall_col], scan_axis="y")
+        self.assertFalse(val_tall.ok)
+
 
 if __name__ == "__main__":
     unittest.main()

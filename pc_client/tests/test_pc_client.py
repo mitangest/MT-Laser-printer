@@ -248,6 +248,18 @@ class PcClientEndToEndTests(unittest.TestCase):
             r_rows, r_cfg = win._build_current_raster()
             self.assertGreater(len(r_rows), 20)
             self.assertGreaterEqual(r_cfg["rpm"], 15)
+            self.assertEqual(r_cfg["scan_axis"], "x")
+
+            # 切换「扫描轴向」为沿 Y 轴纵向扫描并验证切片输出
+            self.assertEqual(win.raster_scan_axis_combo.currentData(), "x")
+            win.raster_scan_axis_combo.setCurrentIndex(1)
+            self.assertEqual(win.raster_scan_axis_combo.currentData(), "y")
+            y_rows, y_cfg = win._build_current_raster()
+            self.assertEqual(y_cfg["scan_axis"], "y")
+            self.assertGreater(len(y_rows), 20)
+            # Y 轴扫描时每列固定 X 递增，烧录段落在 Y 区间 [15, 35] mm 内
+            self.assertLess(y_rows[0].x0_mm, y_rows[-1].x0_mm)
+            self.assertTrue(all(14.9 <= r.y_mm and r.y1_mm <= 35.1 for r in y_rows))
         finally:
             win.close()
             self._app.processEvents()
