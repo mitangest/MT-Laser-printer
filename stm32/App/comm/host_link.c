@@ -45,6 +45,42 @@ static uint8_t s_handling;
 static uint8_t s_session_ready;
 static uint32_t s_last_command_ms;
 
+/* 轻量纯整数定点格式化（兼容 newlib-nano 无 _printf_float 链接环境，支持 1/2/4 位小数） */
+static void FormatFixed(char *buf, size_t sz, float val, uint8_t decimals)
+{
+    if ((buf == NULL) || (sz == 0U))
+    {
+        return;
+    }
+    if (!isfinite(val))
+    {
+        val = 0.0f;
+    }
+    int32_t scale = 10;
+    if (decimals == 2U)      scale = 100;
+    else if (decimals == 4U) scale = 10000;
+
+    float scaled_f = val * (float)scale;
+    int32_t scaled = (scaled_f >= 0.0f) ? (int32_t)(scaled_f + 0.5f) : (int32_t)(scaled_f - 0.5f);
+    uint8_t neg = (scaled < 0) ? 1U : 0U;
+    uint32_t mag = neg ? (uint32_t)(-scaled) : (uint32_t)scaled;
+    uint32_t ip = mag / (uint32_t)scale;
+    uint32_t fp = mag % (uint32_t)scale;
+
+    if (decimals == 4U)
+    {
+        (void)snprintf(buf, sz, "%s%lu.%04lu", neg ? "-" : "", (unsigned long)ip, (unsigned long)fp);
+    }
+    else if (decimals == 2U)
+    {
+        (void)snprintf(buf, sz, "%s%lu.%02lu", neg ? "-" : "", (unsigned long)ip, (unsigned long)fp);
+    }
+    else
+    {
+        (void)snprintf(buf, sz, "%s%lu.%lu", neg ? "-" : "", (unsigned long)ip, (unsigned long)fp);
+    }
+}
+
 static uint8_t ParseFloatStrict(const char *s, float *out_val, const char **end_out)
 {
     if ((s == NULL) || (out_val == NULL))
@@ -236,14 +272,18 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
     (void)now;
+    char s_pitch[8], s_mx[8], s_my[8];
+    FormatFixed(s_pitch, sizeof(s_pitch), Z_LEAD_MM_PER_REV, 1U);
+    FormatFixed(s_mx,    sizeof(s_mx),    COREXY_MAX_X_MM,   1U);
+    FormatFixed(s_my,    sizeof(s_my),    COREXY_MAX_Y_MM,   1U);
     char extra[296];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
-                   (double)Z_LEAD_MM_PER_REV,
-                   (double)COREXY_MAX_X_MM,
-                   (double)COREXY_MAX_Y_MM,
+                   s_pitch,
+                   s_mx,
+                   s_my,
                    (unsigned long)APP_FLASH_BASE,
                    (unsigned)PRINT_QUEUE_CAPACITY,
                    (unsigned)RASTER_QUEUE_CAP);
@@ -664,26 +704,44 @@ static void Cmd_ZZero(uint32_t seq, const char *arg, uint32_t now)
 static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg,
                               const XYOvercurrentConfig_t *xy_cfg, uint8_t saved_nvm)
 {
+    char s_hback[16], s_pmax[16], s_pret[16], s_pitch[16], s_skew[16];
+    FormatFixed(s_hback, sizeof(s_hback), cfg->home_backoff_mm,  1U);
+    FormatFixed(s_pmax,  sizeof(s_pmax),  cfg->probe_max_mm,     1U);
+    FormatFixed(s_pret,  sizeof(s_pret),  cfg->probe_retract_mm, 1U);
+    FormatFixed(s_pitch, sizeof(s_pitch), Z_LEAD_MM_PER_REV,     1U);
+
+    int32_t skew_e4 = (xy_cfg->skew_e5 >= 0)
+                          ? (((int32_t)xy_cfg->skew_e5 + 5) / 10)
+                          : (((int32_t)xy_cfg->skew_e5 - 5) / 10);
+    uint8_t  sk_neg = (skew_e4 < 0) ? 1U : 0U;
+    uint32_t sk_mag = sk_neg ? (uint32_t)(-skew_e4) : (uint32_t)skew_e4;
+    (void)snprintf(s_skew, sizeof(s_skew), "%s%lu.%04lu",
+                   sk_neg ? "-" : "",
+                   (unsigned long)(sk_mag / 10000UL),
+                   (unsigned long)(sk_mag % 10000UL));
+
     (void)snprintf(buf, sz,
-                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%.1f,PRPM=%u,PMA=%u,PMS=%u,PMAX=%.1f,PRET=%.1f,XYMA=%u,XYMS=%u,PITCH=%.1f,NVM=%u,SKEW=%.4f,SHZ=%.1f,RLAG=%.1f",
+                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%s,PRPM=%u,PMA=%u,PMS=%u,PMAX=%s,PRET=%s,XYMA=%u,XYMS=%u,PITCH=%s,NVM=%u,SKEW=%s,SHZ=%u.%u,RLAG=%u.%u",
                    (unsigned)cfg->home_rpm,
                    (unsigned)cfg->home_sl_ma,
                    (unsigned)cfg->home_sl_ms,
                    (unsigned)cfg->home_sl_rpm,
                    (unsigned long)cfg->home_timeout_ms,
-                   (double)cfg->home_backoff_mm,
+                   s_hback,
                    (unsigned)cfg->probe_rpm,
                    (unsigned)cfg->probe_ma,
                    (unsigned)cfg->probe_ms,
-                   (double)cfg->probe_max_mm,
-                   (double)cfg->probe_retract_mm,
+                   s_pmax,
+                   s_pret,
                    (unsigned)xy_cfg->oc_ma,
                    (unsigned)xy_cfg->oc_ms,
-                   (double)Z_LEAD_MM_PER_REV,
+                   s_pitch,
                    (unsigned)saved_nvm,
-                   (double)((float)xy_cfg->skew_e5 * 1e-5f),
-                   (double)((float)xy_cfg->shaper_hz_x10 * 0.1f),
-                   (double)((float)xy_cfg->raster_lag_x10 * 0.1f));
+                   s_skew,
+                   (unsigned)(xy_cfg->shaper_hz_x10 / 10U),
+                   (unsigned)(xy_cfg->shaper_hz_x10 % 10U),
+                   (unsigned)(xy_cfg->raster_lag_x10 / 10U),
+                   (unsigned)(xy_cfg->raster_lag_x10 % 10U));
 }
 
 static void Cmd_ZHome(uint32_t seq, const char *arg, uint32_t now)
@@ -724,12 +782,14 @@ static void Cmd_ZProbe(uint32_t seq, const char *arg, uint32_t now)
     {
         ZCurrentConfig_t cfg;
         Motion_GetZConfig(&cfg);
+        char s_ret[16];
+        FormatFixed(s_ret, sizeof(s_ret), cfg.probe_retract_mm, 1U);
         char extra[72];
-        (void)snprintf(extra, sizeof(extra), "RPM=%u,MA=%u,MS=%u,RET=%.1f",
+        (void)snprintf(extra, sizeof(extra), "RPM=%u,MA=%u,MS=%u,RET=%s",
                        (unsigned)cfg.probe_rpm,
                        (unsigned)cfg.probe_ma,
                        (unsigned)cfg.probe_ms,
-                       (double)cfg.probe_retract_mm);
+                       s_ret);
         Telemetry_RequestUrgent();
         HostLink_SendAck(seq, "Z_PROBE", extra);
     }
@@ -919,7 +979,7 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
         saved_nvm = AppNvm_SaveThresholds(&cfg, &xy_cfg);
     }
 
-    char extra[224];
+    char extra[256];
     FormatZCfgSummary(extra, sizeof(extra), &cfg, &xy_cfg, saved_nvm);
     HostLink_SendAck(seq, "Z_CFG", extra);
 }
@@ -1614,8 +1674,10 @@ static void Cmd_ZGoto(uint32_t seq, const char *arg, uint32_t now)
     HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
     if (st == HAL_OK)
     {
+        char s_z[16];
+        FormatFixed(s_z, sizeof(s_z), z_mm, 2U);
         char extra[40];
-        (void)snprintf(extra, sizeof(extra), "Z=%.2f,RPM=%u", (double)z_mm, (unsigned)rpm);
+        (void)snprintf(extra, sizeof(extra), "Z=%s,RPM=%u", s_z, (unsigned)rpm);
         Telemetry_RequestUrgent();
         HostLink_SendAck(seq, "Z_GOTO", extra);
     }
