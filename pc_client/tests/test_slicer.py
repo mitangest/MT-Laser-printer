@@ -28,6 +28,7 @@ from pc_client.slicer import (
     parse_gcode_string,
     parse_svg_string,
     resolve_process,
+    slice_composite_raster_items,
     slice_raster_image,
     slice_raster_rows,
 )
@@ -525,6 +526,91 @@ class SlicerTests(unittest.TestCase):
                 self.assertEqual(meta["total_raster_rows"], len(rows))
                 self.assertGreater(meta["total_segments"], 0)
                 self.assertEqual(meta["raster_cfg"]["scan_axis"], axis)
+
+    def test_256_level_grayscale_native_resolution_crop_and_multi_image_composite(self):
+        mt_job = ensure_shared_mt_job()
+        # 1. 高分辨率 400×100 平滑 0..255 渐变图打印到 20×10 mm（原图沿 X 达 50 µm/px）：
+        #    开启 preserve_native_res 应保留 50 µm/px（约 400 px），关闭则回退到行距 200 µm/px（约 100 px）
+        grad_x = np.linspace(0, 255, 400, dtype=np.uint8)
+        hi_arr = np.tile(grad_x[None, :], (100, 1))
+        hi_img = Image.fromarray(hi_arr, mode="L")
+
+        rows_nat, cfg_nat = slice_raster_rows(
+            hi_img,
+            origin_x_mm=15.0,
+            origin_y_mm=15.0,
+            width_mm=20.0,
+            height_mm=10.0,
+            line_interval_mm=0.20,
+            dither_mode="grayscale_256",
+            preserve_native_res=True,
+        )
+        rows_base, cfg_base = slice_raster_rows(
+            hi_img,
+            origin_x_mm=15.0,
+            origin_y_mm=15.0,
+            width_mm=20.0,
+            height_mm=10.0,
+            line_interval_mm=0.20,
+            dither_mode="grayscale_256",
+            preserve_native_res=False,
+        )
+        self.assertEqual(cfg_nat["gray_bits"], 8)
+        self.assertEqual(cfg_nat["pw_um"], 50)
+        self.assertEqual(cfg_base["pw_um"], 200)
+        mid = rows_nat[len(rows_nat) // 2]
+        self.assertEqual(mid.fmt, mt_job.RASTER_FMT_GRAY8)
+        self.assertGreater(mid.npix, 350)
+        uniq_levels = {mid.pixel_level(i) for i in range(mid.npix)}
+        self.assertGreater(len(uniq_levels), 120, "256 级灰度切片应保留远超 16 级的细腻灰阶层次")
+
+        # 2. 无损裁剪验证：仅裁取右半偏浅灰区 (crop_box=(0.5, 0.0, 1.0, 1.0))，像素最大灰度应显著低于全黑 255
+        rows_crop, _ = slice_raster_rows(
+            hi_img,
+            origin_x_mm=15.0,
+            origin_y_mm=15.0,
+            width_mm=10.0,
+            height_mm=10.0,
+            line_interval_mm=0.5,
+            dither_mode="grayscale_256",
+            crop_box=(0.5, 0.0, 1.0, 1.0),
+        )
+        self.assertGreater(len(rows_crop), 5)
+        max_crop_lv = max(r.pixel_level(i) for r in rows_crop for i in range(r.npix))
+        self.assertLess(max_crop_lv, 150)
+
+        # 3. 多图合成排版：两张图分别位于 (15,15) 与 (55,20)，后者带 15° 旋转和裁剪，合成后生成单一 256 级光栅并导出 .mtjob
+        img_a = Image.new("L", (80, 60), color=30)
+        img_b = Image.new("L", (120, 80), color=140)
+        comp_rows, comp_cfg = slice_composite_raster_items(
+            [
+                {"image": img_a, "x_mm": 15.0, "y_mm": 15.0, "width_mm": 20.0, "height_mm": 15.0, "rotation_deg": 0.0, "crop_box": (0.0, 0.0, 1.0, 1.0)},
+                {"image": img_b, "x_mm": 55.0, "y_mm": 20.0, "width_mm": 22.0, "height_mm": 14.0, "rotation_deg": 15.0, "crop_box": (0.1, 0.1, 0.9, 0.9)},
+            ],
+            line_interval_mm=0.5,
+            dither_mode="grayscale_256",
+            preserve_native_res=True,
+        )
+        self.assertEqual(comp_cfg["gray_bits"], 8)
+        self.assertGreater(len(comp_rows), 20)
+        self.assertTrue(all(r.fmt == mt_job.RASTER_FMT_GRAY8 for r in comp_rows))
+        # 验证合成行跨度覆盖两张图（最左接近 15 mm，最右超过 70 mm）
+        self.assertLess(min(r.x0_mm for r in comp_rows), 18.0)
+        self.assertGreater(max(r.x1_mm for r in comp_rows), 72.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "multi_gray8.mtjob"
+            meta, val = export_mtjob_file(
+                out,
+                name="multi_gray8_layout",
+                layers=[],
+                material_name="3mm 椴木板",
+                region_polygon=[[10, 10], [120, 10], [120, 80], [10, 80]],
+                raster_rows=comp_rows,
+                raster_cfg=comp_cfg,
+            )
+            self.assertTrue(val.ok)
+            self.assertEqual(meta["total_raster_rows"], len(comp_rows))
 
 
 if __name__ == "__main__":

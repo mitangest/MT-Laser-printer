@@ -189,6 +189,44 @@ class LanApiTests(unittest.TestCase):
                 async with sess.get(f"{self.base_url}/api/v1/camera/snapshot", headers=headers) as r:
                     self.assertEqual(r.status, 503)
 
+                # 9. 远程控制扩展动作（home_xy/home_z/z_step 软限位钳位/laser 5% 安全上限）与局域网围栏读写
+                async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "home_xy", "axes": "XY"}) as r:
+                    self.assertEqual(r.status, 200)
+                async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "home_z"}) as r:
+                    self.assertEqual(r.status, 200)
+                async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "z_step", "dz_mm": -50.0, "rpm": 35}) as r:
+                    self.assertEqual(r.status, 200)
+                    zdata = await r.json()
+                    self.assertAlmostEqual(zdata["z_mm"], -55.5, places=2)  # 当前 -20 - 50 必须钳位至 -55.5 mm
+                async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "laser", "permille": 50}) as r:
+                    self.assertEqual(r.status, 200)
+                async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "laser", "permille": 0}) as r:
+                    self.assertEqual(r.status, 200)
+                async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "laser", "permille": 200}) as r:
+                    self.assertEqual(r.status, 400)  # 超出 50‰ 安全定位上限必须拒绝
+                self.assertIn(("XY", "XY"), self.ctrl.home_history)
+                self.assertIn(("Z",), self.ctrl.home_history)
+                self.assertIn((True, 50), self.ctrl.aim_history)
+                self.assertIn((False, 0), self.ctrl.aim_history)
+
+                # 10. 局域网 PUT/GET 打印板安全围栏同步更新
+                new_rect = [[15.0, 12.0], [215.0, 12.0], [215.0, 142.0], [15.0, 142.0]]
+                async with sess.put(
+                    f"{self.base_url}/api/v1/calibration/region",
+                    headers=headers,
+                    json={"points": new_rect, "kind": "rect", "inset_mm": 1.0},
+                ) as r:
+                    self.assertEqual(r.status, 200)
+                    put_res = await r.json()
+                    self.assertTrue(put_res["enabled"])
+                    self.assertEqual(len(put_res["polygon"]), 4)
+                async with sess.get(f"{self.base_url}/api/v1/calibration/region", headers=headers) as r:
+                    self.assertEqual(r.status, 200)
+                    get_res = await r.json()
+                    xs = [p[0] for p in get_res["region"]["polygon"]]
+                    self.assertAlmostEqual(min(xs), 16.0, places=2)
+                    self.assertAlmostEqual(max(xs), 214.0, places=2)
+
         asyncio.run(_scenario())
 
 

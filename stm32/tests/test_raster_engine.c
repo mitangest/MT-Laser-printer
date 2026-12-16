@@ -651,6 +651,53 @@ int main(void)
         }
     }
 
-    puts("raster_engine: 16-row ring, X/Y-axis ZV/EI dynamic SHZ 0xFD sweep, 0.1ms RLAG lag, skew alignment, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");
+    /* 9. 256 级 8-bit 真灰度 (RASTER_FMT_GRAY_8BIT) 解码、分包拼接、非法奇字节拦截与细粒度 PWM 线性映射 */
+    {
+        reset_env();
+        g_cur_x_mm = 16.0f; g_cur_y_mm = 20.0f;
+        RasterSessionCfg_t g8_cfg = {
+            .job_id = 70U, .total_rows = 1U, .rpm = 60U, .max_permille = 300U,
+            .overscan_um = 4000UL, .backlash_um = 0UL,
+            .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_X
+        };
+        assert(RasterEngine_Begin(&g8_cfg) == PRINT_RESULT_OK);
+        RasterRowHeader_t g8_hdr = {
+            .job_id = 70U, .row_id = 1U, .y_um = 20000, .x0_um = 20000,
+            .pw_um = 500UL, .npix = 8U, .dir = 0U, .fmt = RASTER_FMT_GRAY_8BIT
+        };
+        /* 奇数长度 hex 串必须拒绝 */
+        assert(RasterEngine_SubmitRow(&g8_hdr, "001", &row_done, &rx_px) == PRINT_RESULT_BAD_ARGUMENT);
+        /* 8 像素分两包：0x00(0‰), 0x10(61‰), 0x20(77‰), 0x40(109‰), 0x80(173‰), 0xC0(237‰), 0xE0(269‰), 0xFF(300‰) */
+        assert(RasterEngine_SubmitRow(&g8_hdr, "00102040", &row_done, &rx_px) == PRINT_RESULT_OK);
+        assert(row_done == 0U && rx_px == 4U);
+        assert(RasterEngine_SubmitRowCont(70U, 1U, 4U, "80C0E0FF", &row_done, &rx_px) == PRINT_RESULT_OK);
+        assert(row_done == 1U && rx_px == 8U);
+        assert(RasterEngine_FinishInput(70U) == PRINT_RESULT_OK);
+
+        for (unsigned step = 0U; step < 200U; step++)
+        {
+            step_10ms(1U);
+            RasterEngine_GetPrintStatus(&st);
+            if (st.state == PRINT_STATE_COMPLETED) break;
+        }
+        assert(st.state == PRINT_STATE_COMPLETED);
+        /* 统计采样到的不同非零 PWM 阶数：8 像素含 7 个细粒度灰度级，必须能分辨出 >= 5 个不同细级 */
+        uint16_t seen_pms[16];
+        unsigned seen_n = 0U;
+        uint8_t saw_fine_low = 0U, saw_full = 0U;
+        for (unsigned i = 0U; i < g_burn_cnt; i++)
+        {
+            uint16_t pm = g_burn_log[i].pm;
+            if (pm == 0U) continue;
+            if (pm >= 55U && pm <= 82U) saw_fine_low = 1U;
+            if (pm == 300U) saw_full = 1U;
+            uint8_t dup = 0U;
+            for (unsigned j = 0U; j < seen_n; j++) { if (seen_pms[j] == pm) dup = 1U; }
+            if (!dup && seen_n < 16U) seen_pms[seen_n++] = pm;
+        }
+        assert(saw_fine_low == 1U && saw_full == 1U && seen_n >= 5U);
+    }
+
+    puts("raster_engine: 16-row ring, X/Y-axis ZV/EI dynamic SHZ 0xFD sweep, 0.1ms adaptive RLAG, 256-level 8-bit grayscale, skew alignment, soft micro-step rapid, backlash & faults passed");
     return 0;
 }

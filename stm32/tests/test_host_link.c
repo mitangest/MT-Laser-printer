@@ -312,7 +312,7 @@ int main(void) {
     /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
     PrintControl_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1") && strlen(output) < HOST_FRAME_CAPACITY);
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1") && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -476,6 +476,19 @@ int main(void) {
     clear_output(); send_command(44,"Z_CFG=RLAG=25.5"); assert(strstr(output,"NAK,44,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(45,"Z_CFG=RLAG=-0.5"); assert(strstr(output,"NAK,45,Z_CFG,3,Z_CFG_RANGE"));
 
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*(X+Y)/MDRV/SHZ/RLAG & OTA abort passed");
+    /* 256 级 8-bit 真灰度 ('8') ENG_ROW / ENG_CONT 拼包与奇数半字节非法拦截 */
+    RasterEngine_Init();
+    clear_output(); send_command(46,"ENG_BEGIN=12,1,60,300,4000,0,0,1");
+    assert(strstr(output,"ACK,46,ENG_BEGIN,JOB=12"));
+    clear_output(); send_command(47,"ENG_ROW=12,1,20000,30000,100,4,0,8,001"); /* 奇数 hex 字符拒绝 */
+    assert(strstr(output,"NAK,47,ENG_ROW,3,BAD_PRINT_ARG"));
+    clear_output(); send_command(48,"ENG_ROW=12,1,20000,30000,100,4,0,8,002A");
+    assert(strstr(output,"ACK,48,ENG_ROW,JOB=12,ROW=1,DONE_ROW=0,RCV=2,ACC=0,FREE=16"));
+    clear_output(); send_command(49,"ENG_CONT=12,1,2,80FF");
+    assert(strstr(output,"ACK,49,ENG_CONT,JOB=12,ROW=1,DONE_ROW=1,RCV=4,ACC=1,FREE=15"));
+    clear_output(); send_command(50,"PRINT_ABORT");
+    assert(strstr(output,"ACK,50,PRINT_ABORT,ST=ABORTED") && !RasterEngine_IsActive());
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*(X+Y+G8)/MDRV/SHZ/RLAG & OTA abort passed");
     return 0;
 }

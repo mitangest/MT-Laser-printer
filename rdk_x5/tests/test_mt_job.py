@@ -253,6 +253,58 @@ class MtJobAndGeometryTests(unittest.TestCase):
         val_tall = mt_job.validate_raster_rows_against_region([tall_col], scan_axis="y")
         self.assertFalse(val_tall.ok)
 
+    def test_raster_gray8_256_levels_even_hex_chunking_downgrade_and_preview(self):
+        from mt_laser_device import protocol
+
+        # 覆盖完整 0..255 全部 256 级灰度（256 像素，每像素 2 位十六进制共 512 字符，必须拆成多包且每包偶数字节对齐）
+        levels = list(range(256))
+        r8 = mt_job.RasterRow.from_levels(25000, 18000, 100, levels, direction=0, fmt=mt_job.RASTER_FMT_GRAY8)
+        self.assertEqual(r8.fmt, mt_job.RASTER_FMT_GRAY8)
+        self.assertEqual(len(r8.pixels), 256)
+        self.assertEqual([r8.pixel_level(i) for i in (0, 1, 127, 128, 254, 255)], [0, 1, 127, 128, 254, 255])
+        self.assertEqual(r8.pixel_level_255(137), 137)
+
+        # 验证 ENG_ROW / ENG_CONT 拆包：每包 <= MAX_COMMAND，且十六进制段长度恒为偶数不劈裂单字节像素
+        pkts = protocol.format_eng_row_packets(7, 1, r8)
+        self.assertGreaterEqual(len(pkts), 4)
+        reassembled = []
+        for idx, pkt in enumerate(pkts):
+            self.assertLessEqual(len(pkt), protocol.MAX_COMMAND)
+            self.assertTrue(protocol.encode_command(1, pkt).startswith(b"@3,CMD,1,"))
+            parts = pkt.split("=", 1)[1].split(",")
+            hex_chunk = parts[8] if idx == 0 else parts[3]
+            if idx == 0:
+                self.assertEqual(parts[7], "8")
+            self.assertEqual(len(hex_chunk) % 2, 0)
+            reassembled.append(hex_chunk)
+        self.assertEqual("".join(reassembled), r8.to_hex_string())
+
+        # 验证旧固件自动降级到 4-bit GRAY4
+        r4 = r8.to_gray4()
+        self.assertEqual(r4.fmt, mt_job.RASTER_FMT_GRAY4)
+        self.assertEqual(r4.npix, 256)
+        self.assertEqual(r4.pixel_level(0), 0)
+        self.assertEqual(r4.pixel_level(255), 15)
+        self.assertTrue(7 <= r4.pixel_level(128) <= 8)
+
+        # 验证 .mtjob 打包、预览 PNG 渲染与无损解包往返
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "gray8.mtjob"
+            meta = mt_job.write_mtjob(
+                pkg,
+                {"name": "gray8_demo"},
+                segments=(),
+                raster_rows=[r8],
+                raster_cfg={"rpm": 80, "max_permille": 320, "overscan_mm": 6.0, "gray_bits": 8},
+            )
+            self.assertEqual(meta["total_raster_rows"], 1)
+            loaded = list(mt_job.iter_mtjob_raster_rows(pkg))
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0][1], r8)
+            png = mt_job.read_mtjob_preview(pkg)
+            self.assertIsNotNone(png)
+            self.assertTrue(png.startswith(b"\x89PNG"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,8 +51,13 @@ class FakePrintController:
         self.input_closed = False
         self.fan_history = []
         self.z_goto_history = []
+        self.aim_history = []
+        self.home_history = []
+        self.step_history = []
+        self.goto_history = []
         self.inhibited = False
         self.support_ry = True
+        self.support_g8 = True
         self.last_eng_scan_axis = None
         self._stop_sim = threading.Event()
         self._sim_thread = threading.Thread(target=self._sim_loop, daemon=True)
@@ -91,6 +96,7 @@ class FakePrintController:
                     "PRINT": "1", "PQUEUE": str(self.queue_cap), "AIM": "1", "FAN": "1",
                     "Z_CUR": "1", "RASTER": "1", "RQUEUE": "16",
                     **({"RY": "1"} if self.support_ry else {}),
+                    **({"G8": "1"} if self.support_g8 else {}),
                 },
                 "telemetry": {
                     "X": "10.0", "Y": "10.0", "ZT": "0.0", "ZM": "-20.0",
@@ -114,7 +120,36 @@ class FakePrintController:
         return {"Z": f"{z_mm:.2f}", "RPM": str(rpm)}
 
     def aim(self, enabled: bool, permille: int = 50, sync: bool = True):
-        return {"EN": "1" if enabled else "0", "PWR": str(permille if enabled else 0)}
+        pwr = int(permille if enabled else 0)
+        self.aim_history.append((bool(enabled), pwr))
+        return {"EN": "1" if enabled else "0", "PWR": str(pwr)}
+
+    def unlock_controls(self):
+        self.inhibited = False
+        return True
+
+    def home_all(self):
+        self.home_history.append(("ALL",))
+        return True
+
+    def home_xy(self, axes: str = "XY"):
+        self.home_history.append(("XY", str(axes)))
+        return True
+
+    def home_z(self):
+        self.home_history.append(("Z",))
+        return True
+
+    def probe_z_sync(self):
+        return {"Z": "-48.00", "OK": "1"}
+
+    def step(self, dx: float, dy: float, rpm: int = 45):
+        self.step_history.append((float(dx), float(dy), int(rpm)))
+        return True
+
+    def goto_sync(self, x: float, y: float, rpm: int = 60):
+        self.goto_history.append((float(x), float(y), int(rpm)))
+        return {"X": f"{x:.2f}", "Y": f"{y:.2f}"}
 
     def print_begin(self, job_id: int, total_segments: int, min_power: int = 0):
         with self.lock:
@@ -215,14 +250,15 @@ class FakePrintController:
                 npix = int(parts[5])
                 fmt = parts[7]
                 hex_part = parts[8]
-                rx_px = len(hex_part) * (4 if fmt == "B" else 1)
+                rx_px = (len(hex_part) * 4) if fmt == "B" else (len(hex_part) // 2 if fmt == "8" else len(hex_part))
                 self._cur_row_npix = npix
                 self._cur_row_fmt = fmt
                 done_row = rx_px >= npix
             else:
                 off = int(parts[2])
                 hex_part = parts[3]
-                rx_px = off + len(hex_part) * (4 if self._cur_row_fmt == "B" else 1)
+                add_px = (len(hex_part) * 4) if self._cur_row_fmt == "B" else (len(hex_part) // 2 if self._cur_row_fmt == "8" else len(hex_part))
+                rx_px = off + add_px
                 done_row = rx_px >= self._cur_row_npix
             if done_row and row_id > self.accepted:
                 if len(self.queued) >= 16:
@@ -540,6 +576,55 @@ class PrintStreamerTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx:
                     strm.start(y_pkg, skip_cooldown_for_test=True)
                 self.assertIn("RY=1", str(ctx.exception))
+        finally:
+            ctrl.close()
+
+    def test_gray8_streaming_and_old_firmware_auto_downgrade(self):
+        """验证 256 级 8-bit 灰度推流：新固件 (G8=1) 透传 fmt='8'，旧固件 (无 G8) 自动降级为 fmt='G'。"""
+        ctrl = FakePrintController(queue_cap=64)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.commit_region(points=[[5, 5], [150, 120]], kind="rect", inset_mm=0.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal)
+
+                rows = [
+                    mt_job.RasterRow.from_levels(
+                        20000 + i * 200,
+                        20000,
+                        100,
+                        [(j * 2) % 256 for j in range(120)],
+                        direction=i & 1,
+                        fmt=mt_job.RASTER_FMT_GRAY8,
+                    )
+                    for i in range(4)
+                ]
+                pkg = Path(tmp) / "gray8_stream.mtjob"
+                mt_job.write_mtjob(
+                    pkg,
+                    {"name": "gray8_stream", "fan_cooldown_s": 0},
+                    segments=(),
+                    raster_rows=rows,
+                    raster_cfg={"rpm": 80, "max_permille": 300, "overscan_mm": 6.0, "gray_bits": 8},
+                )
+
+                # 1. 新固件宣告 G8=1：直接下发 8-bit '8' 格式包
+                ctrl.support_g8 = True
+                strm.start(pkg, skip_cooldown_for_test=True)
+                strm.join(timeout=8.0)
+                self.assertEqual(strm.snapshot()["status"], "completed")
+                row_pkts = [p for p in ctrl.eng_packets if p.startswith("ENG_ROW=")]
+                self.assertEqual(len(row_pkts), 4)
+                self.assertTrue(all(p.split("=", 1)[1].split(",")[7] == "8" for p in row_pkts))
+
+                # 2. 旧固件未宣告 G8=1：自动无缝降级为 4-bit 'G' 格式完成推流
+                ctrl.support_g8 = False
+                strm.start(pkg, skip_cooldown_for_test=True)
+                strm.join(timeout=8.0)
+                self.assertEqual(strm.snapshot()["status"], "completed")
+                row_pkts_old = [p for p in ctrl.eng_packets if p.startswith("ENG_ROW=")]
+                self.assertEqual(len(row_pkts_old), 4)
+                self.assertTrue(all(p.split("=", 1)[1].split(",")[7] == "G" for p in row_pkts_old))
         finally:
             ctrl.close()
 

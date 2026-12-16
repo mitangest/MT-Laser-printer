@@ -157,6 +157,31 @@ def slice_raster_image(
     return paths
 
 
+def normalize_crop_box(crop_box: tuple[float, float, float, float] | None) -> tuple[float, float, float, float]:
+    """将归一化裁剪框 (left, top, right, bottom) 规范化到合法区间 [0..1]，确保宽高至少 2%。"""
+    if not crop_box or len(crop_box) != 4:
+        return (0.0, 0.0, 1.0, 1.0)
+    l, t, r, b = (float(crop_box[0]), float(crop_box[1]), float(crop_box[2]), float(crop_box[3]))
+    l = max(0.0, min(0.98, l))
+    t = max(0.0, min(0.98, t))
+    r = max(l + 0.02, min(1.0, r))
+    b = max(t + 0.02, min(1.0, b))
+    return (round(l, 5), round(t, 5), round(r, 5), round(b, 5))
+
+
+def crop_pil_image(img: Image.Image, crop_box: tuple[float, float, float, float] | None) -> Image.Image:
+    """按归一化裁剪框对原图执行无损像素裁剪。"""
+    l, t, r, b = normalize_crop_box(crop_box)
+    if l <= 1e-5 and t <= 1e-5 and r >= 1.0 - 1e-5 and b >= 1.0 - 1e-5:
+        return img
+    w, h = img.size
+    x0 = max(0, min(w - 1, int(round(l * w))))
+    y0 = max(0, min(h - 1, int(round(t * h))))
+    x1 = max(x0 + 1, min(w, int(round(r * w))))
+    y1 = max(y0 + 1, min(h, int(round(b * h))))
+    return img.crop((x0, y0, x1, y1))
+
+
 def slice_raster_rows(
     image_source: str | Path | Image.Image,
     origin_x_mm: float,
@@ -164,7 +189,7 @@ def slice_raster_rows(
     width_mm: float,
     height_mm: float | None = None,
     line_interval_mm: float = DEFAULT_LINE_INTERVAL_MM,
-    dither_mode: str = "grayscale_16",
+    dither_mode: str = "grayscale_256",
     threshold: int = 128,
     invert: bool = False,
     overscan_mm: float = DEFAULT_OVERSCAN_MM,
@@ -175,22 +200,27 @@ def slice_raster_rows(
     rotation_deg: float = 0.0,
     bidirectional: bool = True,
     scan_axis: str | int = "x",
+    crop_box: tuple[float, float, float, float] | None = None,
+    preserve_native_res: bool = True,
 ) -> tuple[list, dict]:
     """将位图切片为 STM32 硬件光栅引擎原生 `RasterRow` 列表与 `raster_cfg` 参数。
 
     支持：
-      - `grayscale_16`：4-bit 16级真灰度（0=不烧，15=满功率，配合 TIM6 1 kHz 亚像素实时 PWM）
+      - `grayscale_256`（默认）：8-bit 256 级真灰度（0=不烧，1..255 满分辨率线性调光，配合 1 kHz 亚像素 PWM）
+      - `grayscale_16`：4-bit 16 级灰度（兼容模式）
       - `floyd_steinberg` / `atkinson` / `threshold`：1-bit 紧凑二值抖动
-      - `scan_axis="x"`（默认横向逐行扫描）与 `scan_axis="y"`（纵向逐列扫描，抑制 X 轴微振）
-      - 自动裁除每行/每列首尾全白空区，生成单向或双向扫描轨迹，严格受限于工作台尺寸与单行/列 2240 像素上限
+      - `preserve_native_res=True`：沿扫描轴尽可能保持原图固有分辨率（最高 50 µm/px = 508 DPI，单行 <= 2240 px）
+      - `crop_box`：归一化无损裁剪框 `(left, top, right, bottom)`
+      - `scan_axis="x"`（横向逐行扫描）与 `scan_axis="y"`（纵向逐列扫描，抑制 X 轴微振）
     """
     mt_job = ensure_shared_mt_job()
     axis = mt_job.normalize_raster_scan_axis(scan_axis)
     is_y_axis = axis == mt_job.RASTER_AXIS_Y
     img = image_source.convert("L") if isinstance(image_source, Image.Image) else Image.open(image_source).convert("L")
+    img = crop_pil_image(img, crop_box)
     if abs(float(rotation_deg)) > 1e-3:
         # 围绕中心旋转（白底填充，与 Qt 顺时针正角约定一致 -> PIL rotate 取负角）
-        img = img.rotate(-float(rotation_deg), resample=Image.Resampling.BILINEAR, expand=True, fillcolor=255)
+        img = img.rotate(-float(rotation_deg), resample=Image.Resampling.BICUBIC, expand=True, fillcolor=255)
     src_w, src_h = img.size
     if src_w <= 0 or src_h <= 0:
         return [], {}
@@ -201,24 +231,39 @@ def slice_raster_rows(
 
     if is_y_axis:
         cols = max(2, int(round(w_mm / step_mm)))
-        rows_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(h_mm / step_mm))))
+        base_rows_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(h_mm / step_mm))))
+        if preserve_native_res:
+            hw_max_rows = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((h_mm * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
+            rows_n = max(2, min(hw_max_rows, max(base_rows_n, src_h)))
+        else:
+            rows_n = base_rows_n
         pw_um = max(mt_job.RASTER_MIN_PW_UM, min(mt_job.RASTER_MAX_PW_UM, int(round((h_mm / rows_n) * 1000.0))))
         dx_mm = w_mm / cols
         dy_mm = h_mm / rows_n
     else:
-        cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(w_mm / step_mm))))
         rows_n = max(2, int(round(h_mm / step_mm)))
+        base_cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(w_mm / step_mm))))
+        if preserve_native_res:
+            hw_max_cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((w_mm * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
+            cols = max(2, min(hw_max_cols, max(base_cols, src_w)))
+        else:
+            cols = base_cols
         pw_um = max(mt_job.RASTER_MIN_PW_UM, min(mt_job.RASTER_MAX_PW_UM, int(round((w_mm / cols) * 1000.0))))
         dx_mm = w_mm / cols
         dy_mm = h_mm / rows_n
 
-    resized = img.resize((cols, rows_n), Image.Resampling.BILINEAR)
+    resized = img.resize((cols, rows_n), Image.Resampling.LANCZOS) if (cols, rows_n) != (src_w, src_h) else img
     gray = np.asarray(resized, dtype=np.uint8)
     if invert:
         gray = 255 - gray
 
-    mode = str(dither_mode or "grayscale_16").lower()
-    if mode == "grayscale_16":
+    mode = str(dither_mode or "grayscale_256").lower()
+    if mode == "grayscale_256":
+        # 255(纯白)->0, 0(纯黑)->255；高光背景 (>=247) 严格灭光防止背景发黄
+        levels_2d = (255 - gray).astype(np.uint8)
+        levels_2d[gray >= 247] = 0
+        fmt = mt_job.RASTER_FMT_GRAY8
+    elif mode == "grayscale_16":
         # 255(纯白)->0, 0(纯黑)->15；浅灰高光(>246)截断为 0 避免背景发黄
         darkness = (255 - gray).astype(np.int32)
         levels_2d = ((darkness * 15 + 127) // 255).astype(np.uint8)
@@ -289,8 +334,146 @@ def slice_raster_rows(
         "backlash_mm": round(max(0.0, min(3.0, float(backlash_mm))), 3),
         "sweep_mode": 1 if int(sweep_mode) == 1 else 0,
         "scan_axis": mt_job.raster_scan_axis_name(axis),
+        "pw_um": int(pw_um),
+        "gray_bits": 8 if fmt == mt_job.RASTER_FMT_GRAY8 else (4 if fmt == mt_job.RASTER_FMT_GRAY4 else 1),
     }
     return out_rows, raster_cfg
+
+
+def slice_composite_raster_items(
+    items: list[dict],
+    line_interval_mm: float = DEFAULT_LINE_INTERVAL_MM,
+    dither_mode: str = "grayscale_256",
+    threshold: int = 128,
+    invert: bool = False,
+    overscan_mm: float = DEFAULT_OVERSCAN_MM,
+    backlash_mm: float = 0.0,
+    power_permille: int = 140,
+    speed_mm_s: float = 70.0,
+    sweep_mode: int = 0,
+    bidirectional: bool = True,
+    scan_axis: str | int = "x",
+    preserve_native_res: bool = True,
+) -> tuple[list, dict]:
+    """将多张独立排版的位图按 Z-order 合成到统一高精度画布后切片（避免重叠区重复烧灼，保持原图细节）。
+
+    每项 `item` 字段：
+      - `image`: PIL.Image
+      - `x_mm`, `y_mm`, `width_mm`, `height_mm`: 物理位置与尺寸（旋转前的贴图包围盒或有效尺寸）
+      - `rotation_deg`: 顺时针旋转角度（可选，默认 0.0）
+      - `crop_box`: 归一化裁剪框 `(l, t, r, b)`（可选）
+      - `invert`: 单图反色（可选，默认 False）
+    """
+    valid = [it for it in (items or []) if it.get("image") is not None and it.get("visible", True)]
+    if not valid:
+        return [], {}
+    if len(valid) == 1:
+        it = valid[0]
+        return slice_raster_rows(
+            it["image"],
+            origin_x_mm=float(it["x_mm"]),
+            origin_y_mm=float(it["y_mm"]),
+            width_mm=float(it["width_mm"]),
+            height_mm=float(it["height_mm"]),
+            line_interval_mm=line_interval_mm,
+            dither_mode=dither_mode,
+            threshold=threshold,
+            invert=bool(invert) ^ bool(it.get("invert", False)),
+            overscan_mm=overscan_mm,
+            backlash_mm=backlash_mm,
+            power_permille=power_permille,
+            speed_mm_s=speed_mm_s,
+            sweep_mode=sweep_mode,
+            rotation_deg=float(it.get("rotation_deg", 0.0)),
+            bidirectional=bidirectional,
+            scan_axis=scan_axis,
+            crop_box=it.get("crop_box"),
+            preserve_native_res=preserve_native_res,
+        )
+
+    mt_job = ensure_shared_mt_job()
+    axis = mt_job.normalize_raster_scan_axis(scan_axis)
+    is_y_axis = axis == mt_job.RASTER_AXIS_Y
+    step_mm = max(0.05, min(1.0, float(line_interval_mm)))
+
+    # 1. 计算各图有效外接盒与联合包围盒
+    prepared = []
+    ux0 = min(float(it["x_mm"]) for it in valid)
+    uy0 = min(float(it["y_mm"]) for it in valid)
+    ux1 = max(float(it["x_mm"]) + max(1.0, float(it["width_mm"])) for it in valid)
+    uy1 = max(float(it["y_mm"]) + max(1.0, float(it["height_mm"])) for it in valid)
+    comp_w = max(1.0, ux1 - ux0)
+    comp_h = max(1.0, uy1 - uy0)
+
+    # 2. 确定合成画布物理分辨率（沿扫描轴尽量保持所有图中最高原生密度，受限于 50 µm 与 2240 px）
+    max_scan_dpmm = 1.0 / step_mm
+    for it in valid:
+        src_img = crop_pil_image(it["image"].convert("L"), it.get("crop_box"))
+        rot = float(it.get("rotation_deg", 0.0))
+        eff_w = max(1.0, float(it["width_mm"]))
+        eff_h = max(1.0, float(it["height_mm"]))
+        if preserve_native_res:
+            if is_y_axis:
+                max_scan_dpmm = max(max_scan_dpmm, src_img.height / eff_h)
+            else:
+                max_scan_dpmm = max(max_scan_dpmm, src_img.width / eff_w)
+        prepared.append((src_img, float(it["x_mm"]), float(it["y_mm"]), eff_w, eff_h, rot, bool(it.get("invert", False))))
+
+    if is_y_axis:
+        comp_cols = max(2, int(round(comp_w / step_mm)))
+        hw_max = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((comp_h * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
+        base_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(comp_h / step_mm))))
+        comp_rows = max(base_n, min(hw_max, int(round(comp_h * max_scan_dpmm)))) if preserve_native_res else base_n
+    else:
+        comp_rows = max(2, int(round(comp_h / step_mm)))
+        hw_max = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((comp_w * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
+        base_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(comp_w / step_mm))))
+        comp_cols = max(base_n, min(hw_max, int(round(comp_w * max_scan_dpmm)))) if preserve_native_res else base_n
+
+    px_per_mm_x = comp_cols / comp_w
+    px_per_mm_y = comp_rows / comp_h
+    canvas_img = Image.new("L", (comp_cols, comp_rows), color=255)
+
+    for src_img, ix, iy, eff_w, eff_h, rot, item_inv in prepared:
+        work = Image.fromarray(255 - np.asarray(src_img, dtype=np.uint8), mode="L") if item_inv else src_img
+        if abs(rot) > 1e-3:
+            # 使用 RGBA 透明角旋转贴图，避免白角遮挡下层其他图片
+            rgba = work.convert("RGBA")
+            rot_rgba = rgba.rotate(-rot, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255, 0))
+            tw = max(1, int(round(eff_w * px_per_mm_x)))
+            th = max(1, int(round(eff_h * px_per_mm_y)))
+            scaled = rot_rgba.resize((tw, th), Image.Resampling.LANCZOS)
+            px0 = int(round((ix - ux0) * px_per_mm_x))
+            py0 = int(round((iy - uy0) * px_per_mm_y))
+            canvas_img.paste(scaled.convert("L"), (px0, py0), scaled.getchannel("A"))
+        else:
+            tw = max(1, int(round(eff_w * px_per_mm_x)))
+            th = max(1, int(round(eff_h * px_per_mm_y)))
+            scaled = work.resize((tw, th), Image.Resampling.LANCZOS)
+            px0 = int(round((ix - ux0) * px_per_mm_x))
+            py0 = int(round((iy - uy0) * px_per_mm_y))
+            canvas_img.paste(scaled, (px0, py0))
+
+    return slice_raster_rows(
+        canvas_img,
+        origin_x_mm=ux0,
+        origin_y_mm=uy0,
+        width_mm=comp_w,
+        height_mm=comp_h,
+        line_interval_mm=line_interval_mm,
+        dither_mode=dither_mode,
+        threshold=threshold,
+        invert=invert,
+        overscan_mm=overscan_mm,
+        backlash_mm=backlash_mm,
+        power_permille=power_permille,
+        speed_mm_s=speed_mm_s,
+        sweep_mode=sweep_mode,
+        rotation_deg=0.0,
+        bidirectional=bidirectional,
+        scan_axis=scan_axis,
+        preserve_native_res=preserve_native_res,
+    )
 
 
 # 简洁等宽折线矢量数字字模（单位坐标 [0..1] × [0..1]，用于校准标尺直接烧录毫米读数）

@@ -10,7 +10,10 @@ from .material_presets import (
 from .svg_parser import VectorPath, parse_svg_file, parse_svg_string
 from .gcode_parser import parse_gcode_file, parse_gcode_string
 from .raster_slicer import (
+    crop_pil_image,
     generate_bidir_calibration_pattern,
+    normalize_crop_box,
+    slice_composite_raster_items,
     slice_raster_image,
     slice_raster_rows,
 )
@@ -31,8 +34,11 @@ __all__ = [
     "parse_svg_string",
     "parse_gcode_file",
     "parse_gcode_string",
+    "crop_pil_image",
+    "normalize_crop_box",
     "slice_raster_image",
     "slice_raster_rows",
+    "slice_composite_raster_items",
     "filter_and_merge_points",
     "optimize_vector_paths",
     "build_segments_from_layers",

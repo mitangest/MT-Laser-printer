@@ -21,6 +21,7 @@ from .mt_job import (
     JobSegment,
     MtJobError,
     RASTER_AXIS_Y,
+    RASTER_FMT_GRAY8,
     SEG_FLAG_Z_ONLY,
     WORK_Z_MIN_MM,
     iter_mtjob_raster_rows,
@@ -502,6 +503,7 @@ class PrintStreamer:
                         continue
                 raise
         assert ack_begin is not None
+        stm32_has_g8 = (self.controller.snapshot().get("info") or {}).get("G8") == "1"
         queue_free = int(ack_begin.get("FREE", 16))
         self._set_state(status="running", queue_free=queue_free, message=f"正在硬件光栅雕刻（{axis_tag} 0/{total_rows} {unit_name}）…")
 
@@ -534,7 +536,10 @@ class PrintStreamer:
 
             if submitted < total_rows and queue_free >= RASTER_LOW_WATERMARK_FREE and self.state["status"] == "running":
                 row_id = submitted + 1
-                packets = format_eng_row_packets(stm_job_id, row_id, rows[submitted])
+                send_row = rows[submitted]
+                if send_row.fmt == RASTER_FMT_GRAY8 and not stm32_has_g8:
+                    send_row = send_row.to_gray4()
+                packets = format_eng_row_packets(stm_job_id, row_id, send_row)
                 ack_row = {}
                 for pkt in packets:
                     ack_row = self._send_eng_packet_with_retry(pkt)

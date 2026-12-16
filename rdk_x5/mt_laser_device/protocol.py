@@ -181,37 +181,41 @@ def format_eng_begin(
 
 
 def format_eng_row_packets(job_id: int, row_id: int, row) -> list[str]:
-    """将单行 RasterRow 自动拆包为 1 条 ENG_ROW + 0..N 条 ENG_CONT（每帧严格 <= 191 字节）。"""
+    """将单行 RasterRow 自动拆包为 1 条 ENG_ROW + 0..N 条 ENG_CONT（每帧严格 <= 191 字节，支持 B/G/8）。"""
     if job_id <= 0 or row_id <= 0:
         raise ValueError("job_id and row_id must be positive")
-    fmt_char = "B" if int(row.fmt) == 0 else "G"
+    fmt_int = int(row.fmt)
+    fmt_char = "B" if fmt_int == 0 else ("8" if fmt_int == 2 else "G")
     hex_str = row.to_hex_string()
     if not hex_str:
         raise ValueError("raster row hex payload must not be empty")
-    px_per_hex = 4 if fmt_char == "B" else 1
 
     hdr = (
         f"ENG_ROW={int(job_id)},{int(row_id)},{int(row.y_um)},{int(row.x0_um)},"
         f"{int(row.pw_um)},{int(row.npix)},{int(row.direction)},{fmt_char},"
     )
     avail = MAX_COMMAND - len(hdr)
+    if fmt_char == "8":
+        avail &= ~1  # 8-bit 灰度每像素 2 hex 字符，强制偶数对齐绝不截断半字节
     if avail < 4:
         raise ValueError("ENG_ROW header exceeds MAX_COMMAND")
 
     first_hex = hex_str[:avail]
     packets = [hdr + first_hex]
     pos_hex = len(first_hex)
-    pos_px = min(int(row.npix), pos_hex * px_per_hex)
+    pos_px = min(int(row.npix), (pos_hex * 4) if fmt_char == "B" else ((pos_hex // 2) if fmt_char == "8" else pos_hex))
 
     while pos_hex < len(hex_str):
         cont_hdr = f"ENG_CONT={int(job_id)},{int(row_id)},{int(pos_px)},"
         c_avail = MAX_COMMAND - len(cont_hdr)
+        if fmt_char == "8":
+            c_avail &= ~1
         if c_avail < 4:
             raise ValueError("ENG_CONT header exceeds MAX_COMMAND")
         chunk = hex_str[pos_hex : pos_hex + c_avail]
         packets.append(cont_hdr + chunk)
         pos_hex += len(chunk)
-        pos_px = min(int(row.npix), pos_hex * px_per_hex)
+        pos_px = min(int(row.npix), (pos_hex * 4) if fmt_char == "B" else ((pos_hex // 2) if fmt_char == "8" else pos_hex))
     return packets
 
 

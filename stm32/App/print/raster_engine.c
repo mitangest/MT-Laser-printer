@@ -47,7 +47,7 @@ typedef struct
     float    pw_mm;
     uint16_t npix;
     uint8_t  dir; /* 0=+轴向(L->R / T->B), 1=-轴向(R->L / B->T) */
-    uint8_t  pix[RASTER_ROW_NIBBLE_BYTES];
+    uint8_t  pix[RASTER_ROW_PIXEL_BYTES];
 } RasterRowSlot_t;
 
 typedef struct
@@ -473,26 +473,7 @@ static int8_t HexVal(char c)
     return -1;
 }
 
-static void SetPixelNibble(uint8_t *buf, uint16_t px, uint8_t nib)
-{
-    uint16_t idx = (uint16_t)(px >> 1);
-    if ((px & 1U) == 0U)
-    {
-        buf[idx] = (uint8_t)((buf[idx] & 0x0FU) | ((nib & 0x0FU) << 4));
-    }
-    else
-    {
-        buf[idx] = (uint8_t)((buf[idx] & 0xF0U) | (nib & 0x0FU));
-    }
-}
-
-static uint8_t GetPixelNibble(const uint8_t *buf, uint16_t px)
-{
-    uint8_t b = buf[px >> 1];
-    return ((px & 1U) == 0U) ? (uint8_t)(b >> 4) : (uint8_t)(b & 0x0FU);
-}
-
-/* 解析一段 HEX 像素串写入 dst->pix，返回实际写入像素数，格式非法返回 -1 */
+/* 解析一段 HEX 像素串写入 dst->pix（统一归一化为 0..255 8-bit 灰度），返回实际写入像素数，格式非法返回 -1 */
 static int32_t DecodeHexChunk(RasterRowSlot_t *dst, uint8_t fmt, uint16_t start_px, const char *hex_data)
 {
     if ((dst == NULL) || (hex_data == NULL) || (hex_data[0] == '\0'))
@@ -518,13 +499,26 @@ static int32_t DecodeHexChunk(RasterRowSlot_t *dst, uint8_t fmt, uint16_t start_
                 {
                     break;
                 }
-                uint8_t nib = (((uint8_t)hv >> bit) & 0x01U) ? 15U : 0U;
-                SetPixelNibble(dst->pix, px++, nib);
+                dst->pix[px++] = (((uint8_t)hv >> bit) & 0x01U) ? 255U : 0U;
             }
             if ((px >= dst->npix) && (*p != '\0'))
             {
                 return -1; /* 超出声明像素长度的冗余字符 */
             }
+        }
+        else if (fmt == (uint8_t)RASTER_FMT_GRAY_8BIT)
+        {
+            /* 2 hex 字符编码 1 个 8-bit 256 级真灰度像素 (0x00..0xFF)，绝不允许半字节截断 */
+            if (*p == '\0')
+            {
+                return -1;
+            }
+            int8_t lv = HexVal(*p++);
+            if ((lv < 0) || (px >= dst->npix))
+            {
+                return -1;
+            }
+            dst->pix[px++] = (uint8_t)(((uint8_t)hv << 4) | (uint8_t)lv);
         }
         else
         {
@@ -532,7 +526,8 @@ static int32_t DecodeHexChunk(RasterRowSlot_t *dst, uint8_t fmt, uint16_t start_
             {
                 return -1;
             }
-            SetPixelNibble(dst->pix, px++, (uint8_t)hv);
+            /* 4-bit 0..15 精确线性映射至 0..255（15 * 17 = 255，保持与原 16 级输出完全一致） */
+            dst->pix[px++] = (uint8_t)((uint8_t)hv * 17U);
         }
     }
 
@@ -842,21 +837,21 @@ static uint16_t EvalPixelPowerAtScan(float s_mm)
         }
     }
 
-    uint8_t nib = GetPixelNibble(s_r.active.pix, (uint16_t)px);
-    if (nib == 0U)
+    uint8_t gray = s_r.active.pix[(uint16_t)px];
+    if (gray == 0U)
     {
         return 0U;
     }
     uint32_t pm;
     if (s_r.isr_max_pm > RASTER_DIODE_THRESH_PERMILLE)
     {
-        /* 蓝光二极管起辉死区线性化：1..15 灰度级线性映射到真实出光区 [45‰ .. max_pm]，0 级严格灭光 */
+        /* 蓝光二极管起辉死区线性化：1..255 级真灰度线性映射到真实出光区 [45‰ .. max_pm]，0 级严格灭光 */
         uint32_t span = (uint32_t)s_r.isr_max_pm - (uint32_t)RASTER_DIODE_THRESH_PERMILLE;
-        pm = (uint32_t)RASTER_DIODE_THRESH_PERMILLE + (((uint32_t)nib * span + 7UL) / 15UL);
+        pm = (uint32_t)RASTER_DIODE_THRESH_PERMILLE + (((uint32_t)gray * span + 127UL) / 255UL);
     }
     else
     {
-        pm = (((uint32_t)nib * (uint32_t)s_r.isr_max_pm) + 7UL) / 15UL;
+        pm = (((uint32_t)gray * (uint32_t)s_r.isr_max_pm) + 127UL) / 255UL;
     }
     if (pm > 1000UL) pm = 1000UL;
     return (uint16_t)pm;
@@ -1085,7 +1080,7 @@ PrintResult_t RasterEngine_SubmitRow(const RasterRowHeader_t *hdr, const char *h
         (hdr->pw_um < RASTER_MIN_PW_UM) || (hdr->pw_um > RASTER_MAX_PW_UM) ||
         (hdr->y_um < 0) || (hdr->y_um > RASTER_MAX_Y_UM) ||
         (hdr->x0_um < 0) || (hdr->x0_um > RASTER_MAX_X_UM) ||
-        (hdr->dir > 1U) || (hdr->fmt > (uint8_t)RASTER_FMT_GRAY_4BIT))
+        (hdr->dir > 1U) || (hdr->fmt > (uint8_t)RASTER_FMT_GRAY_8BIT))
     {
         return PRINT_RESULT_BAD_ARGUMENT;
     }

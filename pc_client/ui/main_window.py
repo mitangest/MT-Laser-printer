@@ -1,11 +1,10 @@
 """PC 桌面切片与远程监控客户端主窗口（PySide6）。
 
 核心特性：
-  - 导入 SVG / PNG·JPG·BMP 位图 / LightBurn·GRBL G-code / 40W 功率×速度测试网格。
-  - 2D 交互画布实时叠加 RDK 绿色矩形/异形围栏与摄像头底图，任意带光越界精确加粗标红并禁用下发按钮。
-  - 40W 料板×内容两级动态调光配置、料高模式选择、本次延时摄影开关（严格默认关闭）。
-  - 局域网 mDNS 发现、6 位 PIN 配对、WS 10 Hz 实时状态同步、「仅加入队列」/「发送并自动打印」、
-    实时摄像头监控与延时摄影 MP4 下载。
+  - 支持导入多张位图（256 级 8-bit 真灰度 + 原图分辨率保持 + 无损裁剪 + 自由缩放旋转）/ SVG / G-code / 测试网格 / 双向对齐标尺。
+  - 无滑块专业 2D 画布：右键按住自由拖动画布、滚轮缩放、左键拖图移动与 8 手柄自由缩放/可视化裁剪、越界精确加粗标红。
+  - 局域网 PC 远程设备控制（XY/Z 点动、直达、回零、测高、排烟风扇、5% 弱光）与可视化/数值调节打印板安全围栏。
+  - 局域网 mDNS 发现、6 位 PIN 配对、WS 10 Hz 实时状态同步、「仅加入队列」/「发送并自动打印」、实时摄像头监控与延时 MP4 下载。
 """
 from __future__ import annotations
 
@@ -20,7 +19,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
-    QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -32,6 +31,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTabWidget,
@@ -50,27 +50,28 @@ from pc_client.slicer import (
     parse_gcode_file,
     parse_svg_file,
     resolve_process,
-    slice_raster_image,
 )
 from pc_client.ui.camera_panel import CameraMonitorPanel
-from pc_client.ui.canvas import WorkspaceCanvas
+from pc_client.ui.canvas import CanvasObject, WorkspaceCanvas
+from pc_client.ui.device_control_panel import DeviceControlPanel
 
 DARK_STYLE = """
 QMainWindow, QWidget { background: #0f172a; color: #e2e8f0; font-size: 13px; }
 QGroupBox { border: 1px solid #334155; border-radius: 8px; margin-top: 10px; padding-top: 10px; font-weight: 600; color: #93c5fd; }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
-QPushButton { background: #1e293b; border: 1px solid #475569; border-radius: 6px; padding: 6px 12px; color: #f1f5f9; }
+QPushButton { background: #1e293b; border: 1px solid #475569; border-radius: 6px; padding: 5px 10px; color: #f1f5f9; }
 QPushButton:hover { background: #334155; }
+QPushButton:checked { background: #0e7490; border-color: #38bdf8; color: #ffffff; font-weight: 700; }
 QPushButton:disabled { background: #1e293b; color: #64748b; border-color: #334155; }
 QPushButton#primary { background: #0f766e; border: none; font-weight: 700; color: #ffffff; }
 QPushButton#primary:hover { background: #0d9488; }
 QPushButton#primary:disabled { background: #334155; color: #64748b; }
 QPushButton#estop { background: #dc2626; border: none; font-weight: 700; color: #ffffff; }
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget {
-    background: #1e293b; border: 1px solid #475569; border-radius: 5px; padding: 4px 6px; color: #f8fafc;
+    background: #1e293b; border: 1px solid #475569; border-radius: 5px; padding: 3px 6px; color: #f8fafc;
 }
 QTabWidget::pane { border: 1px solid #334155; border-radius: 6px; }
-QTabBar::tab { background: #1e293b; color: #94a3b8; padding: 7px 14px; border-top-left-radius: 6px; border-top-right-radius: 6px; }
+QTabBar::tab { background: #1e293b; color: #94a3b8; padding: 7px 12px; border-top-left-radius: 6px; border-top-right-radius: 6px; }
 QTabBar::tab:selected { background: #0f766e; color: #ffffff; font-weight: 700; }
 QProgressBar { background: #1e293b; border: 1px solid #475569; border-radius: 5px; text-align: center; }
 QProgressBar::chunk { background: #14b8a6; }
@@ -88,8 +89,8 @@ class PcMainWindow(QMainWindow):
 
     def __init__(self, host: str = "10.42.0.101", port: int = 8090, client: LanClient | None = None):
         super().__init__()
-        self.setWindowTitle("MT-Laser Studio · 40W 切片与局域网远程打印客户端")
-        self.resize(1360, 820)
+        self.setWindowTitle("MT-Laser Studio · 256级真灰度切片与局域网远程控制客户端")
+        self.resize(1380, 840)
         self.setStyleSheet(DARK_STYLE)
 
         self.client = client or LanClient(host=host, port=port)
@@ -104,15 +105,15 @@ class PcMainWindow(QMainWindow):
         self.setCentralWidget(central)
         main_lay = QVBoxLayout(central)
         main_lay.setContentsMargins(10, 8, 10, 8)
-        main_lay.setSpacing(8)
+        main_lay.setSpacing(6)
 
         # ======================== 顶部工具栏 ========================
         top = QHBoxLayout()
         top.setSpacing(6)
-        self.discover_btn = QPushButton("扫描局域网设备")
+        self.discover_btn = QPushButton("扫描设备")
         self.discover_btn.clicked.connect(self._discover_devices)
         self.host_edit = QLineEdit(f"{self.client.host}:{self.client.port}")
-        self.host_edit.setFixedWidth(160)
+        self.host_edit.setFixedWidth(155)
         self.pair_btn = QPushButton("PIN 配对连接")
         self.pair_btn.clicked.connect(self._pair_and_connect)
         self.conn_badge = QLabel("未连接")
@@ -122,78 +123,124 @@ class PcMainWindow(QMainWindow):
         top.addWidget(self.host_edit)
         top.addWidget(self.pair_btn)
         top.addWidget(self.conn_badge)
-        top.addSpacing(14)
+        top.addSpacing(10)
 
-        self.import_svg_btn = QPushButton("导入 SVG")
-        self.import_svg_btn.clicked.connect(self._import_svg)
-        self.import_img_btn = QPushButton("导入位图")
+        self.import_img_btn = QPushButton("+ 导入位图")
+        self.import_img_btn.setToolTip("支持一次多选或连续导入多张图片同台自由排版（256 级真灰度）")
         self.import_img_btn.clicked.connect(self._import_raster)
-        self.import_gc_btn = QPushButton("导入 G-code")
+        self.import_svg_btn = QPushButton("+ 导入 SVG")
+        self.import_svg_btn.clicked.connect(self._import_svg)
+        self.import_gc_btn = QPushButton("+ 导入 G-code")
         self.import_gc_btn.clicked.connect(self._import_gcode)
         self.test_grid_btn = QPushButton("40W 测试网格")
         self.test_grid_btn.clicked.connect(self.load_test_grid)
         self.bidir_calib_btn = QPushButton("双向对齐标尺")
-        self.bidir_calib_btn.setToolTip("生成约 15 秒的 9 档（0.0~1.6 mm）双向游标对齐标尺，快速实测相位延迟 RLAG / 回差")
+        self.bidir_calib_btn.setToolTip("生成约 15 秒的 9 档（0.0~1.6 mm）双向游标对齐标尺，快速校准基准相位延迟 RLAG")
         self.bidir_calib_btn.clicked.connect(self.load_bidir_calibration)
-        for b in (self.import_svg_btn, self.import_img_btn, self.import_gc_btn, self.test_grid_btn, self.bidir_calib_btn):
+        for b in (self.import_img_btn, self.import_svg_btn, self.import_gc_btn, self.test_grid_btn, self.bidir_calib_btn):
             top.addWidget(b)
         top.addStretch()
 
         self.estop_btn = QPushButton("急停 E-STOP")
         self.estop_btn.setObjectName("estop")
-        self.estop_btn.setMinimumWidth(115)
+        self.estop_btn.setMinimumWidth(110)
         self.estop_btn.clicked.connect(self._send_estop)
         top.addWidget(self.estop_btn)
         main_lay.addLayout(top)
 
-        # ======================== 主分栏：左 2D 画布 | 右工艺/监控/队列 ========================
+        # ======================== 主分栏：左 2D 画布 | 右排版工艺/设备控制/监控/队列 ========================
         split = QSplitter(Qt.Horizontal)
 
-        # 左区：画布 + 变换栏 + 越界红条警告
+        # 左区：变换栏 + 交互工具条 + 无滑块 2D 画布 + 越界红条警告
         left_w = QWidget()
         left_lay = QVBoxLayout(left_w)
         left_lay.setContentsMargins(0, 0, 0, 0)
-        left_lay.setSpacing(6)
+        left_lay.setSpacing(5)
 
         t_bar = QHBoxLayout()
+        t_bar.setSpacing(5)
         self.x_spin = QDoubleSpinBox(); self.x_spin.setRange(-200, 300); self.x_spin.setValue(20.0); self.x_spin.setPrefix("X ")
         self.y_spin = QDoubleSpinBox(); self.y_spin.setRange(-200, 250); self.y_spin.setValue(20.0); self.y_spin.setPrefix("Y ")
-        self.scale_spin = QDoubleSpinBox(); self.scale_spin.setRange(0.1, 10.0); self.scale_spin.setSingleStep(0.1); self.scale_spin.setValue(1.0); self.scale_spin.setPrefix("缩放 ×")
+        self.w_spin = QDoubleSpinBox(); self.w_spin.setRange(1.0, 280.0); self.w_spin.setValue(60.0); self.w_spin.setPrefix("宽 "); self.w_spin.setSuffix("mm")
+        self.h_spin = QDoubleSpinBox(); self.h_spin.setRange(1.0, 180.0); self.h_spin.setValue(60.0); self.h_spin.setPrefix("高 "); self.h_spin.setSuffix("mm")
+        self.lock_aspect_chk = QCheckBox("锁比例")
+        self.lock_aspect_chk.setChecked(True)
+        self.scale_spin = QDoubleSpinBox(); self.scale_spin.setRange(0.1, 10.0); self.scale_spin.setSingleStep(0.1); self.scale_spin.setValue(1.0); self.scale_spin.setPrefix("×")
         self.rot_spin = QDoubleSpinBox(); self.rot_spin.setRange(-180, 180); self.rot_spin.setSingleStep(15); self.rot_spin.setValue(0.0); self.rot_spin.setSuffix("°")
-        for sp in (self.x_spin, self.y_spin, self.scale_spin, self.rot_spin):
-            sp.valueChanged.connect(self._on_transform_spin)
-            t_bar.addWidget(sp)
-        self.fit_btn = QPushButton("适应台面")
-        self.fit_btn.clicked.connect(lambda: self.canvas.fit_bed())
-        t_bar.addWidget(self.fit_btn)
+
+        self.x_spin.valueChanged.connect(self._on_pos_spin)
+        self.y_spin.valueChanged.connect(self._on_pos_spin)
+        self.w_spin.valueChanged.connect(self._on_width_spin)
+        self.h_spin.valueChanged.connect(self._on_height_spin)
+        self.lock_aspect_chk.toggled.connect(self._on_lock_aspect_toggled)
+        self.scale_spin.valueChanged.connect(self._on_transform_spin)
+        self.rot_spin.valueChanged.connect(self._on_rot_spin)
+
+        for w_ctl in (self.x_spin, self.y_spin, self.w_spin, self.h_spin, self.lock_aspect_chk, self.scale_spin, self.rot_spin):
+            t_bar.addWidget(w_ctl)
         t_bar.addStretch()
         left_lay.addLayout(t_bar)
+
+        t_bar2 = QHBoxLayout()
+        t_bar2.setSpacing(6)
+        self.crop_mode_btn = QPushButton("裁剪图片")
+        self.crop_mode_btn.setCheckable(True)
+        self.crop_mode_btn.setToolTip("选中位图后点击进入画布自由裁剪模式，直接拖动金色边角手柄无损裁剪")
+        self.crop_mode_btn.clicked.connect(self._toggle_crop_mode)
+        self.reset_crop_btn = QPushButton("重置裁剪")
+        self.reset_crop_btn.clicked.connect(self._reset_crop)
+        self.edit_fence_quick_btn = QPushButton("调节打印板范围")
+        self.edit_fence_quick_btn.setCheckable(True)
+        self.edit_fence_quick_btn.setToolTip("直接在画布拖拽绿色打印板围栏角点，并在「设备控制与围栏」页同步保存到 RDK")
+        self.edit_fence_quick_btn.clicked.connect(self._toggle_quick_fence_edit)
+        self.fit_btn = QPushButton("适应台面")
+        self.fit_btn.clicked.connect(lambda: self.canvas.fit_bed())
+        hint_lbl = QLabel("左键拖图/拖手柄缩放 · 右键按住拖画布 · 滚轮缩放")
+        hint_lbl.setStyleSheet("color:#94a3b8; font-size:12px;")
+
+        for b in (self.crop_mode_btn, self.reset_crop_btn, self.edit_fence_quick_btn, self.fit_btn):
+            t_bar2.addWidget(b)
+        t_bar2.addStretch()
+        t_bar2.addWidget(hint_lbl)
+        left_lay.addLayout(t_bar2)
 
         self.canvas = WorkspaceCanvas()
         self.canvas.validationChanged.connect(self._on_validation_changed)
         self.canvas.transformChanged.connect(self._on_canvas_transform)
+        self.canvas.objectsChanged.connect(self._refresh_object_list)
+        self.canvas.selectionChanged.connect(self._on_canvas_selection_changed)
+        self.canvas.regionEdited.connect(self._on_canvas_region_edited)
         left_lay.addWidget(self.canvas, 1)
 
-        self.oob_banner = QLabel("尚未导入图稿（绿色框为 RDK 已标定围栏，任意越界部分将精确加粗标红并禁止下发）")
+        self.oob_banner = QLabel("尚未导入图稿（绿色框为 RDK 打印板围栏，任意越界部分将精确加粗标红并禁止下发）")
         self.oob_banner.setWordWrap(True)
-        self.oob_banner.setStyleSheet("background:#1e293b; color:#cbd5e1; padding:8px 12px; border-radius:6px; font-weight:600;")
+        self.oob_banner.setStyleSheet("background:#1e293b; color:#cbd5e1; padding:7px 12px; border-radius:6px; font-weight:600;")
         left_lay.addWidget(self.oob_banner)
         split.addWidget(left_w)
 
-        # 右区：三页签（工艺与下发 / 实时监控与标定 / 队列与历史）
+        # 右区：四页签（排版与工艺 / 设备控制与围栏 / 实时监控 / 队列与历史）
         self.right_tabs = QTabWidget()
-        self.right_tabs.addTab(self._build_process_tab(), "工艺与下发")
+        self.right_tabs.addTab(self._build_process_tab(), "排版与工艺")
+
+        self.device_panel = DeviceControlPanel(self.client)
+        self.device_panel.remoteNotice.connect(self._set_status_msg)
+        self.device_panel.regionPreviewRequested.connect(self._on_panel_region_preview)
+        self.device_panel.fenceEditToggled.connect(self._on_panel_fence_edit_toggled)
+        self.device_panel.regionSyncedFromDevice.connect(self._on_device_region_synced)
+        self.right_tabs.addTab(self.device_panel, "设备控制与围栏")
+
         self.camera_panel = CameraMonitorPanel(self.client)
         self.camera_panel.underlayRequested.connect(self.canvas.set_background_image)
         self.camera_panel.remoteNotice.connect(self._set_status_msg)
-        self.right_tabs.addTab(self.camera_panel, "实时监控与标定")
+        self.right_tabs.addTab(self.camera_panel, "实时监控")
+
         self.right_tabs.addTab(self._build_queue_tab(), "队列与历史")
         split.addWidget(self.right_tabs)
-        split.setSizes([840, 480])
+        split.setSizes([860, 490])
         main_lay.addWidget(split, 1)
 
         # 底部状态栏
-        self.footer_lbl = QLabel("就绪 · 支持离线切片导出 .mtjob 或连接 RDK X5 局域网一键打印")
+        self.footer_lbl = QLabel("就绪 · 256 级真灰度切片 · 支持多图排版裁剪、局域网设备操控与围栏调节")
         self.footer_lbl.setStyleSheet("color:#94a3b8; font-size:12px;")
         main_lay.addWidget(self.footer_lbl)
 
@@ -203,53 +250,85 @@ class PcMainWindow(QMainWindow):
         self.discoveredEndpoint.connect(self._apply_discovered_endpoint)
         self.uploadFinished.connect(self._on_upload_finished)
         self._apply_material_defaults()
+        self._refresh_object_list()
 
-    # ======================== 右侧工艺与下发页 ========================
+    # ======================== 右侧排版与工艺页 ========================
 
     def _build_process_tab(self) -> QWidget:
+        outer_w = QWidget()
+        outer_lay = QVBoxLayout(outer_w)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(6)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setSpacing(8)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(7)
 
-        # 1. 40W 材料与内容工艺参数
-        mat_box = QGroupBox("40W 料板档案 × 内容类型动态调光")
-        form = QFormLayout(mat_box)
-        self.mat_combo = QComboBox()
-        self.mat_combo.addItems(get_material_names())
-        self.mat_combo.currentTextChanged.connect(self._apply_material_defaults)
-        form.addRow("料板材质:", self.mat_combo)
+        # 0. 多图画布对象管理 & 裁剪精调
+        obj_box = QGroupBox("画布图稿列表（多图自由排版与裁剪）")
+        obj_lay = QVBoxLayout(obj_box)
+        obj_lay.setSpacing(5)
+        self.object_list = QListWidget()
+        self.object_list.setMaximumHeight(96)
+        self.object_list.currentRowChanged.connect(self._on_object_list_row_changed)
+        obj_lay.addWidget(self.object_list)
 
-        self.content_combo = QComboBox()
-        for key, info in CONTENT_TYPES.items():
-            self.content_combo.addItem(info["label"], key)
-        self.content_combo.setCurrentIndex(1)  # 默认线条雕刻
-        self.content_combo.currentIndexChanged.connect(self._apply_material_defaults)
-        form.addRow("内容类型:", self.content_combo)
+        obj_ops = QHBoxLayout()
+        obj_ops.setSpacing(4)
+        self.obj_dup_btn = QPushButton("复制")
+        self.obj_up_btn = QPushButton("上移")
+        self.obj_dn_btn = QPushButton("下移")
+        self.obj_del_btn = QPushButton("删除")
+        self.obj_clr_btn = QPushButton("清空")
+        self.obj_dup_btn.clicked.connect(lambda: self.canvas.duplicate_selected_object())
+        self.obj_up_btn.clicked.connect(lambda: self.canvas.move_selected_order(1))
+        self.obj_dn_btn.clicked.connect(lambda: self.canvas.move_selected_order(-1))
+        self.obj_del_btn.clicked.connect(lambda: self.canvas.remove_selected_object())
+        self.obj_clr_btn.clicked.connect(lambda: self.canvas.clear_all_objects())
+        for b in (self.obj_dup_btn, self.obj_up_btn, self.obj_dn_btn, self.obj_del_btn, self.obj_clr_btn):
+            obj_ops.addWidget(b)
+        obj_lay.addLayout(obj_ops)
 
-        self.pwr_spin = QSpinBox(); self.pwr_spin.setRange(0, 1000); self.pwr_spin.setSuffix(" ‰ (×0.04W)")
-        self.pwr_spin.setToolTip("激光基准功率 (0..1000‰，1000‰ = 100% 满功率)")
-        self.min_pwr_spin = QSpinBox(); self.min_pwr_spin.setRange(0, 1000); self.min_pwr_spin.setSuffix(" ‰")
-        self.min_pwr_spin.setToolTip("设为 0 启用恒定线能量密度 M4 动态调光（推荐，消除线段两头过烧）")
-        self.spd_spin = QDoubleSpinBox(); self.spd_spin.setRange(0.5, 100.0); self.spd_spin.setSuffix(" mm/s")
-        self.passes_spin = QSpinBox(); self.passes_spin.setRange(1, 10)
-        self.z_step_spin = QDoubleSpinBox(); self.z_step_spin.setRange(0.0, 10.0); self.z_step_spin.setSingleStep(0.5); self.z_step_spin.setSuffix(" mm")
+        crop_row = QGridLayout()
+        crop_row.setSpacing(4)
+        self.crop_l_spin = QSpinBox(); self.crop_l_spin.setRange(0, 95); self.crop_l_spin.setPrefix("左 "); self.crop_l_spin.setSuffix("%")
+        self.crop_t_spin = QSpinBox(); self.crop_t_spin.setRange(0, 95); self.crop_t_spin.setPrefix("上 "); self.crop_t_spin.setSuffix("%")
+        self.crop_r_spin = QSpinBox(); self.crop_r_spin.setRange(5, 100); self.crop_r_spin.setValue(100); self.crop_r_spin.setPrefix("右 "); self.crop_r_spin.setSuffix("%")
+        self.crop_b_spin = QSpinBox(); self.crop_b_spin.setRange(5, 100); self.crop_b_spin.setValue(100); self.crop_b_spin.setPrefix("下 "); self.crop_b_spin.setSuffix("%")
+        for sp in (self.crop_l_spin, self.crop_t_spin, self.crop_r_spin, self.crop_b_spin):
+            sp.valueChanged.connect(self._on_crop_spin_changed)
+        crop_row.addWidget(self.crop_l_spin, 0, 0)
+        crop_row.addWidget(self.crop_t_spin, 0, 1)
+        crop_row.addWidget(self.crop_r_spin, 0, 2)
+        crop_row.addWidget(self.crop_b_spin, 0, 3)
+        obj_lay.addLayout(crop_row)
 
-        form.addRow("基准功率:", self.pwr_spin)
-        form.addRow("拐角底限:", self.min_pwr_spin)
-        form.addRow("加工速度:", self.spd_spin)
-        form.addRow("加工遍数:", self.passes_spin)
-        form.addRow("逐遍下沉:", self.z_step_spin)
-        lay.addWidget(mat_box)
+        self.res_info_lbl = QLabel("原图分辨率：—")
+        self.res_info_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        obj_lay.addWidget(self.res_info_lbl)
+        lay.addWidget(obj_box)
 
-        # 1.5 原生硬件光栅参数（位图 16 级真灰度 / 抖动 / 行距 / 过冲 / 双向回差补偿）
-        ras_box = QGroupBox("位图硬件光栅参数 (1 kHz 亚像素扫描)")
+        # 1. 原生硬件光栅参数（256 级真灰度 / 原图分辨率保持 / 抖动 / 行距 / 过冲 / 双向回差）
+        ras_box = QGroupBox("位图硬件光栅参数 (256级 8-bit · 1 kHz 亚像素)")
         rform = QFormLayout(ras_box)
+        rform.setSpacing(5)
         self.raster_mode_combo = QComboBox()
-        self.raster_mode_combo.addItem("16 级真灰度 (推荐)", "grayscale_16")
+        self.raster_mode_combo.addItem("256 级真灰度 (8-bit · 推荐)", "grayscale_256")
+        self.raster_mode_combo.addItem("16 级真灰度 (4-bit 兼容)", "grayscale_16")
         self.raster_mode_combo.addItem("Floyd-Steinberg 抖动", "floyd_steinberg")
         self.raster_mode_combo.addItem("Atkinson 抖动", "atkinson")
         self.raster_mode_combo.addItem("二值阈值", "threshold")
         rform.addRow("灰度/抖动:", self.raster_mode_combo)
+
+        self.preserve_native_res_chk = QCheckBox("保持原图分辨率（沿扫描轴最高 50 µm / 508 DPI）")
+        self.preserve_native_res_chk.setChecked(True)
+        self.preserve_native_res_chk.setToolTip("开启后沿扫描轴尽量保留导入图片的原始像素密度（上限 50 µm/px 与 2240 px/行），显著提升线稿与人像锐度")
+        self.preserve_native_res_chk.toggled.connect(self._update_res_info_label)
+        rform.addRow(self.preserve_native_res_chk)
 
         ras_row = QHBoxLayout()
         self.line_interval_spin = QDoubleSpinBox()
@@ -258,7 +337,7 @@ class PcMainWindow(QMainWindow):
         self.line_interval_spin.setValue(0.15)
         self.line_interval_spin.setPrefix("行距 ")
         self.line_interval_spin.setSuffix(" mm")
-        self.line_interval_spin.setToolTip("光栅行距：细字/动漫线稿建议 0.10~0.15 mm")
+        self.line_interval_spin.valueChanged.connect(self._update_res_info_label)
 
         self.overscan_spin = QDoubleSpinBox()
         self.overscan_spin.setRange(1.0, 15.0)
@@ -266,7 +345,6 @@ class PcMainWindow(QMainWindow):
         self.overscan_spin.setValue(6.0)
         self.overscan_spin.setPrefix("过冲 ")
         self.overscan_spin.setSuffix(" mm")
-        self.overscan_spin.setToolTip("行首/行尾关光过冲跑道，推荐 6.0 mm 以完整容纳 200 ms 宽带 EI 双峰零振加速段")
 
         self.backlash_spin = QDoubleSpinBox()
         self.backlash_spin.setRange(0.0, 3.0)
@@ -283,25 +361,19 @@ class PcMainWindow(QMainWindow):
         self.raster_scan_axis_combo = QComboBox()
         self.raster_scan_axis_combo.addItem("沿 X 轴横向扫描 (默认)", "x")
         self.raster_scan_axis_combo.addItem("沿 Y 轴纵向扫描 (抑制 X 轴微振)", "y")
-        self.raster_scan_axis_combo.setToolTip(
-            "沿 Y 轴纵向逐列扫描、X 轴逐列微步进给，可避开 X 轴高速往复微振（需 STM32 最新固件 RY=1）"
-        )
         self.raster_scan_axis_combo.currentIndexChanged.connect(self._on_scan_axis_changed)
         rform.addRow("扫描轴向:", self.raster_scan_axis_combo)
 
         self.raster_scan_dir_combo = QComboBox()
         self.raster_scan_dir_combo.addItem("单向高精度 (消波浪/零回差 · 推荐)", False)
         self.raster_scan_dir_combo.addItem("双向扫描 (更快)", True)
-        self.raster_scan_dir_combo.setToolTip(
-            "单向扫描使所有相邻扫描行/列同相位且双向回差严格归零，显著消除光栅波浪条纹与边缘毛刺"
-        )
         self.raster_scan_dir_combo.currentIndexChanged.connect(self._update_raster_ghost_hint)
         self.backlash_spin.valueChanged.connect(self._update_raster_ghost_hint)
         rform.addRow("扫描方向:", self.raster_scan_dir_combo)
 
         self.raster_ghost_hint = QLabel(
             "提示：当前为「双向扫描」且回差为 0.00 mm。若实机出现重影，请先点击顶部「双向对齐标尺」"
-            "测出齐平档位 d mm，并在 RDK 设置调大「相位延迟 RLAG」（或填回差=d）；精细图推荐切回「单向高精度」。"
+            "在 40 mm/s 下标定基准相位延迟 RLAG（其余速度固件自动适配），精细图优先用「单向高精度」。"
         )
         self.raster_ghost_hint.setWordWrap(True)
         self.raster_ghost_hint.setStyleSheet(
@@ -311,9 +383,39 @@ class PcMainWindow(QMainWindow):
         rform.addRow(self.raster_ghost_hint)
         lay.addWidget(ras_box)
 
-        # 2. 打印前选项：料高模式 + 本次延时摄影开关（严格默认关闭）
+        # 2. 40W 材料与内容工艺参数
+        mat_box = QGroupBox("40W 料板档案 × 内容类型动态调光")
+        form = QFormLayout(mat_box)
+        form.setSpacing(5)
+        self.mat_combo = QComboBox()
+        self.mat_combo.addItems(get_material_names())
+        self.mat_combo.currentTextChanged.connect(self._apply_material_defaults)
+        form.addRow("料板材质:", self.mat_combo)
+
+        self.content_combo = QComboBox()
+        for key, info in CONTENT_TYPES.items():
+            self.content_combo.addItem(info["label"], key)
+        self.content_combo.setCurrentIndex(1)
+        self.content_combo.currentIndexChanged.connect(self._apply_material_defaults)
+        form.addRow("内容类型:", self.content_combo)
+
+        self.pwr_spin = QSpinBox(); self.pwr_spin.setRange(0, 1000); self.pwr_spin.setSuffix(" ‰ (×0.04W)")
+        self.min_pwr_spin = QSpinBox(); self.min_pwr_spin.setRange(0, 1000); self.min_pwr_spin.setSuffix(" ‰")
+        self.spd_spin = QDoubleSpinBox(); self.spd_spin.setRange(0.5, 100.0); self.spd_spin.setSuffix(" mm/s")
+        self.passes_spin = QSpinBox(); self.passes_spin.setRange(1, 10)
+        self.z_step_spin = QDoubleSpinBox(); self.z_step_spin.setRange(0.0, 10.0); self.z_step_spin.setSingleStep(0.5); self.z_step_spin.setSuffix(" mm")
+
+        form.addRow("基准功率:", self.pwr_spin)
+        form.addRow("拐角底限:", self.min_pwr_spin)
+        form.addRow("加工速度:", self.spd_spin)
+        form.addRow("加工遍数:", self.passes_spin)
+        form.addRow("逐遍下沉:", self.z_step_spin)
+        lay.addWidget(mat_box)
+
+        # 3. 打印前选项：料高模式 + 本次延时摄影开关（严格默认关闭）
         opt_box = QGroupBox("打印前选项（料高 & 延时摄影）")
         oform = QFormLayout(opt_box)
+        oform.setSpacing(5)
         self.z_mode_combo = QComboBox()
         self.z_mode_combo.addItem("自动多触测高对焦 (auto_probe)", "auto_probe")
         self.z_mode_combo.addItem("沿用已锁存手动焦面 (manual_direct)", "manual_direct")
@@ -325,7 +427,7 @@ class PcMainWindow(QMainWindow):
 
         tl_row = QHBoxLayout()
         self.timelapse_chk = QCheckBox("开启本次延时摄影（默认关闭）")
-        self.timelapse_chk.setChecked(False)  # 严格默认关闭！
+        self.timelapse_chk.setChecked(False)
         self.timelapse_iv_combo = QComboBox()
         for sec in (5, 15, 30, 60):
             self.timelapse_iv_combo.addItem(f"每 {sec} 秒", sec)
@@ -335,28 +437,36 @@ class PcMainWindow(QMainWindow):
         tl_row.addWidget(self.timelapse_iv_combo)
         oform.addRow(tl_row)
         lay.addWidget(opt_box)
+        lay.addStretch()
 
-        # 3. 导出与下发按钮（越界时强制禁用）
+        scroll.setWidget(w)
+        outer_lay.addWidget(scroll, 1)
+
+        # 底部常驻下发按钮（越界时强制禁用）
+        foot = QWidget()
+        flay = QVBoxLayout(foot)
+        flay.setContentsMargins(6, 4, 6, 4)
+        flay.setSpacing(5)
         self.export_btn = QPushButton("导出本地 .mtjob 切片包")
         self.export_btn.clicked.connect(self._export_local_mtjob)
         self.queue_only_btn = QPushButton("仅加入 RDK 队列")
         self.queue_only_btn.clicked.connect(lambda: self._send_to_rdk(auto_start=False))
         self.auto_print_btn = QPushButton("发送并自动打印")
         self.auto_print_btn.setObjectName("primary")
-        self.auto_print_btn.setMinimumHeight(42)
+        self.auto_print_btn.setMinimumHeight(40)
         self.auto_print_btn.clicked.connect(lambda: self._send_to_rdk(auto_start=True))
 
         self.export_btn.setEnabled(False)
         self.queue_only_btn.setEnabled(False)
         self.auto_print_btn.setEnabled(False)
 
-        lay.addWidget(self.export_btn)
+        flay.addWidget(self.export_btn)
         btn_row = QHBoxLayout()
         btn_row.addWidget(self.queue_only_btn, 1)
         btn_row.addWidget(self.auto_print_btn, 2)
-        lay.addLayout(btn_row)
-        lay.addStretch()
-        return w
+        flay.addLayout(btn_row)
+        outer_lay.addWidget(foot)
+        return outer_w
 
     # ======================== 右侧队列与历史监控页 ========================
 
@@ -397,7 +507,7 @@ class PcMainWindow(QMainWindow):
         lay.addLayout(q_ops)
         return w
 
-    # ======================== 核心业务逻辑 ========================
+    # ======================== 多图列表、变换、裁剪与围栏联动 ========================
 
     def _set_status_msg(self, msg: str) -> None:
         self.footer_lbl.setText(msg)
@@ -414,12 +524,137 @@ class PcMainWindow(QMainWindow):
         self.z_step_spin.setValue(proc.z_step_mm)
         self.thick_spin.setValue(proc.thickness_mm)
 
+    def _refresh_object_list(self) -> None:
+        self.object_list.blockSignals(True)
+        self.object_list.clear()
+        sel = self.canvas.selected_object()
+        sel_row = -1
+        for idx, obj in enumerate(self.canvas.objects):
+            ew, eh = obj.effective_size_mm()
+            if obj.kind == "raster":
+                pw, ph = obj.src_resolution_px()
+                tag = f"[图 {pw}×{ph}px]"
+            elif obj.kind == "preset_raster":
+                tag = "[标尺]"
+            else:
+                tag = f"[矢量 {len(obj.raw_paths)}段]"
+            it = QListWidgetItem(f"{idx + 1}. {tag} {obj.name} ({ew:.1f}×{eh:.1f}mm)")
+            it.setData(Qt.UserRole, obj.obj_id)
+            self.object_list.addItem(it)
+            if sel is not None and obj.obj_id == sel.obj_id:
+                sel_row = idx
+        if sel_row >= 0:
+            self.object_list.setCurrentRow(sel_row)
+        self.object_list.blockSignals(False)
+        self._sync_selected_controls(sel)
+
+    def _on_object_list_row_changed(self, row: int) -> None:
+        if row < 0 or row >= self.object_list.count():
+            return
+        it = self.object_list.item(row)
+        oid = it.data(Qt.UserRole) if it is not None else None
+        if oid:
+            self.canvas.select_object(oid)
+
+    def _on_canvas_selection_changed(self, obj: CanvasObject | None) -> None:
+        self._refresh_object_list()
+        self._sync_selected_controls(obj)
+
+    def _sync_selected_controls(self, sel: CanvasObject | None) -> None:
+        self._syncing_transform = True
+        is_raster = sel is not None and sel.kind == "raster"
+        for sp in (self.crop_l_spin, self.crop_t_spin, self.crop_r_spin, self.crop_b_spin):
+            sp.setEnabled(is_raster)
+        self.crop_mode_btn.setEnabled(is_raster)
+        self.reset_crop_btn.setEnabled(is_raster)
+        if not is_raster and self.crop_mode_btn.isChecked():
+            self.crop_mode_btn.setChecked(False)
+            self.crop_mode_btn.setText("裁剪图片")
+
+        if sel is not None:
+            bx0, by0, bx1, by1 = sel.bounds_mm()
+            self.x_spin.setValue(round(bx0, 2))
+            self.y_spin.setValue(round(by0, 2))
+            self.w_spin.setValue(round(max(1.0, bx1 - bx0), 2))
+            self.h_spin.setValue(round(max(1.0, by1 - by0), 2))
+            self.scale_spin.setValue(round(sel.scale_x, 2))
+            self.rot_spin.setValue(round(sel.rotation_deg, 1))
+            self.lock_aspect_chk.setChecked(bool(sel.lock_aspect))
+            if is_raster:
+                l, t, r, b = sel.crop_box
+                self.crop_l_spin.setValue(int(round(l * 100)))
+                self.crop_t_spin.setValue(int(round(t * 100)))
+                self.crop_r_spin.setValue(int(round(r * 100)))
+                self.crop_b_spin.setValue(int(round(b * 100)))
+        self._syncing_transform = False
+        self._update_res_info_label()
+
+    def _update_res_info_label(self) -> None:
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "raster":
+            self.res_info_lbl.setText(f"画布共 {len(self.canvas.objects)} 个对象（选中位图可查看原生分辨率与有效 DPI）")
+            return
+        src_w, src_h = sel.src_resolution_px()
+        ew, eh = sel.effective_size_mm()
+        axis = self.raster_scan_axis_combo.currentData() or "x"
+        step_mm = self.line_interval_spin.value()
+        scan_mm = eh if axis == "y" else ew
+        src_scan = src_h if axis == "y" else src_w
+        if self.preserve_native_res_chk.isChecked():
+            hw_max = max(2, min(2240, int((scan_mm * 1000.0) // 50)))
+            base_n = max(2, min(2240, int(round(scan_mm / step_mm))))
+            eff_px = min(hw_max, max(base_n, src_scan))
+        else:
+            eff_px = max(2, min(2240, int(round(scan_mm / step_mm))))
+        pw_um = max(50, min(1000, int(round((scan_mm / max(1, eff_px)) * 1000.0))))
+        dpi = int(round(25400.0 / pw_um))
+        self.res_info_lbl.setText(
+            f"裁剪后原图 {src_w}×{src_h}px -> 扫描轴 {eff_px}px（步距 {pw_um} µm ≈ {dpi} DPI）"
+        )
+
     def _on_canvas_transform(self, x: float, y: float, w: float, h: float, rot: float) -> None:
         self._syncing_transform = True
         self.x_spin.setValue(round(x, 2))
         self.y_spin.setValue(round(y, 2))
+        self.w_spin.setValue(round(max(1.0, w), 2))
+        self.h_spin.setValue(round(max(1.0, h), 2))
         self.rot_spin.setValue(round(rot, 1))
+        sel = self.canvas.selected_object()
+        if sel is not None:
+            self.scale_spin.setValue(round(sel.scale_x, 2))
+            if sel.kind == "raster":
+                l, t, r, b = sel.crop_box
+                self.crop_l_spin.setValue(int(round(l * 100)))
+                self.crop_t_spin.setValue(int(round(t * 100)))
+                self.crop_r_spin.setValue(int(round(r * 100)))
+                self.crop_b_spin.setValue(int(round(b * 100)))
         self._syncing_transform = False
+        self._update_res_info_label()
+
+    def _on_pos_spin(self) -> None:
+        if self._syncing_transform:
+            return
+        self.canvas.set_selected_geometry(x_mm=self.x_spin.value(), y_mm=self.y_spin.value())
+
+    def _on_width_spin(self) -> None:
+        if self._syncing_transform:
+            return
+        self.canvas.set_selected_geometry(width_mm=self.w_spin.value())
+
+    def _on_height_spin(self) -> None:
+        if self._syncing_transform:
+            return
+        self.canvas.set_selected_geometry(height_mm=self.h_spin.value())
+
+    def _on_rot_spin(self) -> None:
+        if self._syncing_transform:
+            return
+        self.canvas.set_selected_geometry(rotation_deg=self.rot_spin.value())
+
+    def _on_lock_aspect_toggled(self, checked: bool) -> None:
+        if self._syncing_transform:
+            return
+        self.canvas.set_selected_geometry(lock_aspect=checked)
 
     def _on_transform_spin(self) -> None:
         if self._syncing_transform:
@@ -431,6 +666,61 @@ class PcMainWindow(QMainWindow):
             self.rot_spin.value(),
         )
 
+    def _on_crop_spin_changed(self) -> None:
+        if self._syncing_transform:
+            return
+        l = self.crop_l_spin.value() / 100.0
+        t = self.crop_t_spin.value() / 100.0
+        r = max(l + 0.04, self.crop_r_spin.value() / 100.0)
+        b = max(t + 0.04, self.crop_b_spin.value() / 100.0)
+        self.canvas.set_selected_crop(l, t, r, b)
+
+    def _toggle_crop_mode(self) -> None:
+        want = self.crop_mode_btn.isChecked()
+        ok = self.canvas.set_crop_mode(want)
+        self.crop_mode_btn.setChecked(ok)
+        self.crop_mode_btn.setText("完成裁剪" if ok else "裁剪图片")
+        if ok:
+            self.edit_fence_quick_btn.setChecked(False)
+            self.device_panel.set_fence_edit_checked(False)
+            self._set_status_msg("已进入图片裁剪模式：直接拖动金色边/角手柄即可无损裁剪，再次点击「完成裁剪」退出")
+
+    def _reset_crop(self) -> None:
+        self.canvas.reset_selected_crop()
+        self._set_status_msg("已重置当前位图裁剪框，恢复 100% 原图")
+
+    def _toggle_quick_fence_edit(self) -> None:
+        want = self.edit_fence_quick_btn.isChecked()
+        self._apply_fence_edit_mode(want)
+        if want:
+            self.right_tabs.setCurrentIndex(1)  # 自动切到「设备控制与围栏」方便点击保存到设备
+
+    def _on_panel_fence_edit_toggled(self, enabled: bool, kind: str) -> None:
+        self._apply_fence_edit_mode(enabled, kind)
+
+    def _apply_fence_edit_mode(self, enabled: bool, kind: str | None = None) -> None:
+        self.edit_fence_quick_btn.blockSignals(True)
+        self.edit_fence_quick_btn.setChecked(bool(enabled))
+        self.edit_fence_quick_btn.setText("退出围栏编辑" if enabled else "调节打印板范围")
+        self.edit_fence_quick_btn.blockSignals(False)
+        self.device_panel.set_fence_edit_checked(bool(enabled))
+        if enabled:
+            self.crop_mode_btn.setChecked(False)
+            self.crop_mode_btn.setText("裁剪图片")
+        self.canvas.set_fence_edit_mode(enabled, kind=kind)
+        if enabled:
+            self._set_status_msg("已进入打印板围栏编辑模式：拖动绿色角点或整体移动，完成后在右侧点击「保存打印板范围到设备」")
+
+    def _on_canvas_region_edited(self, polygon, kind: str) -> None:
+        self.device_panel.sync_region_from_canvas(polygon, kind)
+
+    def _on_panel_region_preview(self, polygon, kind: str) -> None:
+        self.canvas.set_region_polygon(polygon, kind=kind)
+
+    def _on_device_region_synced(self, polygon) -> None:
+        self._apply_fence_edit_mode(False)
+        self.canvas.set_region_polygon(polygon)
+
     def _on_validation_changed(self, ok: bool, result) -> None:
         self._validation_ok = bool(ok)
         self.export_btn.setEnabled(ok)
@@ -438,34 +728,43 @@ class PcMainWindow(QMainWindow):
         self.auto_print_btn.setEnabled(ok and not self._uploading)
         if ok:
             self.oob_banner.setText(f"✓ {result.summary}")
-            self.oob_banner.setStyleSheet("background:#064e3b; color:#a7f3d0; padding:8px 12px; border-radius:6px; font-weight:700;")
+            self.oob_banner.setStyleSheet("background:#064e3b; color:#a7f3d0; padding:7px 12px; border-radius:6px; font-weight:700;")
         else:
             self.oob_banner.setText(f"✕ {result.summary}（越界路径已加粗标红，下发按钮已锁定）")
-            self.oob_banner.setStyleSheet("background:#7f1d1d; color:#fecaca; padding:8px 12px; border-radius:6px; font-weight:700;")
+            self.oob_banner.setStyleSheet("background:#7f1d1d; color:#fecaca; padding:7px 12px; border-radius:6px; font-weight:700;")
+
+    # ======================== 图稿导入（支持多图叠加排版） ========================
 
     def _import_svg(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "导入 SVG 矢量图", "", "SVG Files (*.svg)")
-        if not path:
+        paths_sel, _ = QFileDialog.getOpenFileNames(self, "导入 SVG 矢量图（支持多选）", "", "SVG Files (*.svg)")
+        if not paths_sel:
             return
         try:
-            paths = parse_svg_file(path)
-            self.design_name = Path(path).stem
-            self.canvas.set_design_paths(paths, reset_transform=True)
-            self._set_status_msg(f"已导入 SVG：{self.design_name}（{len(paths)} 条路径）")
+            total_p = 0
+            for path in paths_sel:
+                vpaths = parse_svg_file(path)
+                stem = Path(path).stem
+                self.design_name = stem if len(self.canvas.objects) == 0 else f"{self.design_name}+{stem}"
+                self.canvas.add_design_paths(vpaths, name=stem, reset_transform=True)
+                total_p += len(vpaths)
+            self._set_status_msg(f"已添加 {len(paths_sel)} 份 SVG（共 {total_p} 条路径，当前画布 {len(self.canvas.objects)} 个对象）")
         except Exception as exc:
             QMessageBox.warning(self, "SVG 导入失败", str(exc))
 
     def _import_raster(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "导入位图", "", "Images (*.png *.jpg *.jpeg *.bmp)")
-        if not path:
+        paths_sel, _ = QFileDialog.getOpenFileNames(
+            self, "导入位图（支持多选叠加排版）", "", "Images (*.png *.jpg *.jpeg *.bmp *.webp)"
+        )
+        if not paths_sel:
             return
         try:
-            self.design_name = Path(path).stem
-            self.content_combo.setCurrentIndex(0)  # 切换至位图浅雕预设
-            self.canvas.set_raster_image(path, width_mm=60.0, keep_vectors=False)
-            eff_w, eff_h = self.canvas.get_raster_effective_size_mm()
+            self.content_combo.setCurrentIndex(0)
+            for path in paths_sel:
+                stem = Path(path).stem
+                self.design_name = stem if len(self.canvas.objects) == 0 else f"{self.design_name}+{stem}"
+                self.canvas.add_raster_image(path, width_mm=60.0, name=stem)
             self._set_status_msg(
-                f"已导入原生硬件光栅位图：{self.design_name}（{eff_w:.1f}×{eff_h:.1f} mm，支持拖拽缩放与 16 级真灰度）"
+                f"已添加 {len(paths_sel)} 张位图至画布（当前共 {len(self.canvas.objects)} 个对象，256 级真灰度 + 原图分辨率保持）"
             )
         except Exception as exc:
             QMessageBox.warning(self, "位图导入失败", str(exc))
@@ -475,10 +774,11 @@ class PcMainWindow(QMainWindow):
         if not path:
             return
         try:
-            paths = parse_gcode_file(path)
-            self.design_name = Path(path).stem
-            self.canvas.set_design_paths(paths, reset_transform=True)
-            self._set_status_msg(f"已导入 G-code：{self.design_name}（{len(paths)} 条路径）")
+            vpaths = parse_gcode_file(path)
+            stem = Path(path).stem
+            self.design_name = stem if len(self.canvas.objects) == 0 else f"{self.design_name}+{stem}"
+            self.canvas.add_design_paths(vpaths, name=stem, reset_transform=True)
+            self._set_status_msg(f"已添加 G-code：{stem}（{len(vpaths)} 条路径）")
         except Exception as exc:
             QMessageBox.warning(self, "G-code 导入失败", str(exc))
 
@@ -488,6 +788,7 @@ class PcMainWindow(QMainWindow):
         self.raster_ghost_hint.setVisible(is_bidir and zero_backlash)
 
     def _on_scan_axis_changed(self) -> None:
+        self._update_res_info_label()
         if self.canvas.has_preset_raster():
             self.load_bidir_calibration()
 
@@ -504,7 +805,7 @@ class PcMainWindow(QMainWindow):
             overscan_mm=self.overscan_spin.value(),
         )
         self.design_name = f"双向对齐标尺_{str(axis).upper()}扫_{spd:g}mms"
-        self.canvas.set_preset_raster(rows, cfg, label_paths=labels)
+        self.canvas.set_preset_raster(rows, cfg, label_paths=labels, name=self.design_name)
         self._set_status_msg(
             f"已生成 {str(axis).upper()} 轴双向对齐标尺（0.0~1.6 mm，{spd:g} mm/s / {pwr}‰）："
             f"推荐 40 mm/s 标定一次基准 RLAG（齐平档 d mm -> 增 d/80×1000 ms），其余速度固件自动自适应"
@@ -512,20 +813,18 @@ class PcMainWindow(QMainWindow):
 
     def load_test_grid(self) -> None:
         mat = self.mat_combo.currentText()
-        paths = generate_power_speed_test_grid(
-            origin_x=20.0,
-            origin_y=20.0,
-            material_name=mat,
-        )
+        paths = generate_power_speed_test_grid(origin_x=20.0, origin_y=20.0, material_name=mat)
         pwrs = sorted({int(p.power_permille) for p in paths if p.power_permille is not None})
         spds = sorted({float(p.speed_mm_s) for p in paths if p.speed_mm_s is not None})
         p_str = "/".join(str(p) for p in pwrs)
         s_str = "/".join(f"{s:g}" for s in spds)
         self.design_name = f"40W_测试网格_{mat}"
-        self.canvas.set_design_paths(paths, reset_transform=True)
+        self.canvas.set_design_paths(paths, reset_transform=True, name=self.design_name)
         self._set_status_msg(
             f"已生成测试网格（{mat}）：左→右功率 {p_str}‰ ｜ 上→下速度 {s_str} mm/s（右上最慢最强，左下最快最弱）"
         )
+
+    # ======================== 切片打包与局域网下发 ========================
 
     def _build_current_layers(self) -> list[SliceLayerSpec]:
         paths = self.canvas.get_transformed_paths()
@@ -564,13 +863,14 @@ class PcMainWindow(QMainWindow):
             return [], {}
         return self.canvas.get_transformed_raster_rows(
             line_interval_mm=self.line_interval_spin.value(),
-            dither_mode=self.raster_mode_combo.currentData() or "grayscale_16",
+            dither_mode=self.raster_mode_combo.currentData() or "grayscale_256",
             overscan_mm=self.overscan_spin.value(),
             backlash_mm=self.backlash_spin.value(),
             power_permille=self.pwr_spin.value(),
             speed_mm_s=self.spd_spin.value(),
             bidirectional=bool(self.raster_scan_dir_combo.currentData()),
             scan_axis=self.raster_scan_axis_combo.currentData() or "x",
+            preserve_native_res=self.preserve_native_res_chk.isChecked(),
         )
 
     def _export_local_mtjob(self) -> None:
@@ -595,8 +895,12 @@ class PcMainWindow(QMainWindow):
             )
             r_cnt = int(meta.get("total_raster_rows", 0))
             v_cnt = int(meta.get("total_segments", 0))
-            axis_tag = "列·Y扫" if (meta.get("raster_cfg") or {}).get("scan_axis") == "y" else "行·X扫"
-            self._set_status_msg(f"已导出 {Path(out).name}（光栅 {r_cnt} {axis_tag} / 矢量 {v_cnt} 段，预估 {meta['est_seconds']} s）")
+            rc = meta.get("raster_cfg") or {}
+            axis_tag = "列·Y扫" if rc.get("scan_axis") == "y" else "行·X扫"
+            bits_tag = f"{rc.get('gray_bits', 8)}bit" if r_cnt else ""
+            self._set_status_msg(
+                f"已导出 {Path(out).name}（光栅 {r_cnt} {axis_tag} {bits_tag} / 矢量 {v_cnt} 段，预估 {meta['est_seconds']} s）"
+            )
         except Exception as exc:
             QMessageBox.warning(self, "切片导出被拦截", str(exc))
 
@@ -619,7 +923,7 @@ class PcMainWindow(QMainWindow):
         self._uploading = True
         self.queue_only_btn.setEnabled(False)
         self.auto_print_btn.setEnabled(False)
-        self._set_status_msg("正在切片校验并上传至 RDK X5…")
+        self._set_status_msg("正在 256 级真灰度切片校验并上传至 RDK X5…")
 
         layers = self._build_current_layers()
         raster_rows, raster_cfg = self._build_current_raster()
@@ -740,11 +1044,15 @@ class PcMainWindow(QMainWindow):
         self.conn_badge.setText(f"已连接 · {conn} · T={tel.get('TEMP', '--')}°C")
         self.conn_badge.setStyleSheet("background:#065f46; color:#a7f3d0; padding:4px 10px; border-radius:10px; font-weight:700;")
 
-        # 同步围栏与激光头位置到画布
-        reg = (data.get("calibration") or {}).get("region") or {}
-        poly = reg.get("polygon") if reg.get("enabled") else None
-        if poly != self.canvas.region_polygon:
-            self.canvas.set_region_polygon(poly)
+        # 同步设备控制面板状态
+        self.device_panel.update_from_status(data)
+
+        # 未在画布围栏拖拽草稿态时，同步设备围栏与激光头位置到画布
+        if not self.canvas.fence_edit_mode:
+            reg = (data.get("calibration") or {}).get("region") or {}
+            poly = reg.get("polygon") if reg.get("enabled") else None
+            if poly != self.canvas.region_polygon:
+                self.canvas.set_region_polygon(poly)
         try:
             hx, hy = float(tel.get("X", 0.0)), float(tel.get("Y", 0.0))
             laser_on = int(tel.get("LASER", "0") or 0) > 0

@@ -49,6 +49,7 @@ SEG_FLAG_RASTER_RLE = 1 << 2
 RASTER_ROW_HDR = struct.Struct("<iiIHBBH")
 RASTER_FMT_BINARY = 0  # 1-bit MSB-first 打包（1 hex = 4 px）
 RASTER_FMT_GRAY4 = 1   # 4-bit 灰度打包（高半字节=偶像素，低半字节=奇像素，0..15）
+RASTER_FMT_GRAY8 = 2   # 8-bit 256 级真灰度打包（1 B/px，2 hex = 1 px，0..255）
 RASTER_AXIS_X = 0      # 默认：沿 X 轴横向逐行扫描
 RASTER_AXIS_Y = 1      # 沿 Y 轴纵向逐列扫描（抑制 X 轴微振）
 RASTER_MAX_ROW_PX = 2240
@@ -144,6 +145,8 @@ class RasterRow:
     def expected_payload_len(self) -> int:
         if self.fmt == RASTER_FMT_BINARY:
             return (int(self.npix) + 7) // 8
+        if self.fmt == RASTER_FMT_GRAY8:
+            return int(self.npix)
         return (int(self.npix) + 1) // 2
 
     def pack(self) -> bytes:
@@ -207,6 +210,9 @@ class RasterRow:
                 if int(lv) > 0:
                     out[i >> 3] |= 0x80 >> (i & 7)
             return cls(int(y_um), int(x0_um), int(pw_um), npix, int(direction), RASTER_FMT_BINARY, bytes(out))
+        if fmt == RASTER_FMT_GRAY8:
+            out = bytes(max(0, min(255, int(lv))) for lv in levels)
+            return cls(int(y_um), int(x0_um), int(pw_um), npix, int(direction), RASTER_FMT_GRAY8, out)
         out = bytearray((npix + 1) // 2)
         for i, lv in enumerate(levels):
             nib = max(0, min(15, int(lv)))
@@ -221,8 +227,36 @@ class RasterRow:
             return 0
         if self.fmt == RASTER_FMT_BINARY:
             return 15 if ((self.pixels[idx >> 3] >> (7 - (idx & 7))) & 1) else 0
+        if self.fmt == RASTER_FMT_GRAY8:
+            return int(self.pixels[idx])
         b = self.pixels[idx >> 1]
         return (b >> 4) if ((idx & 1) == 0) else (b & 0x0F)
+
+    def pixel_level_255(self, idx: int) -> int:
+        """统一归一化返回 0..255 灰度值（BINARY: 0/255，GRAY4: lv*17，GRAY8: 原值）。"""
+        if idx < 0 or idx >= self.npix:
+            return 0
+        if self.fmt == RASTER_FMT_BINARY:
+            return 255 if ((self.pixels[idx >> 3] >> (7 - (idx & 7))) & 1) else 0
+        if self.fmt == RASTER_FMT_GRAY8:
+            return int(self.pixels[idx])
+        b = self.pixels[idx >> 1]
+        nib = (b >> 4) if ((idx & 1) == 0) else (b & 0x0F)
+        return nib * 17
+
+    def to_gray4(self) -> "RasterRow":
+        """将 8-bit 256 级灰度行无痛降级量化为 4-bit 16 级灰度（兼容未升级 G8 的旧 STM32 固件）。"""
+        if self.fmt != RASTER_FMT_GRAY8:
+            return self
+        levels_4 = [0 if b == 0 else max(1, (b * 15 + 127) // 255) for b in self.pixels[: self.npix]]
+        return RasterRow.from_levels(
+            y_um=self.y_um,
+            x0_um=self.x0_um,
+            pw_um=self.pw_um,
+            levels=levels_4,
+            direction=self.direction,
+            fmt=RASTER_FMT_GRAY4,
+        )
 
     def to_hex_string(self) -> str:
         """导出供 STM32 ENG_ROW/ENG_CONT 使用的大写 HEX 字符串。"""
@@ -230,6 +264,8 @@ class RasterRow:
         if self.fmt == RASTER_FMT_BINARY:
             need = (self.npix + 3) // 4
             return full_hex[:need]
+        if self.fmt == RASTER_FMT_GRAY8:
+            return full_hex[: self.npix * 2]
         return full_hex[:self.npix]
 
     @property
@@ -876,7 +912,7 @@ def validate_raster_rows_against_region(
             machine_errors.append(f"光栅{unit_name} #{idx} 像素数 {row.npix} 超出 1..{RASTER_MAX_ROW_PX}")
         if row.pw_um < RASTER_MIN_PW_UM or row.pw_um > RASTER_MAX_PW_UM:
             machine_errors.append(f"光栅{unit_name} #{idx} 像素步距 {row.pw_um} µm 超出范围")
-        if row.direction not in (0, 1) or row.fmt not in (RASTER_FMT_BINARY, RASTER_FMT_GRAY4):
+        if row.direction not in (0, 1) or row.fmt not in (RASTER_FMT_BINARY, RASTER_FMT_GRAY4, RASTER_FMT_GRAY8):
             machine_errors.append(f"光栅{unit_name} #{idx} 方向或像素格式非法")
         if is_y_axis:
             y1_um = int(row.y_um) + span_um
@@ -1036,12 +1072,12 @@ def render_preview_png(
             px_step = max(1, row.npix // 240)
             i = 0
             while i < row.npix:
-                lv = row.pixel_level(i)
+                lv = row.pixel_level_255(i)
                 if lv > 0:
                     j = i + px_step
-                    while j < row.npix and row.pixel_level(j) == lv:
+                    while j < row.npix and row.pixel_level_255(j) > 0 and abs(row.pixel_level_255(j) - lv) <= 8:
                         j += px_step
-                    t = lv / 15.0
+                    t = lv / 255.0
                     col = (int(80 + 175 * t), int(50 + 115 * t), int(24 + 26 * t))
                     if is_y_axis:
                         y_a = row.y_mm + i * row.pw_mm

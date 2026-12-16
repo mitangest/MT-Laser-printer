@@ -302,6 +302,111 @@ class PcClientEndToEndTests(unittest.TestCase):
             win.close()
             self._app.processEvents()
 
+    def test_multi_image_crop_free_resize_no_scrollbar_right_pan_and_lan_device_control(self):
+        import numpy as np
+        from PIL import Image
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        client = LanClient(host="127.0.0.1", port=self.port, config_path=self.cfg_path)
+        client.pair(self.pairing.get_pin(), client_name="PcUiTest")
+        win = PcMainWindow(host="127.0.0.1", port=self.port, client=client)
+        try:
+            win.resize(1280, 760)
+            win.show()
+            self._app.processEvents()
+
+            # 1. 画布隐藏底部与右侧滑块；放大后右键按住拖拽可平稳漫游视口，且不改变图片坐标
+            self.assertEqual(win.canvas.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
+            self.assertEqual(win.canvas.verticalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
+
+            img1 = Image.fromarray(np.tile(np.linspace(0, 220, 160, dtype=np.uint8)[None, :], (80, 1)), mode="L")
+            img2 = Image.fromarray(np.full((60, 90), 80, dtype=np.uint8), mode="L")
+            o1 = win.canvas.add_raster_image(img1, width_mm=24.0, name="图1.png", x_mm=15.0, y_mm=15.0)
+            o2 = win.canvas.add_raster_image(img2, width_mm=20.0, name="图2.png", x_mm=55.0, y_mm=16.0)
+            self._app.processEvents()
+            self.assertEqual(len(win.canvas.objects), 2)
+            self.assertEqual(win.canvas.selected_id, o2.obj_id)
+
+            # 放大后执行右键按住拖拽漫游
+            win.canvas.scale(3.0, 3.0)
+            self._app.processEvents()
+            hb_before = win.canvas.horizontalScrollBar().value()
+            vb_before = win.canvas.verticalScrollBar().value()
+            ev_down = QMouseEvent(QEvent.MouseButtonPress, QPointF(200, 180), QPointF(200, 180), Qt.RightButton, Qt.RightButton, Qt.NoModifier)
+            ev_move = QMouseEvent(QEvent.MouseMove, QPointF(140, 130), QPointF(140, 130), Qt.NoButton, Qt.RightButton, Qt.NoModifier)
+            ev_up = QMouseEvent(QEvent.MouseButtonRelease, QPointF(140, 130), QPointF(140, 130), Qt.RightButton, Qt.NoButton, Qt.NoModifier)
+            win.canvas.mousePressEvent(ev_down)
+            win.canvas.mouseMoveEvent(ev_move)
+            win.canvas.mouseReleaseEvent(ev_up)
+            self._app.processEvents()
+            self.assertNotEqual(
+                (win.canvas.horizontalScrollBar().value(), win.canvas.verticalScrollBar().value()),
+                (hb_before, vb_before),
+                "右键拖拽应平移缩放后的视口",
+            )
+            self.assertAlmostEqual(o2.x_mm, 55.0, places=2)
+            self.assertAlmostEqual(o2.y_mm, 16.0, places=2)
+
+            # 2. 多图独立自由缩放（关闭锁比例）、无损裁剪、复制与 256 级原生灰度合成切片
+            win.canvas.select_object(o1.obj_id)
+            win.lock_aspect_chk.setChecked(False)
+            win.canvas.set_selected_geometry(x_mm=16.0, y_mm=15.0, width_mm=30.0, height_mm=18.0)
+            w1, h1 = o1.effective_size_mm()
+            self.assertAlmostEqual(w1, 30.0, places=1)
+            self.assertAlmostEqual(h1, 18.0, places=1)
+
+            self.assertTrue(win.canvas.set_crop_mode(True))
+            win.canvas.set_selected_crop(0.1, 0.15, 0.85, 0.9)
+            self._app.processEvents()
+            self.assertEqual(o1.crop_box, (0.1, 0.15, 0.85, 0.9))
+            self.assertEqual(win.crop_l_spin.value(), 10)
+            self.assertEqual(win.crop_r_spin.value(), 85)
+            win.canvas.set_crop_mode(False)
+
+            o3 = win.canvas.duplicate_selected_object()
+            self.assertIsNotNone(o3)
+            self.assertEqual(len(win.canvas.objects), 3)
+            win.canvas.remove_selected_object()
+            self.assertEqual(len(win.canvas.objects), 2)
+
+            # 默认切片算法为 256 级灰度 + 保持原图分辨率
+            self.assertEqual(win.raster_mode_combo.currentData(), "grayscale_256")
+            self.assertTrue(win.preserve_native_res_chk.isChecked())
+            rows, rcfg = win._build_current_raster()
+            self.assertEqual(rcfg["gray_bits"], 8)
+            self.assertGreater(len(rows), 15)
+            self.assertTrue(all(r.fmt == mt_job.RASTER_FMT_GRAY8 for r in rows))
+
+            # 3. PC 端远程控制与局域网打印板（安全围栏）范围调节
+            win.device_panel.reg_x0.setValue(12.0)
+            win.device_panel.reg_y0.setValue(10.0)
+            win.device_panel.reg_x1.setValue(190.0)
+            win.device_panel.reg_y1.setValue(130.0)
+            win.device_panel.reg_inset.setValue(0.0)
+            pts = win.device_panel.current_region_points()
+            put_res = client.set_region_polygon(pts, kind="rect", inset_mm=0.0)
+            self.assertTrue(put_res["enabled"])
+            got = client.get_region()
+            xs = [p[0] for p in got["region"]["polygon"]]
+            ys = [p[1] for p in got["region"]["polygon"]]
+            self.assertAlmostEqual(min(xs), 12.0, places=1)
+            self.assertAlmostEqual(max(xs), 190.0, places=1)
+            self.assertAlmostEqual(min(ys), 10.0, places=1)
+            self.assertAlmostEqual(max(ys), 130.0, places=1)
+
+            # 远程点动、回零与 5% 安全弱光验证
+            self.assertTrue(client.jog("home_xy", axes="XY")["ok"])
+            self.assertTrue(client.jog("home_z")["ok"])
+            self.assertTrue(client.jog("laser", permille=50)["ok"])
+            self.assertTrue(client.jog("laser", permille=0)["ok"])
+            with self.assertRaises(TransportError) as bad_laser:
+                client.jog("laser", permille=250)
+            self.assertEqual(bad_laser.exception.status_code, 400)
+        finally:
+            win.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -348,6 +348,28 @@ class LanClient(TransportBase):
         body.update(kwargs)
         return self._request_json("POST", "/api/v1/calibration/height", body, timeout=50.0)
 
+    def get_region(self) -> dict:
+        return self._request_json("GET", "/api/v1/calibration/region", timeout=5.0)
+
+    def set_region_polygon(
+        self,
+        points: list[list[float]],
+        kind: str = "polygon",
+        inset_mm: float = 0.0,
+        preset_name: str = "",
+    ) -> dict:
+        return self._request_json(
+            "PUT",
+            "/api/v1/calibration/region",
+            {
+                "points": points,
+                "kind": str(kind or "polygon"),
+                "inset_mm": float(inset_mm),
+                "preset_name": str(preset_name or ""),
+            },
+            timeout=10.0,
+        )
+
     def calibration_region(self, action: str, **kwargs) -> dict:
         body = {"action": action}
         body.update(kwargs)

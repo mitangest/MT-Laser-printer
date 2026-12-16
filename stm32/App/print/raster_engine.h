@@ -21,8 +21,8 @@ extern "C" {
 #endif
 
 #define RASTER_QUEUE_CAP          16U     /* 静态行缓冲槽位数 */
-#define RASTER_MAX_ROW_PX         2240U   /* 单行最大像素数（0.125 mm/px 覆盖 280 mm 全幅面） */
-#define RASTER_ROW_NIBBLE_BYTES   (RASTER_MAX_ROW_PX / 2U) /* 1120 B/行，每字节存 2 个 4-bit 像素 */
+#define RASTER_MAX_ROW_PX         2240U   /* 单行最大像素数（0.125 mm/px 覆盖 280 mm 全幅面，0.05 mm/px 覆盖 112 mm） */
+#define RASTER_ROW_PIXEL_BYTES    RASTER_MAX_ROW_PX /* 2240 B/行，每字节存 1 个 8-bit 256 级灰度像素 (0..255) */
 #define RASTER_MIN_RPM            15U
 #define RASTER_MAX_RPM            220U
 #define RASTER_MIN_PW_UM          50UL    /* 0.05 mm 最小像素步距 */
@@ -45,8 +45,9 @@ extern "C" {
 
 typedef enum
 {
-    RASTER_FMT_BINARY_1BIT = 0U, /* 'B': 1 hex = 4 pixels MSB-first (0 -> 0, 1 -> 15) */
-    RASTER_FMT_GRAY_4BIT   = 1U  /* 'G': 1 hex = 1 pixel (0..15 级灰度) */
+    RASTER_FMT_BINARY_1BIT = 0U, /* 'B': 1 hex = 4 pixels MSB-first (0 -> 0, 1 -> 255) */
+    RASTER_FMT_GRAY_4BIT   = 1U, /* 'G': 1 hex = 1 pixel (0..15 -> 0..255 兼容 16 级灰度) */
+    RASTER_FMT_GRAY_8BIT   = 2U  /* '8': 2 hex = 1 pixel (0x00..0xFF 256 级真灰度) */
 } RasterPixelFmt_t;
 
 typedef enum

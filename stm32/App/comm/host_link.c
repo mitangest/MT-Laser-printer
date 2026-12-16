@@ -36,7 +36,7 @@ typedef struct
 } HostCmdRoute_t;
 
 static char s_frame_tx_buf[HOST_FRAME_CAPACITY];
-static char s_resp_body_buf[304];
+static char s_resp_body_buf[308];
 static char s_cached_response[HOST_FRAME_CAPACITY];
 static size_t s_cached_length;
 static HostRx_t s_rx;
@@ -276,9 +276,9 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     FormatFixed(s_pitch, sizeof(s_pitch), Z_LEAD_MM_PER_REV, 1U);
     FormatFixed(s_mx,    sizeof(s_mx),    COREXY_MAX_X_MM,   1U);
     FormatFixed(s_my,    sizeof(s_my),    COREXY_MAX_Y_MM,   1U);
-    char extra[296];
+    char extra[300];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    s_pitch,
@@ -2087,6 +2087,11 @@ static void Cmd_EngRow(uint32_t seq, const char *arg, uint32_t now)
     else if ((p[0] == 'G') && (p[1] == ','))
     {
         fmt = (uint8_t)RASTER_FMT_GRAY_4BIT;
+        p += 2;
+    }
+    else if ((p[0] == '8') && (p[1] == ','))
+    {
+        fmt = (uint8_t)RASTER_FMT_GRAY_8BIT;
         p += 2;
     }
     else

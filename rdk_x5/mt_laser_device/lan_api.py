@@ -217,16 +217,46 @@ class DeviceHubService:
             return {"ok": bool(self.controller.unlock_controls()), "action": "unlock"}
         if action == "home_all":
             return {"ok": bool(self.controller.home_all()), "action": "home_all"}
+        if action == "home_xy":
+            axes = str(body.get("axes", "XY")).upper()
+            if axes not in ("XY", "X", "Y"):
+                raise ValueError(f"不支持的回零轴向：{axes}")
+            return {"ok": bool(self.controller.home_xy(axes)), "action": "home_xy", "axes": axes}
+        if action == "home_z":
+            return {"ok": bool(self.controller.home_z()), "action": "home_z"}
+        if action == "probe_z":
+            res = self.controller.probe_z_sync()
+            return {"ok": True, "action": "probe_z", "result": res}
         if action == "fan":
             en = bool(body.get("enabled", False))
             self.controller.set_fan_sync(en)
             return {"ok": True, "enabled": en}
+        if action == "laser":
+            pm = int(body.get("permille", 0))
+            if pm == 0:
+                self.controller.aim(False, 0, sync=True)
+                return {"ok": True, "permille": 0}
+            if 5 <= pm <= 50:
+                self.controller.aim(True, pm, sync=True)
+                return {"ok": True, "permille": pm}
+            raise ValueError("远程手动点亮仅允许 0（关光）或 5..50‰ 安全弱光定位")
         if action == "step":
             dx = float(body.get("dx", 0.0))
             dy = float(body.get("dy", 0.0))
             rpm = int(body.get("rpm", 45))
             ok = self.controller.step(dx, dy, rpm)
             return {"ok": bool(ok)}
+        if action == "z_step":
+            dz = float(body.get("dz_mm", 0.0))
+            rpm = int(body.get("rpm", 35))
+            tel = self.controller.snapshot().get("telemetry") or {}
+            try:
+                cur_z = float(tel["ZM"]) if "ZM" in tel else float(tel.get("ZT", 0.0)) * 12.0
+            except (TypeError, ValueError):
+                cur_z = 0.0
+            target_z = round(max(-55.5, min(0.0, cur_z + dz)), 2)
+            self.controller.z_goto(target_z, rpm=rpm, sync=True)
+            return {"ok": True, "z_mm": target_z}
         if action == "goto":
             x = float(body["x"])
             y = float(body["y"])
