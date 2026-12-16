@@ -24,13 +24,18 @@ uint8_t EmmProto_ExpectedRespLen(uint8_t cmd_code)
         return EMM_SPEED_RESP_LEN;
     case EMM_CMD_READ_PHASE_CUR:
         return EMM_PHASE_CUR_RESP_LEN;
+    case EMM_CMD_READ_VERSION:
+        return EMM_VERSION_RESP_LEN;
     case EMM_CMD_ERROR_REPLY:
     case EMM_CMD_CLEAR_POS:
     case EMM_CMD_CLEAR_STALL:
     case EMM_CMD_READ_FLAGS:
     case EMM_CMD_READ_ORIGIN_FLAGS:
+    case EMM_CMD_MODIFY_OPEN_CUR:
+    case EMM_CMD_SWITCH_LOOP_MODE:
     case EMM_CMD_MODIFY_PID:
     case EMM_CMD_MODIFY_ORIGIN_CFG:
+    case EMM_CMD_MODIFY_MICROSTEP:
     case EMM_CMD_TRIGGER_ORIGIN:
     case EMM_CMD_INTERRUPT_ORIGIN:
     case EMM_CMD_ENABLE_CTRL:
@@ -174,6 +179,48 @@ uint16_t EmmProto_PackReadConfig(uint8_t *out_buf, uint8_t addr)
     out_buf[2] = 0x6CU;
     out_buf[3] = MOTOR_CHECKSUM_FIXED;
     return 4U;
+}
+
+uint16_t EmmProto_PackReadVersion(uint8_t *out_buf, uint8_t addr)
+{
+    out_buf[0] = addr;
+    out_buf[1] = EMM_CMD_READ_VERSION;
+    out_buf[2] = MOTOR_CHECKSUM_FIXED;
+    return 3U;
+}
+
+uint16_t EmmProto_PackModifyOpenCurrent(uint8_t *out_buf, uint8_t addr, uint8_t save_flash, uint16_t current_ma)
+{
+    out_buf[0] = addr;
+    out_buf[1] = EMM_CMD_MODIFY_OPEN_CUR;
+    out_buf[2] = 0x33U;
+    out_buf[3] = (save_flash != 0U) ? 0x01U : 0x00U;
+    out_buf[4] = (uint8_t)(current_ma >> 8);
+    out_buf[5] = (uint8_t)(current_ma & 0xFFU);
+    out_buf[6] = MOTOR_CHECKSUM_FIXED;
+    return 7U;
+}
+
+uint16_t EmmProto_PackSwitchLoopMode(uint8_t *out_buf, uint8_t addr, uint8_t save_flash, uint8_t mode)
+{
+    out_buf[0] = addr;
+    out_buf[1] = EMM_CMD_SWITCH_LOOP_MODE;
+    out_buf[2] = 0x69U;
+    out_buf[3] = (save_flash != 0U) ? 0x01U : 0x00U;
+    out_buf[4] = mode;
+    out_buf[5] = MOTOR_CHECKSUM_FIXED;
+    return 6U;
+}
+
+uint16_t EmmProto_PackModifyMicrostep(uint8_t *out_buf, uint8_t addr, uint8_t save_flash, uint8_t mstep_byte)
+{
+    out_buf[0] = addr;
+    out_buf[1] = EMM_CMD_MODIFY_MICROSTEP;
+    out_buf[2] = 0x8AU;
+    out_buf[3] = (save_flash != 0U) ? 0x01U : 0x00U;
+    out_buf[4] = mstep_byte;
+    out_buf[5] = MOTOR_CHECKSUM_FIXED;
+    return 6U;
 }
 
 uint16_t EmmProto_PackReadPid(uint8_t *out_buf, uint8_t addr)

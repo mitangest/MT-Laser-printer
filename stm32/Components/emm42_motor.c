@@ -202,14 +202,32 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                 {
                     uint32_t full_steps = (obj->frame_buf[4] == 50U) ? 400UL : 200UL;
                     uint32_t mstep      = (obj->frame_buf[9] == 0U) ? 256UL : (uint32_t)obj->frame_buf[9];
+                    obj->state.motor_type_code  = obj->frame_buf[4];
+                    obj->state.pul_mode         = obj->frame_buf[5];
+                    obj->state.mstep_interp     = obj->frame_buf[10];
+                    obj->state.open_current_ma  = (uint16_t)(((uint16_t)obj->frame_buf[12] << 8) |
+                                                             (uint16_t)obj->frame_buf[13]);
+                    obj->state.limit_current_ma = (uint16_t)(((uint16_t)obj->frame_buf[14] << 8) |
+                                                             (uint16_t)obj->frame_buf[15]);
+                    obj->state.pos_window_ddeg  = (uint16_t)(((uint16_t)obj->frame_buf[30] << 8) |
+                                                             (uint16_t)obj->frame_buf[31]);
                     if (IsValidMicrostep(mstep) != 0U)
                     {
                         obj->state.microsteps     = (uint16_t)mstep;
                         obj->state.pulses_per_rev = full_steps * mstep;
                         obj->state.cfg_valid      = 1U;
+                        obj->state.cfg_seq++;
                         obj->bad_fmt_streak       = 0U;
                     }
                 }
+            }
+            else if (obj->frame_buf[1] == EMM_CMD_READ_VERSION)
+            {
+                obj->state.fw_ver    = obj->frame_buf[2];
+                obj->state.hw_ver    = obj->frame_buf[3];
+                obj->state.ver_valid = 1U;
+                obj->state.ver_seq++;
+                obj->bad_fmt_streak  = 0U;
             }
             else if (obj->frame_buf[1] == EMM_CMD_READ_PHASE_CUR)
             {
@@ -284,6 +302,14 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                 {
                     obj->state.pid_write_status = obj->frame_buf[2];
                     obj->state.pid_write_seq++;
+                    obj->bad_fmt_streak         = 0U;
+                }
+                else if ((obj->frame_buf[1] == EMM_CMD_MODIFY_MICROSTEP) ||
+                         (obj->frame_buf[1] == EMM_CMD_SWITCH_LOOP_MODE) ||
+                         (obj->frame_buf[1] == EMM_CMD_MODIFY_OPEN_CUR))
+                {
+                    obj->state.drv_write_status = obj->frame_buf[2];
+                    obj->state.drv_write_seq++;
                     obj->bad_fmt_streak         = 0U;
                 }
                 else if ((obj->frame_buf[1] == EMM_CMD_MODIFY_ORIGIN_CFG) ||
@@ -616,6 +642,49 @@ HAL_StatusTypeDef Emm42Motor_ReadConfig(MotorId_t id)
     if (id >= MOTOR_COUNT) return HAL_ERROR;
     uint8_t cmd[6];
     uint16_t len = EmmProto_PackReadConfig(cmd, s_motors[id].state.addr);
+    return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ReadVersion(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT) return HAL_ERROR;
+    uint8_t cmd[4];
+    uint16_t len = EmmProto_PackReadVersion(cmd, s_motors[id].state.addr);
+    return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ModifyMicrostep(MotorId_t id, uint8_t save_flash, uint16_t mstep)
+{
+    if ((id >= MOTOR_COUNT) || (IsValidMicrostep((uint32_t)mstep) == 0U))
+    {
+        return HAL_ERROR;
+    }
+    uint8_t mstep_byte = (mstep == 256U) ? 0U : (uint8_t)mstep;
+    uint8_t cmd[8];
+    uint16_t len = EmmProto_PackModifyMicrostep(cmd, s_motors[id].state.addr, save_flash, mstep_byte);
+    return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_SwitchLoopMode(MotorId_t id, uint8_t save_flash, uint8_t mode)
+{
+    if ((id >= MOTOR_COUNT) ||
+        ((mode != EMM_LOOP_MODE_OPEN) && (mode != EMM_LOOP_MODE_CLOSED)))
+    {
+        return HAL_ERROR;
+    }
+    uint8_t cmd[8];
+    uint16_t len = EmmProto_PackSwitchLoopMode(cmd, s_motors[id].state.addr, save_flash, mode);
+    return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
+}
+
+HAL_StatusTypeDef Emm42Motor_ModifyOpenCurrent(MotorId_t id, uint8_t save_flash, uint16_t current_ma)
+{
+    if ((id >= MOTOR_COUNT) || (current_ma < 200U) || (current_ma > 3000U))
+    {
+        return HAL_ERROR;
+    }
+    uint8_t cmd[8];
+    uint16_t len = EmmProto_PackModifyOpenCurrent(cmd, s_motors[id].state.addr, save_flash, current_ma);
     return BspUart_SendBlocking(s_motors[id].uart_ch, cmd, len);
 }
 

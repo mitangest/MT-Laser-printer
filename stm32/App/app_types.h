@@ -41,9 +41,22 @@ typedef struct
     uint16_t         target_rpm;
     uint8_t          online;
     uint8_t          cfg_valid;
+    uint32_t         cfg_seq;
     uint8_t          pos_valid;
     uint16_t         microsteps;
     uint32_t         pulses_per_rev;
+    uint8_t          fw_ver;
+    uint8_t          hw_ver;
+    uint8_t          ver_valid;
+    uint32_t         ver_seq;
+    uint8_t          motor_type_code;   /* 50=0.9°, 25=1.8° */
+    uint8_t          pul_mode;          /* 0=PUL_OFF, 1=PUL_OPEN, 2=PUL_FOC, 3=ESI_RCO */
+    uint8_t          mstep_interp;      /* MPlyer 细分插补开关 0/1 */
+    uint16_t         open_current_ma;   /* 开环工作电流 Ma (mA) */
+    uint16_t         limit_current_ma;  /* 闭环最大电流/堵转限流 Ma_Limit (mA) */
+    uint16_t         pos_window_ddeg;   /* 位置到达窗口 PosWindow (0.1° 单位) */
+    uint8_t          drv_write_status;
+    uint32_t         drv_write_seq;
     uint8_t          hw_enabled_flag;
     uint8_t          in_position_flag;
     uint8_t          stall_flag;
@@ -193,6 +206,7 @@ typedef struct
     uint16_t oc_ma;             /* XY 双电机过流防撞相电流阈值 (mA) */
     uint16_t oc_ms;             /* XY 过流连续确认时间 (ms) */
     int16_t  skew_e5;           /* XY 正交斜切补偿系数 (单位 1e-5，正值抵消左下↔右上 BD>AC 拉长) */
+    uint16_t shaper_hz_x10;     /* ZV/EI 输入整形共振频率 (0.1 Hz 单位，范围 50..300 即 5.0..30.0 Hz) */
 } XYOvercurrentConfig_t;
 
 typedef struct

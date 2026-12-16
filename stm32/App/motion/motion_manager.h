@@ -79,6 +79,37 @@ HAL_StatusTypeDef Motion_SetXYPid(uint8_t mask, uint8_t save_flash,
                                   uint32_t kp, uint32_t ki, uint32_t kd,
                                   MotorPidSnapshot_t *out);
 
+/* XY 双电机 Emm42 V5.0 驱动配置诊断 (0x42/0x1F)、细分切换 (0x84) 与开闭环切换 (0x46/0x44) */
+typedef struct
+{
+    uint8_t  m1_cfg_valid;
+    uint8_t  m1_ver_valid;
+    uint8_t  m1_fw_ver;
+    uint8_t  m1_hw_ver;
+    uint8_t  m1_pul_mode;
+    uint16_t m1_microsteps;
+    uint8_t  m1_mstep_interp;
+    uint16_t m1_open_ma;
+    uint16_t m1_limit_ma;
+    uint16_t m1_pos_win_ddeg;
+    uint8_t  m2_cfg_valid;
+    uint8_t  m2_ver_valid;
+    uint8_t  m2_fw_ver;
+    uint8_t  m2_hw_ver;
+    uint8_t  m2_pul_mode;
+    uint16_t m2_microsteps;
+    uint8_t  m2_mstep_interp;
+    uint16_t m2_open_ma;
+    uint16_t m2_limit_ma;
+    uint16_t m2_pos_win_ddeg;
+} MotorDrvSnapshot_t;
+
+HAL_StatusTypeDef Motion_ReadXYDrvConfig(MotorDrvSnapshot_t *out);
+HAL_StatusTypeDef Motion_SetXYMicrostep(uint16_t mstep, uint8_t save_flash,
+                                        MotorDrvSnapshot_t *out);
+HAL_StatusTypeDef Motion_SetXYLoopMode(uint8_t mode_closed, uint16_t open_ma,
+                                       uint8_t save_flash, MotorDrvSnapshot_t *out);
+
 /* 实时打印队列与执行器接口（线程安全） */
 PrintResult_t Motion_PrintBegin(const PrintJob_t *job);
 PrintResult_t Motion_PrintSubmit(const PrintSegment_t *segment);

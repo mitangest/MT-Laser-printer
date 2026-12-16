@@ -122,6 +122,40 @@ typedef struct
 } RasterCtx_t;
 
 static RasterCtx_t s_r;
+static float       s_raster_shaper_hz = (1000.0f / RASTER_ZV_SHAPER_PERIOD_MS); /* 默认 10.0 Hz，独立于会话重置 */
+
+void RasterEngine_SetShaperFreqHz(float hz)
+{
+    if (!isfinite(hz))
+    {
+        s_raster_shaper_hz = 10.0f;
+        return;
+    }
+    if (hz < 5.0f)  hz = 5.0f;
+    if (hz > 30.0f) hz = 30.0f;
+    s_raster_shaper_hz = hz;
+}
+
+float RasterEngine_GetShaperFreqHz(void)
+{
+    return s_raster_shaper_hz;
+}
+
+static float CalcRasterShaperT0Ms(void)
+{
+    float hz = s_raster_shaper_hz;
+    if (!isfinite(hz) || (hz < 5.0f)) hz = 5.0f;
+    if (hz > 30.0f) hz = 30.0f;
+    return 1000.0f / hz;
+}
+
+static uint32_t CalcAdaptiveBigSettleMs(void)
+{
+    float t0 = CalcRasterShaperT0Ms();
+    if (t0 < 40.0f)  t0 = 40.0f;
+    if (t0 > 140.0f) t0 = 140.0f;
+    return (uint32_t)(t0 + 0.5f);
+}
 
 /* ======================== 内部钩子转发与曲线数学 ======================== */
 
@@ -430,25 +464,29 @@ static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t rpm)
         return RASTER_SWEEP_CURVE_ACC;
     }
 
-    float t_target = RASTER_EI_SHAPER_PERIOD_MS; /* 优先 200.0 ms = 双峰宽带零振点 */
+    float t0_ms    = CalcRasterShaperT0Ms();
+    float t_ei_ms  = 2.0f * t0_ms;
+    float t_target = t_ei_ms; /* 优先 2.0 * T0 双周期宽带零振点 */
     if (avail_margin_mm > 0.25f)
     {
         /* 保证加速距离 d_acc = 0.5 * v * t_acc <= 0.85 * avail_margin，在首像素前彻底进入稳态巡航 */
         float t_acc_max = (1.70f * avail_margin_mm) / v_mm_ms;
         if (t_acc_max < t_target)
         {
-            if (t_acc_max >= RASTER_ZV_SHAPER_PERIOD_MS)
+            if (t_acc_max >= t0_ms)
             {
-                /* 介于 100..200 ms 时优先锁定 100 ms 精确零振点，避开 135..165 ms 1.5T0 旁瓣峰 */
-                t_target = RASTER_ZV_SHAPER_PERIOD_MS;
+                /* 介于 1.0..2.0 * T0 时优先锁定 1.0 * T0 精确零振点，避开 1.5 * T0 旁瓣峰 */
+                t_target = t0_ms;
             }
             else
             {
                 t_target = t_acc_max;
-                /* 窄过冲无法达到 100 ms 时，主动跳过 32..62 ms 半周期共振峰禁区 */
-                if ((t_target > 32.0f) && (t_target < 62.0f))
+                /* 窄过冲无法达到 T0 时，主动跳过 [0.32, 0.62]*T0 半周期共振峰禁区 */
+                float lo_forbid = 0.32f * t0_ms;
+                float hi_forbid = 0.62f * t0_ms;
+                if ((t_target > lo_forbid) && (t_target < hi_forbid))
                 {
-                    t_target = 30.0f;
+                    t_target = 0.30f * t0_ms;
                 }
             }
         }
@@ -462,7 +500,7 @@ static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t rpm)
     float delta_f = t_target / (0.05f * (float)rpm);
     int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
     if (acc < 150) acc = 150;
-    if (acc > 246) acc = 246;
+    if (acc > 248) acc = 248;
     return (uint8_t)acc;
 }
 
@@ -476,10 +514,10 @@ static uint8_t SelectRapidCurveAcc(uint16_t dom_rpm, uint8_t has_y)
     {
         return RASTER_RAPID_CURVE_ACC;
     }
-    float delta_f = RASTER_ZV_SHAPER_PERIOD_MS / (0.05f * (float)dom_rpm);
+    float delta_f = CalcRasterShaperT0Ms() / (0.05f * (float)dom_rpm);
     int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
-    if (acc < 200) acc = 200;
-    if (acc > 232) acc = 232;
+    if (acc < 180) acc = 180;
+    if (acc > 238) acc = 238;
     return (uint8_t)acc;
 }
 
@@ -527,7 +565,7 @@ static uint8_t StartRowRapid(uint32_t now_ms)
     s_r.phase_start_ms = now_ms;
     s_r.inpos_polled   = 0U;
     s_r.row_settle_ms  = ((dist >= 1.5f) || (fabsf(dy) >= 0.8f))
-                             ? RASTER_RAPID_BIG_SETTLE_MS
+                             ? CalcAdaptiveBigSettleMs()
                              : RASTER_SETTLE_MS;
 
     if (dist < 0.01f)

@@ -6,6 +6,7 @@
 #include <string.h>
 #include "app_config.h"
 #include "app_nvm.h"
+#include "crc_util.h"
 
 /* 用 8 槽 (512 字节) 模拟 NOR Flash 扇区，便于完整覆盖写满与滚动擦除 */
 static uint8_t  sim_flash[8U * APP_NVM_SLOT_SIZE];
@@ -50,6 +51,7 @@ static void make_default_cfg(ZCurrentConfig_t *z, XYOvercurrentConfig_t *xy)
     xy->oc_ma           = XY_OC_DEFAULT_MA;
     xy->oc_ms           = XY_OC_DEFAULT_MS;
     xy->skew_e5         = XY_SKEW_DEFAULT_E5;
+    xy->shaper_hz_x10   = XY_SHAPER_HZ_DEFAULT_X10;
 }
 
 int main(void)
@@ -80,6 +82,7 @@ int main(void)
     xy_in.oc_ma     = 955U;
     xy_in.oc_ms     = 63U;
     xy_in.skew_e5   = 2800; /* +0.0280 */
+    xy_in.shaper_hz_x10 = 145U; /* 14.5 Hz */
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 1U);
     assert(erase_cnt == 0U && word_writes == 16U && AppNvm_GetSeq() == 1UL);
 
@@ -89,7 +92,7 @@ int main(void)
     assert(z_out.home_sl_ma == 347U && z_out.home_sl_ms == 7U);
     assert(z_out.probe_ma == 223U && z_out.probe_ms == 1U);
     assert(fabsf(z_out.probe_retract_mm - 3.5f) < 0.01f);
-    assert(xy_out.oc_ma == 955U && xy_out.oc_ms == 63U && xy_out.skew_e5 == 2800);
+    assert(xy_out.oc_ma == 955U && xy_out.oc_ms == 63U && xy_out.skew_e5 == 2800 && xy_out.shaper_hz_x10 == 145U);
 
     /* 3. 相同参数重复保存：零 Flash 写入、零磨损 */
     unsigned w_before = word_writes;
@@ -112,9 +115,15 @@ int main(void)
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
     xy_in.skew_e5 = -10001;
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
+    xy_in.skew_e5 = 2800;
+    xy_in.shaper_hz_x10 = 49U; /* 低于 5.0 Hz */
+    assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
+    xy_in.shaper_hz_x10 = 301U; /* 高于 30.0 Hz */
+    assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 0U);
+    xy_in.shaper_hz_x10 = 145U;
     xy_in.skew_e5 = -1500; /* 负向斜切补偿合法 */
     assert(AppNvm_SaveThresholds(&z_in, &xy_in) == 1U);
-    assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U && xy_out.skew_e5 == -1500);
+    assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U && xy_out.skew_e5 == -1500 && xy_out.shaper_hz_x10 == 145U);
     xy_in.skew_e5 = 2800;
 
     /* 5. 模拟写入槽 2 时中途断电（只写前 12 字节）：重启自动回退到槽 1 完整记录，下次保存跳过脏槽写槽 3 */
@@ -134,8 +143,22 @@ int main(void)
     }
     assert(erase_cnt == 1U);
     assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U);
-    assert(xy_out.oc_ma == 875U && xy_out.skew_e5 == 2800 && AppNvm_GetSeq() == 9UL);
+    assert(xy_out.oc_ma == 875U && xy_out.skew_e5 == 2800 && xy_out.shaper_hz_x10 == 145U && AppNvm_GetSeq() == 9UL);
 
-    puts("app_nvm: Sector 7 append-only CRC32 storage, dedup, torn-write recovery & rollover erase passed");
+    /* 7. 向后兼容测试：模拟旧固件写入的 Sector 7 槽（xy_shaper_hz_x10 == 0 且 CRC32 合法），读取应自动回退 10.0 Hz (100) */
+    {
+        NvmThresholdRecord_t legacy;
+        memcpy(&legacy, sim_flash, sizeof(legacy));
+        legacy.seq = 10UL;
+        legacy.xy_shaper_hz_x10 = 0U;
+        legacy.crc32 = Crc32_Calc((const uint8_t *)&legacy, sizeof(legacy) - sizeof(legacy.crc32));
+        memcpy(sim_flash + APP_NVM_SLOT_SIZE, &legacy, sizeof(legacy));
+
+        memset(&xy_out, 0, sizeof(xy_out));
+        assert(AppNvm_LoadThresholds(&z_out, &xy_out) == 1U);
+        assert(AppNvm_GetSeq() == 10UL && xy_out.shaper_hz_x10 == XY_SHAPER_HZ_DEFAULT_X10);
+    }
+
+    puts("app_nvm: Sector 7 append-only CRC32 storage, dedup, torn-write recovery, SHZ legacy compat & rollover erase passed");
     return 0;
 }

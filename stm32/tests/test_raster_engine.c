@@ -113,6 +113,7 @@ static void reset_env(void)
         .notify_urgent      = stub_urgent
     };
     RasterEngine_SetHooks(&hooks);
+    RasterEngine_SetShaperFreqHz(10.0f);
     RasterEngine_Init();
 }
 
@@ -389,6 +390,39 @@ int main(void)
     RasterEngine_GetPrintStatus(&st);
     assert(st.state == PRINT_STATE_FAULT && st.fault_code == (uint32_t)PRINT_FAULT_OVER_TEMP);
 
-    puts("raster_engine: 16-row ring, ZV-shaped 0xFD sweep, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");
+    /* 6. 动态 SHZ 宽带 EI 整形：60 mm/s (90 RPM) + 6 mm 过冲 (t_acc_max=170 ms)
+     *    - 10.0 Hz 时 2*T0=200 ms > 170 ms，回落 100 ms ZV (acc ≈ 234)；
+     *    - 14.0 Hz 时 2*T0=142.9 ms <= 170 ms，成功落入双周期宽带 EI 零振区 (acc ≈ 224) */
+    uint8_t acc_10hz = 0U, acc_14hz = 0U;
+    for (unsigned pass = 0U; pass < 2U; pass++)
+    {
+        reset_env();
+        RasterEngine_SetShaperFreqHz(pass == 0U ? 10.0f : 14.0f);
+        g_cur_x_mm = 14.0f; g_cur_y_mm = 30.0f;
+        RasterSessionCfg_t s_cfg = {
+            .job_id = 20U + pass, .total_rows = 1U, .rpm = 90U, .max_permille = 500U,
+            .overscan_um = 6000UL, .backlash_um = 0UL, .sweep_mode = RASTER_SWEEP_SINGLE_SHOT
+        };
+        assert(RasterEngine_Begin(&s_cfg) == PRINT_RESULT_OK);
+        RasterRowHeader_t s_row = {
+            .job_id = 20U + pass, .row_id = 1U, .y_um = 30000, .x0_um = 20000,
+            .pw_um = 200UL, .npix = 20U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+        };
+        assert(RasterEngine_SubmitRow(&s_row, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_OK);
+        assert(RasterEngine_FinishInput(20U + pass) == PRINT_RESULT_OK);
+        for (unsigned step = 0U; step < 200U; step++)
+        {
+            step_10ms(1U);
+            RasterEngine_GetPrintStatus(&st);
+            if (st.state == PRINT_STATE_COMPLETED) break;
+        }
+        assert(st.state == PRINT_STATE_COMPLETED && g_move_rec_cnt == 1U);
+        if (pass == 0U) acc_10hz = g_move_accs[0];
+        else            acc_14hz = g_move_accs[0];
+    }
+    assert(acc_10hz >= 232U && acc_10hz <= 236U);
+    assert(acc_14hz >= 222U && acc_14hz <= 226U);
+
+    puts("raster_engine: 16-row ring, ZV/EI dynamic SHZ 0xFD sweep, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");
     return 0;
 }

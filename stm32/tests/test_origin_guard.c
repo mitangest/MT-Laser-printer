@@ -62,6 +62,14 @@ static uint8_t  m1_always_drop_fd;
 static uint32_t drv_pid_kp[MOTOR_COUNT] = { 62000UL, 62000UL, 62000UL };
 static uint32_t drv_pid_ki[MOTOR_COUNT] = { 100UL, 100UL, 100UL };
 static uint32_t drv_pid_kd[MOTOR_COUNT] = { 62000UL, 62000UL, 62000UL };
+static uint8_t  drv_fw_ver[MOTOR_COUNT] = { 0x7DU, 0x7DU, 0x7DU };
+static uint8_t  drv_hw_ver[MOTOR_COUNT] = { 0x6FU, 0x6FU, 0x6FU };
+static uint8_t  drv_pul_mode[MOTOR_COUNT] = { 2U, 2U, 2U };
+static uint16_t drv_mstep[MOTOR_COUNT] = { 64U, 64U, 64U };
+static uint8_t  drv_mstep_interp[MOTOR_COUNT] = { 1U, 1U, 1U };
+static uint16_t drv_open_ma[MOTOR_COUNT] = { 1000U, 1000U, 1000U };
+static uint16_t drv_limit_ma[MOTOR_COUNT] = { 2000U, 2000U, 2000U };
+static uint16_t drv_pos_win[MOTOR_COUNT] = { 8U, 8U, 8U };
 
 uint32_t HAL_GetTick(void) { return sim_tick; }
 void HAL_Delay(uint32_t ms) { sim_tick += ms; }
@@ -241,6 +249,50 @@ static void handle_tx(BspUartCh_t ch, const uint8_t *buf, uint16_t len)
         drv_pid_kp[id] = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
         drv_pid_ki[id] = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) | ((uint32_t)buf[10] << 8) | buf[11];
         drv_pid_kd[id] = ((uint32_t)buf[12] << 24) | ((uint32_t)buf[13] << 16) | ((uint32_t)buf[14] << 8) | buf[15];
+        uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
+        push_rx(id, r, 4U);
+    }
+    else if (cmd == EMM_CMD_READ_CONFIG)
+    {
+        uint8_t r[EMM_CONFIG_RESP_LEN];
+        memset(r, 0, sizeof(r));
+        r[0]  = 0x01U;
+        r[1]  = EMM_CMD_READ_CONFIG;
+        r[2]  = EMM_CONFIG_RESP_LEN;
+        r[3]  = EMM_CONFIG_PARAM_COUNT;
+        r[4]  = 25U; /* 1.8° 步进电机 */
+        r[5]  = drv_pul_mode[id];
+        r[9]  = (drv_mstep[id] == 256U) ? 0U : (uint8_t)drv_mstep[id];
+        r[10] = drv_mstep_interp[id];
+        r[12] = (uint8_t)(drv_open_ma[id] >> 8);
+        r[13] = (uint8_t)(drv_open_ma[id] & 0xFFU);
+        r[14] = (uint8_t)(drv_limit_ma[id] >> 8);
+        r[15] = (uint8_t)(drv_limit_ma[id] & 0xFFU);
+        r[30] = (uint8_t)(drv_pos_win[id] >> 8);
+        r[31] = (uint8_t)(drv_pos_win[id] & 0xFFU);
+        r[32] = 0x6BU;
+        push_rx(id, r, EMM_CONFIG_RESP_LEN);
+    }
+    else if (cmd == EMM_CMD_READ_VERSION)
+    {
+        uint8_t r[EMM_VERSION_RESP_LEN] = { 0x01U, EMM_CMD_READ_VERSION, drv_fw_ver[id], drv_hw_ver[id], 0x6BU };
+        push_rx(id, r, EMM_VERSION_RESP_LEN);
+    }
+    else if ((cmd == EMM_CMD_MODIFY_MICROSTEP) && (len == 6U) && (buf[2] == 0x8AU))
+    {
+        drv_mstep[id] = (buf[4] == 0U) ? 256U : (uint16_t)buf[4];
+        uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
+        push_rx(id, r, 4U);
+    }
+    else if ((cmd == EMM_CMD_SWITCH_LOOP_MODE) && (len == 6U) && (buf[2] == 0x69U))
+    {
+        drv_pul_mode[id] = buf[4];
+        uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
+        push_rx(id, r, 4U);
+    }
+    else if ((cmd == EMM_CMD_MODIFY_OPEN_CUR) && (len == 7U) && (buf[2] == 0x33U))
+    {
+        drv_open_ma[id] = (uint16_t)(((uint16_t)buf[4] << 8) | (uint16_t)buf[5]);
         uint8_t r[4] = { 0x01U, cmd, EMM_STATUS_OK, 0x6BU };
         push_rx(id, r, 4U);
     }
@@ -817,7 +869,10 @@ int main(void)
 
     /* 13. Klipper 风格 XY 正交斜切补偿 (skew_xy = +0.0280) + 回零自动旁路 + Emm42 0x21/0x4A PID 闭环验证 */
     {
-        XYOvercurrentConfig_t xy_skew = { .oc_ma = 900U, .oc_ms = 80U, .skew_e5 = 2800 }; /* +0.0280 */
+        XYOvercurrentConfig_t xy_skew = {
+            .oc_ma = 900U, .oc_ms = 80U, .skew_e5 = 2800,
+            .shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10
+        }; /* +0.0280 */
         assert(Motion_SetXYOvercurrentConfig(&xy_skew) == HAL_OK);
         assert(fabsf(CoreXYKin_GetSkewXY() - 0.0280f) < 1e-5f);
 
@@ -854,8 +909,58 @@ int main(void)
         assert(Motion_SetXYPid(0x03U, 0U, 30000UL, 50UL, 45000UL, &pid_snap) == HAL_OK);
         assert(pid_snap.m1_kp == 30000UL && pid_snap.m1_ki == 50UL && pid_snap.m1_kd == 45000UL);
         assert(pid_snap.m2_kp == 30000UL && pid_snap.m2_ki == 50UL && pid_snap.m2_kd == 45000UL);
+        /* 允许 Kd=0 低微分降噪测试 */
+        assert(Motion_SetXYPid(0x03U, 0U, 10000UL, 5UL, 0UL, &pid_snap) == HAL_OK);
+        assert(pid_snap.m1_kd == 0UL && pid_snap.m2_kd == 0UL);
     }
 
-    puts("origin_guard: XYZ homing, skew compensation, Emm42 PID, smooth 0xFD, AIM/Z_GOTO/PRINT/OVER_TEMP guards passed");
+    /* 14. Emm42 安全定向诊断/改细分/切开闭环 (0x1F/0x42/0x84/0x46/0x44) + 改细分清原点 + SHZ 动态整形联动 */
+    {
+        uint8_t pkt[16];
+        assert(EmmProto_ExpectedRespLen(EMM_CMD_READ_VERSION) == EMM_VERSION_RESP_LEN);
+        assert(EmmProto_PackReadVersion(pkt, 1U) == 3U && pkt[1] == 0x1FU && pkt[2] == 0x6BU);
+        assert(EmmProto_PackModifyMicrostep(pkt, 1U, 0U, 32U) == 6U && pkt[1] == 0x84U && pkt[2] == 0x8AU && pkt[4] == 32U);
+        assert(EmmProto_PackSwitchLoopMode(pkt, 1U, 0U, EMM_LOOP_MODE_OPEN) == 6U && pkt[1] == 0x46U && pkt[2] == 0x69U && pkt[4] == 1U);
+        assert(EmmProto_PackModifyOpenCurrent(pkt, 1U, 0U, 1000U) == 7U && pkt[1] == 0x44U && pkt[2] == 0x33U && pkt[4] == 0x03U && pkt[5] == 0xE8U);
+
+        /* 14a. 读取 0x42 + 0x1F 全字段诊断快照 */
+        MotorDrvSnapshot_t drv;
+        assert(Motion_ReadXYDrvConfig(&drv) == HAL_OK);
+        assert(drv.m1_cfg_valid == 1U && drv.m2_cfg_valid == 1U);
+        assert(drv.m1_ver_valid == 1U && drv.m1_fw_ver == 0x7DU && drv.m1_hw_ver == 0x6FU);
+        assert(drv.m1_pul_mode == 2U && drv.m1_microsteps == 64U && drv.m1_mstep_interp == 1U);
+        assert(drv.m1_open_ma == 1000U && drv.m1_limit_ma == 2000U && drv.m1_pos_win_ddeg == 8U);
+
+        /* 14b. 修改细分为 32：重读 0x42 刷新 pulses_per_rev=6400、强制清除原点标志并上报 MDRV_REHOME_REQ */
+        assert(Motion_SetXYMicrostep(24U, 0U, &drv) == HAL_ERROR);
+        Motion_GetSnapshot(&snap);
+        assert(snap.origin_valid == 1U);
+        evt_log[0] = '\0';
+        assert(Motion_SetXYMicrostep(32U, 0U, &drv) == HAL_OK);
+        assert(drv.m1_microsteps == 32U && drv.m2_microsteps == 32U);
+        assert(Emm42Motor_GetState(MOTOR_1)->pulses_per_rev == 6400UL);
+        assert(Emm42Motor_GetState(MOTOR_2)->pulses_per_rev == 6400UL);
+        Motion_GetSnapshot(&snap);
+        assert(snap.origin_valid == 0U && snap.x_homed_ok == 0U && snap.y_homed_ok == 0U);
+        assert(strstr(evt_log, "MDRV_REHOME_REQ:MS=32;") != NULL);
+
+        /* 14c. 切临时开环 (SAVE=0, 1050 mA) 与恢复闭环 FOC，均经 0x42 回读确认 */
+        assert(Motion_SetXYLoopMode(0U, 300U, 0U, &drv) == HAL_ERROR);
+        assert(Motion_SetXYLoopMode(0U, 1050U, 0U, &drv) == HAL_OK);
+        assert(drv.m1_pul_mode == 1U && drv.m2_pul_mode == 1U);
+        assert(drv.m1_open_ma == 1050U && drv.m2_open_ma == 1050U);
+        assert(Motion_SetXYLoopMode(1U, 0U, 0U, &drv) == HAL_OK);
+        assert(drv.m1_pul_mode == 2U && drv.m2_pul_mode == 2U);
+
+        /* 14d. SHZ 共振频率修改同步下发至矢量/光栅双引擎 */
+        XYOvercurrentConfig_t xy_shz;
+        Motion_GetXYOvercurrentConfig(&xy_shz);
+        xy_shz.shaper_hz_x10 = 140U; /* 14.0 Hz */
+        assert(Motion_SetXYOvercurrentConfig(&xy_shz) == HAL_OK);
+        assert(fabsf(PrintControl_GetShaperFreqHz() - 14.0f) < 0.01f);
+        assert(fabsf(RasterEngine_GetShaperFreqHz() - 14.0f) < 0.01f);
+    }
+
+    puts("origin_guard: XYZ homing, skew compensation, Emm42 PID/MDRV/SHZ, smooth 0xFD, AIM/Z_GOTO/PRINT/OVER_TEMP guards passed");
     return 0;
 }

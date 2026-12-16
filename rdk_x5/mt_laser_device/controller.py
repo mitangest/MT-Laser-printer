@@ -34,19 +34,41 @@ DEFAULT_Z_CONFIG = {
     "PITCH": 12.0,
     "NVM": 0,
     "SKEW": 0.0,
+    "SHZ": 10.0,
 }
 
 DEFAULT_MOTOR_PID = {
-    "M1MS": 64,
-    "M2MS": 64,
+    "M1MS": 16,
+    "M2MS": 16,
     "M1V": 0,
-    "M1KP": 62000,
-    "M1KI": 100,
-    "M1KD": 62000,
+    "M1KP": 18000,
+    "M1KI": 10,
+    "M1KD": 18000,
     "M2V": 0,
-    "M2KP": 62000,
-    "M2KI": 100,
-    "M2KD": 62000,
+    "M2KP": 18000,
+    "M2KI": 10,
+    "M2KD": 18000,
+}
+
+DEFAULT_MOTOR_DRV = {
+    "M1CV": 0,
+    "M1FW": 0,
+    "M1HW": 0,
+    "M1PM": 2,
+    "M1MS": 16,
+    "M1IP": 1,
+    "M1OM": 1000,
+    "M1LM": 2000,
+    "M1PW": 8,
+    "M2CV": 0,
+    "M2FW": 0,
+    "M2HW": 0,
+    "M2PM": 2,
+    "M2MS": 16,
+    "M2IP": 1,
+    "M2OM": 1000,
+    "M2LM": 2000,
+    "M2PW": 8,
 }
 
 Z_CFG_INT_BOUNDS = {
@@ -67,6 +89,7 @@ Z_CFG_FLOAT_BOUNDS = {
     "PMAX": (5.0, 300.0),
     "PRET": (0.0, 50.0),
     "SKEW": (-0.1000, 0.1000),
+    "SHZ": (5.0, 30.0),
 }
 
 Z_CFG_FLOAT_DECIMALS = {
@@ -121,6 +144,20 @@ def parse_motor_pid_fields(raw, base=None):
     return result
 
 
+def parse_motor_drv_fields(raw, base=None):
+    """解析 STM32 ACK 中的 MDRV 驱动诊断字段（0x42 + 0x1F）。"""
+    result = dict(DEFAULT_MOTOR_DRV if base is None else base)
+    if not isinstance(raw, dict):
+        return result
+    for key in DEFAULT_MOTOR_DRV:
+        if key in raw:
+            try:
+                result[key] = int(round(float(raw[key])))
+            except (TypeError, ValueError):
+                pass
+    return result
+
+
 def parse_z_config_fields(raw, base=None):
     """解析 STM32 ACK 中的 Z_CFG 参数字段并合并到默认值。"""
     result = dict(DEFAULT_Z_CONFIG if base is None else base)
@@ -132,7 +169,7 @@ def parse_z_config_fields(raw, base=None):
                 result[key] = int(round(float(raw[key])))
             except (TypeError, ValueError):
                 pass
-    for key in ("HBACK", "PMAX", "PRET", "PITCH", "SKEW"):
+    for key in ("HBACK", "PMAX", "PRET", "PITCH", "SKEW", "SHZ"):
         if key in raw:
             try:
                 val = float(raw[key])
@@ -205,6 +242,7 @@ class DeviceController:
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
                           z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=0,
                           motor_pid=dict(DEFAULT_MOTOR_PID), motor_pid_seq=0,
+                          motor_drv=dict(DEFAULT_MOTOR_DRV), motor_drv_seq=0,
                           inhibited=False, busy=False, progress=0, upgrade_done=False,
                           sleeping=False, local_maintenance_lock=False)
         self.log = deque(maxlen=300)
@@ -321,6 +359,8 @@ class DeviceController:
                     self._message(f"已到达工作台最大行程边界（{detail or 'LIMIT'}），已保护停机")
             elif code == "ORIGIN_CLEARED":
                 self._message("已清除 XYZ 原点标定与防越界限位")
+            elif code == "MDRV_REHOME_REQ":
+                self._message("XY 驱动细分已切换，原点标定已自动清除，请重新执行一键回零校准")
             elif code == "Z_HOME_START":
                 self._message(f"正在执行 Z 轴向上碰撞回零（{detail or '0x9A'}）…")
             elif code == "Z_HOME_DONE":
@@ -628,8 +668,8 @@ class DeviceController:
         except (TypeError, ValueError):
             self._message("PID 参数数值无效")
             return False
-        if not (1000 <= kp_i <= 200000 and 0 <= ki_i <= 10000 and 1000 <= kd_i <= 200000):
-            self._message("PID 参数超出安全范围（Kp/Kd: 1000..200000, Ki: 0..10000）")
+        if not (1000 <= kp_i <= 200000 and 0 <= ki_i <= 10000 and 0 <= kd_i <= 200000):
+            self._message("PID 参数超出安全范围（Kp: 1000..200000, Ki: 0..10000, Kd: 0..200000）")
             return False
         tgt = str(target or "XY").upper()
         if tgt not in ("XY", "1", "2"):
@@ -648,6 +688,83 @@ class DeviceController:
                 self._message("电机运动中，无法修改 PID 参数")
                 return False
             self.pending = (cmd, self.clock())
+            self.wake_evt.set()
+            return True
+
+    def query_motor_drv(self):
+        """查询 XY 双电机驱动诊断配置（0x42 + 0x1F）。"""
+        with self.lock:
+            if (self.state["connection"] != "ready" or self.state["busy"] or self.state["sleeping"]
+                    or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE):
+                self._message("当前不可读取电机驱动诊断信息")
+                return False
+            if self.state["info"].get("MDRV") != "1":
+                self._message("当前 STM32 固件不支持 MDRV 驱动诊断，请先升级固件")
+                return False
+            if self.state["telemetry"].get("STATE") != "IDLE":
+                self._message("电机运动中，无法读取驱动诊断信息")
+                return False
+            if self.pending is not None or self.urgent is not None:
+                self._message("上一条指令尚未完成")
+                return False
+            self.pending = ("MDRV", self.clock())
+            self.wake_evt.set()
+            return True
+
+    def set_motor_microstep(self, mstep, save=False):
+        """同步修改 XY 双电机细分数（支持 8/16/32/64/128，固件改后自动清原点）。"""
+        try:
+            ms_i = int(round(float(mstep)))
+        except (TypeError, ValueError):
+            self._message("细分数无效")
+            return False
+        if ms_i not in (8, 16, 32, 64, 128):
+            self._message("仅支持 8 / 16 / 32 / 64 / 128 细分")
+            return False
+        save_i = 1 if save else 0
+        cmd = f"MDRV=MS={ms_i},SAVE={save_i}"
+        with self.lock:
+            if not self._can_control() or self.hold or self.urgent:
+                self._message("当前不可修改电机细分，或上一条指令尚未完成")
+                return False
+            if self.state["info"].get("MDRV") != "1":
+                self._message("当前 STM32 固件不支持 MDRV 细分切换，请先升级固件")
+                return False
+            if self.state["telemetry"].get("STATE") != "IDLE":
+                self._message("电机运动中，无法修改细分数")
+                return False
+            self.pending = (cmd, self.clock())
+            self.wake_evt.set()
+            return True
+
+    def set_motor_loop_mode(self, closed, open_ma=None, save=False):
+        """切换 XY 双电机开环/闭环模式（默认 SAVE=0 仅 RAM，断电自动恢复闭环）。"""
+        mode_str = "CLOSED" if closed else "OPEN"
+        parts = [f"MODE={mode_str}"]
+        if open_ma is not None:
+            try:
+                oma_i = int(round(float(open_ma)))
+            except (TypeError, ValueError):
+                self._message("开环电流数值无效")
+                return False
+            if not 400 <= oma_i <= 1800:
+                self._message("开环电流超出安全范围（400..1800 mA）")
+                return False
+            parts.append(f"OMA={oma_i}")
+        parts.append(f"SAVE={1 if save else 0}")
+        cmd = "MDRV=" + ",".join(parts)
+        with self.lock:
+            if not self._can_control() or self.hold or self.urgent:
+                self._message("当前不可切换电机开闭环模式，或上一条指令尚未完成")
+                return False
+            if self.state["info"].get("MDRV") != "1":
+                self._message("当前 STM32 固件不支持 MDRV 模式切换，请先升级固件")
+                return False
+            if self.state["telemetry"].get("STATE") != "IDLE":
+                self._message("电机运动中，无法切换开闭环模式")
+                return False
+            self.pending = (cmd, self.clock())
+            self.wake_evt.set()
             return True
 
     def enable(self, value):
@@ -1256,6 +1373,30 @@ class DeviceController:
                             )
                         else:
                             self._message("XY 电机位置环 PID 已更新并回读确认")
+                    elif pending[0] == "MDRV" or pending[0].startswith("MDRV="):
+                        parsed_drv = parse_motor_drv_fields(fields(reply[3:]) if reply and len(reply) > 3 else {},
+                                                            self.state.get("motor_drv"))
+                        with self.lock:
+                            self.state["motor_drv"] = parsed_drv
+                            self.state["motor_drv_seq"] = self.state.get("motor_drv_seq", 0) + 1
+                            mp_cur = dict(self.state.get("motor_pid") or DEFAULT_MOTOR_PID)
+                            if parsed_drv.get("M1CV"):
+                                mp_cur["M1MS"] = parsed_drv["M1MS"]
+                            if parsed_drv.get("M2CV"):
+                                mp_cur["M2MS"] = parsed_drv["M2MS"]
+                            self.state["motor_pid"] = mp_cur
+                        if pending[0] == "MDRV":
+                            self._message(
+                                f"已读取 XY 驱动诊断（M1:{parsed_drv['M1MS']}细分/PM={parsed_drv['M1PM']}, "
+                                f"M2:{parsed_drv['M2MS']}细分/PM={parsed_drv['M2PM']}）"
+                            )
+                        elif "MS=" in pending[0]:
+                            self._message(
+                                f"XY 细分已同步为 {parsed_drv['M1MS']}/{parsed_drv['M2MS']}，原点已清除，请重新一键回零"
+                            )
+                        else:
+                            m1_mode = "闭环FOC" if parsed_drv.get("M1PM") == 2 else ("开环" if parsed_drv.get("M1PM") == 1 else str(parsed_drv.get("M1PM")))
+                            self._message(f"XY 电机环路模式已切换并回读确认（当前：{m1_mode}）")
                     else:
                         self._message("操作已应答")
             finally:

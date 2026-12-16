@@ -33,6 +33,10 @@ class Port:
         self.drop = 0
         self.reject = False
         self.fragment = 13
+        self.drv_ms = 16
+        self.drv_pm = 2
+        self.drv_oma = 1000
+        self.pid_vals = (18000, 10, 18000)
 
     @property
     def in_waiting(self):
@@ -59,11 +63,34 @@ class Port:
         if command == "HELLO":
             extra = ",PROTO=3,WINDOW=1"
         elif command == "INFO":
-            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0,SKEW=1,MPID=1"
+            extra = ",HW=STM32F407VE,USB=1,FW=3.0.0,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=12.0,SKEW=1,MPID=1,MDRV=1,SHZ=1"
         elif command == "Z_CFG" or command.startswith("Z_CFG="):
-            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1,SKEW=0.0280"
+            extra = ",HRPM=45,HMA=347,HMS=15,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=223,PMS=1,PMAX=180.0,PRET=3.0,XYMA=955,XYMS=63,PITCH=12.0,NVM=1,SKEW=0.0280,SHZ=14.0"
         elif command == "MPID" or command.startswith("MPID="):
-            extra = ",M1MS=64,M2MS=64,M1V=1,M1KP=30000,M1KI=50,M1KD=45000,M2V=1,M2KP=30000,M2KI=50,M2KD=45000"
+            if command.startswith("MPID="):
+                kv = dict(tok.split("=", 1) for tok in command[5:].split(",") if "=" in tok)
+                self.pid_vals = (
+                    int(kv.get("KP", self.pid_vals[0])),
+                    int(kv.get("KI", self.pid_vals[1])),
+                    int(kv.get("KD", self.pid_vals[2])),
+                )
+            kp, ki, kd = self.pid_vals
+            extra = f",M1MS={self.drv_ms},M2MS={self.drv_ms},M1V=1,M1KP={kp},M1KI={ki},M1KD={kd},M2V=1,M2KP={kp},M2KI={ki},M2KD={kd}"
+        elif command == "MDRV" or command.startswith("MDRV="):
+            if command.startswith("MDRV="):
+                kv = dict(tok.split("=", 1) for tok in command[5:].split(",") if "=" in tok)
+                if "MS" in kv:
+                    self.drv_ms = int(kv["MS"])
+                if "OMA" in kv:
+                    self.drv_oma = int(kv["OMA"])
+                if kv.get("MODE") == "OPEN":
+                    self.drv_pm = 1
+                elif kv.get("MODE") == "CLOSED":
+                    self.drv_pm = 2
+            extra = (
+                f",M1CV=1,M1FW=125,M1HW=111,M1PM={self.drv_pm},M1MS={self.drv_ms},M1IP=1,M1OM={self.drv_oma},M1LM=2000,M1PW=8,"
+                f"M2CV=1,M2FW=125,M2HW=111,M2PM={self.drv_pm},M2MS={self.drv_ms},M2IP=1,M2OM={self.drv_oma},M2LM=2000,M2PW=8"
+            )
         op = command.split("=", 1)[0]
         self.data += frame(f"ACK,{seq},{op}{extra}")
         self.data += frame("TEL,X=10,Y=20,ZT=0,ZM=0.0,EN=1,ORG=1,XH=1,YH=1,XL=0,YL=0,STATE=IDLE,ZS=IDLE,ZH=0,ZC=345,ZP=NA,M1C=120,M2C=115,LASER=0,FAN=0,RGB=AUTO-1E9E6E-90-NONE,TEMP=24.6")
@@ -181,7 +208,7 @@ class ControllerTests(unittest.TestCase):
         self.controller._update(connection="ready",
                                 info={"LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
                                       "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0",
-                                      "SKEW": "1", "MPID": "1"},
+                                      "SKEW": "1", "MPID": "1", "MDRV": "1", "SHZ": "1"},
                                 telemetry={"ORG": "1", "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                            "STATE": "IDLE", "ZS": "IDLE", "ZM": "0.0", "ZH": "0",
                                            "ZC": "345", "ZP": "NA", "M1C": "120", "M2C": "115",
@@ -521,12 +548,15 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(snap["z_config"]["NVM"], 1)
         self.assertEqual(snap["z_config"]["PRET"], 3.0)
         self.assertAlmostEqual(snap["z_config"]["SKEW"], 0.0280, places=4)
-        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17, SKEW=0.028))
+        self.assertAlmostEqual(snap["z_config"]["SHZ"], 14.0, places=1)
+        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17, SKEW=0.028, SHZ=14.5))
         self.controller._cycle()
-        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17,SKEW=0.0280")
+        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17,SKEW=0.0280,SHZ=14.5")
         self.assertFalse(self.controller.set_z_config(SKEW=0.15))
         self.assertFalse(self.controller.set_z_config(SKEW=-0.12))
-        # 验证对角线换算公式与 MPID 读写
+        self.assertFalse(self.controller.set_z_config(SHZ=4.9))
+        self.assertFalse(self.controller.set_z_config(SHZ=30.5))
+        # 验证对角线换算公式与 MPID 读写（含 Kd=0 低微分测试）
         from mt_laser_device.controller import calc_skew_from_diagonals
         sk_sq, deg_sq = calc_skew_from_diagonals(138.22, 142.00)
         self.assertAlmostEqual(sk_sq, 0.0270, places=3)
@@ -534,10 +564,11 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(self.controller.query_motor_pid())
         self.controller._cycle()
         self.assertEqual(last_cmd(), "MPID")
-        self.assertEqual(self.controller.snapshot()["motor_pid"]["M1KP"], 30000)
-        self.assertTrue(self.controller.set_motor_pid(30000, 50, 45000, save=False, target="XY"))
+        self.assertEqual(self.controller.snapshot()["motor_pid"]["M1KP"], 18000)
+        self.assertTrue(self.controller.set_motor_pid(10000, 5, 0, save=False, target="XY"))
         self.controller._cycle()
-        self.assertEqual(last_cmd(), "MPID=KP=30000,KI=50,KD=45000,SAVE=0,M=XY")
+        self.assertEqual(last_cmd(), "MPID=KP=10000,KI=5,KD=0,SAVE=0,M=XY")
+        self.assertEqual(self.controller.snapshot()["motor_pid"]["M1KD"], 0)
         self.assertFalse(self.controller.set_motor_pid(500, 50, 45000))
         self.assertFalse(self.controller.set_z_config(HMA=49))
         self.assertFalse(self.controller.set_z_config(HMA=1001))
@@ -597,6 +628,55 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.controller.home_z())
         self.assertFalse(self.controller.probe_z())
         self.assertFalse(self.controller.query_z_config())
+
+    def test_motor_drv_diagnostics_microstep_and_loop_mode(self):
+        last_cmd = lambda: ",".join(p.decode_text(self.port.writes[-1])[2:])
+        # 1. 查询 0x42 + 0x1F 诊断快照
+        self.assertTrue(self.controller.query_motor_drv())
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "MDRV")
+        snap = self.controller.snapshot()
+        md = snap["motor_drv"]
+        self.assertEqual(md["M1CV"], 1)
+        self.assertEqual(md["M1FW"], 125)
+        self.assertEqual(md["M1HW"], 111)
+        self.assertEqual(md["M1PM"], 2)
+        self.assertEqual(md["M1MS"], 16)
+        self.assertEqual(md["M1IP"], 1)
+        self.assertEqual(md["M1OM"], 1000)
+        self.assertEqual(md["M1LM"], 2000)
+        self.assertEqual(md["M1PW"], 8)
+        # 2. 同步切换细分为 32 并联动更新 motor_pid 中的 M1MS/M2MS；非法细分拒绝
+        self.assertFalse(self.controller.set_motor_microstep(24))
+        self.assertTrue(self.controller.set_motor_microstep(32, save=False))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "MDRV=MS=32,SAVE=0")
+        snap = self.controller.snapshot()
+        self.assertEqual(snap["motor_drv"]["M1MS"], 32)
+        self.assertEqual(snap["motor_pid"]["M1MS"], 32)
+        self.assertEqual(snap["motor_pid"]["M2MS"], 32)
+        self.controller._frame(["EVT", "MDRV_REHOME_REQ", "MS=32"])
+        self.assertIn("重新执行一键回零", self.controller.snapshot()["message"])
+        # 3. 临时切开环测试 (SAVE=0, 1000 mA) 与恢复闭环 FOC
+        self.assertFalse(self.controller.set_motor_loop_mode(False, open_ma=300))
+        self.assertTrue(self.controller.set_motor_loop_mode(False, open_ma=1000, save=False))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "MDRV=MODE=OPEN,OMA=1000,SAVE=0")
+        self.assertEqual(self.controller.snapshot()["motor_drv"]["M1PM"], 1)
+        self.assertTrue(self.controller.set_motor_loop_mode(True, save=False))
+        self.controller._cycle()
+        self.assertEqual(last_cmd(), "MDRV=MODE=CLOSED,SAVE=0")
+        self.assertEqual(self.controller.snapshot()["motor_drv"]["M1PM"], 2)
+        # 4. 非空闲或旧固件 (MDRV!=1) 必须拒绝
+        self.controller.state["telemetry"]["STATE"] = "GOTO"
+        self.assertFalse(self.controller.query_motor_drv())
+        self.assertFalse(self.controller.set_motor_microstep(64))
+        self.assertFalse(self.controller.set_motor_loop_mode(False, open_ma=1000))
+        self.controller.state["telemetry"]["STATE"] = "IDLE"
+        self.controller._update(info={"HW": "STM32F407VE", "MPID": "1", "MDRV": "0"})
+        self.assertFalse(self.controller.query_motor_drv())
+        self.assertFalse(self.controller.set_motor_microstep(32))
+        self.assertFalse(self.controller.set_motor_loop_mode(True))
 
 
 if __name__ == "__main__":

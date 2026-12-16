@@ -137,6 +137,8 @@ uint8_t PrintControl_IsExecuting(void);
 uint8_t PrintControl_IsSingleShotMoving(void);
 uint8_t PrintControl_IsPollingFlags(void);
 PrintResult_t PrintControl_SetMinPower(uint16_t min_power_permille);
+void  PrintControl_SetShaperFreqHz(float hz);
+float PrintControl_GetShaperFreqHz(void);
 void PrintControl_NotifyFault(PrintFaultCode_t fault, const char *detail);
 const char *PrintControl_StateName(PrintState_t state);
 const char *PrintControl_FaultName(PrintFaultCode_t fault);

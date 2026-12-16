@@ -144,6 +144,40 @@ typedef struct {
 } PrintCtx_t;
 
 static PrintCtx_t s_p;
+static float      s_shaper_hz = (1000.0f / PRINT_ZV_SHAPER_PERIOD_MS); /* 默认 10.0 Hz，独立于会话重置 */
+
+void PrintControl_SetShaperFreqHz(float hz)
+{
+    if (!isfinite(hz))
+    {
+        s_shaper_hz = 10.0f;
+        return;
+    }
+    if (hz < 5.0f)  hz = 5.0f;
+    if (hz > 30.0f) hz = 30.0f;
+    s_shaper_hz = hz;
+}
+
+float PrintControl_GetShaperFreqHz(void)
+{
+    return s_shaper_hz;
+}
+
+static float CalcShaperT0Ms(void)
+{
+    float hz = s_shaper_hz;
+    if (!isfinite(hz) || (hz < 5.0f)) hz = 5.0f;
+    if (hz > 30.0f) hz = 30.0f;
+    return 1000.0f / hz;
+}
+
+static uint32_t CalcAdaptiveYSettleMs(void)
+{
+    float t0 = CalcShaperT0Ms();
+    if (t0 < 40.0f)  t0 = 40.0f;
+    if (t0 > 140.0f) t0 = 140.0f;
+    return (uint32_t)(t0 + 0.5f);
+}
 
 /* ======================== 内部钩子转发与曲线数学 ======================== */
 
@@ -714,10 +748,11 @@ static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
     {
         return 0U;
     }
+    uint32_t y_settle_ms = CalcAdaptiveYSettleMs();
     if (s_p.prev_was_laser_on == 0U)
     {
         return (s_p.prev_abs_dy_mm >= PRINT_RAPID_Y_SETTLE_TH_MM)
-                   ? PRINT_RAPID_Y_SETTLE_MS
+                   ? y_settle_ms
                    : PRINT_RAPID_SETTLE_MS;
     }
     float dot = (s_p.prev_ux * next_blk->ux) + (s_p.prev_uy * next_blk->uy);
@@ -726,7 +761,7 @@ static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
         if ((s_p.prev_abs_dy_mm >= PRINT_RAPID_Y_SETTLE_TH_MM) &&
             (s_p.prev_abs_vy_mms >= PRINT_CORNER_Y_DAMP_V_MMS))
         {
-            return PRINT_RAPID_Y_SETTLE_MS;
+            return y_settle_ms;
         }
         return PRINT_CORNER_SETTLE_MS;
     }
@@ -734,9 +769,9 @@ static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
 }
 
 /* 连续时间 ZV 零振动斜坡整形（借鉴 Klipper Input Shaper 底层 Sinc 传递零点定理）：
- *   - 令加减速斜坡时长 t_acc = (256 - acc) * 0.05 * dom_rpm 精确贴合实测 Y 主共振周期 T0 = 100 ms，
- *     使斜坡前后半段激发的 10 Hz 振铃 180° 反相抵消 (sin(pi * f0 * t_acc) = 0)，彻底避开 t_acc≈50 ms 的最大激振峰；
- *   - 低速段（<22 RPM）动能极微保持敏捷响应，中高速含 Y 或 >=40 RPM 水平段启用 ZV 整形并限制加速占比防短段过慢。
+ *   - 按可调共振频率 s_shaper_hz (默认 10.0 Hz, 范围 5.0..30.0 Hz) 动态计算 T0 = 1000 / f0 (ms)，
+ *     令加减速斜坡时长 t_acc = (256 - acc) * 0.05 * dom_rpm 精确贴合 T0，使前后半段振铃 180° 反相抵消；
+ *   - 低速段（<22 RPM）动能极微保持敏捷响应，>=22 RPM 雕刻与含 Y 空移启用动态 ZV 整形并避开半周期禁区。
  */
 static uint8_t SelectZvShapedCurveAcc(float motor_dist_mm, uint16_t dom_rpm,
                                       uint8_t is_rapid, uint8_t has_y)
@@ -746,23 +781,24 @@ static uint8_t SelectZvShapedCurveAcc(float motor_dist_mm, uint16_t dom_rpm,
         return (is_rapid != 0U) ? PRINT_RAPID_CURVE_ACC : PRINT_VEC_CURVE_ACC;
     }
 
+    float t0_ms = CalcShaperT0Ms();
+
     if (is_rapid != 0U)
     {
         if (has_y == 0U)
         {
             return PRINT_RAPID_CURVE_ACC;
         }
-        /* 含 Y 空移：按 T0=100 ms 动态求解 ZV 零振 acc，钳位在 [200, 232] */
-        float delta_f = PRINT_ZV_SHAPER_PERIOD_MS / (0.05f * (float)dom_rpm);
+        /* 含 Y 空移：按实时 T0 动态求解 ZV 零振 acc，钳位在 [180, 238] */
+        float delta_f = t0_ms / (0.05f * (float)dom_rpm);
         int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
-        if (acc < 200) acc = 200;
-        if (acc > 232) acc = 232;
+        if (acc < 180) acc = 180;
+        if (acc > 238) acc = 238;
         return (uint8_t)acc;
     }
 
     /* 雕刻段：低速段 (<22 RPM ≈ 14.7 mm/s) 动能极低、实测零波浪，保持 232 敏捷起步；
-     * >=22 RPM（覆盖 20/30/40 mm/s 全部中高档，彻底消除 20 mm/s 固定 acc=232 时 t_acc=36 ms
-     * 恰好踩中 14.2 Hz 半周期共振峰的波浪）统一启用连续时间 ZV 零振动斜坡整形。
+     * >=22 RPM（覆盖 20/30/40 mm/s 全部中高档）统一启用动态连续时间 ZV 零振动斜坡整形。
      */
     if (dom_rpm < 22U)
     {
@@ -771,25 +807,27 @@ static uint8_t SelectZvShapedCurveAcc(float motor_dist_mm, uint16_t dom_rpm,
 
     {
         float v_mm_ms   = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
-        float t_target  = PRINT_ZV_SHAPER_PERIOD_MS; /* 100.0 ms = 1.0 * T0 零点 */
-        /* 极短雕刻段 (< 5 mm) 防止加减速占满全段，适当收紧但不落入 32..62 ms 半周期共振峰 */
+        float t_target  = t0_ms; /* 1.0 * T0 零点 */
+        /* 极短雕刻段防止加减速占满全段，适当收紧但不落入 [0.30, 0.62]*T0 半周期共振峰 */
         if (motor_dist_mm > 0.1f)
         {
             float t_cap = (0.76f * motor_dist_mm) / v_mm_ms; /* d_acc <= 0.38 * L */
             if (t_cap < t_target)
             {
                 t_target = t_cap;
-                if ((t_target > 30.0f) && (t_target < 62.0f))
+                float lo_forbid = 0.30f * t0_ms;
+                float hi_forbid = 0.62f * t0_ms;
+                if ((t_target > lo_forbid) && (t_target < hi_forbid))
                 {
-                    t_target = 30.0f;
+                    t_target = lo_forbid;
                 }
             }
         }
         if (t_target < 20.0f) t_target = 20.0f;
         float delta_f = t_target / (0.05f * (float)dom_rpm);
         int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
-        if (acc < 180) acc = 180;
-        if (acc > 240) acc = 240;
+        if (acc < 150) acc = 150;
+        if (acc > 244) acc = 244;
         return (uint8_t)acc;
     }
 }

@@ -19,6 +19,7 @@ extern "C" {
 #define EMM_CMD_ERROR_REPLY         0x00U
 #define EMM_CMD_CLEAR_POS           0x0AU
 #define EMM_CMD_CLEAR_STALL         0x0EU
+#define EMM_CMD_READ_VERSION        0x1FU
 #define EMM_CMD_READ_PID            0x21U
 #define EMM_CMD_READ_ORIGIN_CFG     0x22U
 #define EMM_CMD_READ_PHASE_CUR      0x27U
@@ -27,8 +28,11 @@ extern "C" {
 #define EMM_CMD_READ_FLAGS          0x3AU
 #define EMM_CMD_READ_ORIGIN_FLAGS   0x3BU
 #define EMM_CMD_READ_CONFIG         0x42U
+#define EMM_CMD_MODIFY_OPEN_CUR     0x44U
+#define EMM_CMD_SWITCH_LOOP_MODE    0x46U
 #define EMM_CMD_MODIFY_PID          0x4AU
 #define EMM_CMD_MODIFY_ORIGIN_CFG   0x4CU
+#define EMM_CMD_MODIFY_MICROSTEP    0x84U
 #define EMM_CMD_TRIGGER_ORIGIN      0x9AU
 #define EMM_CMD_INTERRUPT_ORIGIN    0x9CU
 #define EMM_CMD_ENABLE_CTRL         0xF3U
@@ -54,7 +58,12 @@ extern "C" {
 #define EMM_STATUS_COND_NOT_MET     0xE2U
 #define EMM_STATUS_BAD_FORMAT       0xEEU
 
+/* 开环/闭环控制模式（0x46 0x69） */
+#define EMM_LOOP_MODE_OPEN          0x01U
+#define EMM_LOOP_MODE_CLOSED        0x02U
+
 /* 固定长度定义 */
+#define EMM_VERSION_RESP_LEN        5U
 #define EMM_PHASE_CUR_RESP_LEN      5U
 #define EMM_SPEED_RESP_LEN          6U
 #define EMM_POS_RESP_LEN            8U
@@ -79,6 +88,10 @@ uint16_t EmmProto_PackReadPhaseCurrent(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadSpeed(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadPos(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackReadConfig(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackReadVersion(uint8_t *out_buf, uint8_t addr);
+uint16_t EmmProto_PackModifyOpenCurrent(uint8_t *out_buf, uint8_t addr, uint8_t save_flash, uint16_t current_ma);
+uint16_t EmmProto_PackSwitchLoopMode(uint8_t *out_buf, uint8_t addr, uint8_t save_flash, uint8_t mode);
+uint16_t EmmProto_PackModifyMicrostep(uint8_t *out_buf, uint8_t addr, uint8_t save_flash, uint8_t mstep_byte);
 uint16_t EmmProto_PackReadPid(uint8_t *out_buf, uint8_t addr);
 uint16_t EmmProto_PackModifyPid(uint8_t *out_buf, uint8_t addr, uint8_t save_flash,
                                 uint32_t kp, uint32_t ki, uint32_t kd);

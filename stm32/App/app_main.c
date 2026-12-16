@@ -87,6 +87,10 @@ void App_Init(void)
     (void)Emm42Motor_ReadPid(MOTOR_2);
     HAL_Delay(15U);
     Emm42Motor_ProcessAllRx(HAL_GetTick());
+    (void)Emm42Motor_ReadVersion(MOTOR_1);
+    (void)Emm42Motor_ReadVersion(MOTOR_2);
+    HAL_Delay(15U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
 
     s_usb_ready = 0U;
 }

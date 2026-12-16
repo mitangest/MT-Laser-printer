@@ -216,6 +216,7 @@ static void reset_env(void)
         .set_laser_isr      = stub_set_laser_isr
     };
     PrintControl_SetHooks(&hooks);
+    PrintControl_SetShaperFreqHz(10.0f);
     PrintControl_Init();
 }
 
@@ -643,6 +644,38 @@ int main(void)
     assert(st.state == PRINT_STATE_COMPLETED && g_curve_rec_cnt == 1U);
     assert(g_curve_rpms[0] == 30U && g_curve_accs[0] >= 187U && g_curve_accs[0] <= 192U);
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 20mm/s), Y-corner 100ms damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 11. 可调共振频率 SHZ（15.0 Hz -> T0=66.7 ms）动态重算 ZV acc 与自适应 Y 阻尼稳态窗 */
+    reset_env();
+    PrintControl_SetShaperFreqHz(3.0f);
+    assert(fabsf(PrintControl_GetShaperFreqHz() - 5.0f) < 0.01f);
+    PrintControl_SetShaperFreqHz(50.0f);
+    assert(fabsf(PrintControl_GetShaperFreqHz() - 30.0f) < 0.01f);
+    PrintControl_SetShaperFreqHz(15.0f);
+    assert(fabsf(PrintControl_GetShaperFreqHz() - 15.0f) < 0.01f);
+    PrintJob_t job_shz = { .job_id = 72U, .total_segments = 2U };
+    assert(PrintControl_Begin(&job_shz) == PRINT_RESULT_OK);
+    PrintSegment_t s_y = make_seg(72U, 1U, 0, 10000, 0, 40000U, 0U, 1U);
+    PrintSegment_t s_x = make_seg(72U, 2U, 20000, 10000, 0, 40000U, 600U, 1U);
+    assert(PrintControl_Submit(&s_y) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&s_x) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(72U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(72U) == PRINT_RESULT_OK);
+    now = 9000U;
+    uint32_t sy_done_ms = 0U, sx_on_ms = 0U;
+    for (unsigned step = 0U; step < 250U; step++)
+    {
+        tick_10ms_with_isr(&now, 1U);
+        PrintControl_GetStatus(&st);
+        if ((st.completed_segment_id == 1U) && (sy_done_ms == 0U)) sy_done_ms = now;
+        if ((st.completed_segment_id == 1U) && (g_laser_permille > 0U) && (sx_on_ms == 0U)) sx_on_ms = now;
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED && g_curve_rec_cnt == 2U);
+    /* 15.0 Hz -> T0=66.7 ms；40 mm/s (60 RPM) 的 ZV acc ≈ 256 - 66.7/3.0 ≈ 234（高于 10 Hz 的 223） */
+    assert(g_curve_accs[1] >= 232U && g_curve_accs[1] <= 236U);
+    /* Y 阻尼稳态窗随 T0 自适应缩短至 ~67 ms（10 ms 步长下落在 60..90 ms） */
+    assert(sy_done_ms > 0U && sx_on_ms >= sy_done_ms + 60U && sx_on_ms <= sy_done_ms + 90U);
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 20mm/s & dynamic SHZ), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }

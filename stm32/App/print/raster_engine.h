@@ -99,6 +99,8 @@ typedef struct
 /* 生命周期与会话流控 */
 void RasterEngine_Init(void);
 void RasterEngine_SetHooks(const RasterHooks_t *hooks);
+void  RasterEngine_SetShaperFreqHz(float hz);
+float RasterEngine_GetShaperFreqHz(void);
 PrintResult_t RasterEngine_Begin(const RasterSessionCfg_t *cfg);
 PrintResult_t RasterEngine_SubmitRow(const RasterRowHeader_t *hdr, const char *hex_data,
                                      uint8_t *out_row_done, uint16_t *out_received_px);

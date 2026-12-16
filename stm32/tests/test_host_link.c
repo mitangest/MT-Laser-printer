@@ -28,7 +28,9 @@ static uint8_t  nvm_valid_flag, sim_over_temp, allow_ota_reset;
 static jmp_buf  ota_jmp;
 static XYOvercurrentConfig_t xy_oc_cfg = {
     .oc_ma = XY_OC_DEFAULT_MA,
-    .oc_ms = XY_OC_DEFAULT_MS
+    .oc_ms = XY_OC_DEFAULT_MS,
+    .skew_e5 = XY_SKEW_DEFAULT_E5,
+    .shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10
 };
 static ZCurrentConfig_t z_cfg = {
     .home_rpm = Z_HOME_DEFAULT_RPM,
@@ -155,7 +157,8 @@ void Motion_GetXYOvercurrentConfig(XYOvercurrentConfig_t *out_cfg) { if (out_cfg
 uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg) {
     return (cfg && cfg->oc_ma >= XY_OC_MIN_MA && cfg->oc_ma <= XY_OC_MAX_MA &&
             cfg->oc_ms >= XY_OC_MIN_MS && cfg->oc_ms <= XY_OC_MAX_MS &&
-            cfg->skew_e5 >= XY_SKEW_MIN_E5 && cfg->skew_e5 <= XY_SKEW_MAX_E5) ? 1U : 0U;
+            cfg->skew_e5 >= XY_SKEW_MIN_E5 && cfg->skew_e5 <= XY_SKEW_MAX_E5 &&
+            cfg->shaper_hz_x10 >= XY_SHAPER_HZ_MIN_X10 && cfg->shaper_hz_x10 <= XY_SHAPER_HZ_MAX_X10) ? 1U : 0U;
 }
 HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg) {
     if (!Motion_ValidateXYOvercurrentConfig(cfg)) return HAL_ERROR;
@@ -181,6 +184,42 @@ HAL_StatusTypeDef Motion_SetXYPid(uint8_t mask, uint8_t save_flash,
     if (mask & 1U) { stub_pid.m1_kp = kp; stub_pid.m1_ki = ki; stub_pid.m1_kd = kd; }
     if (mask & 2U) { stub_pid.m2_kp = kp; stub_pid.m2_ki = ki; stub_pid.m2_kd = kd; }
     if (out) *out = stub_pid;
+    return HAL_OK;
+}
+static MotorDrvSnapshot_t stub_drv = {
+    .m1_cfg_valid = 1U, .m1_ver_valid = 1U, .m1_fw_ver = 0x7DU, .m1_hw_ver = 0x6FU,
+    .m1_pul_mode = 2U, .m1_microsteps = 16U, .m1_mstep_interp = 1U,
+    .m1_open_ma = 1000U, .m1_limit_ma = 2000U, .m1_pos_win_ddeg = 8U,
+    .m2_cfg_valid = 1U, .m2_ver_valid = 1U, .m2_fw_ver = 0x7DU, .m2_hw_ver = 0x6FU,
+    .m2_pul_mode = 2U, .m2_microsteps = 16U, .m2_mstep_interp = 1U,
+    .m2_open_ma = 1000U, .m2_limit_ma = 2000U, .m2_pos_win_ddeg = 8U
+};
+static uint8_t stub_drv_last_save = 0U;
+HAL_StatusTypeDef Motion_ReadXYDrvConfig(MotorDrvSnapshot_t *out) {
+    if (!out) return HAL_ERROR;
+    *out = stub_drv;
+    return HAL_OK;
+}
+HAL_StatusTypeDef Motion_SetXYMicrostep(uint16_t mstep, uint8_t save_flash, MotorDrvSnapshot_t *out) {
+    if ((mstep != 8U) && (mstep != 16U) && (mstep != 32U) && (mstep != 64U) && (mstep != 128U)) return HAL_ERROR;
+    stub_drv_last_save = save_flash;
+    stub_drv.m1_microsteps = mstep;
+    stub_drv.m2_microsteps = mstep;
+    stub_pid.m1_microsteps = mstep;
+    stub_pid.m2_microsteps = mstep;
+    if (out) *out = stub_drv;
+    return HAL_OK;
+}
+HAL_StatusTypeDef Motion_SetXYLoopMode(uint8_t mode_closed, uint16_t open_ma, uint8_t save_flash, MotorDrvSnapshot_t *out) {
+    if ((open_ma != 0U) && ((open_ma < 400U) || (open_ma > 1800U))) return HAL_ERROR;
+    stub_drv_last_save = save_flash;
+    stub_drv.m1_pul_mode = mode_closed ? 2U : 1U;
+    stub_drv.m2_pul_mode = mode_closed ? 2U : 1U;
+    if (!mode_closed && open_ma > 0U) {
+        stub_drv.m1_open_ma = open_ma;
+        stub_drv.m2_open_ma = open_ma;
+    }
+    if (out) *out = stub_drv;
     return HAL_OK;
 }
 uint8_t AppNvm_HasValidRecord(void) { return nvm_valid_flag; }
@@ -271,7 +310,7 @@ int main(void) {
     /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
     PrintControl_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16"));
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1") && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -306,8 +345,8 @@ int main(void) {
     clear_output(); send_command(44,"Z_HOME"); assert(strstr(output,"ACK,44,Z_HOME,RPM=40,MA=300,MS=60") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
     clear_output(); send_command(45,"LASER=250"); assert(laser_duty==250);
     clear_output(); send_command(46,"Z_PROBE"); assert(strstr(output,"ACK,46,Z_PROBE,RPM=25,MA=250,MS=60,RET=2.0") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_PROBE);
-    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000"));
-    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199,SKEW=0.0280"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1,SKEW=0.0280") && nvm_save_calls==1);
+    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000,SHZ=10.0"));
+    clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199,SKEW=0.0280,SHZ=14.5"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1,SKEW=0.0280,SHZ=14.5") && xy_oc_cfg.shaper_hz_x10==145U && nvm_save_calls==1);
     clear_output(); send_command(49,"Z_CFG=HMA=1001"); assert(strstr(output,"NAK,49,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(50,"Z_CFG=XYMA=49"); assert(strstr(output,"NAK,50,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(51,"Z_CFG=XYMS=201"); assert(strstr(output,"NAK,51,Z_CFG,3,Z_CFG_RANGE"));
@@ -316,7 +355,7 @@ int main(void) {
     clear_output(); send_command(54,"Z_CFG=BADKEY=10"); assert(strstr(output,"NAK,54,Z_CFG,3,UNKNOWN_Z_KEY"));
     clear_output(); send_command(55,"Z_CFG=SKEW=-0.0150"); assert(strstr(output,"ACK,55,Z_CFG,") && strstr(output,"SKEW=-0.0150") && xy_oc_cfg.skew_e5==-1500);
     clear_output(); send_command(56,"MPID"); assert(strstr(output,"ACK,56,MPID,M1MS=64,M2MS=64,M1V=1,M1KP=62000,M1KI=100,M1KD=62000,M2V=1,M2KP=62000,M2KI=100,M2KD=62000"));
-    clear_output(); send_command(57,"MPID=KP=30000,KI=50,KD=45000,SAVE=0,M=XY"); assert(strstr(output,"ACK,57,MPID,") && strstr(output,"M1KP=30000,M1KI=50,M1KD=45000") && stub_pid_last_mask==3U && stub_pid_last_save==0U);
+    clear_output(); send_command(57,"MPID=KP=10000,KI=5,KD=0,SAVE=0,M=XY"); assert(strstr(output,"ACK,57,MPID,") && strstr(output,"M1KP=10000,M1KI=5,M1KD=0") && stub_pid_last_mask==3U && stub_pid_last_save==0U);
     clear_output(); send_command(58,"MPID=KP=500,KI=50,KD=45000"); assert(strstr(output,"NAK,58,MPID,3,MPID_RANGE"));
     clear_output(); send_command(59,"HOME=XYZ"); assert(strstr(output,"ACK,59,HOME,AXES=XYZ") && laser_duty==0 && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XYZ);
     clear_output(); send_command(60,"HOME"); assert(strstr(output,"ACK,60,HOME,AXES=XYZ") && last_motion.type==MOTION_CMD_HOME && last_motion.param_u8==HOME_AXES_XYZ);
@@ -397,6 +436,22 @@ int main(void) {
     clear_output(); send_command(27,"PRINT_ABORT");
     assert(strstr(output,"ACK,27,PRINT_ABORT,ST=ABORTED") && !RasterEngine_IsActive());
 
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_* & OTA abort passed");
+    /* MDRV 驱动诊断查询、细分切换、开/闭环模式切换与 SHZ 越界校验 */
+    clear_output(); send_command(28,"Z_CFG=SHZ=4.9"); assert(strstr(output,"NAK,28,Z_CFG,3,Z_CFG_RANGE"));
+    clear_output(); send_command(29,"Z_CFG=SHZ=30.5"); assert(strstr(output,"NAK,29,Z_CFG,3,Z_CFG_RANGE"));
+    clear_output(); send_command(30,"MDRV");
+    assert(strstr(output,"ACK,30,MDRV,M1CV=1,M1FW=125,M1HW=111,M1PM=2,M1MS=16,M1IP=1,M1OM=1000,M1LM=2000,M1PW=8,M2CV=1") && strlen(output) < HOST_FRAME_CAPACITY);
+    clear_output(); send_command(31,"MDRV=MS=32,SAVE=0");
+    assert(strstr(output,"ACK,31,MDRV,") && strstr(output,"M1MS=32") && strstr(output,"M2MS=32") && stub_drv_last_save==0U);
+    clear_output(); send_command(32,"MDRV=MS=24");
+    assert(strstr(output,"NAK,32,MDRV,3,MDRV_RANGE"));
+    clear_output(); send_command(33,"MDRV=MODE=OPEN,OMA=1000,SAVE=0");
+    assert(strstr(output,"ACK,33,MDRV,") && strstr(output,"M1PM=1") && strstr(output,"M1OM=1000") && strstr(output,"M2PM=1") && stub_drv_last_save==0U);
+    clear_output(); send_command(34,"MDRV=MODE=OPEN,OMA=300");
+    assert(strstr(output,"NAK,34,MDRV,3,MDRV_RANGE"));
+    clear_output(); send_command(35,"MDRV=MODE=CLOSED,SAVE=0");
+    assert(strstr(output,"ACK,35,MDRV,") && strstr(output,"M1PM=2") && strstr(output,"M2PM=2"));
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*/MDRV/SHZ & OTA abort passed");
     return 0;
 }

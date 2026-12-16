@@ -4,7 +4,7 @@ import threading
 import time
 from pathlib import Path
 from .controller import (
-    DeviceController, DEFAULT_Z_CONFIG, DEFAULT_MOTOR_PID,
+    DeviceController, DEFAULT_Z_CONFIG, DEFAULT_MOTOR_PID, DEFAULT_MOTOR_DRV,
     Z_CFG_INT_BOUNDS, Z_CFG_FLOAT_BOUNDS, Z_CFG_FLOAT_DECIMALS,
 )
 from .wifi import Network
@@ -75,7 +75,8 @@ class PreviewController(DeviceController):
                            "LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
                            "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0",
                            "PRINT": "1", "PQUEUE": "64", "PVER": "2", "AIM": "1",
-                           "RASTER": "1", "RQUEUE": "16", "SKEW": "1", "MPID": "1"},
+                           "RASTER": "1", "RQUEUE": "16", "SKEW": "1", "MPID": "1",
+                           "MDRV": "1", "SHZ": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.0", "ZM": "0.0", "ORG": "1",
                                 "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
@@ -85,6 +86,8 @@ class PreviewController(DeviceController):
                                 "TEMP": "24.6", "PR": "IDLE", "AIM": "0"},
                      z_config={**DEFAULT_Z_CONFIG, "NVM": 1}, z_config_seq=1,
                      motor_pid={**DEFAULT_MOTOR_PID, "M1V": 1, "M2V": 1}, motor_pid_seq=1,
+                     motor_drv={**DEFAULT_MOTOR_DRV, "M1CV": 1, "M2CV": 1,
+                                "M1FW": 125, "M1HW": 111, "M2FW": 125, "M2HW": 111}, motor_drv_seq=1,
                      telemetry_at=time.monotonic(), message="预览模式 · 不连接硬件")
 
     def _sync_preview_rgb(self):
@@ -227,7 +230,7 @@ class PreviewController(DeviceController):
 
     def set_motor_pid(self, kp, ki, kd, save=False, target="XY"):
         kp_i, ki_i, kd_i = int(round(float(kp))), int(round(float(ki))), int(round(float(kd)))
-        if not (1000 <= kp_i <= 200000 and 0 <= ki_i <= 10000 and 1000 <= kd_i <= 200000):
+        if not (1000 <= kp_i <= 200000 and 0 <= ki_i <= 10000 and 0 <= kd_i <= 200000):
             return False
         tgt = str(target or "XY").upper()
         with self.lock:
@@ -239,6 +242,48 @@ class PreviewController(DeviceController):
             self.state["motor_pid"] = mp
             self.state["motor_pid_seq"] = self.state.get("motor_pid_seq", 0) + 1
         self._message(f"预览操作：XY 电机 PID 已设为 {kp_i}/{ki_i}/{kd_i}" + ("（写入 Flash）" if save else "（临时生效）"))
+        return True
+
+    def query_motor_drv(self):
+        with self.lock:
+            self.state["motor_drv_seq"] = self.state.get("motor_drv_seq", 0) + 1
+        self._message("预览操作：已读取 XY 驱动诊断")
+        return True
+
+    def set_motor_microstep(self, mstep, save=False):
+        ms_i = int(round(float(mstep)))
+        if ms_i not in (8, 16, 32, 64, 128):
+            return False
+        with self.lock:
+            md = dict(self.state.get("motor_drv") or DEFAULT_MOTOR_DRV)
+            mp = dict(self.state.get("motor_pid") or DEFAULT_MOTOR_PID)
+            md["M1CV"], md["M2CV"] = 1, 1
+            md["M1MS"], md["M2MS"] = ms_i, ms_i
+            mp["M1MS"], mp["M2MS"] = ms_i, ms_i
+            self.state["motor_drv"] = md
+            self.state["motor_pid"] = mp
+            self.state["motor_drv_seq"] = self.state.get("motor_drv_seq", 0) + 1
+            self.state["telemetry"]["ORG"] = "0"
+            self.state["telemetry"]["XH"] = "0"
+            self.state["telemetry"]["YH"] = "0"
+        self._message(f"预览操作：XY 细分已设为 {ms_i}（原点已清除，请重新回零）")
+        return True
+
+    def set_motor_loop_mode(self, closed, open_ma=None, save=False):
+        if (not closed) and (open_ma is not None) and not (400 <= int(round(float(open_ma))) <= 1800):
+            return False
+        with self.lock:
+            md = dict(self.state.get("motor_drv") or DEFAULT_MOTOR_DRV)
+            md["M1CV"], md["M2CV"] = 1, 1
+            md["M1PM"] = 2 if closed else 1
+            md["M2PM"] = 2 if closed else 1
+            if (not closed) and (open_ma is not None):
+                oma_i = int(round(float(open_ma)))
+                md["M1OM"], md["M2OM"] = oma_i, oma_i
+            self.state["motor_drv"] = md
+            self.state["motor_drv_seq"] = self.state.get("motor_drv_seq", 0) + 1
+        mode_txt = "FOC 闭环" if closed else "开环测试"
+        self._message(f"预览操作：XY 电机已切换为 {mode_txt}")
         return True
 
     def set_fan(self, enabled):

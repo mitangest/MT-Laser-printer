@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 from .camera_view import CameraView
 from .controller import (
-    parse_rgb_telemetry, DEFAULT_Z_CONFIG, DEFAULT_MOTOR_PID,
+    parse_rgb_telemetry, DEFAULT_Z_CONFIG, DEFAULT_MOTOR_PID, DEFAULT_MOTOR_DRV,
     Z_CFG_FLOAT_DECIMALS, calc_skew_from_diagonals,
 )
 from .print_ui import MaterialHeightDialog, PrintPageWidget, RegionCalibDialog
@@ -549,81 +549,166 @@ class SkewCalibDialog(QDialog):
 
 
 class MotorPidDialog(QDialog):
-    """XY 双电机 Emm42 V5.0 细分核验与位置环 PID 弹性皮带阻尼调优弹窗。"""
+    """XY 双电机 Emm42 V5.0 位置环 PID 调优与驱动诊断（细分 / 开闭环）紧凑双页弹窗（适配 800×480）。"""
+
+    PUL_MODE_NAMES = {
+        0: "PUL_OFF(关闭)",
+        1: "OPEN(开环)",
+        2: "FOC(闭环)",
+        3: "ESI_RCO",
+    }
+
+    PID_PRESETS = [
+        ("42系出厂对齐 (18000/10/18000)", 18000, 10, 18000),
+        ("弹性皮带阻尼 (12000/5/15000)", 12000, 5, 15000),
+        ("柔和防自激 (8000/3/12000)", 8000, 3, 12000),
+        ("低微分降噪 (10000/5/8000)", 10000, 5, 8000),
+    ]
 
     def __init__(self, controller, parent=None):
         super().__init__(parent)
         self.controller = controller
-        self.setWindowTitle("XY 电机位置环阻尼 (Emm42 PID)")
-        self.setFixedSize(520, 440)
+        self.setWindowTitle("XY 电机阻尼与驱动诊断 (Emm42 V5.0)")
+        self.setFixedSize(700, 430)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(8)
-        lay.addWidget(label("Emm42 V5.0 双电机位置环 PID（缓解弹性皮带巡航波浪）", "cardTitle"))
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+
+        # 顶部双电机对称性告警条（任何 PID/细分/插补/模式失配均红色高亮）
+        self.mismatch_lbl = label("正在读取 M1/M2 参数对称性…", "muted", True)
+        self.mismatch_lbl.setMinimumHeight(34)
+        lay.addWidget(self.mismatch_lbl)
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+
+        # ---------------- Tab 1: 位置环 PID 阻尼 ----------------
+        tab_pid = QWidget()
+        p_lay = QVBoxLayout(tab_pid)
+        p_lay.setContentsMargins(8, 8, 8, 6)
+        p_lay.setSpacing(6)
 
         self.live_lbl = label("正在读取 M1/M2 当前细分与 PID…", "zHintBox", True)
-        self.live_lbl.setMinimumHeight(56)
-        lay.addWidget(self.live_lbl)
+        self.live_lbl.setMinimumHeight(46)
+        p_lay.addWidget(self.live_lbl)
 
-        presets = QHBoxLayout()
-        presets.setSpacing(6)
-        presets.addWidget(button("皮带阻尼(推荐)", lambda: self._fill_pid(30000, 50, 45000)))
-        presets.addWidget(button("柔和低增益", lambda: self._fill_pid(22000, 40, 38000)))
-        presets.addWidget(button("出厂默认", lambda: self._fill_pid(62000, 100, 62000)))
-        lay.addLayout(presets)
+        preset_grid = QGridLayout()
+        preset_grid.setHorizontalSpacing(6)
+        preset_grid.setVerticalSpacing(5)
+        self.preset_buttons = []
+        for idx, (title, kp_v, ki_v, kd_v) in enumerate(self.PID_PRESETS):
+            btn = button(title, lambda checked=False, a=kp_v, b=ki_v, c=kd_v: self._fill_pid(a, b, c))
+            btn.setFixedHeight(32)
+            preset_grid.addWidget(btn, idx // 2, idx % 2)
+            self.preset_buttons.append(btn)
+        p_lay.addLayout(preset_grid)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(6)
-        self.kp_edit = QLineEdit("30000")
-        self.ki_edit = QLineEdit("50")
-        self.kd_edit = QLineEdit("45000")
+        edit_grid = QHBoxLayout()
+        edit_grid.setSpacing(8)
+        self.kp_edit = QLineEdit("18000")
+        self.ki_edit = QLineEdit("10")
+        self.kd_edit = QLineEdit("18000")
         for ed in (self.kp_edit, self.ki_edit, self.kd_edit):
-            ed.setMinimumHeight(36)
-        grid.addWidget(label("Kp (刚性 1000–200000):", "muted"), 0, 0)
-        grid.addWidget(self.kp_edit, 0, 1)
-        grid.addWidget(label("Ki (积分 0–10000):", "muted"), 1, 0)
-        grid.addWidget(self.ki_edit, 1, 1)
-        grid.addWidget(label("Kd (阻尼 1000–200000):", "muted"), 2, 0)
-        grid.addWidget(self.kd_edit, 2, 1)
-        lay.addLayout(grid)
+            ed.setFixedHeight(34)
+        edit_grid.addWidget(label("Kp:", "muted"))
+        edit_grid.addWidget(self.kp_edit, 1)
+        edit_grid.addWidget(label("Ki:", "muted"))
+        edit_grid.addWidget(self.ki_edit, 1)
+        edit_grid.addWidget(label("Kd:", "muted"))
+        edit_grid.addWidget(self.kd_edit, 1)
+        p_lay.addLayout(edit_grid)
 
-        self.save_chk = QCheckBox("写入电机内部 Flash（掉电保留；建议先不勾选测试效果）")
+        self.save_chk = QCheckBox("PID 写入电机内部 Flash（掉电保留；建议先不勾选测试效果）")
         self.save_chk.setChecked(False)
-        lay.addWidget(self.save_chk)
+        p_lay.addWidget(self.save_chk)
 
-        self.msg_lbl = label("提示：默认仅写入电机 RAM，断电自动恢复出厂值，零风险。", "muted", True)
-        lay.addWidget(self.msg_lbl)
+        p_btns = QHBoxLayout()
+        p_btns.setSpacing(8)
+        self.read_pid_btn = button("重新读取 PID", self._read_pid_now)
+        self.apply_pid_btn = button("下发 PID 到 XY 双电机", self._apply_pid_now, "primary")
+        for b in (self.read_pid_btn, self.apply_pid_btn):
+            b.setFixedHeight(36)
+        p_btns.addWidget(self.read_pid_btn)
+        p_btns.addWidget(self.apply_pid_btn, 1)
+        p_lay.addLayout(p_btns)
 
-        btns = QHBoxLayout()
-        btns.setSpacing(8)
-        read_btn = button("重新读取", self._read_now)
-        apply_btn = button("下发到 XY 电机", self._apply_now, "primary")
+        self.tabs.addTab(tab_pid, "位置环 PID 阻尼")
+
+        # ---------------- Tab 2: 驱动诊断 / 细分 / 开闭环 ----------------
+        tab_drv = QWidget()
+        d_lay = QVBoxLayout(tab_drv)
+        d_lay.setContentsMargins(8, 8, 8, 6)
+        d_lay.setSpacing(6)
+
+        self.drv_info_lbl = label("正在读取 M1/M2 驱动配置 (0x42) 与版本 (0x1F)…", "zHintBox", True)
+        self.drv_info_lbl.setMinimumHeight(74)
+        d_lay.addWidget(self.drv_info_lbl)
+
+        ms_row = QHBoxLayout()
+        ms_row.setSpacing(6)
+        ms_row.addWidget(label("XY 细分同步:", "muted"))
+        self.ms_buttons = {}
+        for ms_val in (16, 32, 64):
+            b = button(f"{ms_val} 细分", lambda checked=False, v=ms_val: self._apply_microstep(v))
+            b.setFixedHeight(34)
+            ms_row.addWidget(b, 1)
+            self.ms_buttons[ms_val] = b
+        self.ms_save_chk = QCheckBox("写入 Flash")
+        self.ms_save_chk.setChecked(False)
+        ms_row.addWidget(self.ms_save_chk)
+        d_lay.addLayout(ms_row)
+
+        d_lay.addWidget(label("提示：切换细分后固件将自动清除原点并重锚定，必须重新执行一键回零。", "muted", True))
+
+        loop_row = QHBoxLayout()
+        loop_row.setSpacing(8)
+        self.open_loop_btn = button("临时切开环测试 (SAVE=0, 1000 mA)", self._switch_open_loop)
+        self.closed_loop_btn = button("恢复闭环 FOC", self._switch_closed_loop, "primary")
+        self.read_drv_btn = button("读取驱动诊断", self._read_drv_now)
+        for b in (self.open_loop_btn, self.closed_loop_btn, self.read_drv_btn):
+            b.setFixedHeight(36)
+        loop_row.addWidget(self.open_loop_btn, 2)
+        loop_row.addWidget(self.closed_loop_btn, 1)
+        loop_row.addWidget(self.read_drv_btn)
+        d_lay.addLayout(loop_row)
+
+        d_lay.addWidget(label("开环测试强制 SAVE=0（仅 RAM，断电自动恢复闭环），用于定性隔离闭环振荡 vs 机械波浪。", "muted", True))
+        self.tabs.addTab(tab_drv, "驱动诊断 / 细分 / 开闭环")
+
+        lay.addWidget(self.tabs, 1)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.msg_lbl = label("Kp:1000–200000 · Ki:0–10000 · Kd:0–200000（默认不写 Flash，断电复原）", "muted", True)
         close_btn = button("关闭", self.accept)
-        btns.addWidget(read_btn)
-        btns.addWidget(apply_btn, 1)
-        btns.addWidget(close_btn)
-        lay.addLayout(btns)
+        close_btn.setFixedHeight(34)
+        close_btn.setFixedWidth(90)
+        bottom.addWidget(self.msg_lbl, 1)
+        bottom.addWidget(close_btn)
+        lay.addLayout(bottom)
 
+        snap0 = self.controller.snapshot()
+        self._init_pid_seq = snap0.get("motor_pid_seq", 0)
+        self._need_drv_refresh = (snap0.get("info", {}).get("MDRV") == "1")
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(150)
         self._poll_timer.timeout.connect(self._sync_live)
         self._poll_timer.start()
         self._sync_live()
-        self._read_now()
+        self._read_pid_now()
 
     def _fill_pid(self, kp, ki, kd):
         self.kp_edit.setText(str(kp))
         self.ki_edit.setText(str(ki))
         self.kd_edit.setText(str(kd))
 
-    def _read_now(self):
+    def _read_pid_now(self):
         ok = self.controller.query_motor_pid()
         if not ok:
             self.msg_lbl.setText(self.controller.snapshot().get("message") or "当前不可读取 PID")
 
-    def _apply_now(self):
+    def _apply_pid_now(self):
         try:
             kp = int(self.kp_edit.text().strip())
             ki = int(self.ki_edit.text().strip())
@@ -638,17 +723,117 @@ class MotorPidDialog(QDialog):
         else:
             self.msg_lbl.setText(self.controller.snapshot().get("message") or "下发失败")
 
+    def _read_drv_now(self):
+        ok = self.controller.query_motor_drv()
+        if not ok:
+            self.msg_lbl.setText(self.controller.snapshot().get("message") or "当前不可读取驱动诊断")
+
+    def _apply_microstep(self, ms_val):
+        ok = self.controller.set_motor_microstep(ms_val, save=self.ms_save_chk.isChecked())
+        if ok:
+            mode = "并写入 Flash" if self.ms_save_chk.isChecked() else "（临时生效）"
+            self.msg_lbl.setText(f"正在同步 XY 细分为 {ms_val} {mode}，完成后请重新一键回零")
+        else:
+            self.msg_lbl.setText(self.controller.snapshot().get("message") or "修改细分失败")
+
+    def _switch_open_loop(self):
+        # 严格强制 SAVE=0、开环安全电流 1000 mA，断电自动恢复闭环
+        ok = self.controller.set_motor_loop_mode(False, open_ma=1000, save=False)
+        if ok:
+            self.msg_lbl.setText("已下发临时开环测试（SAVE=0, 1000 mA，断电自动恢复闭环）")
+        else:
+            self.msg_lbl.setText(self.controller.snapshot().get("message") or "切换开环失败")
+
+    def _switch_closed_loop(self):
+        ok = self.controller.set_motor_loop_mode(True, open_ma=None, save=False)
+        if ok:
+            self.msg_lbl.setText("已下发恢复闭环 FOC（SAVE=0）")
+        else:
+            self.msg_lbl.setText(self.controller.snapshot().get("message") or "恢复闭环失败")
+
+    @staticmethod
+    def _has_param_mismatch(mp, md):
+        reasons = []
+        if mp.get("M1V") and mp.get("M2V"):
+            if mp.get("M1KP") != mp.get("M2KP"):
+                reasons.append(f"Kp({mp['M1KP']}≠{mp['M2KP']})")
+            if mp.get("M1KI") != mp.get("M2KI"):
+                reasons.append(f"Ki({mp['M1KI']}≠{mp['M2KI']})")
+            if mp.get("M1KD") != mp.get("M2KD"):
+                reasons.append(f"Kd({mp['M1KD']}≠{mp['M2KD']})")
+        if mp.get("M1MS") and mp.get("M2MS") and mp.get("M1MS") != mp.get("M2MS"):
+            reasons.append(f"细分({mp['M1MS']}≠{mp['M2MS']})")
+        if md.get("M1CV") and md.get("M2CV"):
+            if md.get("M1MS") != md.get("M2MS") and not any(r.startswith("细分") for r in reasons):
+                reasons.append(f"细分({md['M1MS']}≠{md['M2MS']})")
+            if md.get("M1IP") != md.get("M2IP"):
+                reasons.append(f"插补({md['M1IP']}≠{md['M2IP']})")
+            if md.get("M1PM") != md.get("M2PM"):
+                reasons.append(f"模式({md['M1PM']}≠{md['M2PM']})")
+        return reasons
+
     def _sync_live(self):
         snap = self.controller.snapshot()
+        info = snap.get("info") or {}
         mp = snap.get("motor_pid") or DEFAULT_MOTOR_PID
+        md = snap.get("motor_drv") or DEFAULT_MOTOR_DRV
+        has_mdrv = info.get("MDRV") == "1"
+
+        # 串联顺序读取：等待首包 MPID 读完空闲后自动发起 MDRV 查询，避免与 pending 冲突
+        if self._need_drv_refresh and has_mdrv and not snap.get("busy"):
+            if snap.get("motor_pid_seq", 0) != self._init_pid_seq or self.tabs.currentIndex() == 1:
+                self._need_drv_refresh = False
+                self.controller.query_motor_drv()
+
         m1_ok = mp.get("M1V", 0) != 0
         m2_ok = mp.get("M2V", 0) != 0
-        m1_s = f"{mp['M1KP']}/{mp['M1KI']}/{mp['M1KD']}" if m1_ok else "未读取"
-        m2_s = f"{mp['M2KP']}/{mp['M2KI']}/{mp['M2KD']}" if m2_ok else "未读取"
+        m1_s = f"{mp['M1KP']} / {mp['M1KI']} / {mp['M1KD']}" if m1_ok else "未读取"
+        m2_s = f"{mp['M2KP']} / {mp['M2KI']} / {mp['M2KD']}" if m2_ok else "未读取"
         self.live_lbl.setText(
-            f"M1（{mp.get('M1MS', 64)} 细分）：Kp/Ki/Kd = {m1_s}\n"
-            f"M2（{mp.get('M2MS', 64)} 细分）：Kp/Ki/Kd = {m2_s}"
+            f"M1（{mp.get('M1MS', 16)} 细分）：Kp / Ki / Kd = {m1_s}\n"
+            f"M2（{mp.get('M2MS', 16)} 细分）：Kp / Ki / Kd = {m2_s}"
         )
+
+        # Tab 2 驱动诊断展示与兼容降级
+        for b in list(self.ms_buttons.values()) + [self.open_loop_btn, self.closed_loop_btn, self.read_drv_btn]:
+            b.setEnabled(has_mdrv and not snap.get("busy"))
+        if not has_mdrv:
+            self.drv_info_lbl.setText("当前 STM32 固件不支持 MDRV 驱动诊断（0x42/0x1F/0x84/0x46），请先升级固件。")
+        else:
+            def fmt_drv(prefix):
+                if not md.get(f"{prefix}CV"):
+                    return f"{prefix}：尚未读取驱动配置"
+                pm = self.PUL_MODE_NAMES.get(md.get(f"{prefix}PM", -1), str(md.get(f"{prefix}PM")))
+                ip = "开" if md.get(f"{prefix}IP") else "关"
+                fw = f"0x{md.get(f'{prefix}FW', 0):02X}" if md.get(f"{prefix}FW") else "—"
+                hw = f"0x{md.get(f'{prefix}HW', 0):02X}" if md.get(f"{prefix}HW") else "—"
+                pw = md.get(f"{prefix}PW", 0) / 10.0
+                return (
+                    f"{prefix}：FW={fw}/HW={hw} · 模式={pm} · {md.get(f'{prefix}MS')}细分 · 插补={ip} · "
+                    f"开环={md.get(f'{prefix}OM')}mA · 限流={md.get(f'{prefix}LM')}mA · 到位窗={pw:.1f}°"
+                )
+            self.drv_info_lbl.setText(fmt_drv("M1") + "\n" + fmt_drv("M2"))
+
+        # 顶部失配红色告警判定
+        mismatches = self._has_param_mismatch(mp, md)
+        if mismatches:
+            self.mismatch_lbl.setText(
+                "⚠ 检测到 M1/M2 参数不一致：" + "、".join(mismatches)
+                + "（CoreXY 会产生波浪），建议先点击「42系出厂对齐」或同步细分！"
+            )
+            self.mismatch_lbl.setStyleSheet(
+                "background: #fdecec; color: #b3261e; border: 1px solid #f2b8b5;"
+                "border-radius: 6px; padding: 4px 8px; font-weight: 700;"
+            )
+        elif m1_ok and m2_ok:
+            self.mismatch_lbl.setText("✓ M1 / M2 驱动与位置环 PID 参数对称")
+            self.mismatch_lbl.setStyleSheet(
+                "background: #e8f5ef; color: #136954; border: 1px solid #b7e1cd;"
+                "border-radius: 6px; padding: 4px 8px; font-weight: 700;"
+            )
+        else:
+            self.mismatch_lbl.setText("正在读取 M1/M2 驱动与 PID 参数…")
+            self.mismatch_lbl.setStyleSheet("")
 
 
 class ChoiceDialog(QDialog):
@@ -1113,6 +1298,7 @@ class MainWindow(QMainWindow):
             "XYMA": (50, 1000, "mA", False),
             "XYMS": (1, 200, "ms", False),
             "SKEW": (-0.1000, 0.1000, "", True),
+            "SHZ": (5.0, 30.0, "Hz", True),
         }
         self.z_cfg_values = dict(DEFAULT_Z_CONFIG)
         if isinstance(saved_thresholds, dict):
@@ -1492,17 +1678,18 @@ class MainWindow(QMainWindow):
         self._add_threshold_stepper(xy_lay, "XYMA", "过流电流", 50, 1000, 1, "mA", False)
         self._add_threshold_stepper(xy_lay, "XYMS", "确认时间", 1, 200, 1, "ms", False)
         self._add_threshold_stepper(xy_lay, "SKEW", "正交斜切", -0.1000, 0.1000, 0.0010, "", True)
+        self._add_threshold_stepper(xy_lay, "SHZ", "整形频率", 5.0, 30.0, 0.5, "Hz", True)
         xy_tools = QHBoxLayout()
         xy_tools.setSpacing(6)
         self.skew_calc_btn = button("对角线换算", self._open_skew_calc_dialog)
-        self.motor_pid_btn = button("电机阻尼PID", self._open_motor_pid_dialog)
+        self.motor_pid_btn = button("电机阻尼/诊断", self._open_motor_pid_dialog)
         for b in (self.skew_calc_btn, self.motor_pid_btn):
-            b.setFixedHeight(34)
+            b.setFixedHeight(32)
         xy_tools.addWidget(self.skew_calc_btn, 1)
         xy_tools.addWidget(self.motor_pid_btn, 1)
         xy_lay.addLayout(xy_tools)
         self.xy_cfg_status_box = label(
-            "正值 SKEW 抵消左下↔右上拉长；参数存 Flash 不丢。",
+            "12–16 Hz 可让 60mm/s+6mm 过冲落入双周期零振；参数存 Flash。",
             "zHintBox",
             True,
         )
@@ -1863,8 +2050,11 @@ class MainWindow(QMainWindow):
         snap = self.controller.snapshot()
         has_xy_oc = snap["info"].get("XY_OC") == "1"
         has_skew = snap["info"].get("SKEW") == "1"
+        has_shz = snap["info"].get("SHZ") == "1"
         payload = {k: self.z_cfg_values[k] for k in self.z_cfg_specs
-                   if (has_xy_oc or k not in ("XYMA", "XYMS")) and (has_skew or k != "SKEW")}
+                   if (has_xy_oc or k not in ("XYMA", "XYMS"))
+                   and (has_skew or k != "SKEW")
+                   and (has_shz or k != "SHZ")}
         ok = self.controller.set_z_config(**payload)
         if ok:
             self.z_cfg_dirty = False
@@ -2489,8 +2679,9 @@ class MainWindow(QMainWindow):
         self.z_cfg_home_btn.setEnabled(allowed and idle and has_z_cur)
         self.z_cfg_probe_btn.setEnabled(allowed and idle and has_z_cur)
         has_mpid = state["info"].get("MPID") == "1"
+        has_mdrv = state["info"].get("MDRV") == "1"
         if hasattr(self, "motor_pid_btn"):
-            self.motor_pid_btn.setEnabled(allowed and idle and has_mpid)
+            self.motor_pid_btn.setEnabled(allowed and idle and (has_mpid or has_mdrv))
         self.goto_button.setEnabled(allowed and idle and tel.get("ORG") == "1")
         if ready and (has_laser or has_fan):
             self.laser_fan_status.setText(f"激光 {laser_permille / 10:.1f}% · 风扇 {'开' if fan_on else '关'}")

@@ -1062,11 +1062,12 @@ void Motion_Init(const MotionHooks_t *hooks)
         s_mgr.hooks = *hooks;
     }
 
-    s_mgr.rem_hold_rpm        = COORD_HOLD_RPM;
-    s_mgr.xy_oc_cfg.oc_ma     = XY_OC_DEFAULT_MA;
-    s_mgr.xy_oc_cfg.oc_ms     = XY_OC_DEFAULT_MS;
-    s_mgr.xy_oc_cfg.skew_e5   = XY_SKEW_DEFAULT_E5;
-    s_mgr.user_touched_enable = 1U;
+    s_mgr.rem_hold_rpm            = COORD_HOLD_RPM;
+    s_mgr.xy_oc_cfg.oc_ma         = XY_OC_DEFAULT_MA;
+    s_mgr.xy_oc_cfg.oc_ms         = XY_OC_DEFAULT_MS;
+    s_mgr.xy_oc_cfg.skew_e5       = XY_SKEW_DEFAULT_E5;
+    s_mgr.xy_oc_cfg.shaper_hz_x10 = XY_SHAPER_HZ_DEFAULT_X10;
+    s_mgr.user_touched_enable     = 1U;
     s_mgr.last_guard_tick     = HAL_GetTick();
     s_mgr.last_cfg_retry_tick = s_mgr.last_guard_tick;
     s_mgr.last_ctrl_tick_ms   = s_mgr.last_guard_tick;
@@ -1118,6 +1119,8 @@ void Motion_Init(const MotionHooks_t *hooks)
     };
     PrintControl_SetHooks(&p_hooks);
     PrintControl_Init();
+    PrintControl_SetShaperFreqHz((float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f);
+    RasterEngine_SetShaperFreqHz((float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f);
 
     RasterHooks_t r_hooks = {
         .check_interlock    = Bridge_RasterCheckInterlock,
@@ -1923,6 +1926,7 @@ uint8_t Motion_ValidateXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg)
     if ((cfg->oc_ma < XY_OC_MIN_MA) || (cfg->oc_ma > XY_OC_MAX_MA)) return 0U;
     if ((cfg->oc_ms < XY_OC_MIN_MS) || (cfg->oc_ms > XY_OC_MAX_MS)) return 0U;
     if ((cfg->skew_e5 < XY_SKEW_MIN_E5) || (cfg->skew_e5 > XY_SKEW_MAX_E5)) return 0U;
+    if ((cfg->shaper_hz_x10 < XY_SHAPER_HZ_MIN_X10) || (cfg->shaper_hz_x10 > XY_SHAPER_HZ_MAX_X10)) return 0U;
     return 1U;
 }
 
@@ -1943,6 +1947,9 @@ HAL_StatusTypeDef Motion_SetXYOvercurrentConfig(const XYOvercurrentConfig_t *cfg
     }
     s_mgr.xy_oc_cfg = *cfg;
     CoreXYKin_SetSkewXY((float)s_mgr.xy_oc_cfg.skew_e5 * 1e-5f);
+    float shz = (float)s_mgr.xy_oc_cfg.shaper_hz_x10 * 0.1f;
+    PrintControl_SetShaperFreqHz(shz);
+    RasterEngine_SetShaperFreqHz(shz);
     AppOs_UnlockMotion();
     return HAL_OK;
 }
@@ -2005,7 +2012,7 @@ HAL_StatusTypeDef Motion_SetXYPid(uint8_t mask, uint8_t save_flash,
                                   MotorPidSnapshot_t *out)
 {
     if ((mask == 0U) || ((mask & ~0x03U) != 0U)) return HAL_ERROR;
-    if ((kp < 1000UL) || (kp > 200000UL) || (ki > 10000UL) || (kd < 1000UL) || (kd > 200000UL))
+    if ((kp < 1000UL) || (kp > 200000UL) || (ki > 10000UL) || (kd > 200000UL))
     {
         return HAL_ERROR;
     }
@@ -2054,6 +2061,179 @@ HAL_StatusTypeDef Motion_SetXYPid(uint8_t mask, uint8_t save_flash,
     if (out != NULL)
     {
         FillPidSnapshotLocked(out);
+    }
+    AppOs_UnlockMotion();
+    return st;
+}
+
+static void FillDrvSnapshotLocked(MotorDrvSnapshot_t *out)
+{
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    const MotorState_t *m1 = Emm42Motor_GetState(MOTOR_1);
+    const MotorState_t *m2 = Emm42Motor_GetState(MOTOR_2);
+    if (m1 != NULL)
+    {
+        out->m1_cfg_valid    = m1->cfg_valid;
+        out->m1_ver_valid    = m1->ver_valid;
+        out->m1_fw_ver       = m1->fw_ver;
+        out->m1_hw_ver       = m1->hw_ver;
+        out->m1_pul_mode     = m1->pul_mode;
+        out->m1_microsteps   = m1->microsteps;
+        out->m1_mstep_interp = m1->mstep_interp;
+        out->m1_open_ma      = m1->open_current_ma;
+        out->m1_limit_ma     = m1->limit_current_ma;
+        out->m1_pos_win_ddeg = m1->pos_window_ddeg;
+    }
+    if (m2 != NULL)
+    {
+        out->m2_cfg_valid    = m2->cfg_valid;
+        out->m2_ver_valid    = m2->ver_valid;
+        out->m2_fw_ver       = m2->fw_ver;
+        out->m2_hw_ver       = m2->hw_ver;
+        out->m2_pul_mode     = m2->pul_mode;
+        out->m2_microsteps   = m2->microsteps;
+        out->m2_mstep_interp = m2->mstep_interp;
+        out->m2_open_ma      = m2->open_current_ma;
+        out->m2_limit_ma     = m2->limit_current_ma;
+        out->m2_pos_win_ddeg = m2->pos_window_ddeg;
+    }
+}
+
+static void GuardXYUartGapLocked(void)
+{
+    (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+    (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+    uint32_t now = HAL_GetTick();
+    if ((CoreXYKin_HasTxTimestamp() != 0U) && ((uint32_t)(now - CoreXYKin_GetLastTxMs()) < 4U))
+    {
+        HAL_Delay(4U);
+    }
+}
+
+HAL_StatusTypeDef Motion_ReadXYDrvConfig(MotorDrvSnapshot_t *out)
+{
+    if (out == NULL) return HAL_ERROR;
+    AppOs_LockMotion();
+    if ((IsXYBusyLocked() != 0U) || (ZAxis_IsActive() != 0U))
+    {
+        AppOs_UnlockMotion();
+        return HAL_BUSY;
+    }
+
+    GuardXYUartGapLocked();
+    (void)Emm42Motor_ReadConfig(MOTOR_1);
+    (void)Emm42Motor_ReadConfig(MOTOR_2);
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(20U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    GuardXYUartGapLocked();
+    (void)Emm42Motor_ReadVersion(MOTOR_1);
+    (void)Emm42Motor_ReadVersion(MOTOR_2);
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(15U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    FillDrvSnapshotLocked(out);
+    AppOs_UnlockMotion();
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef Motion_SetXYMicrostep(uint16_t mstep, uint8_t save_flash,
+                                        MotorDrvSnapshot_t *out)
+{
+    if ((mstep != 8U) && (mstep != 16U) && (mstep != 32U) && (mstep != 64U) && (mstep != 128U))
+    {
+        return HAL_ERROR;
+    }
+    AppOs_LockMotion();
+    if ((IsXYBusyLocked() != 0U) || (ZAxis_IsActive() != 0U))
+    {
+        AppOs_UnlockMotion();
+        return HAL_BUSY;
+    }
+
+    GuardXYUartGapLocked();
+    HAL_StatusTypeDef r1 = Emm42Motor_ModifyMicrostep(MOTOR_1, save_flash, mstep);
+    HAL_StatusTypeDef r2 = Emm42Motor_ModifyMicrostep(MOTOR_2, save_flash, mstep);
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(20U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    /* 强制重读双电机 0x42 刷新真实 microsteps 与 pulses_per_rev */
+    GuardXYUartGapLocked();
+    (void)Emm42Motor_ReadConfig(MOTOR_1);
+    (void)Emm42Motor_ReadConfig(MOTOR_2);
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(20U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    /* 切换细分后旧绝对脉冲与缩放基点作废：清除原点标定标志并原地重锚定，强制提示重新回零 */
+    CoreXYKinState_t *kin = CoreXYKin_GetStateMut();
+    kin->x_homed_ok   = 0U;
+    kin->y_homed_ok   = 0U;
+    kin->origin_valid = 0U;
+    CoreXYKin_SyncZeroAnchorHere();
+
+    if (out != NULL)
+    {
+        FillDrvSnapshotLocked(out);
+    }
+
+    char detail[32];
+    (void)snprintf(detail, sizeof(detail), "MS=%u", (unsigned)mstep);
+    HookNotifyEvent("MDRV_REHOME_REQ", detail);
+    HookNotifyUrgent();
+
+    AppOs_UnlockMotion();
+    return ((r1 == HAL_OK) && (r2 == HAL_OK)) ? HAL_OK : HAL_ERROR;
+}
+
+HAL_StatusTypeDef Motion_SetXYLoopMode(uint8_t mode_closed, uint16_t open_ma,
+                                       uint8_t save_flash, MotorDrvSnapshot_t *out)
+{
+    if ((open_ma != 0U) && ((open_ma < 400U) || (open_ma > 1800U)))
+    {
+        return HAL_ERROR;
+    }
+    AppOs_LockMotion();
+    if ((IsXYBusyLocked() != 0U) || (ZAxis_IsActive() != 0U))
+    {
+        AppOs_UnlockMotion();
+        return HAL_BUSY;
+    }
+
+    HAL_StatusTypeDef st = HAL_OK;
+    if ((mode_closed == 0U) && (open_ma >= 400U) && (open_ma <= 1800U))
+    {
+        GuardXYUartGapLocked();
+        if (Emm42Motor_ModifyOpenCurrent(MOTOR_1, save_flash, open_ma) != HAL_OK) st = HAL_ERROR;
+        if (Emm42Motor_ModifyOpenCurrent(MOTOR_2, save_flash, open_ma) != HAL_OK) st = HAL_ERROR;
+        CoreXYKin_NoteTx(HAL_GetTick());
+        HAL_Delay(15U);
+        Emm42Motor_ProcessAllRx(HAL_GetTick());
+    }
+
+    uint8_t hw_mode = (mode_closed != 0U) ? EMM_LOOP_MODE_CLOSED : EMM_LOOP_MODE_OPEN;
+    GuardXYUartGapLocked();
+    if (Emm42Motor_SwitchLoopMode(MOTOR_1, save_flash, hw_mode) != HAL_OK) st = HAL_ERROR;
+    if (Emm42Motor_SwitchLoopMode(MOTOR_2, save_flash, hw_mode) != HAL_OK) st = HAL_ERROR;
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(20U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    /* 回读两台电机 0x42 确认实际控制模式与开环电流已生效 */
+    GuardXYUartGapLocked();
+    (void)Emm42Motor_ReadConfig(MOTOR_1);
+    (void)Emm42Motor_ReadConfig(MOTOR_2);
+    CoreXYKin_NoteTx(HAL_GetTick());
+    HAL_Delay(20U);
+    Emm42Motor_ProcessAllRx(HAL_GetTick());
+
+    if (out != NULL)
+    {
+        FillDrvSnapshotLocked(out);
     }
     AppOs_UnlockMotion();
     return st;

@@ -236,6 +236,8 @@ class UiTests(unittest.TestCase):
             self.window.z_cfg_values["XYMS"] = 17
             self.window.z_cfg_values["HMS"] = 1
             self.window.z_cfg_values["PMS"] = 199
+            self.window._nudge_z_cfg("SHZ", 4.5, 5.0, 30.0, True)
+            self.assertEqual(self.window.z_cfg_labels["SHZ"][0].text(), "14.5 Hz")
             self.window._sync_z_cfg_labels()
             self.assertTrue(self.window.z_cfg_dirty)
             self.assertTrue(self.window.apply_z_config())
@@ -247,10 +249,12 @@ class UiTests(unittest.TestCase):
             self.assertEqual(z_cfg["XYMS"], 17)
             self.assertEqual(z_cfg["HMS"], 1)
             self.assertEqual(z_cfg["PMS"], 199)
+            self.assertAlmostEqual(z_cfg["SHZ"], 14.5, places=1)
             saved = device_settings.load(self.window.settings_path)["thresholds"]
             self.assertEqual(saved["HMA"], 687)
             self.assertEqual(saved["XYMA"], 973)
             self.assertEqual(saved["XYMS"], 17)
+            self.assertAlmostEqual(saved["SHZ"], 14.5, places=1)
             self.window.confirm = lambda *_: True
             self.assertTrue(self.window.probe_z())
             self.window.refresh()
@@ -467,6 +471,65 @@ class UiTests(unittest.TestCase):
         self.assertIn("开", self.window.local_lock_btn.text())
         self.window.local_lock_btn.click()
         self.assertFalse(self.controller.is_local_maintenance_locked())
+
+    def test_motor_pid_and_drv_dialog(self):
+        from mt_laser_device.ui import MotorPidDialog
+        # 复现实机严重失配状态（M1 Ki=20, Kd=1024000 vs M2 Ki=10, Kd=18000）
+        self.controller.state["motor_pid"].update({
+            "M1V": 1, "M1KP": 18000, "M1KI": 20, "M1KD": 1024000, "M1MS": 16,
+            "M2V": 1, "M2KP": 18000, "M2KI": 10, "M2KD": 18000, "M2MS": 16,
+        })
+        dlg = MotorPidDialog(self.controller, self.window)
+        try:
+            # 1. 严格适配 800×480 触屏（<= 720×440）且默认填 42 系真实出厂值 18000/10/18000
+            self.assertLessEqual(dlg.width(), 720)
+            self.assertLessEqual(dlg.height(), 440)
+            self.assertEqual(dlg.tabs.count(), 2)
+            self.assertEqual(dlg.kp_edit.text(), "18000")
+            self.assertEqual(dlg.ki_edit.text(), "10")
+            self.assertEqual(dlg.kd_edit.text(), "18000")
+            # 2. 顶部红色失配告警检出 Ki/Kd 不一致
+            dlg._sync_live()
+            self.assertIn("参数不一致", dlg.mismatch_lbl.text())
+            self.assertIn("Ki", dlg.mismatch_lbl.text())
+            self.assertIn("Kd", dlg.mismatch_lbl.text())
+            # 3. 4 组真实 42 系预设校验并应用出厂对齐，失配告警立即恢复绿色对称
+            dlg._fill_pid(12000, 5, 15000)
+            self.assertEqual((dlg.kp_edit.text(), dlg.ki_edit.text(), dlg.kd_edit.text()), ("12000", "5", "15000"))
+            dlg._fill_pid(18000, 10, 18000)
+            dlg._apply_pid_now()
+            dlg._sync_live()
+            self.assertIn("对称", dlg.mismatch_lbl.text())
+            # 4. Tab 2 驱动诊断展示 + 切换 32 细分（自动清原点） + 临时开环测试 / 恢复闭环 FOC
+            dlg.tabs.setCurrentIndex(1)
+            dlg._sync_live()
+            self.assertIn("FOC(闭环)", dlg.drv_info_lbl.text())
+            self.assertIn("16细分", dlg.drv_info_lbl.text())
+            self.assertIn("0.8°", dlg.drv_info_lbl.text())
+            dlg.ms_buttons[32].click()
+            dlg._sync_live()
+            snap = self.controller.snapshot()
+            self.assertEqual(snap["motor_drv"]["M1MS"], 32)
+            self.assertEqual(snap["telemetry"]["ORG"], "0")
+            self.assertIn("32细分", dlg.drv_info_lbl.text())
+            dlg.open_loop_btn.click()
+            dlg._sync_live()
+            self.assertEqual(self.controller.snapshot()["motor_drv"]["M1PM"], 1)
+            self.assertIn("OPEN(开环)", dlg.drv_info_lbl.text())
+            dlg.closed_loop_btn.click()
+            dlg._sync_live()
+            self.assertEqual(self.controller.snapshot()["motor_drv"]["M1PM"], 2)
+            self.assertIn("FOC(闭环)", dlg.drv_info_lbl.text())
+            # 5. 旧固件 MDRV!=1 时自动降级禁用 Tab 2 操作并提示升级
+            self.controller.state["info"]["MDRV"] = "0"
+            dlg._sync_live()
+            self.assertIn("请先升级固件", dlg.drv_info_lbl.text())
+            self.assertFalse(dlg.open_loop_btn.isEnabled())
+            self.assertFalse(dlg.closed_loop_btn.isEnabled())
+            self.assertFalse(dlg.ms_buttons[32].isEnabled())
+        finally:
+            dlg.close()
+            dlg.deleteLater()
 
 
 if __name__ == "__main__":

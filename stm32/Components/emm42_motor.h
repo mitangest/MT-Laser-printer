@@ -46,6 +46,10 @@ HAL_StatusTypeDef Emm42Motor_ReadPhaseCurrent(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ReadSpeed(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ReadPosition(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ReadConfig(MotorId_t id);
+HAL_StatusTypeDef Emm42Motor_ReadVersion(MotorId_t id);
+HAL_StatusTypeDef Emm42Motor_ModifyMicrostep(MotorId_t id, uint8_t save_flash, uint16_t mstep);
+HAL_StatusTypeDef Emm42Motor_SwitchLoopMode(MotorId_t id, uint8_t save_flash, uint8_t mode);
+HAL_StatusTypeDef Emm42Motor_ModifyOpenCurrent(MotorId_t id, uint8_t save_flash, uint16_t current_ma);
 HAL_StatusTypeDef Emm42Motor_ReadPid(MotorId_t id);
 HAL_StatusTypeDef Emm42Motor_ModifyPid(MotorId_t id, uint8_t save_flash,
                                        uint32_t kp, uint32_t ki, uint32_t kd);

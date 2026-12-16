@@ -238,7 +238,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     (void)now;
     char extra[288];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%.1f,MAX_X=%.1f,MAX_Y=%.1f,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    (double)Z_LEAD_MM_PER_REV,
@@ -665,7 +665,7 @@ static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg,
                               const XYOvercurrentConfig_t *xy_cfg, uint8_t saved_nvm)
 {
     (void)snprintf(buf, sz,
-                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%.1f,PRPM=%u,PMA=%u,PMS=%u,PMAX=%.1f,PRET=%.1f,XYMA=%u,XYMS=%u,PITCH=%.1f,NVM=%u,SKEW=%.4f",
+                   "HRPM=%u,HMA=%u,HMS=%u,HSLR=%u,HTMO=%lu,HBACK=%.1f,PRPM=%u,PMA=%u,PMS=%u,PMAX=%.1f,PRET=%.1f,XYMA=%u,XYMS=%u,PITCH=%.1f,NVM=%u,SKEW=%.4f,SHZ=%.1f",
                    (unsigned)cfg->home_rpm,
                    (unsigned)cfg->home_sl_ma,
                    (unsigned)cfg->home_sl_ms,
@@ -681,7 +681,8 @@ static void FormatZCfgSummary(char *buf, size_t sz, const ZCurrentConfig_t *cfg,
                    (unsigned)xy_cfg->oc_ms,
                    (double)Z_LEAD_MM_PER_REV,
                    (unsigned)saved_nvm,
-                   (double)((float)xy_cfg->skew_e5 * 1e-5f));
+                   (double)((float)xy_cfg->skew_e5 * 1e-5f),
+                   (double)((float)xy_cfg->shaper_hz_x10 * 0.1f));
 }
 
 static void Cmd_ZHome(uint32_t seq, const char *arg, uint32_t now)
@@ -765,7 +766,8 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
             if ((klen == 5U && strncmp(p, "HBACK", 5U) == 0) ||
                 (klen == 4U && strncmp(p, "PMAX", 4U) == 0) ||
                 (klen == 4U && strncmp(p, "PRET", 4U) == 0) ||
-                (klen == 4U && strncmp(p, "SKEW", 4U) == 0))
+                (klen == 4U && strncmp(p, "SKEW", 4U) == 0) ||
+                (klen == 3U && strncmp(p, "SHZ", 3U) == 0))
             {
                 float fval = 0.0f;
                 if (ParseFloatStrict(val_str, &fval, &next) == 0U)
@@ -776,6 +778,23 @@ static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
                 if (klen == 5U)                       cfg.home_backoff_mm  = fval;
                 else if (strncmp(p, "PMAX", 4U) == 0) cfg.probe_max_mm     = fval;
                 else if (strncmp(p, "PRET", 4U) == 0) cfg.probe_retract_mm = fval;
+                else if (klen == 3U)
+                {
+                    float scaled = fval * 10.0f;
+                    if (!isfinite(scaled) || (scaled < (float)XY_SHAPER_HZ_MIN_X10 - 0.5f) ||
+                        (scaled > (float)XY_SHAPER_HZ_MAX_X10 + 0.5f))
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+                        return;
+                    }
+                    int32_t shz_i = (int32_t)(scaled + 0.5f);
+                    if ((shz_i < (int32_t)XY_SHAPER_HZ_MIN_X10) || (shz_i > (int32_t)XY_SHAPER_HZ_MAX_X10))
+                    {
+                        HostLink_SendNak(seq, "Z_CFG", HOST_ERR_BAD_ARG, "Z_CFG_RANGE");
+                        return;
+                    }
+                    xy_cfg.shaper_hz_x10 = (uint16_t)shz_i;
+                }
                 else
                 {
                     float scaled = fval * 100000.0f;
@@ -986,7 +1005,7 @@ static void Cmd_MPid(uint32_t seq, const char *arg, uint32_t now)
             }
             else if ((klen == 2U) && (strncmp(p, "KD", 2U) == 0))
             {
-                if ((ival < 1000) || (ival > 200000)) { HostLink_SendNak(seq, "MPID", HOST_ERR_BAD_ARG, "MPID_RANGE"); return; }
+                if ((ival < 0) || (ival > 200000)) { HostLink_SendNak(seq, "MPID", HOST_ERR_BAD_ARG, "MPID_RANGE"); return; }
                 kd = (uint32_t)ival;
                 has_kd = 1U;
             }
@@ -1029,6 +1048,162 @@ static void Cmd_MPid(uint32_t seq, const char *arg, uint32_t now)
     char extra[160];
     FormatPidSummary(extra, sizeof(extra), &snap);
     HostLink_SendAck(seq, "MPID", extra);
+}
+
+static void FormatDrvSummary(char *buf, size_t sz, const MotorDrvSnapshot_t *s)
+{
+    (void)snprintf(buf, sz,
+                   "M1CV=%u,M1FW=%u,M1HW=%u,M1PM=%u,M1MS=%u,M1IP=%u,M1OM=%u,M1LM=%u,M1PW=%u,"
+                   "M2CV=%u,M2FW=%u,M2HW=%u,M2PM=%u,M2MS=%u,M2IP=%u,M2OM=%u,M2LM=%u,M2PW=%u",
+                   (unsigned)s->m1_cfg_valid,
+                   (unsigned)(s->m1_ver_valid ? s->m1_fw_ver : 0U),
+                   (unsigned)(s->m1_ver_valid ? s->m1_hw_ver : 0U),
+                   (unsigned)s->m1_pul_mode,
+                   (unsigned)s->m1_microsteps,
+                   (unsigned)s->m1_mstep_interp,
+                   (unsigned)s->m1_open_ma,
+                   (unsigned)s->m1_limit_ma,
+                   (unsigned)s->m1_pos_win_ddeg,
+                   (unsigned)s->m2_cfg_valid,
+                   (unsigned)(s->m2_ver_valid ? s->m2_fw_ver : 0U),
+                   (unsigned)(s->m2_ver_valid ? s->m2_hw_ver : 0U),
+                   (unsigned)s->m2_pul_mode,
+                   (unsigned)s->m2_microsteps,
+                   (unsigned)s->m2_mstep_interp,
+                   (unsigned)s->m2_open_ma,
+                   (unsigned)s->m2_limit_ma,
+                   (unsigned)s->m2_pos_win_ddeg);
+}
+
+static void Cmd_MDrv(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    MotorDrvSnapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+
+    if ((arg == NULL) || (arg[0] == '\0'))
+    {
+        HAL_StatusTypeDef st = Motion_ReadXYDrvConfig(&snap);
+        if (st == HAL_BUSY)
+        {
+            HostLink_SendNak(seq, "MDRV", HOST_ERR_BUSY, "XY_BUSY");
+            return;
+        }
+        char extra[224];
+        FormatDrvSummary(extra, sizeof(extra), &snap);
+        HostLink_SendAck(seq, "MDRV", extra);
+        return;
+    }
+
+    uint8_t  has_ms = 0U, has_mode = 0U;
+    uint16_t mstep = 0U, open_ma = 0U;
+    uint8_t  mode_closed = 1U, save = 0U;
+    const char *p = arg;
+    while (*p != '\0')
+    {
+        const char *eq = strchr(p, '=');
+        if ((eq == NULL) || (eq == p))
+        {
+            HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "BAD_MDRV_ARG");
+            return;
+        }
+        size_t klen = (size_t)(eq - p);
+        const char *val_str = eq + 1;
+        const char *next = NULL;
+
+        if ((klen == 4U) && (strncmp(p, "MODE", 4U) == 0))
+        {
+            if (strncmp(val_str, "OPEN", 4U) == 0)
+            {
+                mode_closed = 0U;
+                next = val_str + 4;
+                has_mode = 1U;
+            }
+            else if (strncmp(val_str, "CLOSED", 6U) == 0)
+            {
+                mode_closed = 1U;
+                next = val_str + 6;
+                has_mode = 1U;
+            }
+            else
+            {
+                HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "BAD_MDRV_MODE");
+                return;
+            }
+        }
+        else
+        {
+            int32_t ival = 0;
+            if ((ParseIntStrict(val_str, &ival, &next) == 0U) ||
+                ((next != NULL) && (*next != '\0') && (*next != ',')))
+            {
+                HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "BAD_MDRV_VAL");
+                return;
+            }
+            if ((klen == 2U) && (strncmp(p, "MS", 2U) == 0))
+            {
+                if ((ival != 8) && (ival != 16) && (ival != 32) && (ival != 64) && (ival != 128))
+                {
+                    HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "MDRV_RANGE");
+                    return;
+                }
+                mstep = (uint16_t)ival;
+                has_ms = 1U;
+            }
+            else if ((klen == 3U) && (strncmp(p, "OMA", 3U) == 0))
+            {
+                if ((ival < 400) || (ival > 1800))
+                {
+                    HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "MDRV_RANGE");
+                    return;
+                }
+                open_ma = (uint16_t)ival;
+            }
+            else if ((klen == 4U) && (strncmp(p, "SAVE", 4U) == 0))
+            {
+                if ((ival != 0) && (ival != 1))
+                {
+                    HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "MDRV_RANGE");
+                    return;
+                }
+                save = (uint8_t)ival;
+            }
+            else
+            {
+                HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "UNKNOWN_MDRV_KEY");
+                return;
+            }
+        }
+
+        if ((next == NULL) || (*next == '\0')) break;
+        if (*next != ',') { HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "BAD_MDRV_ARG"); return; }
+        p = next + 1;
+        if (*p == '\0') { HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "BAD_MDRV_ARG"); return; }
+    }
+
+    if ((has_ms == has_mode) || ((has_ms != 0U) && (open_ma != 0U)))
+    {
+        HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "BAD_MDRV_OP");
+        return;
+    }
+
+    HAL_StatusTypeDef st = (has_ms != 0U)
+                               ? Motion_SetXYMicrostep(mstep, save, &snap)
+                               : Motion_SetXYLoopMode(mode_closed, open_ma, save, &snap);
+    if (st == HAL_BUSY)
+    {
+        HostLink_SendNak(seq, "MDRV", HOST_ERR_BUSY, "XY_BUSY");
+        return;
+    }
+    if (st != HAL_OK)
+    {
+        HostLink_SendNak(seq, "MDRV", HOST_ERR_BAD_ARG, "MDRV_TX_FAIL");
+        return;
+    }
+
+    char extra[224];
+    FormatDrvSummary(extra, sizeof(extra), &snap);
+    HostLink_SendAck(seq, "MDRV", extra);
 }
 
 static void Cmd_GotoPreset(uint32_t seq, const char *cname, float x, float y, uint16_t rpm, uint32_t now)
@@ -1944,6 +2119,8 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "Z_CFG=",      0U, Cmd_ZCfg          },
     { "MPID",        1U, Cmd_MPid          },
     { "MPID=",       0U, Cmd_MPid          },
+    { "MDRV",        1U, Cmd_MDrv          },
+    { "MDRV=",       0U, Cmd_MDrv          },
 
     /* 实时打印队列与流控命令 */
     { "PRINT_BEGIN=",  0U, Cmd_PrintBegin  },

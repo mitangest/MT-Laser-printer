@@ -164,6 +164,11 @@ extern "C" {
 #define XY_SKEW_MIN_E5              (-10000)
 #define XY_SKEW_MAX_E5              10000
 
+/* CoreXY ZV/EI 输入整形共振频率可调参数（单位 0.1 Hz：50..300 对应 5.0..30.0 Hz） */
+#define XY_SHAPER_HZ_DEFAULT_X10    100U    /* 默认 10.0 Hz (T0=100.0 ms) */
+#define XY_SHAPER_HZ_MIN_X10        50U     /* 最低 5.0 Hz */
+#define XY_SHAPER_HZ_MAX_X10        300U    /* 最高 30.0 Hz */
+
 /* 左上角常开限位（PB1=X、PB0=Y，低电平触发）双段自动回零参数 */
 #define HOME_LIMIT_DEBOUNCE_MS      5U      /* 限位 1 kHz 采样连续 5 ms 消抖 */
 #define HOME_STEP_DT_MS             10U     /* 回零步进周期 10 ms (100 Hz) */
