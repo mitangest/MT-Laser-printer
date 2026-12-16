@@ -1730,7 +1730,7 @@ class MainWindow(QMainWindow):
         self.skew_calc_btn.setFixedHeight(32)
         self.motor_pid_btn.setFixedHeight(32)
         self.xy_cfg_status_box = label(
-            "点击任意数值可键盘输入（精确到 0.1 ms）；相位延迟同时对齐光栅与矢量拐角，存 Flash。",
+            "相位延迟为 40 mm/s 基准，打印时按实际速度自动自适应补偿（光栅/矢量同步），存 Flash。",
             "zHintInline",
             False,
         )

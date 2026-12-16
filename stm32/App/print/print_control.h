@@ -143,6 +143,7 @@ void  PrintControl_SetShaperFreqHz(float hz);
 float PrintControl_GetShaperFreqHz(void);
 void  PrintControl_SetPhaseLagMs(float lag_ms);
 float PrintControl_GetPhaseLagMs(void);
+float PrintControl_CalcEffectiveLagMs(float speed_mms);
 void PrintControl_NotifyFault(PrintFaultCode_t fault, const char *detail);
 const char *PrintControl_StateName(PrintState_t state);
 const char *PrintControl_FaultName(PrintFaultCode_t fault);

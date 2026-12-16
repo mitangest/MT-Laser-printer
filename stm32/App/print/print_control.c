@@ -177,9 +177,47 @@ void PrintControl_SetPhaseLagMs(float lag_ms)
     s_vec_lag_ms = lag_ms;
 }
 
+#define PRINT_LAG_UART_BASE_MS      2.0f   /* 纯串口发射+帧解析固定底数 (ms) */
+#define PRINT_LAG_REF_SPEED_MMS     40.0f  /* 基准相位延迟标定参考速度 (60 RPM = 40.0 mm/s) */
+#define PRINT_LAG_SERVO_FRAC        0.70f  /* 伺服闭环纯时间常数滞后占比 (跨速度恒定) */
+#define PRINT_LAG_MECH_FRAC         0.30f  /* 机械弹性/起转死区空间占比 (时间上按 1/v 自适应) */
+#define PRINT_LAG_MIN_SPEED_MMS     10.0f  /* 自适应缩放速度下限，防止极低速 1/v 发散 */
+#define PRINT_LAG_MAX_SPEED_MMS     100.0f /* 自适应缩放速度上限 */
+
 float PrintControl_GetPhaseLagMs(void)
 {
     return s_vec_lag_ms;
+}
+
+float PrintControl_CalcEffectiveLagMs(float speed_mms)
+{
+    float base = s_vec_lag_ms;
+    if (!isfinite(base) || (base <= 0.0f))
+    {
+        return 0.0f;
+    }
+    if (base <= PRINT_LAG_UART_BASE_MS)
+    {
+        return base;
+    }
+
+    float v = speed_mms;
+    if (!isfinite(v) || (v < PRINT_LAG_MIN_SPEED_MMS))
+    {
+        v = PRINT_LAG_MIN_SPEED_MMS;
+    }
+    else if (v > PRINT_LAG_MAX_SPEED_MMS)
+    {
+        v = PRINT_LAG_MAX_SPEED_MMS;
+    }
+
+    float excess    = base - PRINT_LAG_UART_BASE_MS;
+    float time_part = PRINT_LAG_UART_BASE_MS + (PRINT_LAG_SERVO_FRAC * excess);
+    float mech_part = (PRINT_LAG_MECH_FRAC * excess) * (PRINT_LAG_REF_SPEED_MMS / v);
+    float eff       = time_part + mech_part;
+    if (eff < 0.0f)  eff = 0.0f;
+    if (eff > 25.0f) eff = 25.0f;
+    return eff;
 }
 
 static float CalcShaperT0Ms(void)
@@ -915,7 +953,7 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
     s_p.ss_total_dist_mm = rem_mm;
     s_p.ss_actual_v_mms  = actual_v_mms;
     s_p.ss_t_acc_ms      = t_acc_ms;
-    s_p.ss_lag_ms        = s_vec_lag_ms;
+    s_p.ss_lag_ms        = PrintControl_CalcEffectiveLagMs(actual_v_mms);
     s_p.ss_cmd_rpm       = dom_rpm;
 
     HookUpdateRtRpm(dom_rpm);

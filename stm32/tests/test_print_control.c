@@ -726,11 +726,41 @@ int main(void)
     }
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && g_move_curve_calls == 2U && g_laser_permille == 0U);
-    /* 1) RLAG = 9.5 ms：发 0xFD 后前 9 ms 严格灭光，第 10 ms 精确点火 */
+    /* 1) RLAG = 9.5 ms @ 35 mm/s -> 自适应有效延迟 9.82 ms：发 0xFD 后前 9 ms 严格灭光，第 10 ms 精确点火 */
+    assert(fabsf(PrintControl_CalcEffectiveLagMs(40.0f) - 9.50f) < 0.01f);
+    assert(fabsf(PrintControl_CalcEffectiveLagMs(20.0f) - 11.75f) < 0.01f);
+    assert(fabsf(PrintControl_CalcEffectiveLagMs(80.0f) - 8.375f) < 0.01f);
     assert(seg1_launch_ms > 0U && seg1_first_on_ms == seg1_launch_ms + 10U);
     /* 2) 起笔与拐角减速/终点收口保持期间全程不跌破 45% 起燃基线 (200‰ -> 90‰)，且含至少 PRINT_LASER_OFF_HOLD_MS 收口时长 */
     assert(seg1_min_on_pm >= 85U && seg1_min_on_pm <= 100U);
     assert(seg1_on_ms_cnt >= 60U && seg1_last_on_ms > seg1_first_on_ms + 55U);
+
+    /* 12b. 慢速 20 mm/s 下矢量自动加大有效相位延迟至 11.75 ms（前 11 ms 灭光，第 12 ms 点火） */
+    reset_env();
+    PrintControl_SetPhaseLagMs(9.5f);
+    PrintJob_t job_slow_lag = { .job_id = 74U, .total_segments = 1U };
+    assert(PrintControl_Begin(&job_slow_lag) == PRINT_RESULT_OK);
+    PrintSegment_t sl1 = make_seg(74U, 1U, 10000, 0, 0, 20000U, 400U, 1U);
+    assert(PrintControl_Submit(&sl1) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(74U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(74U) == PRINT_RESULT_OK);
+    now = 12000U;
+    uint32_t slow_launch = 0U, slow_first_on = 0U;
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+            if ((slow_launch > 0U) && (slow_first_on == 0U) && (g_laser_permille > 0U)) slow_first_on = now;
+        }
+        unsigned prev_calls = g_move_curve_calls;
+        PrintControl_Tick(now);
+        if ((prev_calls == 0U) && (g_move_curve_calls == 1U)) slow_launch = now;
+        PrintControl_GetStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    assert(st.state == PRINT_STATE_COMPLETED && slow_launch > 0U && slow_first_on == slow_launch + 12U);
 
     puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;

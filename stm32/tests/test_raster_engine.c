@@ -592,6 +592,63 @@ int main(void)
             int32_t delta_ms = (int32_t)first_ms[1] - (int32_t)first_ms[0];
             assert(delta_ms >= 6 && delta_ms <= 7);
         }
+
+        /* 8b. 速度自适应相位延迟：以 40 mm/s 为校准基准 (9.5 ms)，低速自动加大、高速自动收紧且极低速不发散 */
+        RasterEngine_SetPhaseLagMs(0.0f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(20.0f) - 0.0f) < 1e-4f);
+        RasterEngine_SetPhaseLagMs(2.0f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(20.0f) - 2.0f) < 1e-4f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(80.0f) - 2.0f) < 1e-4f);
+        RasterEngine_SetPhaseLagMs(9.5f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(40.0f) - 9.50f) < 0.01f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(20.0f) - 11.75f) < 0.01f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(80.0f) - 8.375f) < 0.01f);
+        assert(fabsf(RasterEngine_CalcEffectiveLagMs(5.0f)  - 16.25f) < 0.01f);
+
+        /* 实跑 1 kHz 验证低速 (20 mm/s=30 RPM) 与高速 (80 mm/s=120 RPM) 自适应延时差值 */
+        const uint16_t test_rpms[2] = { 30U, 120U };
+        const int32_t  exp_min[2]   = { 9, 6 };   /* 11.75-2.0=9.75 ms ; 8.375-2.0=6.375 ms */
+        const int32_t  exp_max[2]   = { 11, 7 };
+        for (unsigned sidx = 0U; sidx < 2U; sidx++)
+        {
+            uint32_t t_on[2] = { 0U, 0U };
+            for (unsigned pass = 0U; pass < 2U; pass++)
+            {
+                reset_env();
+                RasterEngine_SetPhaseLagMs(pass == 0U ? 2.0f : 9.5f);
+                g_cur_x_mm = 30.0f;
+                g_cur_y_mm = 14.0f;
+                RasterSessionCfg_t sc = {
+                    .job_id = 60U + sidx * 2U + pass, .total_rows = 1U, .rpm = test_rpms[sidx],
+                    .max_permille = 400U, .overscan_um = 6000UL, .backlash_um = 0UL,
+                    .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_Y
+                };
+                assert(RasterEngine_Begin(&sc) == PRINT_RESULT_OK);
+                RasterRowHeader_t sr = {
+                    .job_id = sc.job_id, .row_id = 1U, .y_um = 20000, .x0_um = 30000,
+                    .pw_um = 100UL, .npix = 100U, .dir = 0U, .fmt = RASTER_FMT_GRAY_4BIT
+                };
+                assert(RasterEngine_SubmitRow(&sr, wide_hex, &row_done, &rx_px) == PRINT_RESULT_OK);
+                assert(RasterEngine_FinishInput(sc.job_id) == PRINT_RESULT_OK);
+                uint32_t first_t = 0U;
+                for (unsigned step = 0U; step < 300U; step++)
+                {
+                    for (unsigned ms = 0U; ms < 10U; ms++)
+                    {
+                        g_now_ms++;
+                        RasterEngine_Isr1kHz();
+                        if ((first_t == 0U) && (g_laser_pm > 0U)) first_t = g_now_ms;
+                    }
+                    RasterEngine_Tick(g_now_ms);
+                    RasterEngine_GetPrintStatus(&st);
+                    if (st.state == PRINT_STATE_COMPLETED) break;
+                }
+                assert(st.state == PRINT_STATE_COMPLETED && first_t > 0U);
+                t_on[pass] = first_t;
+            }
+            int32_t d = (int32_t)t_on[1] - (int32_t)t_on[0];
+            assert(d >= exp_min[sidx] && d <= exp_max[sidx]);
+        }
     }
 
     puts("raster_engine: 16-row ring, X/Y-axis ZV/EI dynamic SHZ 0xFD sweep, 0.1ms RLAG lag, skew alignment, soft micro-step rapid, diode-linearized 16-gray PWM, backlash & faults passed");

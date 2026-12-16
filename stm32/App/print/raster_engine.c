@@ -143,9 +143,47 @@ void RasterEngine_SetPhaseLagMs(float lag_ms)
     s_raster_lag_ms = lag_ms;
 }
 
+#define RASTER_LAG_UART_BASE_MS     2.0f   /* 纯串口发射+帧解析固定底数 (ms) */
+#define RASTER_LAG_REF_SPEED_MMS    40.0f  /* 基准相位延迟标定参考速度 (60 RPM = 40.0 mm/s) */
+#define RASTER_LAG_SERVO_FRAC       0.70f  /* 伺服闭环纯时间常数滞后占比 (跨速度恒定) */
+#define RASTER_LAG_MECH_FRAC        0.30f  /* 机械弹性/起转死区空间占比 (时间上按 1/v 自适应) */
+#define RASTER_LAG_MIN_SPEED_MMS    10.0f  /* 自适应缩放速度下限，防止极低速 1/v 发散 */
+#define RASTER_LAG_MAX_SPEED_MMS    100.0f /* 自适应缩放速度上限 */
+
 float RasterEngine_GetPhaseLagMs(void)
 {
     return s_raster_lag_ms;
+}
+
+float RasterEngine_CalcEffectiveLagMs(float speed_mms)
+{
+    float base = s_raster_lag_ms;
+    if (!isfinite(base) || (base <= 0.0f))
+    {
+        return 0.0f;
+    }
+    if (base <= RASTER_LAG_UART_BASE_MS)
+    {
+        return base;
+    }
+
+    float v = speed_mms;
+    if (!isfinite(v) || (v < RASTER_LAG_MIN_SPEED_MMS))
+    {
+        v = RASTER_LAG_MIN_SPEED_MMS;
+    }
+    else if (v > RASTER_LAG_MAX_SPEED_MMS)
+    {
+        v = RASTER_LAG_MAX_SPEED_MMS;
+    }
+
+    float excess    = base - RASTER_LAG_UART_BASE_MS;
+    float time_part = RASTER_LAG_UART_BASE_MS + (RASTER_LAG_SERVO_FRAC * excess);
+    float mech_part = (RASTER_LAG_MECH_FRAC * excess) * (RASTER_LAG_REF_SPEED_MMS / v);
+    float eff       = time_part + mech_part;
+    if (eff < 0.0f)  eff = 0.0f;
+    if (eff > 25.0f) eff = 25.0f;
+    return eff;
 }
 
 void RasterEngine_SetShaperFreqHz(float hz)
@@ -716,7 +754,7 @@ static uint8_t EnterRowSweep(uint32_t now_ms)
             return 0U;
         }
         s_r.phase_est_ms = total_ms;
-        s_r.sweep_lag_ms = s_raster_lag_ms;
+        s_r.sweep_lag_ms = RasterEngine_CalcEffectiveLagMs(v_mm_ms * 1000.0f);
         HookUpdateRtRpm(s_r.sweep_dom_rpm);
 
         /* 临界区原子武装 1 kHz TIM6 亚像素激光调制器（X/Y 扫通用一维扫描坐标 s，支持 0.1 ms 连续相位滞后对齐） */
