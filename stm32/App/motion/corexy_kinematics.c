@@ -401,6 +401,26 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
     uint8_t queued1 = 0U;
     uint8_t queued2 = 0U;
 
+    /* 单次强制下发 0xFD 前保证与前序 0x3A/0x27 帧间存在 >=3 ms 纯串口 IDLE 间隙，物理级杜绝 Emm42 粘包丢帧 */
+    if ((force_send != 0U) && ((send1 != 0U) || (send2 != 0U)))
+    {
+        uint8_t need_idle_gap = 0U;
+        if ((BspUart_IsTxReady(BSP_UART_M1) == 0U) || (BspUart_IsTxReady(BSP_UART_M2) == 0U))
+        {
+            (void)BspUart_FlushTx(BSP_UART_M1, 5U);
+            (void)BspUart_FlushTx(BSP_UART_M2, 5U);
+            need_idle_gap = 1U;
+        }
+        else if ((s_has_tx_ts != 0U) && ((uint32_t)(HAL_GetTick() - s_last_tx_ms) < 3U))
+        {
+            need_idle_gap = 1U;
+        }
+        if (need_idle_gap != 0U)
+        {
+            HAL_Delay(3U);
+        }
+    }
+
     /* 先将双电机 0xFD 帧装入各自串口环，再由 BspUart_KickDualTx 亚微秒级同时发射，消除 CoreXY 双轴相位差 */
     if (send1 != 0U)
     {

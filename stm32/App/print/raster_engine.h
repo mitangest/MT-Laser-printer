@@ -33,7 +33,7 @@ extern "C" {
 #define RASTER_SETTLE_MS             65U     /* 常规微步换行后的机械阻尼稳定窗 (ms，完整覆盖 15 Hz 周期并抑制 10 Hz 余振) */
 #define RASTER_RAPID_BIG_SETTLE_MS   100U    /* 跨区/大跳变空移后的完整周期阻尼窗 (ms，覆盖 ~1 个 10 Hz 周期) */
 #define RASTER_FINAL_SETTLE_MS       60U     /* 末行完成后机械到位稳态窗 (ms) */
-#define RASTER_INPOS_WAIT_MAX_MS     120U    /* 单次 0xFD 到位确认上限超时 (ms) */
+#define RASTER_INPOS_WAIT_MAX_MS     250U    /* 单次 0xFD 到位确认上限超时 (ms，适配 64 细分重载整定) */
 #define RASTER_SWEEP_CURVE_ACC       236U    /* 扫描基准/兜底曲线加减速档位 (低速回退) */
 #define RASTER_RAPID_CURVE_ACC       216U    /* 空移默认柔和曲线加减速档位 (2.0 ms/RPM) */
 #define RASTER_MICRO_STEP_RPM        25U     /* 常规微小换行 (<=0.5 mm) 极柔和转速 (16.7 mm/s)，零悬臂冲击 */
@@ -103,6 +103,8 @@ typedef struct
     void     (*notify_event)(const char *code, const char *detail);
     void     (*notify_urgent)(void);
     float    (*get_skew_xy)(void); /* 可选：返回当前 CoreXY 斜切系数，用于 Y 扫主电机速度时间对齐 */
+    void     (*snapshot_xy_pos_ack)(uint32_t *m1_seq, uint32_t *m2_seq);
+    uint8_t  (*check_xy_pos_ack)(uint32_t m1_base, uint32_t m2_base, uint8_t *out_rejected);
 } RasterHooks_t;
 
 /* 生命周期与会话流控 */

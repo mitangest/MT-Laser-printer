@@ -109,8 +109,20 @@ typedef struct
     uint8_t            tick_primed;
     uint8_t            inpos_polled;
 
+    /* 0xFD 双电机命令应答闭环校验与重发（杜绝串口丢帧/拒收导致机头静止在底部空烧） */
+    float              rapid_target_x;
+    float              rapid_target_y;
+    uint16_t           rapid_cmd_rpm;
+    uint8_t            rapid_cmd_acc;
+    uint32_t           ack_base_m1;
+    uint32_t           ack_base_m2;
+    uint32_t           ack_sent_ms;
+    uint8_t            ack_wait_active;
+    uint8_t            ack_retries;
+
     /* TIM6 1 kHz ISR 共享亚像素激光调制状态（由临界区保护） */
     volatile uint8_t   isr_armed;
+    volatile uint8_t   isr_ack_ready;     /* 1=双电机已应答 0xFD 才允许出光，防止驱动未动时静止烧穿 */
     volatile uint8_t   isr_mode;          /* 0=曲线正演, 1=线性10ms插值 */
     volatile float     isr_lag_ms;        /* 串口发射+驱动器解析+闭环跟随连续时间滞后对齐 (ms) */
     volatile uint32_t  isr_elapsed_ms;
@@ -165,7 +177,11 @@ float RasterEngine_GetMechBacklashMm(void)
 #define RASTER_LAG_MIN_SPEED_MMS    10.0f  /* 自适应缩放速度下限，防止极低速 1/v 发散 */
 #define RASTER_LAG_MAX_SPEED_MMS    100.0f /* 自适应缩放速度上限 */
 #define RASTER_LAG_EFF_MAX_MS       40.0f  /* 合成有效相位延迟上限 (ms) */
-#define RASTER_INPOS_REPOLL_MS      20U    /* 0x3A 到位状态复询周期 (ms)，避免首次未到位死等 120 ms 超时 */
+#define RASTER_INPOS_REPOLL_MS      20U    /* 0x3A 到位状态复询周期 (ms)，避免首次未到位死等超时 */
+#define RASTER_INPOS_TX_GUARD_MS    5U     /* 末次 0x3A 与下条 0xFD 间的最小纯空闲间隔 (ms)，杜绝粘包 */
+#define RASTER_POS_ACK_RETRY_MS     30U    /* 0xFD 空移未收到双电机 02 应答的重发间隔 (ms) */
+#define RASTER_POS_ACK_MAX_RETRY    2U     /* 0xFD 空移最大自动重发次数 */
+#define RASTER_SWEEP_ACK_TMO_MS     40U    /* 0xFD 扫描段未收到双电机 02 应答的停机保护超时 (ms) */
 
 float RasterEngine_GetPhaseLagMs(void)
 {
@@ -363,6 +379,29 @@ static float HookGetSkewXY(void)
         }
     }
     return 0.0f;
+}
+
+static void HookSnapshotXYPosAck(uint32_t *m1_seq, uint32_t *m2_seq)
+{
+    if (s_r.hooks.snapshot_xy_pos_ack != NULL)
+    {
+        s_r.hooks.snapshot_xy_pos_ack(m1_seq, m2_seq);
+    }
+    else
+    {
+        if (m1_seq != NULL) *m1_seq = 0UL;
+        if (m2_seq != NULL) *m2_seq = 0UL;
+    }
+}
+
+static uint8_t HookCheckXYPosAck(uint32_t m1_base, uint32_t m2_base, uint8_t *out_rejected)
+{
+    if (s_r.hooks.check_xy_pos_ack != NULL)
+    {
+        return s_r.hooks.check_xy_pos_ack(m1_base, m2_base, out_rejected);
+    }
+    if (out_rejected != NULL) *out_rejected = 0U;
+    return 0x03U;
 }
 
 static uint8_t IsYAxisScan(void)
@@ -696,6 +735,9 @@ static uint8_t StartRowRapid(uint32_t now_ms)
     float uy = dy / dist;
     float mscale = CalcMotorScale(ux, uy);
     uint8_t has_y = (fabsf(uy) > 0.25f) ? 1U : 0U;
+    /* 含 Y 分量空移计入 CoreXY 斜切补偿导致的实际主电机增量行程，避免估算过短触发提前超时 */
+    float skew_scale = (fabsf(uy) > 0.05f) ? (1.0f + fabsf(HookGetSkewXY())) : 1.0f;
+    float eff_mscale = mscale * skew_scale;
 
     uint16_t rapid_rpm;
     uint8_t  rapid_acc;
@@ -714,18 +756,26 @@ static uint8_t StartRowRapid(uint32_t now_ms)
         rapid_acc = SelectRapidCurveAcc(rapid_rpm, has_y);
     }
 
-    float dom_rpm_f = (float)rapid_rpm * mscale;
+    float dom_rpm_f = (float)rapid_rpm * eff_mscale;
     if (dom_rpm_f > (float)RASTER_MAX_RPM) dom_rpm_f = (float)RASTER_MAX_RPM;
     uint16_t dom_rpm = (uint16_t)(dom_rpm_f + 0.5f);
     if (dom_rpm < RASTER_MIN_RPM) dom_rpm = RASTER_MIN_RPM;
 
+    HookSnapshotXYPosAck(&s_r.ack_base_m1, &s_r.ack_base_m2);
     if (HookMoveXYCurve(target_x, target_y, dom_rpm, rapid_acc, 1U) == 0U)
     {
         RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_RAPID_TX");
         return 0U;
     }
 
-    s_r.phase_est_ms = CalcCurveMoveMs(dist * mscale, dom_rpm, rapid_acc);
+    s_r.rapid_target_x  = target_x;
+    s_r.rapid_target_y  = target_y;
+    s_r.rapid_cmd_rpm   = dom_rpm;
+    s_r.rapid_cmd_acc   = rapid_acc;
+    s_r.ack_wait_active = (s_r.hooks.check_xy_pos_ack != NULL) ? 1U : 0U;
+    s_r.ack_retries     = 0U;
+    s_r.ack_sent_ms     = now_ms;
+    s_r.phase_est_ms    = CalcCurveMoveMs(dist * eff_mscale, dom_rpm, rapid_acc);
     HookUpdateRtRpm(dom_rpm);
     s_r.phase = RASTER_PH_ROW_RAPID;
     return 1U;
@@ -752,19 +802,25 @@ static uint8_t EnterRowSweep(uint32_t now_ms)
         float end_x = 0.0f;
         float end_y = 0.0f;
         ScanCrossToXY(s_r.sweep_end_s, s_r.active.cross_mm, &end_x, &end_y);
+        HookSnapshotXYPosAck(&s_r.ack_base_m1, &s_r.ack_base_m2);
         if (HookMoveXYCurve(end_x, end_y, s_r.sweep_dom_rpm, s_r.sweep_acc, 1U) == 0U)
         {
             RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_SWEEP_TX");
             return 0U;
         }
-        s_r.phase_est_ms = total_ms;
-        s_r.sweep_lag_ms = RasterEngine_CalcEffectiveLagMs(v_mm_ms * 1000.0f);
+        uint8_t need_ack    = (s_r.hooks.check_xy_pos_ack != NULL) ? 1U : 0U;
+        s_r.ack_wait_active = need_ack;
+        s_r.ack_retries     = 0U;
+        s_r.ack_sent_ms     = now_ms;
+        s_r.phase_est_ms    = total_ms;
+        s_r.sweep_lag_ms    = RasterEngine_CalcEffectiveLagMs(v_mm_ms * 1000.0f);
         HookUpdateRtRpm(s_r.sweep_dom_rpm);
 
-        /* 临界区原子武装 1 kHz TIM6 亚像素激光调制器（X/Y 扫通用一维扫描坐标 s，支持 0.1 ms 连续相位滞后对齐） */
+        /* 临界区原子武装 1 kHz TIM6 亚像素激光调制器（双电机确认 0xFD 应答后才解禁出光，杜绝静止烧穿） */
         uint32_t pm;
         RASTER_IRQ_SAVE(pm);
         s_r.isr_mode           = (uint8_t)RASTER_SWEEP_SINGLE_SHOT;
+        s_r.isr_ack_ready      = (need_ack != 0U) ? 0U : 1U;
         s_r.isr_lag_ms         = s_r.sweep_lag_ms;
         s_r.isr_elapsed_ms     = 0UL;
         s_r.isr_start_s        = s_r.sweep_start_s;
@@ -790,6 +846,7 @@ static uint8_t EnterRowSweep(uint32_t now_ms)
         uint32_t pm;
         RASTER_IRQ_SAVE(pm);
         s_r.isr_mode           = (uint8_t)RASTER_SWEEP_LINEAR_10MS;
+        s_r.isr_ack_ready      = 1U;
         s_r.isr_lag_ms         = 0.0f;
         s_r.isr_elapsed_ms     = 0UL;
         s_r.isr_start_s        = s_r.sweep_start_s;
@@ -1408,6 +1465,12 @@ void RasterEngine_Isr1kHz(void)
             HookSetLaserIsr(0U);
             return;
         }
+        if (s_r.isr_ack_ready == 0U)
+        {
+            /* 尚未收到 M1/M2 对本列 0xFD 的 02 应答前严格禁光，防止电机未动时静止烧穿 */
+            HookSetLaserIsr(0U);
+            return;
+        }
         float dist = EvalTrapDist(t, s_r.isr_sweep_dist, s_r.isr_total_ms,
                                   s_r.isr_v_mm_ms, s_r.isr_t_acc_ms);
         s_now = s_r.isr_start_s + (s_r.isr_dir_sign * dist);
@@ -1507,22 +1570,58 @@ void RasterEngine_Tick(uint32_t now_ms)
         return;
     }
 
-    /* 4. 行首空移至过冲起点（激光严格关闭，曲线到位 + 闭环 in_position_flag 确认） */
+    /* 4. 行首空移至过冲起点（先验双电机 0xFD 02 应答，未应答自动重发/停机保护，再做曲线到位 0x3A 闭环确认） */
     if (s_r.phase == RASTER_PH_ROW_RAPID)
     {
         DisarmIsrAndLaserOff();
+        if (s_r.ack_wait_active != 0U)
+        {
+            uint8_t rejected = 0U;
+            uint8_t ack_mask = HookCheckXYPosAck(s_r.ack_base_m1, s_r.ack_base_m2, &rejected);
+            if (rejected != 0U)
+            {
+                s_r.ack_wait_active = 0U;
+                RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_RAPID_REJ");
+                return;
+            }
+            if (ack_mask == 0x03U)
+            {
+                s_r.ack_wait_active = 0U;
+            }
+            else if ((uint32_t)(now_ms - s_r.ack_sent_ms) >= RASTER_POS_ACK_RETRY_MS)
+            {
+                if (s_r.ack_retries < RASTER_POS_ACK_MAX_RETRY)
+                {
+                    s_r.ack_retries++;
+                    HookSnapshotXYPosAck(&s_r.ack_base_m1, &s_r.ack_base_m2);
+                    if (HookMoveXYCurve(s_r.rapid_target_x, s_r.rapid_target_y,
+                                        s_r.rapid_cmd_rpm, s_r.rapid_cmd_acc, 1U) == 0U)
+                    {
+                        s_r.ack_wait_active = 0U;
+                        RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_RAPID_TX");
+                        return;
+                    }
+                    s_r.phase_start_ms = now_ms;
+                    s_r.ack_sent_ms    = now_ms;
+                    s_r.inpos_polled   = 0U;
+                    return;
+                }
+                s_r.ack_wait_active = 0U;
+                RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_RAPID_NO_ACK");
+                return;
+            }
+            else
+            {
+                return;
+            }
+        }
+
         uint32_t elapsed = (uint32_t)(now_ms - s_r.phase_start_ms);
         if (elapsed >= s_r.phase_est_ms)
         {
-            uint8_t arrived = HookIsXYInPosition();
-            if ((arrived == 0U) &&
-                ((s_r.inpos_polled == 0U) || ((uint32_t)(now_ms - s_r.last_inpos_poll_ms) >= RASTER_INPOS_REPOLL_MS)))
-            {
-                s_r.inpos_polled       = 1U;
-                s_r.last_inpos_poll_ms = now_ms;
-                HookPollXYFlags();
-            }
-            if ((arrived != 0U) || (elapsed >= (s_r.phase_est_ms + RASTER_INPOS_WAIT_MAX_MS)))
+            uint8_t arrived   = HookIsXYInPosition();
+            uint8_t timed_out = (elapsed >= (s_r.phase_est_ms + RASTER_INPOS_WAIT_MAX_MS)) ? 1U : 0U;
+            if ((arrived != 0U) || (timed_out != 0U))
             {
                 ScanCrossToXY(s_r.sweep_start_s, s_r.active.cross_mm, &s_r.cur_x_mm, &s_r.cur_y_mm);
                 HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
@@ -1530,6 +1629,13 @@ void RasterEngine_Tick(uint32_t now_ms)
                 s_r.phase          = RASTER_PH_ROW_SETTLE;
                 s_r.phase_start_ms = now_ms;
                 s_r.inpos_polled   = 0U;
+            }
+            else if ((s_r.inpos_polled == 0U) ||
+                     ((uint32_t)(now_ms - s_r.last_inpos_poll_ms) >= RASTER_INPOS_REPOLL_MS))
+            {
+                s_r.inpos_polled       = 1U;
+                s_r.last_inpos_poll_ms = now_ms;
+                HookPollXYFlags();
             }
         }
         return;
@@ -1552,6 +1658,31 @@ void RasterEngine_Tick(uint32_t now_ms)
     {
         if (s_r.cfg.sweep_mode == (uint8_t)RASTER_SWEEP_SINGLE_SHOT)
         {
+            if (s_r.ack_wait_active != 0U)
+            {
+                uint8_t rejected = 0U;
+                uint8_t ack_mask = HookCheckXYPosAck(s_r.ack_base_m1, s_r.ack_base_m2, &rejected);
+                if (rejected != 0U)
+                {
+                    s_r.ack_wait_active = 0U;
+                    DisarmIsrAndLaserOff();
+                    RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_SWEEP_REJ");
+                    return;
+                }
+                if (ack_mask == 0x03U)
+                {
+                    s_r.ack_wait_active = 0U;
+                    s_r.isr_ack_ready   = 1U;
+                }
+                else if ((uint32_t)(now_ms - s_r.ack_sent_ms) >= RASTER_SWEEP_ACK_TMO_MS)
+                {
+                    s_r.ack_wait_active = 0U;
+                    DisarmIsrAndLaserOff();
+                    RasterEngine_NotifyFault(PRINT_FAULT_MOTOR_FAULT, "RASTER_SWEEP_NO_ACK");
+                    return;
+                }
+            }
+
             uint32_t elapsed = (uint32_t)(now_ms - s_r.phase_start_ms);
             float t_eff = (float)elapsed - s_r.sweep_lag_ms;
             if (t_eff < 0.0f) t_eff = 0.0f;
@@ -1566,16 +1697,16 @@ void RasterEngine_Tick(uint32_t now_ms)
             if (elapsed >= (s_r.phase_est_ms + lag_ceil_ms))
             {
                 DisarmIsrAndLaserOff();
-                uint8_t arrived = HookIsXYInPosition();
-                if ((arrived == 0U) &&
-                    ((s_r.inpos_polled == 0U) || ((uint32_t)(now_ms - s_r.last_inpos_poll_ms) >= RASTER_INPOS_REPOLL_MS)))
+                uint8_t arrived   = HookIsXYInPosition();
+                uint8_t timed_out = (elapsed >= (s_r.phase_est_ms + lag_ceil_ms + RASTER_INPOS_WAIT_MAX_MS)) ? 1U : 0U;
+                if ((arrived != 0U) || (timed_out != 0U))
                 {
-                    s_r.inpos_polled       = 1U;
-                    s_r.last_inpos_poll_ms = now_ms;
-                    HookPollXYFlags();
-                }
-                if ((arrived != 0U) || (elapsed >= (s_r.phase_est_ms + lag_ceil_ms + RASTER_INPOS_WAIT_MAX_MS)))
-                {
+                    /* 若距上次 0x3A 复询不足 5 ms 则延后 1 拍再发下条 0xFD，确保绝对不发生串口粘包 */
+                    if ((s_r.inpos_polled != 0U) &&
+                        ((uint32_t)(now_ms - s_r.last_inpos_poll_ms) < RASTER_INPOS_TX_GUARD_MS))
+                    {
+                        return;
+                    }
                     ScanCrossToXY(s_r.sweep_end_s, s_r.active.cross_mm, &s_r.cur_x_mm, &s_r.cur_y_mm);
                     HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
                     s_r.completed_row_id = s_r.active.row_id;
@@ -1598,6 +1729,13 @@ void RasterEngine_Tick(uint32_t now_ms)
                         s_r.phase = RASTER_PH_WAIT_ROWS;
                         HookUpdateRtRpm(0U);
                     }
+                }
+                else if ((s_r.inpos_polled == 0U) ||
+                         ((uint32_t)(now_ms - s_r.last_inpos_poll_ms) >= RASTER_INPOS_REPOLL_MS))
+                {
+                    s_r.inpos_polled       = 1U;
+                    s_r.last_inpos_poll_ms = now_ms;
+                    HookPollXYFlags();
                 }
             }
         }

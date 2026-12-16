@@ -1786,13 +1786,9 @@ void PrintControl_Tick(uint32_t now_ms)
         if (elapsed >= end_wait_ms)
         {
             DisarmIsrAndLaserOff();
-            uint8_t arrived = HookIsXYInPosition();
-            if ((arrived == 0U) && (s_p.ss_inpos_polled == 0U))
-            {
-                s_p.ss_inpos_polled = 1U;
-                HookPollXYFlags();
-            }
-            if ((arrived != 0U) || (elapsed >= (end_wait_ms + PRINT_INPOS_WAIT_MAX_MS)))
+            uint8_t arrived   = HookIsXYInPosition();
+            uint8_t timed_out = (elapsed >= (end_wait_ms + PRINT_INPOS_WAIT_MAX_MS)) ? 1U : 0U;
+            if ((arrived != 0U) || (timed_out != 0U))
             {
                 s_p.active.done_mm = s_p.active.length_mm;
                 s_p.cur_x_mm       = s_p.active.end_x_mm;
@@ -1800,6 +1796,11 @@ void PrintControl_Tick(uint32_t now_ms)
                 s_p.cur_v_mms      = 0.0f;
                 HookSyncPos(s_p.cur_x_mm, s_p.cur_y_mm);
                 CompleteActiveXYSegment(now_ms, 0U);
+            }
+            else if (s_p.ss_inpos_polled == 0U)
+            {
+                s_p.ss_inpos_polled = 1U;
+                HookPollXYFlags();
             }
         }
         return;

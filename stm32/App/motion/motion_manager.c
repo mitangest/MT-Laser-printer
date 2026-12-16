@@ -1140,9 +1140,11 @@ void Motion_Init(const MotionHooks_t *hooks)
         .set_laser_isr      = Bridge_SetLaserIsr,
         .set_fan            = HookSetFan,
         .update_rt_rpm      = Bridge_UpdateRtRpm,
-        .notify_event       = HookNotifyEvent,
-        .notify_urgent      = HookNotifyUrgent,
-        .get_skew_xy        = CoreXYKin_GetSkewXY
+        .notify_event        = HookNotifyEvent,
+        .notify_urgent       = HookNotifyUrgent,
+        .get_skew_xy         = CoreXYKin_GetSkewXY,
+        .snapshot_xy_pos_ack = Bridge_SnapshotXYPosAck,
+        .check_xy_pos_ack    = Bridge_CheckXYPosAck
     };
     RasterEngine_SetHooks(&r_hooks);
     RasterEngine_Init();
