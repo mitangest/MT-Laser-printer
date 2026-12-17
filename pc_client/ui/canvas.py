@@ -820,6 +820,25 @@ class WorkspaceCanvas(QGraphicsView):
             for r in obj.preset_rows
         ]
 
+    def get_selected_raster_source(self) -> tuple[CanvasObject, Image.Image, float, float] | None:
+        """返回当前选中（或最后一张可见）位图对象的裁剪/旋转后灰度图与有效物理尺寸（mm）。"""
+        target = self.selected_object()
+        if target is None or target.kind != "raster" or target.raw_image is None:
+            target = next(
+                (o for o in reversed(self.objects) if o.visible and o.kind == "raster" and o.raw_image is not None),
+                None,
+            )
+        if target is None or target.raw_image is None:
+            return None
+        img = crop_pil_image(target.raw_image.convert("L"), target.crop_box)
+        if target.invert:
+            import numpy as np
+            img = Image.fromarray(255 - np.asarray(img, dtype=np.uint8), mode="L")
+        if abs(target.rotation_deg) > 1e-3:
+            img = img.rotate(-target.rotation_deg, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=255)
+        eff_w, eff_h = target.effective_size_mm()
+        return target, img, eff_w, eff_h
+
     def get_transformed_raster_rows(
         self,
         line_interval_mm: float = 0.15,
@@ -831,6 +850,11 @@ class WorkspaceCanvas(QGraphicsView):
         bidirectional: bool = True,
         scan_axis: str = "x",
         preserve_native_res: bool = True,
+        threshold: int = 128,
+        preprocess_cfg=None,
+        am_lpi: float = 45.0,
+        am_angle_deg: float = 45.0,
+        fm_isotropic: bool = True,
     ) -> tuple[list, dict]:
         """按画布全部可见位图对象（支持多图合成、裁剪、缩放、旋转）或预设标尺实时切片生成原生 RasterRow。"""
         preset_objs = [o for o in self.objects if o.visible and o.kind == "preset_raster" and o.preset_rows]
@@ -869,6 +893,7 @@ class WorkspaceCanvas(QGraphicsView):
             raster_items,
             line_interval_mm=line_interval_mm,
             dither_mode=dither_mode,
+            threshold=threshold,
             overscan_mm=overscan_mm,
             backlash_mm=backlash_mm,
             power_permille=power_permille,
@@ -876,6 +901,10 @@ class WorkspaceCanvas(QGraphicsView):
             bidirectional=bidirectional,
             scan_axis=scan_axis,
             preserve_native_res=preserve_native_res,
+            preprocess_cfg=preprocess_cfg,
+            am_lpi=am_lpi,
+            am_angle_deg=am_angle_deg,
+            fm_isotropic=fm_isotropic,
         )
 
     def _transform_object_paths(self, obj: CanvasObject) -> list[VectorPath]:

@@ -42,11 +42,14 @@ from PySide6.QtWidgets import (
 from pc_client.net import LanClient, discover_lan_devices
 from pc_client.slicer import (
     CONTENT_TYPES,
+    HalftonePreprocessConfig,
     SliceLayerSpec,
     export_mtjob_file,
     generate_bidir_calibration_pattern,
     generate_power_speed_test_grid,
     get_material_names,
+    is_am_mode,
+    is_fm_mode,
     parse_gcode_file,
     parse_svg_file,
     resolve_process,
@@ -54,6 +57,7 @@ from pc_client.slicer import (
 from pc_client.ui.camera_panel import CameraMonitorPanel
 from pc_client.ui.canvas import CanvasObject, WorkspaceCanvas
 from pc_client.ui.device_control_panel import DeviceControlPanel
+from pc_client.ui.halftone_preview_dialog import HalftonePreviewDialog, RASTER_MODE_CHOICES
 
 DARK_STYLE = """
 QMainWindow, QWidget { background: #0f172a; color: #e2e8f0; font-size: 13px; }
@@ -100,6 +104,9 @@ class PcMainWindow(QMainWindow):
         self._validation_ok: bool = False
         self._uploading: bool = False
         self._syncing_transform = False
+        self._dot_gain_user_edited = False
+        self._halftone_brightness: int = 0
+        self._halftone_contrast: float = 1.0
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -312,21 +319,107 @@ class PcMainWindow(QMainWindow):
         obj_lay.addWidget(self.res_info_lbl)
         lay.addWidget(obj_box)
 
-        # 1. 原生硬件光栅参数（256 级真灰度 / 原图分辨率保持 / 抖动 / 行距 / 过冲 / 双向回差）
-        ras_box = QGroupBox("位图硬件光栅参数 (256级 8-bit · 1 kHz 亚像素)")
+        # 1. 原生硬件光栅参数（256 级真灰度 / FM 调频 / 45° AM 调幅 / Dot-Gain 补偿 / 行距 / 过冲 / 回差）
+        ras_box = QGroupBox("位图硬件光栅与加网参数 (256级 / FM调频 / 45°AM)")
         rform = QFormLayout(ras_box)
         rform.setSpacing(5)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(4)
         self.raster_mode_combo = QComboBox()
-        self.raster_mode_combo.addItem("256 级真灰度 (8-bit · 推荐)", "grayscale_256")
-        self.raster_mode_combo.addItem("16 级真灰度 (4-bit 兼容)", "grayscale_16")
-        self.raster_mode_combo.addItem("Floyd-Steinberg 抖动", "floyd_steinberg")
-        self.raster_mode_combo.addItem("Atkinson 抖动", "atkinson")
-        self.raster_mode_combo.addItem("二值阈值", "threshold")
-        rform.addRow("灰度/抖动:", self.raster_mode_combo)
+        for label, key in RASTER_MODE_CHOICES:
+            self.raster_mode_combo.addItem(label, key)
+        self.raster_mode_combo.currentIndexChanged.connect(self._on_raster_mode_changed)
+        self.halftone_preview_btn = QPushButton("1:1 网点预览…")
+        self.halftone_preview_btn.setToolTip("打开原图 vs 实时加网/0.10mm 光斑烧蚀模拟对比弹窗，支持滚轮放大查看单个网点")
+        self.halftone_preview_btn.setEnabled(False)
+        self.halftone_preview_btn.clicked.connect(self._open_halftone_preview)
+        mode_row.addWidget(self.raster_mode_combo, 1)
+        mode_row.addWidget(self.halftone_preview_btn)
+        rform.addRow("灰度/加网:", mode_row)
+
+        # 预处理紧凑调节行：Gamma / Dot-Gain 网点扩大补偿 / USM 锐化
+        pre_row = QHBoxLayout()
+        pre_row.setSpacing(4)
+        self.gamma_spin = QDoubleSpinBox()
+        self.gamma_spin.setRange(0.40, 2.50)
+        self.gamma_spin.setSingleStep(0.05)
+        self.gamma_spin.setDecimals(2)
+        self.gamma_spin.setValue(1.00)
+        self.gamma_spin.setPrefix("γ ")
+        self.gamma_spin.setToolTip("Gamma 中间调校正（>1.0 提亮中间调对抗激光木材/纸板偏黑）")
+
+        self.dot_gain_spin = QSpinBox()
+        self.dot_gain_spin.setRange(0, 45)
+        self.dot_gain_spin.setSingleStep(1)
+        self.dot_gain_spin.setValue(0)
+        self.dot_gain_spin.setPrefix("扩点 ")
+        self.dot_gain_spin.setSuffix("%")
+        self.dot_gain_spin.setToolTip("物理网点扩大预补偿 Dot-Gain（纸板/椴木 FM/AM 推荐 15–25%）")
+        self.dot_gain_spin.valueChanged.connect(self._on_dot_gain_changed)
+
+        self.sharpen_spin = QDoubleSpinBox()
+        self.sharpen_spin.setRange(0.0, 2.0)
+        self.sharpen_spin.setSingleStep(0.1)
+        self.sharpen_spin.setDecimals(1)
+        self.sharpen_spin.setValue(0.0)
+        self.sharpen_spin.setPrefix("锐化 ")
+        self.sharpen_spin.setToolTip("USM 局部锐化强度（增强人像与线条细节）")
+
+        for sp in (self.gamma_spin, self.dot_gain_spin, self.sharpen_spin):
+            pre_row.addWidget(sp)
+        rform.addRow("预处理:", pre_row)
+
+        # 条件联动区：二值阈值（仅 threshold 显示）
+        self.threshold_row_w = QWidget()
+        th_lay = QHBoxLayout(self.threshold_row_w)
+        th_lay.setContentsMargins(0, 0, 0, 0)
+        th_lay.setSpacing(6)
+        self.threshold_spin = QSpinBox()
+        self.threshold_spin.setRange(1, 254)
+        self.threshold_spin.setValue(128)
+        self.threshold_spin.setPrefix("二值阈值 ")
+        th_lay.addWidget(self.threshold_spin)
+        th_lay.addStretch()
+        self.threshold_row_w.setVisible(False)
+        rform.addRow(self.threshold_row_w)
+
+        # 条件联动区：FM 等方网格开关（仅 FM 模式显示）
+        self.fm_isotropic_chk = QCheckBox("FM 按行距等方网格（防 50µm 孤立点重叠糊黑 · 推荐）")
+        self.fm_isotropic_chk.setChecked(True)
+        self.fm_isotropic_chk.toggled.connect(self._update_res_info_label)
+        self.fm_isotropic_chk.setVisible(False)
+        rform.addRow(self.fm_isotropic_chk)
+
+        # 条件联动区：AM 网屏参数（仅 AM 模式显示）
+        self.am_row_w = QWidget()
+        am_lay = QHBoxLayout(self.am_row_w)
+        am_lay.setContentsMargins(0, 0, 0, 0)
+        am_lay.setSpacing(6)
+        self.am_lpi_spin = QDoubleSpinBox()
+        self.am_lpi_spin.setRange(20.0, 90.0)
+        self.am_lpi_spin.setSingleStep(5.0)
+        self.am_lpi_spin.setDecimals(1)
+        self.am_lpi_spin.setValue(45.0)
+        self.am_lpi_spin.setPrefix("网频 ")
+        self.am_lpi_spin.setSuffix(" LPI")
+
+        self.am_angle_spin = QDoubleSpinBox()
+        self.am_angle_spin.setRange(0.0, 90.0)
+        self.am_angle_spin.setSingleStep(5.0)
+        self.am_angle_spin.setDecimals(1)
+        self.am_angle_spin.setValue(45.0)
+        self.am_angle_spin.setPrefix("网角 ")
+        self.am_angle_spin.setSuffix("°")
+
+        am_lay.addWidget(self.am_lpi_spin)
+        am_lay.addWidget(self.am_angle_spin)
+        self.am_row_w.setVisible(False)
+        rform.addRow(self.am_row_w)
 
         self.preserve_native_res_chk = QCheckBox("保持原图分辨率（沿扫描轴最高 50 µm / 508 DPI）")
         self.preserve_native_res_chk.setChecked(True)
-        self.preserve_native_res_chk.setToolTip("开启后沿扫描轴尽量保留导入图片的原始像素密度（上限 50 µm/px 与 2240 px/行），显著提升线稿与人像锐度")
+        self.preserve_native_res_chk.setToolTip("开启后沿扫描轴尽量保留导入图片的原始像素密度（AM 自动提升至 50 µm，单行上限 2240 px）")
         self.preserve_native_res_chk.toggled.connect(self._update_res_info_label)
         rform.addRow(self.preserve_native_res_chk)
 
@@ -567,6 +660,7 @@ class PcMainWindow(QMainWindow):
             sp.setEnabled(is_raster)
         self.crop_mode_btn.setEnabled(is_raster)
         self.reset_crop_btn.setEnabled(is_raster)
+        self.halftone_preview_btn.setEnabled(self.canvas.get_selected_raster_source() is not None)
         if not is_raster and self.crop_mode_btn.isChecked():
             self.crop_mode_btn.setChecked(False)
             self.crop_mode_btn.setText("裁剪图片")
@@ -597,15 +691,20 @@ class PcMainWindow(QMainWindow):
         src_w, src_h = sel.src_resolution_px()
         ew, eh = sel.effective_size_mm()
         axis = self.raster_scan_axis_combo.currentData() or "x"
+        mode = str(self.raster_mode_combo.currentData() or "grayscale_256").lower()
         step_mm = self.line_interval_spin.value()
         scan_mm = eh if axis == "y" else ew
         src_scan = src_h if axis == "y" else src_w
-        if self.preserve_native_res_chk.isChecked():
-            hw_max = max(2, min(2240, int((scan_mm * 1000.0) // 50)))
-            base_n = max(2, min(2240, int(round(scan_mm / step_mm))))
+        hw_max = max(2, min(2240, int((scan_mm * 1000.0) // 50)))
+        base_n = max(2, min(2240, int(round(scan_mm / step_mm))))
+        if is_fm_mode(mode) and self.fm_isotropic_chk.isChecked():
+            eff_px = base_n
+        elif is_am_mode(mode) and self.preserve_native_res_chk.isChecked():
+            eff_px = max(base_n, hw_max)
+        elif self.preserve_native_res_chk.isChecked():
             eff_px = min(hw_max, max(base_n, src_scan))
         else:
-            eff_px = max(2, min(2240, int(round(scan_mm / step_mm))))
+            eff_px = base_n
         pw_um = max(50, min(1000, int(round((scan_mm / max(1, eff_px)) * 1000.0))))
         dpi = int(round(25400.0 / pw_um))
         self.res_info_lbl.setText(
@@ -782,6 +881,91 @@ class PcMainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "G-code 导入失败", str(exc))
 
+    def _on_dot_gain_changed(self, _val: int) -> None:
+        if not self._syncing_transform:
+            self._dot_gain_user_edited = True
+
+    def _on_raster_mode_changed(self) -> None:
+        mode = str(self.raster_mode_combo.currentData() or "grayscale_256").lower()
+        self.threshold_row_w.setVisible(mode == "threshold")
+        self.fm_isotropic_chk.setVisible(is_fm_mode(mode))
+        self.am_row_w.setVisible(is_am_mode(mode))
+        # FM/AM 模式下自动推荐 15% Dot-Gain（若用户尚未手动改过）
+        if not self._dot_gain_user_edited:
+            self._syncing_transform = True
+            self.dot_gain_spin.setValue(15 if (is_fm_mode(mode) or is_am_mode(mode)) else 0)
+            self._syncing_transform = False
+        self._update_res_info_label()
+
+    def _current_preprocess_cfg(self) -> HalftonePreprocessConfig | None:
+        gamma = float(self.gamma_spin.value())
+        dg = float(self.dot_gain_spin.value()) * 0.01
+        sh = float(self.sharpen_spin.value())
+        br = int(self._halftone_brightness)
+        co = float(self._halftone_contrast)
+        mode = str(self.raster_mode_combo.currentData() or "grayscale_256").lower()
+        is_default = (
+            abs(gamma - 1.0) < 1e-4
+            and dg < 1e-4
+            and sh < 1e-4
+            and br == 0
+            and abs(co - 1.0) < 1e-4
+        )
+        if is_default and mode in ("grayscale_256", "grayscale_16", "threshold"):
+            return None
+        return HalftonePreprocessConfig(
+            gamma=gamma,
+            dot_gain=dg,
+            sharpen_amount=sh,
+            brightness=br,
+            contrast=co,
+            white_clip=247,
+        )
+
+    def _open_halftone_preview(self) -> None:
+        src = self.canvas.get_selected_raster_source()
+        if src is None:
+            QMessageBox.information(self, "暂无位图", "请先导入或选中一张位图，再打开 1:1 网点预览。")
+            return
+        _obj, img, eff_w, eff_h = src
+        dlg = HalftonePreviewDialog(
+            img,
+            eff_w,
+            eff_h,
+            dither_mode=str(self.raster_mode_combo.currentData() or "grayscale_256"),
+            line_interval_mm=self.line_interval_spin.value(),
+            preserve_native_res=self.preserve_native_res_chk.isChecked(),
+            scan_axis=str(self.raster_scan_axis_combo.currentData() or "x"),
+            preprocess_cfg=self._current_preprocess_cfg() or HalftonePreprocessConfig(),
+            threshold=self.threshold_spin.value(),
+            am_lpi=self.am_lpi_spin.value(),
+            am_angle_deg=self.am_angle_spin.value(),
+            fm_isotropic=self.fm_isotropic_chk.isChecked(),
+            parent=self,
+        )
+        if dlg.exec() == HalftonePreviewDialog.Accepted:
+            p = dlg.selected_params()
+            self._syncing_transform = True
+            idx = self.raster_mode_combo.findData(p["dither_mode"])
+            if idx >= 0:
+                self.raster_mode_combo.setCurrentIndex(idx)
+            self.line_interval_spin.setValue(p["line_interval_mm"])
+            self.preserve_native_res_chk.setChecked(p["preserve_native_res"])
+            self.fm_isotropic_chk.setChecked(p["fm_isotropic"])
+            self.threshold_spin.setValue(p["threshold"])
+            self.am_lpi_spin.setValue(p["am_lpi"])
+            self.am_angle_spin.setValue(p["am_angle_deg"])
+            pre: HalftonePreprocessConfig = p["preprocess_cfg"]
+            self.gamma_spin.setValue(pre.gamma)
+            self.dot_gain_spin.setValue(int(round(pre.dot_gain * 100.0)))
+            self.sharpen_spin.setValue(pre.sharpen_amount)
+            self._halftone_brightness = pre.brightness
+            self._halftone_contrast = pre.contrast
+            self._dot_gain_user_edited = True
+            self._syncing_transform = False
+            self._on_raster_mode_changed()
+            self._set_status_msg(f"已应用 1:1 网点预览参数（模式 {p['dither_mode']}，Dot-Gain {int(round(pre.dot_gain*100))}%，Gamma {pre.gamma:.2f}）")
+
     def _update_raster_ghost_hint(self) -> None:
         is_bidir = bool(self.raster_scan_dir_combo.currentData())
         zero_backlash = self.backlash_spin.value() < 0.005
@@ -871,6 +1055,11 @@ class PcMainWindow(QMainWindow):
             bidirectional=bool(self.raster_scan_dir_combo.currentData()),
             scan_axis=self.raster_scan_axis_combo.currentData() or "x",
             preserve_native_res=self.preserve_native_res_chk.isChecked(),
+            threshold=self.threshold_spin.value(),
+            preprocess_cfg=self._current_preprocess_cfg(),
+            am_lpi=self.am_lpi_spin.value(),
+            am_angle_deg=self.am_angle_spin.value(),
+            fm_isotropic=self.fm_isotropic_chk.isChecked(),
         )
 
     def _export_local_mtjob(self) -> None:

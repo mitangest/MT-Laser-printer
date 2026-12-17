@@ -1,4 +1,4 @@
-"""位图灰度化、抖动（阈值 / Floyd-Steinberg / Atkinson）、双向 Zigzag RLE 与 6 mm Overscan 切片器。"""
+"""位图灰度化、FM/AM 半色调加网（蓝噪声 / Ostromoukhov / Jarvis / Stucki / FS / Atkinson / 45° AM）、双向 Zigzag RLE 与 6 mm Overscan 切片器。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,48 +7,27 @@ import numpy as np
 from PIL import Image
 
 from pc_client import ensure_shared_mt_job
+from .halftone import (
+    HalftonePreprocessConfig,
+    apply_halftone,
+    dither_atkinson,
+    dither_floyd_steinberg,
+    is_am_mode,
+    is_fm_mode,
+    preprocess_grayscale,
+)
 from .svg_parser import VectorPath
 
 DEFAULT_OVERSCAN_MM = 6.0
 DEFAULT_LINE_INTERVAL_MM = 0.15
 
 
-def _dither_floyd_steinberg(gray: np.ndarray) -> np.ndarray:
-    arr = gray.astype(np.float32).copy()
-    h, w = arr.shape
-    out = np.zeros((h, w), dtype=np.uint8)
-    for y in range(h):
-        for x in range(w):
-            old = arr[y, x]
-            new = 255.0 if old >= 128.0 else 0.0
-            out[y, x] = 1 if new == 0.0 else 0  # 深色像素 = 1（出光烧灼）
-            err = old - new
-            if x + 1 < w:
-                arr[y, x + 1] += err * (7.0 / 16.0)
-            if y + 1 < h:
-                if x > 0:
-                    arr[y + 1, x - 1] += err * (3.0 / 16.0)
-                arr[y + 1, x] += err * (5.0 / 16.0)
-                if x + 1 < w:
-                    arr[y + 1, x + 1] += err * (1.0 / 16.0)
-    return out
+def _dither_floyd_steinberg(gray: np.ndarray, serpentine: bool = True) -> np.ndarray:
+    return dither_floyd_steinberg(gray, serpentine=serpentine)
 
 
-def _dither_atkinson(gray: np.ndarray) -> np.ndarray:
-    arr = gray.astype(np.float32).copy()
-    h, w = arr.shape
-    out = np.zeros((h, w), dtype=np.uint8)
-    for y in range(h):
-        for x in range(w):
-            old = arr[y, x]
-            new = 255.0 if old >= 128.0 else 0.0
-            out[y, x] = 1 if new == 0.0 else 0
-            err = (old - new) / 8.0
-            for dx, dy in ((1, 0), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)):
-                nx, ny = x + dx, y + dy
-                if 0 <= nx < w and 0 <= ny < h:
-                    arr[ny, nx] += err
-    return out
+def _dither_atkinson(gray: np.ndarray, serpentine: bool = True) -> np.ndarray:
+    return dither_atkinson(gray, serpentine=serpentine)
 
 
 def slice_raster_image(
@@ -84,13 +63,15 @@ def slice_raster_image(
     if invert:
         gray = 255 - gray
 
-    mode = str(dither_mode or "floyd_steinberg").lower()
-    if mode == "threshold":
-        mask = (gray < int(threshold)).astype(np.uint8)
-    elif mode == "atkinson":
-        mask = _dither_atkinson(gray)
-    else:
-        mask = _dither_floyd_steinberg(gray)
+    mode = str(dither_mode or "floyd_steinberg").strip().lower()
+    mask = apply_halftone(
+        gray,
+        mode=mode,
+        width_mm=w_mm,
+        height_mm=h_mm,
+        preprocess_cfg=None,
+        threshold=int(threshold),
+    )
 
     dx = w_mm / cols
     dy = h_mm / rows
@@ -202,13 +183,20 @@ def slice_raster_rows(
     scan_axis: str | int = "x",
     crop_box: tuple[float, float, float, float] | None = None,
     preserve_native_res: bool = True,
+    preprocess_cfg: HalftonePreprocessConfig | None = None,
+    am_lpi: float = 45.0,
+    am_angle_deg: float = 45.0,
+    fm_isotropic: bool = True,
 ) -> tuple[list, dict]:
     """将位图切片为 STM32 硬件光栅引擎原生 `RasterRow` 列表与 `raster_cfg` 参数。
 
     支持：
       - `grayscale_256`（默认）：8-bit 256 级真灰度（0=不烧，1..255 满分辨率线性调光，配合 1 kHz 亚像素 PWM）
       - `grayscale_16`：4-bit 16 级灰度（兼容模式）
-      - `floyd_steinberg` / `atkinson` / `threshold`：1-bit 紧凑二值抖动
+      - FM 调频加网（`blue_noise` / `ostromoukhov` / `jarvis` / `stucki` / `floyd_steinberg` / `atkinson`）：1-bit 紧凑二值，默认按光斑等方网格
+      - AM 调幅加网（`am_euclidean` / `am_ellipse` / `am_diamond` / `am_line`）：1-bit 物理毫米坐标旋转网屏，默认沿扫描轴提升至 50 µm
+      - `threshold`：1-bit 固定二值阈值
+      - `preprocess_cfg`：Gamma / Dot-Gain 网点扩大补偿 / USM 锐化 / 亮度对比度 / 纯白锁定
       - `preserve_native_res=True`：沿扫描轴尽可能保持原图固有分辨率（最高 50 µm/px = 508 DPI，单行 <= 2240 px）
       - `crop_box`：归一化无损裁剪框 `(left, top, right, bottom)`
       - `scan_axis="x"`（横向逐行扫描）与 `scan_axis="y"`（纵向逐列扫描，抑制 X 轴微振）
@@ -229,11 +217,19 @@ def slice_raster_rows(
     h_mm = (w_mm * src_h / src_w) if height_mm is None else max(1.0, float(height_mm))
     step_mm = max(0.05, min(1.0, float(line_interval_mm)))
 
+    mode = str(dither_mode or "grayscale_256").strip().lower()
+    use_fm_iso = is_fm_mode(mode) and bool(fm_isotropic)
+    use_am_hires = is_am_mode(mode) and bool(preserve_native_res)
+
     if is_y_axis:
         cols = max(2, int(round(w_mm / step_mm)))
         base_rows_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(h_mm / step_mm))))
-        if preserve_native_res:
-            hw_max_rows = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((h_mm * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
+        hw_max_rows = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((h_mm * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
+        if use_fm_iso:
+            rows_n = base_rows_n
+        elif use_am_hires:
+            rows_n = max(base_rows_n, hw_max_rows)
+        elif preserve_native_res:
             rows_n = max(2, min(hw_max_rows, max(base_rows_n, src_h)))
         else:
             rows_n = base_rows_n
@@ -243,8 +239,12 @@ def slice_raster_rows(
     else:
         rows_n = max(2, int(round(h_mm / step_mm)))
         base_cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(w_mm / step_mm))))
-        if preserve_native_res:
-            hw_max_cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((w_mm * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
+        hw_max_cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((w_mm * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
+        if use_fm_iso:
+            cols = base_cols
+        elif use_am_hires:
+            cols = max(base_cols, hw_max_cols)
+        elif preserve_native_res:
             cols = max(2, min(hw_max_cols, max(base_cols, src_w)))
         else:
             cols = base_cols
@@ -257,26 +257,41 @@ def slice_raster_rows(
     if invert:
         gray = 255 - gray
 
-    mode = str(dither_mode or "grayscale_256").lower()
     if mode == "grayscale_256":
-        # 255(纯白)->0, 0(纯黑)->255；高光背景 (>=247) 严格灭光防止背景发黄
-        levels_2d = (255 - gray).astype(np.uint8)
-        levels_2d[gray >= 247] = 0
+        if preprocess_cfg is not None:
+            work_g = preprocess_grayscale(gray, preprocess_cfg)
+            levels_2d = np.clip(np.rint(255.0 - work_g), 0.0, 255.0).astype(np.uint8)
+            levels_2d[work_g >= 254.5] = 0
+        else:
+            # 255(纯白)->0, 0(纯黑)->255；高光背景 (>=247) 严格灭光防止背景发黄
+            levels_2d = (255 - gray).astype(np.uint8)
+            levels_2d[gray >= 247] = 0
         fmt = mt_job.RASTER_FMT_GRAY8
     elif mode == "grayscale_16":
-        # 255(纯白)->0, 0(纯黑)->15；浅灰高光(>246)截断为 0 避免背景发黄
-        darkness = (255 - gray).astype(np.int32)
-        levels_2d = ((darkness * 15 + 127) // 255).astype(np.uint8)
-        levels_2d[gray >= 246] = 0
+        if preprocess_cfg is not None:
+            work_g = preprocess_grayscale(gray, preprocess_cfg)
+            darkness = np.clip(255.0 - work_g, 0.0, 255.0)
+            levels_2d = np.clip(np.rint(darkness * (15.0 / 255.0)), 0.0, 15.0).astype(np.uint8)
+            levels_2d[work_g >= 254.5] = 0
+        else:
+            # 255(纯白)->0, 0(纯黑)->15；浅灰高光(>246)截断为 0 避免背景发黄
+            darkness = (255 - gray).astype(np.int32)
+            levels_2d = ((darkness * 15 + 127) // 255).astype(np.uint8)
+            levels_2d[gray >= 246] = 0
         fmt = mt_job.RASTER_FMT_GRAY4
-    elif mode == "threshold":
-        levels_2d = np.where(gray < int(threshold), 15, 0).astype(np.uint8)
-        fmt = mt_job.RASTER_FMT_BINARY
-    elif mode == "atkinson":
-        levels_2d = (_dither_atkinson(gray) * 15).astype(np.uint8)
-        fmt = mt_job.RASTER_FMT_BINARY
     else:
-        levels_2d = (_dither_floyd_steinberg(gray) * 15).astype(np.uint8)
+        eff_pre = preprocess_cfg if (preprocess_cfg is not None or mode == "threshold") else HalftonePreprocessConfig()
+        mask = apply_halftone(
+            gray,
+            mode=mode,
+            width_mm=w_mm,
+            height_mm=h_mm,
+            preprocess_cfg=eff_pre,
+            threshold=int(threshold),
+            am_lpi=am_lpi,
+            am_angle_deg=am_angle_deg,
+        )
+        levels_2d = (mask * 15).astype(np.uint8)
         fmt = mt_job.RASTER_FMT_BINARY
 
     out_rows = []
@@ -336,6 +351,7 @@ def slice_raster_rows(
         "scan_axis": mt_job.raster_scan_axis_name(axis),
         "pw_um": int(pw_um),
         "gray_bits": 8 if fmt == mt_job.RASTER_FMT_GRAY8 else (4 if fmt == mt_job.RASTER_FMT_GRAY4 else 1),
+        "dither_mode": mode,
     }
     return out_rows, raster_cfg
 
@@ -354,6 +370,10 @@ def slice_composite_raster_items(
     bidirectional: bool = True,
     scan_axis: str | int = "x",
     preserve_native_res: bool = True,
+    preprocess_cfg: HalftonePreprocessConfig | None = None,
+    am_lpi: float = 45.0,
+    am_angle_deg: float = 45.0,
+    fm_isotropic: bool = True,
 ) -> tuple[list, dict]:
     """将多张独立排版的位图按 Z-order 合成到统一高精度画布后切片（避免重叠区重复烧灼，保持原图细节）。
 
@@ -389,6 +409,10 @@ def slice_composite_raster_items(
             scan_axis=scan_axis,
             crop_box=it.get("crop_box"),
             preserve_native_res=preserve_native_res,
+            preprocess_cfg=preprocess_cfg,
+            am_lpi=am_lpi,
+            am_angle_deg=am_angle_deg,
+            fm_isotropic=fm_isotropic,
         )
 
     mt_job = ensure_shared_mt_job()
@@ -419,16 +443,34 @@ def slice_composite_raster_items(
                 max_scan_dpmm = max(max_scan_dpmm, src_img.width / eff_w)
         prepared.append((src_img, float(it["x_mm"]), float(it["y_mm"]), eff_w, eff_h, rot, bool(it.get("invert", False))))
 
+    mode = str(dither_mode or "grayscale_256").strip().lower()
+    use_fm_iso = is_fm_mode(mode) and bool(fm_isotropic)
+    use_am_hires = is_am_mode(mode) and bool(preserve_native_res)
+
     if is_y_axis:
         comp_cols = max(2, int(round(comp_w / step_mm)))
         hw_max = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((comp_h * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
         base_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(comp_h / step_mm))))
-        comp_rows = max(base_n, min(hw_max, int(round(comp_h * max_scan_dpmm)))) if preserve_native_res else base_n
+        if use_fm_iso:
+            comp_rows = base_n
+        elif use_am_hires:
+            comp_rows = max(base_n, hw_max)
+        elif preserve_native_res:
+            comp_rows = max(base_n, min(hw_max, int(round(comp_h * max_scan_dpmm))))
+        else:
+            comp_rows = base_n
     else:
         comp_rows = max(2, int(round(comp_h / step_mm)))
         hw_max = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((comp_w * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
         base_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(comp_w / step_mm))))
-        comp_cols = max(base_n, min(hw_max, int(round(comp_w * max_scan_dpmm)))) if preserve_native_res else base_n
+        if use_fm_iso:
+            comp_cols = base_n
+        elif use_am_hires:
+            comp_cols = max(base_n, hw_max)
+        elif preserve_native_res:
+            comp_cols = max(base_n, min(hw_max, int(round(comp_w * max_scan_dpmm))))
+        else:
+            comp_cols = base_n
 
     px_per_mm_x = comp_cols / comp_w
     px_per_mm_y = comp_rows / comp_h
@@ -473,6 +515,10 @@ def slice_composite_raster_items(
         bidirectional=bidirectional,
         scan_axis=scan_axis,
         preserve_native_res=preserve_native_res,
+        preprocess_cfg=preprocess_cfg,
+        am_lpi=am_lpi,
+        am_angle_deg=am_angle_deg,
+        fm_isotropic=fm_isotropic,
     )
 
 
