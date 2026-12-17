@@ -10,6 +10,7 @@
 #if defined(APP_USE_FREERTOS)
 
 #include "FreeRTOS.h"
+#include "bsp_buzzer.h"
 #include "bsp_reserved_io.h"
 #include "bsp_ws2812.h"
 #include "main.h"
@@ -95,6 +96,7 @@ void AppOs_EnterOtaResetLockdown(void)
     LockRecursive(s_host_tx_mtx);
 
     BspReservedIO_AllOff();
+    BspBuzzer_Off();
 
     /* 进 Bootloader 前关闭 64 颗 WS2812B 并等待该帧 DMA (2.2 ms) 发完，避免复位时灯带定格 */
     if (BspWs2812_IsReady() != 0U)

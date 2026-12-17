@@ -60,17 +60,25 @@ static void BootClock_Config(void)
     if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_5) != HAL_OK) Error_Handler();
 }
 
-/* PA3 (激光 PWM) 与 PA15 (排烟风扇高电平启动) 在 Bootloader 期间持续保持低电平关闭。 */
+/* PA3 (激光 PWM)、PA15 (排烟风扇高电平启动) 与 PB11 (无源蜂鸣器) 在 Bootloader 期间持续保持低电平关闭。 */
 static void BootReservedOutputs_Init(void)
 {
     __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
     HAL_GPIO_WritePin(GPIOA, LASER_PWM_Pin | FAN_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(BUZZER_PWM_GPIO_Port, BUZZER_PWM_Pin, GPIO_PIN_RESET);
     GPIO_InitTypeDef gpio = {0};
     gpio.Pin = LASER_PWM_Pin | FAN_Pin;
     gpio.Mode = GPIO_MODE_OUTPUT_PP;
     gpio.Pull = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOA, &gpio);
+
+    gpio.Pin = BUZZER_PWM_Pin;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_PULLDOWN;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(BUZZER_PWM_GPIO_Port, &gpio);
 }
 
 /* 运行状态指示灯 LED_G (PB10，高电平亮)：Bootloader 模式下以 5 Hz 快闪提示。 */

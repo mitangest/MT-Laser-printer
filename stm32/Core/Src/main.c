@@ -112,6 +112,7 @@ int main(void)
   MX_USART3_UART_Init();
   MX_UART5_Init();
   MX_TIM2_Init();
+  MX_TIM5_Init();
   /* USER CODE BEGIN 2 */
   App_Init();
   /* USER CODE END 2 */
@@ -205,7 +206,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   /* USER CODE BEGIN Callback 1 */
   if (htim->Instance == TIM6)
   {
-    /* 1.000 kHz 硬件节拍：实时光栅亚像素调光与矢量单次曲线动态 PWM（仅在武装态直写 TIM2->CCR4） */
+    /* 1.000 kHz 硬件节拍：实时光栅亚像素调光与矢量单次曲线动态 PWM（仅在武装态直写 TIM5->CCR4） */
     PrintControl_Isr1kHz();
     RasterEngine_Isr1kHz();
   }

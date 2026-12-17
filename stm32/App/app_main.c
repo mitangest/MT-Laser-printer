@@ -7,10 +7,12 @@
 
 #include "app_main.h"
 #include "FreeRTOS.h"
+#include "app_buzzer.h"
 #include "app_config.h"
 #include "app_nvm.h"
 #include "app_os.h"
 #include "app_rgb.h"
+#include "bsp_buzzer.h"
 #include "bsp_led.h"
 #include "bsp_reserved_io.h"
 #include "bsp_sht4x.h"
@@ -21,6 +23,7 @@
 #include "motion_manager.h"
 #include "task.h"
 #include "telemetry.h"
+#include <string.h>
 
 static volatile uint8_t s_usb_ready = 0U;
 
@@ -39,12 +42,41 @@ static void App_SetFanEnable(uint8_t enabled)
     (void)BspReservedIO_SetFanEnable(enabled);
 }
 
+static void App_OnMotionEvent(const char *event_code, const char *detail)
+{
+    HostLink_SendEvent(event_code, detail);
+    if (event_code == NULL)
+    {
+        return;
+    }
+
+    if (strcmp(event_code, "HOME_DONE") == 0)
+    {
+        AppBuzzer_NotifyHomingDone(HAL_GetTick());
+    }
+    else if ((strcmp(event_code, "Z_HOME_DONE") == 0) &&
+             (Motion_GetMode() != MOTION_MODE_HOMING))
+    {
+        /* 单独 Z 轴回零完成时触发 2 s 提示音；一键 XYZ 回零的 Z 阶段结束后仍处于 HOMING，待 HOME_DONE,XYZ 统一提示 */
+        AppBuzzer_NotifyHomingDone(HAL_GetTick());
+    }
+    else if ((strcmp(event_code, "HOME_FAIL") == 0) ||
+             (strcmp(event_code, "HOME_ABORT") == 0) ||
+             (strcmp(event_code, "Z_HOME_FAIL") == 0) ||
+             (strcmp(event_code, "Z_HOME_ABORT") == 0))
+    {
+        AppBuzzer_NotifyHomingStopped();
+    }
+}
+
 /* ======================== 顶层初始化 ======================== */
 
 void App_Init(void)
 {
-    /* 1. 板级硬件与串口 DMA 总线初始化（安全默认：激光 0%、风扇低电平关、LED 灭、WS2812B 灭） */
+    /* 1. 板级硬件与串口 DMA 总线初始化（安全默认：激光 0%、蜂鸣器静音、风扇低电平关、LED 灭、WS2812B 灭） */
     if (BspReservedIO_Init() != HAL_OK) Error_Handler();
+    if (BspBuzzer_Init() != HAL_OK) Error_Handler();
+    AppBuzzer_Init();
     BspLed_Init();
     if (BspWs2812_Init() != HAL_OK) Error_Handler();
     AppRgb_Init();
@@ -58,7 +90,7 @@ void App_Init(void)
 
     /* 3. 初始化统一运动状态机仲裁器并注入事件/遥测/激光/排烟钩子 */
     MotionHooks_t motion_hooks = {
-        .notify_event  = HostLink_SendEvent,
+        .notify_event  = App_OnMotionEvent,
         .notify_urgent = Telemetry_RequestUrgent,
         .laser_off     = App_ForceLaserOff,
         .set_laser     = App_SetLaserDuty,
@@ -232,6 +264,10 @@ void App_TaskLed(void)
         }
         AppRgb_SetSystemHint(hint);
         AppRgb_Tick(now, HostLink_IsSessionReady(), motion_active, BspReservedIO_GetLaserDuty());
+
+        uint8_t homing_buzzer_active = ((snap.homing_active != 0U) ||
+                                        (snap.z_op_mode == Z_OP_HOME)) ? 1U : 0U;
+        AppBuzzer_Tick(now, homing_buzzer_active);
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(25U));
     }

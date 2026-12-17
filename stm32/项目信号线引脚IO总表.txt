@@ -16,9 +16,10 @@ Z TX | PC12 | 80 | M3_TX | UART5_TX / AF8 | 输出，接Z电机 RX
 Z RX | PD2 | 83 | M3_RX | UART5_RX / AF8 | 输入，接Z电机 TX
 X限位 | PB1 | 36 | X_LIMIT | GPIO Input / PULLUP | 左上角X左限位，常开接GND低电平触发，5ms消抖/自动回零/硬限位急停
 Y限位 | PB0 | 35 | Y_LIMIT | GPIO Input / PULLUP | 左上角Y上限位，常开接GND低电平触发，5ms消抖/自动回零/硬限位急停
-激光PWM（预留） | PA3 | 26 | LASER_PWM | TIM2_CH4 / AF1 | 高电平有效，10kHz，默认0%
+激光PWM（预留） | PA3 | 26 | LASER_PWM | TIM5_CH4 / AF2 | 高电平有效，10kHz，默认0%
 排烟风扇（预留） | PA15 | 77 | FAN | GPIO Output Push-Pull | 高电平启动风扇，默认低电平关闭
 运行状态灯 | PB10 | 47 | LED_G | GPIO Output Push-Pull | 高电平亮：Bootloader 5 Hz 快闪，App 0.5 Hz 闪烁
+无源蜂鸣器 | PB11 | 48 | BUZZER_PWM | TIM2_CH4 / AF1 | 可变频PWM（1 MHz计数基准，50%占空比发声，默认0%静音）
 WS2812B灯光 | PB4 | 90 | WS2812_DIN | TIM3_CH1 / AF2 + DMA1_Stream4 Ch5 | 64颗WS2812B，800kHz PWM+DMA，急停全红/出光警示橙覆盖
 SHT4x I2C SCL | PB8 | 95 | SHT4X_SCL | GPIO Output OD / PULLUP | 开漏软件I2C时钟(~100kHz)，接SHT4x SCL
 SHT4x I2C SDA | PB9 | 96 | SHT4X_SDA | GPIO Output OD / PULLUP | 开漏软件I2C数据(0x44/0x45，CRC-8)，接SHT4x SDA
@@ -38,13 +39,14 @@ WS2812B / TIM3_CH1（PB4）：DMA1 Stream4 Channel5（Normal，16位半字，优
 串口与DMA中断抢占优先级均为6；USB_OTG_FS为5；TIM6（FreeRTOS HAL时基）为1；SysTick/PendSV为15。无串口外设/Stream冲突。
 USART1与USART2未启用；PB2、PB6、PB7、PD5、PD6空闲；PB10用于运行状态灯LED_G。
 
-三、TIM2单通道激光PWM、PA15风扇电平与FreeRTOS时基
+三、TIM5激光PWM、TIM2无源蜂鸣器、PA15风扇电平与FreeRTOS时基
 
-PA3=TIM2_CH4（激光），TIM2时钟84MHz，PSC=0，ARR=8399，PWM1、高有效，CCR4初值0，频率10000Hz。
+PA3=TIM5_CH4（激光），TIM5时钟84MHz，PSC=0，ARR=8399，PWM1、高有效，CCR4初值0，频率10000Hz。
+PB11=TIM2_CH4（无源蜂鸣器），TIM2时钟84MHz，PSC=83（1MHz计数时钟），开启ARR预装载，CCR4初值0静音，运行期动态调节ARR/CCR4输出变频方波。
 PA15=FAN（排烟风扇），GPIO推挽输出，高电平启动风扇，默认低电平关闭（不再使用TIM2_CH1 PWM）。
 PB10=LED_G（运行状态灯），GPIO推挽输出，高电平亮：Bootloader期间5Hz快闪（100ms翻转），App运行期间0.5Hz闪烁（1000ms翻转）。
 TIM6用作FreeRTOS下HAL 1ms独立时基（优先级1），SysTick/PendSV专供FreeRTOS（优先级15）。
-Bootloader将PA3/PA15保持低电平直到App接管；PA15不再可用于JTAG JTDI，调试使用PA13/PA14的SWD。
+Bootloader将PA3/PA15/PB11保持低电平直到App接管；PA15不再可用于JTAG JTDI，调试使用PA13/PA14的SWD。
 
 四、预留接口与接手边界
 

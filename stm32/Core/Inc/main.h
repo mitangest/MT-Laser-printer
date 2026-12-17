@@ -65,6 +65,8 @@ void Error_Handler(void);
 #define X_LIMIT_GPIO_Port GPIOB
 #define LED_G_Pin GPIO_PIN_10
 #define LED_G_GPIO_Port GPIOB
+#define BUZZER_PWM_Pin GPIO_PIN_11
+#define BUZZER_PWM_GPIO_Port GPIOB
 #define M1_UART_TX_Pin GPIO_PIN_6
 #define M1_UART_TX_GPIO_Port GPIOC
 #define M1_UART_RX_Pin GPIO_PIN_7

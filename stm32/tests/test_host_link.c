@@ -4,11 +4,25 @@
 #include <stdio.h>
 #include <string.h>
 #include "crc_util.h"
+#include "bsp_buzzer.h"
 #include "bsp_ws2812.h"
+#include "app_buzzer.h"
 #include "app_rgb.h"
 #include "print_control.h"
 #include "raster_engine.h"
 #include "../App/comm/host_link.c"
+
+static unsigned bz_boot_beeps, bz_off_calls;
+static uint16_t bz_last_freq;
+static uint32_t bz_last_ms;
+HAL_StatusTypeDef BspBuzzer_Init(void) { return HAL_OK; }
+uint8_t BspBuzzer_IsReady(void) { return 1U; }
+HAL_StatusTypeDef BspBuzzer_SetTone(uint16_t f, uint16_t d) { (void)f; (void)d; return HAL_OK; }
+HAL_StatusTypeDef BspBuzzer_On(uint16_t f) { bz_last_freq = f; return HAL_OK; }
+void BspBuzzer_Off(void) { bz_off_calls++; }
+uint8_t BspBuzzer_IsActive(void) { return 0U; }
+uint16_t BspBuzzer_GetFreqHz(void) { return bz_last_freq; }
+void BspBuzzer_BeepBlocking(uint16_t f, uint32_t ms) { bz_boot_beeps++; bz_last_freq = f; bz_last_ms = ms; HAL_Delay(ms); }
 
 uint8_t BspWs2812_IsReady(void) { return 1U; }
 uint8_t BspWs2812_IsBusy(void) { return 0U; }
@@ -419,6 +433,7 @@ int main(void) {
     }
     allow_ota_reset = 0U;
     assert(ota_reset_calls == 1U && print_abort_calls == prev_aborts + 1U);
+    assert(bz_boot_beeps == 1U && bz_last_freq == APP_BUZZER_BOOT_FREQ_HZ && bz_last_ms == APP_BUZZER_BOOT_MS);
     assert(!PrintControl_IsActive());
     assert(strstr(output,"ACK,20,OTA_ENTER,TRANSPORT=USB,PID=5741") && strstr(output,"EVT,OTA_REBOOT,ENTERING_BL"));
 

@@ -38,6 +38,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Shared/usb_phy_util.c
 
     # 板级驱动层 (BSP)
+    BSP/bsp_buzzer.c
     BSP/bsp_led.c
     BSP/bsp_reserved_io.c
     BSP/bsp_sht4x.c
@@ -66,6 +67,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     App/comm/telemetry.c
 
     # RTOS 同步抽象层与应用装配层 (App)
+    App/app_buzzer.c
     App/app_os.c
     App/app_nvm.c
     App/app_rgb.c
