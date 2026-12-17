@@ -14,11 +14,13 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -28,10 +30,12 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTabWidget,
@@ -55,17 +59,20 @@ from pc_client.slicer import (
     resolve_process,
 )
 from pc_client.ui.camera_panel import CameraMonitorPanel
-from pc_client.ui.canvas import CanvasObject, WorkspaceCanvas
+from pc_client.ui.canvas import CanvasObject, PROCESS_SHORT_TAGS, SHAPE_LABELS, WorkspaceCanvas
 from pc_client.ui.device_control_panel import DeviceControlPanel
 from pc_client.ui.artistic_fill_dialog import CrossHatchDialog, HybridComicDialog
 from pc_client.ui.halftone_preview_dialog import HalftonePreviewDialog, RASTER_MODE_CHOICES
 from pc_client.ui.vectorize_dialog import VectorizeDialog
 
 DARK_STYLE = """
-QMainWindow, QWidget { background: #0f172a; color: #e2e8f0; font-size: 13px; }
+QMainWindow, QWidget {
+    background: #0f172a; color: #e2e8f0; font-size: 13px;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Symbol", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+}
 QGroupBox { border: 1px solid #334155; border-radius: 8px; margin-top: 10px; padding-top: 10px; font-weight: 600; color: #93c5fd; }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
-QPushButton { background: #1e293b; border: 1px solid #475569; border-radius: 6px; padding: 5px 10px; color: #f1f5f9; }
+QPushButton { background: #1e293b; border: 1px solid #475569; border-radius: 6px; padding: 4px 8px; color: #f1f5f9; }
 QPushButton:hover { background: #334155; }
 QPushButton:checked { background: #0e7490; border-color: #38bdf8; color: #ffffff; font-weight: 700; }
 QPushButton:disabled { background: #1e293b; color: #64748b; border-color: #334155; }
@@ -73,6 +80,11 @@ QPushButton#primary { background: #0f766e; border: none; font-weight: 700; color
 QPushButton#primary:hover { background: #0d9488; }
 QPushButton#primary:disabled { background: #334155; color: #64748b; }
 QPushButton#estop { background: #dc2626; border: none; font-weight: 700; color: #ffffff; }
+QPushButton[drawTool="true"] { min-height: 29px; padding: 3px 6px; font-size: 12px; }
+QPushButton[drawTool="true"]:checked { background: #0284c7; border-color: #7dd3fc; color: #ffffff; font-weight: 700; }
+QPushButton[procBtn="engrave"]:checked { background: #b45309; border-color: #fbbf24; color: #ffffff; font-weight: 700; }
+QPushButton[procBtn="halfcut"]:checked { background: #7e22ce; border-color: #d8b4fe; color: #ffffff; font-weight: 700; }
+QPushButton[procBtn="cut"]:checked { background: #0369a1; border-color: #38bdf8; color: #ffffff; font-weight: 700; }
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget {
     background: #1e293b; border: 1px solid #475569; border-radius: 5px; padding: 3px 6px; color: #f8fafc;
 }
@@ -185,6 +197,8 @@ class PcMainWindow(QMainWindow):
         self.scale_spin.valueChanged.connect(self._on_transform_spin)
         self.rot_spin.valueChanged.connect(self._on_rot_spin)
 
+        for w_ctl in (self.x_spin, self.y_spin, self.w_spin, self.h_spin, self.scale_spin, self.rot_spin):
+            w_ctl.setMaximumWidth(104)
         for w_ctl in (self.x_spin, self.y_spin, self.w_spin, self.h_spin, self.lock_aspect_chk, self.scale_spin, self.rot_spin):
             t_bar.addWidget(w_ctl)
         t_bar.addStretch()
@@ -216,8 +230,14 @@ class PcMainWindow(QMainWindow):
         self.edit_fence_quick_btn.clicked.connect(self._toggle_quick_fence_edit)
         self.fit_btn = QPushButton("适应台面")
         self.fit_btn.clicked.connect(lambda: self.canvas.fit_bed())
-        hint_lbl = QLabel("左键拖图/拖手柄缩放 · 右键按住拖画布 · 滚轮缩放")
-        hint_lbl.setStyleSheet("color:#94a3b8; font-size:12px;")
+        self.zoom_out_btn = QPushButton("−")
+        self.zoom_out_btn.setFixedWidth(34)
+        self.zoom_out_btn.setToolTip("缩小画布（平板也可用双指捏合）")
+        self.zoom_out_btn.clicked.connect(lambda: self.canvas.zoom_by(1.0 / 1.25))
+        self.zoom_in_btn = QPushButton("＋")
+        self.zoom_in_btn.setFixedWidth(34)
+        self.zoom_in_btn.setToolTip("放大画布（平板也可用双指张开）")
+        self.zoom_in_btn.clicked.connect(lambda: self.canvas.zoom_by(1.25))
 
         for b in (
             self.crop_mode_btn,
@@ -226,12 +246,178 @@ class PcMainWindow(QMainWindow):
             self.cross_hatch_btn,
             self.hybrid_comic_btn,
             self.edit_fence_quick_btn,
+            self.zoom_out_btn,
+            self.zoom_in_btn,
             self.fit_btn,
         ):
             t_bar2.addWidget(b)
         t_bar2.addStretch()
-        t_bar2.addWidget(hint_lbl)
         left_lay.addLayout(t_bar2)
+
+        # 行 3：平板触控友好「基础图形与手绘画图工具条」
+        draw_bar = QHBoxLayout()
+        draw_bar.setSpacing(3)
+        self.draw_tool_group = QButtonGroup(self)
+        self.draw_tool_group.setExclusive(True)
+        self.tool_buttons: dict[str, QPushButton] = {}
+        tool_defs = (
+            ("select", "选择", "选择、拖拽移动与 8 手柄缩放对象（快捷键 Esc 回到选择）"),
+            ("pan", "抓手", "平板单指/左键拖动画布平移（桌面端右键拖动平移与双指缩放随时可用）"),
+            ("line", "直线", "拖拽绘制直线段（按住 Shift 吸附 0°/45°/90°）"),
+            ("rect", "矩形", "拖拽绘制闭合矩形（按住 Shift 绘制正方形）"),
+            ("round_rect", "圆角", "拖拽绘制圆角矩形（可在下方或右侧随时调节圆角半径，适合切牌子外框）"),
+            ("ellipse", "圆/椭", "拖拽绘制圆或椭圆（按住 Shift 绘制正圆，弦高误差 <= 0.05 mm）"),
+            ("triangle", "三角", "拖拽绘制闭合三角形"),
+            ("polygon_reg", "多边", "拖拽绘制正多边形（下方可设置 3~16 边）"),
+            ("star", "星形", "拖拽绘制五角星"),
+            ("polyline", "折线", "连续点击添加顶点，靠近起点点击闭合，双击或点「完成折线」结束"),
+            ("freehand", "手绘", "鼠标/平板手指/触控笔自由手绘，抬笔自动平滑抽稀为激光矢量（双指捏合缩放平移）"),
+            ("eraser", "橡皮", "点击或划过矢量图形/手绘笔画即可精确擦除（支持撤销）"),
+        )
+        for mode_key, label, tip in tool_defs:
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setProperty("drawTool", True)
+            btn.setToolTip(tip)
+            if mode_key == "select":
+                btn.setChecked(True)
+            btn.clicked.connect(lambda _chk, m=mode_key: self._select_draw_tool(m))
+            self.draw_tool_group.addButton(btn)
+            self.tool_buttons[mode_key] = btn
+            draw_bar.addWidget(btn)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.VLine)
+        sep.setStyleSheet("color:#334155;")
+        draw_bar.addWidget(sep)
+
+        self.undo_btn = QPushButton("撤销")
+        self.undo_btn.setProperty("drawTool", True)
+        self.undo_btn.setToolTip("撤销上一步绘图或排版操作 (Ctrl+Z)")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self._on_undo)
+        self.redo_btn = QPushButton("重做")
+        self.redo_btn.setProperty("drawTool", True)
+        self.redo_btn.setToolTip("重做 (Ctrl+Y)")
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.clicked.connect(self._on_redo)
+        draw_bar.addWidget(self.undo_btn)
+        draw_bar.addWidget(self.redo_btn)
+
+        self.quick_shape_btn = QPushButton("+图形")
+        self.quick_shape_btn.setProperty("drawTool", True)
+        self.quick_shape_btn.setToolTip("平板一键在工作区中心放入标准尺寸基础图形，可直接拖手柄调整")
+        q_menu = QMenu(self)
+        q_menu.addAction("矩形 (40×30 mm)", lambda: self._quick_insert_shape("rect", 40.0, 30.0))
+        q_menu.addAction("圆角矩形 (50×35 mm)", lambda: self._quick_insert_shape("round_rect", 50.0, 35.0))
+        q_menu.addAction("正圆 (Ø30 mm)", lambda: self._quick_insert_shape("ellipse", 30.0, 30.0))
+        q_menu.addAction("水平直线 (50 mm)", lambda: self._quick_insert_shape("line", 50.0, 1.0))
+        q_menu.addAction("三角形 (35×30 mm)", lambda: self._quick_insert_shape("triangle", 35.0, 30.0))
+        q_menu.addAction("正六边形 (Ø36 mm)", lambda: self._quick_insert_shape("polygon_reg", 36.0, 36.0))
+        q_menu.addAction("五角星 (Ø36 mm)", lambda: self._quick_insert_shape("star", 36.0, 36.0))
+        self.quick_shape_btn.setMenu(q_menu)
+        draw_bar.addWidget(self.quick_shape_btn)
+        draw_bar.addStretch()
+        left_lay.addLayout(draw_bar)
+
+        # 行 4：绘图上下文选项子条（新绘用途 + 手绘平滑/闭合/合笔 + 圆角/边数 + 折线触控完成按钮）
+        draw_opt = QHBoxLayout()
+        draw_opt.setSpacing(6)
+        self.draw_proc_combo = QComboBox()
+        self.draw_proc_combo.addItem("新绘：线条雕刻 (橙)", "vector_engrave")
+        self.draw_proc_combo.addItem("新绘：折痕半切 (紫)", "score_halfcut")
+        self.draw_proc_combo.addItem("新绘：贯穿切割 (青)", "through_cut")
+        self.draw_proc_combo.setToolTip("新绘制图形或手绘笔画的默认加工用途（画完后也可随时在右侧一键转换）")
+        self.draw_proc_combo.currentIndexChanged.connect(self._on_draw_proc_changed)
+        draw_opt.addWidget(self.draw_proc_combo)
+
+        # 手绘专用参数容器
+        self.freehand_opt_w = QWidget()
+        fh_lay = QHBoxLayout(self.freehand_opt_w)
+        fh_lay.setContentsMargins(0, 0, 0, 0)
+        fh_lay.setSpacing(5)
+        self.fh_smooth_spin = QSpinBox()
+        self.fh_smooth_spin.setRange(0, 5)
+        self.fh_smooth_spin.setValue(2)
+        self.fh_smooth_spin.setPrefix("平滑 ")
+        self.fh_smooth_spin.setToolTip("手绘平滑与抽稀等级（0=原始折线，2=平衡流畅，4–5=强力滤抖）")
+        self.fh_smooth_spin.valueChanged.connect(self._on_freehand_opt_changed)
+
+        self.fh_close_spin = QDoubleSpinBox()
+        self.fh_close_spin.setRange(0.0, 15.0)
+        self.fh_close_spin.setSingleStep(1.0)
+        self.fh_close_spin.setDecimals(1)
+        self.fh_close_spin.setValue(3.0)
+        self.fh_close_spin.setPrefix("自闭 ")
+        self.fh_close_spin.setSuffix("mm")
+        self.fh_close_spin.setToolTip("手绘起终点距离小于该值时自动闭合为封闭图形（设为 0 关闭）")
+        self.fh_close_spin.valueChanged.connect(self._on_freehand_opt_changed)
+
+        self.fh_merge_chk = QCheckBox("连笔合图")
+        self.fh_merge_chk.setChecked(True)
+        self.fh_merge_chk.setToolTip("开启后连续多笔手绘自动归入同一张手绘草图，便于整体移动缩放与逐笔撤销")
+        self.fh_merge_chk.toggled.connect(self._on_freehand_opt_changed)
+
+        self.fh_new_sketch_btn = QPushButton("新起草图")
+        self.fh_new_sketch_btn.setToolTip("结束当前合笔草图，下一笔手绘将创建新对象")
+        self.fh_new_sketch_btn.clicked.connect(lambda: self.canvas.start_new_sketch())
+
+        for ctl in (self.fh_smooth_spin, self.fh_close_spin, self.fh_merge_chk, self.fh_new_sketch_btn):
+            fh_lay.addWidget(ctl)
+        self.freehand_opt_w.setVisible(False)
+        draw_opt.addWidget(self.freehand_opt_w)
+
+        # 圆角矩形参数
+        self.round_rect_opt_w = QWidget()
+        rr_lay = QHBoxLayout(self.round_rect_opt_w)
+        rr_lay.setContentsMargins(0, 0, 0, 0)
+        self.draw_radius_spin = QDoubleSpinBox()
+        self.draw_radius_spin.setRange(0.0, 50.0)
+        self.draw_radius_spin.setSingleStep(1.0)
+        self.draw_radius_spin.setDecimals(1)
+        self.draw_radius_spin.setValue(4.0)
+        self.draw_radius_spin.setPrefix("圆角 R ")
+        self.draw_radius_spin.setSuffix("mm")
+        self.draw_radius_spin.valueChanged.connect(lambda v: self.canvas.set_draw_corner_radius(v))
+        rr_lay.addWidget(self.draw_radius_spin)
+        self.round_rect_opt_w.setVisible(False)
+        draw_opt.addWidget(self.round_rect_opt_w)
+
+        # 正多边形边数参数
+        self.poly_reg_opt_w = QWidget()
+        pr_lay = QHBoxLayout(self.poly_reg_opt_w)
+        pr_lay.setContentsMargins(0, 0, 0, 0)
+        self.draw_sides_spin = QSpinBox()
+        self.draw_sides_spin.setRange(3, 16)
+        self.draw_sides_spin.setValue(6)
+        self.draw_sides_spin.setPrefix("边数 ")
+        self.draw_sides_spin.valueChanged.connect(lambda v: self.canvas.set_draw_polygon_sides(v))
+        pr_lay.addWidget(self.draw_sides_spin)
+        self.poly_reg_opt_w.setVisible(False)
+        draw_opt.addWidget(self.poly_reg_opt_w)
+
+        # 折线/多边形触控完成操作区（平板无右键/回车键时一键结束）
+        self.polyline_opt_w = QWidget()
+        pl_lay = QHBoxLayout(self.polyline_opt_w)
+        pl_lay.setContentsMargins(0, 0, 0, 0)
+        pl_lay.setSpacing(4)
+        self.pl_finish_open_btn = QPushButton("完成折线")
+        self.pl_finish_open_btn.clicked.connect(lambda: self.canvas.finish_polyline(close_path=False))
+        self.pl_finish_close_btn = QPushButton("闭合完成")
+        self.pl_finish_close_btn.clicked.connect(lambda: self.canvas.finish_polyline(close_path=True))
+        self.pl_cancel_btn = QPushButton("取消")
+        self.pl_cancel_btn.clicked.connect(lambda: self.canvas.cancel_active_draft())
+        for b in (self.pl_finish_open_btn, self.pl_finish_close_btn, self.pl_cancel_btn):
+            pl_lay.addWidget(b)
+        self.polyline_opt_w.setVisible(False)
+        draw_opt.addWidget(self.polyline_opt_w)
+
+        self.tool_hint_lbl = QLabel("左键拖图/拖手柄缩放 · 右键拖画布 · 平板支持双指缩放平移")
+        self.tool_hint_lbl.setStyleSheet("color:#94a3b8; font-size:12px;")
+        self.tool_hint_lbl.setMinimumWidth(0)
+        self.tool_hint_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        draw_opt.addWidget(self.tool_hint_lbl, 1)
+        left_lay.addLayout(draw_opt)
 
         self.canvas = WorkspaceCanvas()
         self.canvas.validationChanged.connect(self._on_validation_changed)
@@ -239,10 +425,15 @@ class PcMainWindow(QMainWindow):
         self.canvas.objectsChanged.connect(self._refresh_object_list)
         self.canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self.canvas.regionEdited.connect(self._on_canvas_region_edited)
+        self.canvas.toolModeChanged.connect(self._on_canvas_tool_changed)
+        self.canvas.historyChanged.connect(self._on_canvas_history_changed)
+        self.canvas.drawingStatusChanged.connect(self._set_status_msg)
         left_lay.addWidget(self.canvas, 1)
 
         self.oob_banner = QLabel("尚未导入图稿（绿色框为 RDK 打印板围栏，任意越界部分将精确加粗标红并禁止下发）")
         self.oob_banner.setWordWrap(True)
+        self.oob_banner.setMinimumWidth(0)
+        self.oob_banner.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.oob_banner.setStyleSheet("background:#1e293b; color:#cbd5e1; padding:7px 12px; border-radius:6px; font-weight:600;")
         left_lay.addWidget(self.oob_banner)
         split.addWidget(left_w)
@@ -264,13 +455,18 @@ class PcMainWindow(QMainWindow):
         self.right_tabs.addTab(self.camera_panel, "实时监控")
 
         self.right_tabs.addTab(self._build_queue_tab(), "队列与历史")
+        self.right_tabs.setMinimumWidth(455)
         split.addWidget(self.right_tabs)
-        split.setSizes([860, 490])
+        split.setSizes([880, 470])
         main_lay.addWidget(split, 1)
 
         # 底部状态栏
-        self.footer_lbl = QLabel("就绪 · 256 级真灰度切片 · 支持多图排版裁剪、局域网设备操控与围栏调节")
-        self.footer_lbl.setStyleSheet("color:#94a3b8; font-size:12px;")
+        self.footer_lbl = QLabel("就绪 · 256 级真灰度切片 · 支持基础图形与手绘画图、多图排版裁剪与局域网设备操控")
+        self.footer_lbl.setMinimumWidth(0)
+        self.footer_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.footer_lbl.setStyleSheet(
+            "color:#94a3b8; font-size:12px; border-top:1px solid #1e293b; padding:3px 4px 1px 4px;"
+        )
         main_lay.addWidget(self.footer_lbl)
 
         self.wsStatusReceived.connect(self._on_ws_status)
@@ -292,10 +488,12 @@ class PcMainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         w = QWidget()
+        w.setMinimumWidth(0)
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(6, 4, 6, 4)
-        lay.setSpacing(7)
+        lay.setContentsMargins(6, 4, 12, 4)
+        lay.setSpacing(6)
 
         # 0. 多图画布对象管理 & 裁剪精调
         obj_box = QGroupBox("画布图稿列表（多图自由排版与裁剪）")
@@ -329,6 +527,7 @@ class PcMainWindow(QMainWindow):
         self.crop_r_spin = QSpinBox(); self.crop_r_spin.setRange(5, 100); self.crop_r_spin.setValue(100); self.crop_r_spin.setPrefix("右 "); self.crop_r_spin.setSuffix("%")
         self.crop_b_spin = QSpinBox(); self.crop_b_spin.setRange(5, 100); self.crop_b_spin.setValue(100); self.crop_b_spin.setPrefix("下 "); self.crop_b_spin.setSuffix("%")
         for sp in (self.crop_l_spin, self.crop_t_spin, self.crop_r_spin, self.crop_b_spin):
+            sp.setMinimumWidth(0)
             sp.valueChanged.connect(self._on_crop_spin_changed)
         crop_row.addWidget(self.crop_l_spin, 0, 0)
         crop_row.addWidget(self.crop_t_spin, 0, 1)
@@ -337,9 +536,108 @@ class PcMainWindow(QMainWindow):
         obj_lay.addLayout(crop_row)
 
         self.res_info_lbl = QLabel("原图分辨率：—")
+        self.res_info_lbl.setWordWrap(True)
         self.res_info_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
         obj_lay.addWidget(self.res_info_lbl)
         lay.addWidget(obj_box)
+
+        # 0.5 选中矢量图形 / 手绘对象的独立雕刻与切割工艺面板
+        self.vec_proc_box = QGroupBox("选中图形 / 手绘工艺（线条雕刻 · 切割）")
+        vlay = QVBoxLayout(self.vec_proc_box)
+        vlay.setSpacing(5)
+
+        proc_grid = QGridLayout()
+        proc_grid.setSpacing(4)
+        self.obj_proc_engrave_btn = QPushButton("线条雕刻")
+        self.obj_proc_engrave_btn.setCheckable(True)
+        self.obj_proc_engrave_btn.setProperty("procBtn", "engrave")
+        self.obj_proc_engrave_btn.setToolTip("将当前选中的图形/手绘路径设为「线条雕刻」工艺（优先于切割执行）")
+        self.obj_proc_engrave_btn.clicked.connect(lambda: self._apply_selected_vector_process("vector_engrave"))
+
+        self.obj_proc_halfcut_btn = QPushButton("折痕半切")
+        self.obj_proc_halfcut_btn.setCheckable(True)
+        self.obj_proc_halfcut_btn.setProperty("procBtn", "halfcut")
+        self.obj_proc_halfcut_btn.setToolTip("将当前选中图形设为「折痕半切」工艺")
+        self.obj_proc_halfcut_btn.clicked.connect(lambda: self._apply_selected_vector_process("score_halfcut"))
+
+        self.obj_proc_cut_btn = QPushButton("贯穿切割")
+        self.obj_proc_cut_btn.setCheckable(True)
+        self.obj_proc_cut_btn.setProperty("procBtn", "cut")
+        self.obj_proc_cut_btn.setToolTip("将当前选中图形/闭合手绘设为「贯穿切割」（自动内孔优先、最后切断外框）")
+        self.obj_proc_cut_btn.clicked.connect(lambda: self._apply_selected_vector_process("through_cut"))
+
+        self.obj_proc_global_btn = QPushButton("随全局")
+        self.obj_proc_global_btn.setCheckable(True)
+        self.obj_proc_global_btn.setToolTip("清除独立工艺标记，完全跟随下方全局料板档案与内容类型设置")
+        self.obj_proc_global_btn.clicked.connect(lambda: self._apply_selected_vector_process(None))
+
+        for col_i, b in enumerate(
+            (
+                self.obj_proc_engrave_btn,
+                self.obj_proc_halfcut_btn,
+                self.obj_proc_cut_btn,
+                self.obj_proc_global_btn,
+            )
+        ):
+            b.setMinimumWidth(0)
+            proc_grid.addWidget(b, col_i // 2, col_i % 2)
+        vlay.addLayout(proc_grid)
+
+        geom_row = QHBoxLayout()
+        geom_row.setSpacing(4)
+        self.obj_close_path_btn = QPushButton("闭合")
+        self.obj_close_path_btn.setMinimumWidth(0)
+        self.obj_close_path_btn.setToolTip("将手绘或折线首尾闭合，便于作为封闭轮廓切割")
+        self.obj_close_path_btn.clicked.connect(lambda: self._on_set_selected_closed(True))
+        self.obj_open_path_btn = QPushButton("断开")
+        self.obj_open_path_btn.setMinimumWidth(0)
+        self.obj_open_path_btn.setToolTip("断开选中闭合路径")
+        self.obj_open_path_btn.clicked.connect(lambda: self._on_set_selected_closed(False))
+        self.obj_split_strokes_btn = QPushButton("拆笔画")
+        self.obj_split_strokes_btn.setMinimumWidth(0)
+        self.obj_split_strokes_btn.setToolTip("将合笔手绘草图拆分为多条可单独移动/设置工艺的独立笔画")
+        self.obj_split_strokes_btn.clicked.connect(self._on_split_selected_strokes)
+        self.obj_radius_spin = QDoubleSpinBox()
+        self.obj_radius_spin.setMinimumWidth(0)
+        self.obj_radius_spin.setRange(0.0, 50.0)
+        self.obj_radius_spin.setSingleStep(1.0)
+        self.obj_radius_spin.setDecimals(1)
+        self.obj_radius_spin.setPrefix("R ")
+        self.obj_radius_spin.setSuffix("mm")
+        self.obj_radius_spin.setToolTip("实时修改选中矩形/圆角矩形的圆角半径")
+        self.obj_radius_spin.valueChanged.connect(self._on_selected_radius_changed)
+        for ctl in (self.obj_close_path_btn, self.obj_open_path_btn, self.obj_split_strokes_btn, self.obj_radius_spin):
+            geom_row.addWidget(ctl, 1)
+        vlay.addLayout(geom_row)
+
+        self.obj_custom_proc_chk = QCheckBox("独立覆盖功率/速度/遍数（默认随料板）")
+        self.obj_custom_proc_chk.setToolTip("勾选后可为当前选中的图形/手绘单独设定功率、速度、遍数与逐遍 Z 下沉")
+        self.obj_custom_proc_chk.toggled.connect(self._on_obj_custom_proc_toggled)
+        vlay.addWidget(self.obj_custom_proc_chk)
+
+        self.obj_custom_grid_w = QWidget()
+        cg = QGridLayout(self.obj_custom_grid_w)
+        cg.setContentsMargins(0, 0, 0, 0)
+        cg.setSpacing(4)
+        self.obj_pwr_spin = QSpinBox(); self.obj_pwr_spin.setRange(0, 1000); self.obj_pwr_spin.setPrefix("功率 "); self.obj_pwr_spin.setSuffix("‰")
+        self.obj_spd_spin = QDoubleSpinBox(); self.obj_spd_spin.setRange(0.5, 100.0); self.obj_spd_spin.setDecimals(1); self.obj_spd_spin.setPrefix("速度 "); self.obj_spd_spin.setSuffix("mm/s")
+        self.obj_passes_spin = QSpinBox(); self.obj_passes_spin.setRange(1, 10); self.obj_passes_spin.setPrefix("遍数 ")
+        self.obj_zstep_spin = QDoubleSpinBox(); self.obj_zstep_spin.setRange(0.0, 10.0); self.obj_zstep_spin.setSingleStep(0.5); self.obj_zstep_spin.setPrefix("下沉 "); self.obj_zstep_spin.setSuffix("mm")
+        for sp in (self.obj_pwr_spin, self.obj_spd_spin, self.obj_passes_spin, self.obj_zstep_spin):
+            sp.setMinimumWidth(0)
+            sp.valueChanged.connect(self._on_obj_custom_param_changed)
+        cg.addWidget(self.obj_pwr_spin, 0, 0)
+        cg.addWidget(self.obj_spd_spin, 0, 1)
+        cg.addWidget(self.obj_passes_spin, 1, 0)
+        cg.addWidget(self.obj_zstep_spin, 1, 1)
+        self.obj_custom_grid_w.setVisible(False)
+        vlay.addWidget(self.obj_custom_grid_w)
+
+        self.obj_proc_summary_lbl = QLabel("绘制或选中矢量图形/手绘后，可一键切换为线条雕刻或贯穿切割")
+        self.obj_proc_summary_lbl.setWordWrap(True)
+        self.obj_proc_summary_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        vlay.addWidget(self.obj_proc_summary_lbl)
+        lay.addWidget(self.vec_proc_box)
 
         # 1. 原生硬件光栅参数（256 级真灰度 / FM 调频 / 45° AM 调幅 / Dot-Gain 补偿 / 行距 / 过冲 / 回差）
         ras_box = QGroupBox("位图硬件光栅与加网参数 (256级 / FM调频 / 45°AM)")
@@ -349,6 +647,9 @@ class PcMainWindow(QMainWindow):
         mode_row = QHBoxLayout()
         mode_row.setSpacing(4)
         self.raster_mode_combo = QComboBox()
+        self.raster_mode_combo.setMinimumWidth(0)
+        self.raster_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.raster_mode_combo.setMinimumContentsLength(10)
         for label, key in RASTER_MODE_CHOICES:
             self.raster_mode_combo.addItem(label, key)
         self.raster_mode_combo.currentIndexChanged.connect(self._on_raster_mode_changed)
@@ -389,6 +690,7 @@ class PcMainWindow(QMainWindow):
         self.sharpen_spin.setToolTip("USM 局部锐化强度（增强人像与线条细节）")
 
         for sp in (self.gamma_spin, self.dot_gain_spin, self.sharpen_spin):
+            sp.setMinimumWidth(0)
             pre_row.addWidget(sp)
         rform.addRow("预处理:", pre_row)
 
@@ -407,7 +709,7 @@ class PcMainWindow(QMainWindow):
         rform.addRow(self.threshold_row_w)
 
         # 条件联动区：FM 等方网格开关（仅 FM 模式显示）
-        self.fm_isotropic_chk = QCheckBox("FM 按行距等方网格（防 50µm 孤立点重叠糊黑 · 推荐）")
+        self.fm_isotropic_chk = QCheckBox("FM 按行距等方网格（防孤点糊黑 · 推荐）")
         self.fm_isotropic_chk.setChecked(True)
         self.fm_isotropic_chk.toggled.connect(self._update_res_info_label)
         self.fm_isotropic_chk.setVisible(False)
@@ -439,7 +741,7 @@ class PcMainWindow(QMainWindow):
         self.am_row_w.setVisible(False)
         rform.addRow(self.am_row_w)
 
-        self.preserve_native_res_chk = QCheckBox("保持原图分辨率（沿扫描轴最高 50 µm / 508 DPI）")
+        self.preserve_native_res_chk = QCheckBox("保持原图分辨率（最高 50µm / 508 DPI）")
         self.preserve_native_res_chk.setChecked(True)
         self.preserve_native_res_chk.setToolTip("开启后沿扫描轴尽量保留导入图片的原始像素密度（AM 自动提升至 50 µm，单行上限 2240 px）")
         self.preserve_native_res_chk.toggled.connect(self._update_res_info_label)
@@ -489,16 +791,23 @@ class PcMainWindow(QMainWindow):
         self.backlash_spin.setSuffix(" mm")
 
         for sp in (self.line_interval_spin, self.overscan_spin, self.backlash_spin):
+            sp.setMinimumWidth(0)
             ras_row.addWidget(sp)
         rform.addRow(ras_row)
 
         self.raster_scan_axis_combo = QComboBox()
+        self.raster_scan_axis_combo.setMinimumWidth(0)
+        self.raster_scan_axis_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.raster_scan_axis_combo.setMinimumContentsLength(10)
         self.raster_scan_axis_combo.addItem("沿 X 轴横向扫描 (默认)", "x")
         self.raster_scan_axis_combo.addItem("沿 Y 轴纵向扫描 (抑制 X 轴微振)", "y")
         self.raster_scan_axis_combo.currentIndexChanged.connect(self._on_scan_axis_changed)
         rform.addRow("扫描轴向:", self.raster_scan_axis_combo)
 
         self.raster_scan_dir_combo = QComboBox()
+        self.raster_scan_dir_combo.setMinimumWidth(0)
+        self.raster_scan_dir_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.raster_scan_dir_combo.setMinimumContentsLength(10)
         self.raster_scan_dir_combo.addItem("单向高精度 (消波浪/零回差 · 推荐)", False)
         self.raster_scan_dir_combo.addItem("双向扫描 (更快)", True)
         self.raster_scan_dir_combo.currentIndexChanged.connect(self._update_raster_ghost_hint)
@@ -657,6 +966,7 @@ class PcMainWindow(QMainWindow):
         self.passes_spin.setValue(proc.passes)
         self.z_step_spin.setValue(proc.z_step_mm)
         self.thick_spin.setValue(proc.thickness_mm)
+        self._update_selected_vector_summary(self.canvas.selected_object())
 
     def _refresh_object_list(self) -> None:
         self.object_list.blockSignals(True)
@@ -671,7 +981,13 @@ class PcMainWindow(QMainWindow):
             elif obj.kind == "preset_raster":
                 tag = "[标尺]"
             else:
-                tag = f"[矢量 {len(obj.raw_paths)}段]"
+                proc_tag = PROCESS_SHORT_TAGS.get(obj.process_type or "", "矢量")
+                if obj.shape_kind in ("sketch", "freehand"):
+                    tag = f"[{proc_tag}·手绘 {len(obj.raw_paths)}笔]"
+                elif obj.shape_kind:
+                    tag = f"[{proc_tag}·{SHAPE_LABELS.get(obj.shape_kind, '图形')}]"
+                else:
+                    tag = f"[{proc_tag} {len(obj.raw_paths)}段]"
             it = QListWidgetItem(f"{idx + 1}. {tag} {obj.name} ({ew:.1f}×{eh:.1f}mm)")
             it.setData(Qt.UserRole, obj.obj_id)
             self.object_list.addItem(it)
@@ -725,7 +1041,235 @@ class PcMainWindow(QMainWindow):
                 self.crop_r_spin.setValue(int(round(r * 100)))
                 self.crop_b_spin.setValue(int(round(b * 100)))
         self._syncing_transform = False
+        self._sync_vector_process_controls(sel)
         self._update_res_info_label()
+
+    # ======================== 交互式绘图工具与选中图形工艺联动 ========================
+
+    def _select_draw_tool(self, mode: str) -> None:
+        if mode != "select":
+            if self.crop_mode_btn.isChecked():
+                self.crop_mode_btn.setChecked(False)
+                self.crop_mode_btn.setText("裁剪图片")
+            if self.edit_fence_quick_btn.isChecked():
+                self._apply_fence_edit_mode(False)
+        self.canvas.set_tool_mode(mode)
+
+    def _on_canvas_tool_changed(self, mode: str) -> None:
+        btn = self.tool_buttons.get(mode)
+        if btn is not None and not btn.isChecked():
+            btn.blockSignals(True)
+            btn.setChecked(True)
+            btn.blockSignals(False)
+
+        self.freehand_opt_w.setVisible(mode == "freehand")
+        self.round_rect_opt_w.setVisible(mode == "round_rect")
+        self.poly_reg_opt_w.setVisible(mode == "polygon_reg")
+        self.polyline_opt_w.setVisible(mode == "polyline")
+
+        hints = {
+            "select": "左键拖图/缩放 · 右键拖画布 · 双指缩放平移",
+            "pan": "单指/左键拖动画布 · 双指捏合缩放",
+            "line": "拖拽画线 · Shift 吸附 0°/45°/90°",
+            "rect": "拖拽画矩形 · Shift 正方形",
+            "round_rect": "拖拽画圆角矩形 · 可调圆角 R",
+            "ellipse": "拖拽画圆/椭圆 · Shift 正圆",
+            "triangle": "拖拽画三角形 · Shift 等宽等高",
+            "polygon_reg": "拖拽画正多边形 · 可设 3~16 边",
+            "star": "拖拽画五角星",
+            "polyline": "依次点击加顶点 · 点起点闭合 · 双击结束",
+            "freehand": "单指/笔手绘 · 抬笔自动平滑 · 双指缩放",
+            "eraser": "点击或划过矢量笔画擦除 · 可撤销",
+        }
+        self.tool_hint_lbl.setText(hints.get(mode, ""))
+
+    def _on_canvas_history_changed(self, can_undo: bool, can_redo: bool) -> None:
+        self.undo_btn.setEnabled(bool(can_undo))
+        self.redo_btn.setEnabled(bool(can_redo))
+
+    def _on_undo(self) -> None:
+        if self.canvas.undo():
+            self._set_status_msg("已撤销上一步画布操作")
+
+    def _on_redo(self) -> None:
+        if self.canvas.redo():
+            self._set_status_msg("已重做画布操作")
+
+    def _on_draw_proc_changed(self) -> None:
+        ctype = self.draw_proc_combo.currentData() or "vector_engrave"
+        self.canvas.set_draw_content_type(str(ctype))
+
+    def _on_freehand_opt_changed(self) -> None:
+        self.canvas.set_freehand_options(
+            smooth_level=self.fh_smooth_spin.value(),
+            auto_close_mm=self.fh_close_spin.value(),
+            merge_strokes=self.fh_merge_chk.isChecked(),
+        )
+
+    def _quick_insert_shape(self, shape_kind: str, w_mm: float, h_mm: float) -> None:
+        obj = self.canvas.add_basic_shape(shape_kind, width_mm=w_mm, height_mm=h_mm)
+        if obj is not None:
+            self.canvas.set_tool_mode("select")
+            self._set_status_msg(
+                f"已插入「{obj.name}」({w_mm:g}×{h_mm:g} mm，用途：{PROCESS_SHORT_TAGS.get(obj.process_type or '', '线雕')})"
+            )
+
+    def _sync_vector_process_controls(self, sel: CanvasObject | None) -> None:
+        is_vec = sel is not None and sel.kind == "vector"
+        self.vec_proc_box.setEnabled(is_vec)
+        self._syncing_transform = True
+        try:
+            if not is_vec:
+                for b in (
+                    self.obj_proc_engrave_btn,
+                    self.obj_proc_halfcut_btn,
+                    self.obj_proc_cut_btn,
+                    self.obj_proc_global_btn,
+                ):
+                    b.setChecked(False)
+                self.obj_custom_proc_chk.setChecked(False)
+                self.obj_custom_grid_w.setVisible(False)
+                self.obj_radius_spin.setEnabled(False)
+                self.obj_split_strokes_btn.setEnabled(False)
+                self.obj_close_path_btn.setEnabled(False)
+                self.obj_open_path_btn.setEnabled(False)
+                self._update_selected_vector_summary(None)
+                return
+
+            ptype = sel.process_type
+            self.obj_proc_engrave_btn.setChecked(ptype == "vector_engrave")
+            self.obj_proc_halfcut_btn.setChecked(ptype == "score_halfcut")
+            self.obj_proc_cut_btn.setChecked(ptype == "through_cut")
+            self.obj_proc_global_btn.setChecked(ptype is None)
+
+            is_rect_like = sel.shape_kind in ("rect", "round_rect")
+            self.obj_radius_spin.setEnabled(is_rect_like)
+            if is_rect_like:
+                self.obj_radius_spin.setValue(round(sel.corner_radius_mm, 1))
+            self.obj_split_strokes_btn.setEnabled(len(sel.raw_paths) > 1)
+            can_close_toggle = any(len(vp.points) >= 3 for vp in sel.raw_paths)
+            self.obj_close_path_btn.setEnabled(can_close_toggle)
+            self.obj_open_path_btn.setEnabled(can_close_toggle and any(vp.closed for vp in sel.raw_paths))
+
+            mat = self.mat_combo.currentText()
+            eff_ctype = ptype or (self.content_combo.currentData() or "vector_engrave")
+            if eff_ctype == "raster_engrave":
+                eff_ctype = "vector_engrave"
+            base_proc = resolve_process(mat, eff_ctype)
+
+            self.obj_custom_proc_chk.setEnabled(ptype is not None)
+            self.obj_custom_proc_chk.setChecked(bool(sel.custom_process and ptype is not None))
+            self.obj_custom_grid_w.setVisible(bool(sel.custom_process and ptype is not None))
+            self.obj_pwr_spin.setMaximum(base_proc.p_cap_permille)
+            self.obj_pwr_spin.setValue(
+                int(sel.power_permille) if sel.power_permille is not None else base_proc.power_permille
+            )
+            self.obj_spd_spin.setValue(
+                float(sel.speed_mm_s) if sel.speed_mm_s is not None else base_proc.speed_mm_s
+            )
+            self.obj_passes_spin.setValue(
+                int(sel.passes) if sel.passes is not None else base_proc.passes
+            )
+            self.obj_zstep_spin.setValue(
+                float(sel.z_step_mm) if sel.z_step_mm is not None else base_proc.z_step_mm
+            )
+        finally:
+            self._syncing_transform = False
+        self._update_selected_vector_summary(sel)
+
+    def _update_selected_vector_summary(self, sel: CanvasObject | None) -> None:
+        if sel is None or sel.kind != "vector":
+            self.obj_proc_summary_lbl.setText("绘制或选中矢量图形/手绘后，可一键切换为线条雕刻或贯穿切割")
+            return
+        mat = self.mat_combo.currentText()
+        if sel.process_type is None:
+            gtype = self.content_combo.currentData() or "vector_engrave"
+            self.obj_proc_summary_lbl.setText(
+                f"当前「{sel.name}」跟随全局工艺（{CONTENT_TYPES.get(gtype, {}).get('label', gtype)} · "
+                f"{self.pwr_spin.value()}‰ · {self.spd_spin.value():g} mm/s）"
+            )
+            return
+        proc = resolve_process(
+            mat,
+            sel.process_type,
+            power_override=(sel.power_permille if sel.custom_process else None),
+            speed_override=(sel.speed_mm_s if sel.custom_process else None),
+            passes_override=(sel.passes if sel.custom_process else None),
+            z_step_override=(sel.z_step_mm if sel.custom_process else None),
+        )
+        mode_tag = "自定义覆盖" if sel.custom_process else f"{mat}推荐"
+        self.obj_proc_summary_lbl.setText(
+            f"生效工艺（{mode_tag}）：{CONTENT_TYPES[sel.process_type]['label']} · "
+            f"{proc.power_permille}‰ · {proc.speed_mm_s:g} mm/s · {proc.passes}遍"
+            + (f"（每遍下沉 {proc.z_step_mm:g}mm）" if proc.passes > 1 and proc.z_step_mm > 0 else "")
+        )
+
+    def _apply_selected_vector_process(self, process_type: str | None) -> None:
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "vector":
+            return
+        kwargs: dict = {}
+        if process_type is None:
+            kwargs["custom_process"] = False
+        elif not sel.custom_process:
+            mat = self.mat_combo.currentText()
+            base = resolve_process(mat, process_type)
+            kwargs.update(
+                power_permille=base.power_permille,
+                speed_mm_s=base.speed_mm_s,
+                min_power_permille=base.min_power_permille,
+                passes=base.passes,
+                z_step_mm=base.z_step_mm,
+            )
+        self.canvas.set_selected_process(process_type, **kwargs)
+        label = CONTENT_TYPES[process_type]["label"] if process_type in CONTENT_TYPES else "跟随全局工艺"
+        self._set_status_msg(f"已将「{sel.name}」切换为：{label}")
+
+    def _on_obj_custom_proc_toggled(self, checked: bool) -> None:
+        if self._syncing_transform:
+            return
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "vector" or sel.process_type is None:
+            return
+        self.canvas.set_selected_process(
+            sel.process_type,
+            custom_process=checked,
+            power_permille=self.obj_pwr_spin.value(),
+            speed_mm_s=self.obj_spd_spin.value(),
+            passes=self.obj_passes_spin.value(),
+            z_step_mm=self.obj_zstep_spin.value(),
+            record_undo=False,
+        )
+
+    def _on_obj_custom_param_changed(self) -> None:
+        if self._syncing_transform:
+            return
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "vector" or sel.process_type is None or not sel.custom_process:
+            return
+        self.canvas.set_selected_process(
+            sel.process_type,
+            custom_process=True,
+            power_permille=self.obj_pwr_spin.value(),
+            speed_mm_s=self.obj_spd_spin.value(),
+            passes=self.obj_passes_spin.value(),
+            z_step_mm=self.obj_zstep_spin.value(),
+            record_undo=False,
+        )
+
+    def _on_selected_radius_changed(self, val: float) -> None:
+        if self._syncing_transform:
+            return
+        self.canvas.set_selected_corner_radius(val)
+
+    def _on_set_selected_closed(self, closed: bool) -> None:
+        if self.canvas.set_selected_closed(closed):
+            self._set_status_msg("已将选中路径闭合（可直接设为贯穿切割）" if closed else "已断开选中路径闭合")
+
+    def _on_split_selected_strokes(self) -> None:
+        created = self.canvas.split_selected_strokes()
+        if created:
+            self._set_status_msg(f"已将手绘草图拆分为 {len(created)} 条独立笔画对象")
 
     def _update_res_info_label(self) -> None:
         sel = self.canvas.selected_object()
@@ -978,10 +1522,10 @@ class PcMainWindow(QMainWindow):
         self.queue_only_btn.setEnabled(ok and not self._uploading)
         self.auto_print_btn.setEnabled(ok and not self._uploading)
         if ok:
-            self.oob_banner.setText(f"✓ {result.summary}")
+            self.oob_banner.setText(f"√ {result.summary}")
             self.oob_banner.setStyleSheet("background:#064e3b; color:#a7f3d0; padding:7px 12px; border-radius:6px; font-weight:700;")
         else:
-            self.oob_banner.setText(f"✕ {result.summary}（越界路径已加粗标红，下发按钮已锁定）")
+            self.oob_banner.setText(f"× {result.summary}（越界路径已加粗标红，下发按钮已锁定）")
             self.oob_banner.setStyleSheet("background:#7f1d1d; color:#fecaca; padding:7px 12px; border-radius:6px; font-weight:700;")
 
     # ======================== 图稿导入（支持多图叠加排版） ========================
@@ -1163,14 +1707,51 @@ class PcMainWindow(QMainWindow):
     # ======================== 切片打包与局域网下发 ========================
 
     def _build_current_layers(self) -> list[SliceLayerSpec]:
-        paths = self.canvas.get_transformed_paths()
+        obj_groups = self.canvas.get_vector_object_paths()
         ctype = self.content_combo.currentData() or "vector_engrave"
-        by_layer: dict[str, list] = {}
-        for vp in paths:
-            by_layer.setdefault(vp.layer_id, []).append(vp)
-        specs = []
         is_preset = self.canvas.has_preset_raster()
-        for lid, plist in by_layer.items():
+
+        specs: list[SliceLayerSpec] = []
+        # 1. 带对象级工艺配置的基础图形 / 手绘对象：按生效工艺与参数分组，
+        #    相同切割工艺的多个图形（如内孔小圆 + 外框矩形）归并至同一图层以启用跨对象内孔优先与 TSP 优化
+        typed_groups: dict[tuple, list] = {}
+        legacy_by_layer: dict[str, list] = {}
+
+        for obj, paths in obj_groups:
+            if obj.process_type in CONTENT_TYPES:
+                if obj.custom_process:
+                    key = (
+                        obj.process_type,
+                        obj.power_permille,
+                        obj.speed_mm_s,
+                        obj.min_power_permille,
+                        obj.passes,
+                        obj.z_step_mm,
+                    )
+                else:
+                    key = (obj.process_type, None, None, None, None, None)
+                typed_groups.setdefault(key, []).extend(paths)
+            else:
+                for vp in paths:
+                    legacy_by_layer.setdefault(vp.layer_id, []).append(vp)
+
+        for idx, (key, plist) in enumerate(typed_groups.items()):
+            eff_type, pwr_ov, spd_ov, min_ov, pass_ov, zstep_ov = key
+            specs.append(
+                SliceLayerSpec(
+                    layer_id=f"draw_{eff_type}_{idx}",
+                    content_type=eff_type,
+                    paths=plist,
+                    power_override=pwr_ov,
+                    speed_override=spd_ov,
+                    min_power_override=min_ov,
+                    passes_override=1 if is_preset else pass_ov,
+                    z_step_override=0.0 if is_preset else zstep_ov,
+                )
+            )
+
+        # 2. 传统导入的 SVG / G-code / 测试网格 / 双向对齐标尺（未设对象独立工艺）：100% 沿用全局工艺面板
+        for lid, plist in legacy_by_layer.items():
             if all(p.is_raster for p in plist):
                 eff_type = "raster_engrave"
             elif ctype == "raster_engrave" and plist[0].content_type in CONTENT_TYPES:
