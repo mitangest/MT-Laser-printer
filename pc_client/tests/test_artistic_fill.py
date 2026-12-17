@@ -335,16 +335,22 @@ class ArtisticFillTests(unittest.TestCase):
             self.assertEqual(rcfg["island_count"], 2)
             self.assertGreater(len(rows), 20)
 
-            # 4. 验证主窗口混合排版（阴影底图 + hybrid_outline 矢量层）端到端导出合法 .mtjob
+            # 4. 验证主窗口混合排版（阴影底图 + hybrid_outline 矢量层自动组合）端到端导出合法 .mtjob
             win.canvas.clear_all_objects()
             comic_obj = win.canvas.add_raster_image(im_comic, width_mm=40.0, name="comic.png", x_mm=20.0, y_mm=20.0)
-            win.content_combo.setCurrentIndex(0)  # raster_engrave
             cdlg2 = HybridComicDialog(im_comic, width_mm=40.0, height_mm=40.0)
             try:
                 cdlg2.run_preview_now()
                 win.canvas.update_raster_object_image(comic_obj, cdlg2.result_fill_image, 40.0, 40.0)
-                win.canvas.add_aligned_vector_paths(cdlg2.result_outline_paths, comic_obj, name="comic_主墨线", replace_ref=False)
-                win.island_mode_chk.setChecked(True)
+                comic_obj.raster_params.island_mode = True
+                win.canvas.add_aligned_vector_paths(
+                    cdlg2.result_outline_paths,
+                    comic_obj,
+                    name="comic_主墨线",
+                    replace_ref=False,
+                    process_type="vector_engrave",
+                    auto_group=True,
+                )
                 app.processEvents()
                 h_rows, h_cfg = win._build_current_raster()
                 h_layers = win._build_current_layers()
@@ -393,11 +399,10 @@ class ArtisticFillTests(unittest.TestCase):
         # 实心黑发中心（y=110..170, x=120..180）必须完整保留深黑（<40）给上色层
         self.assertLess(float(f_arr[110:170, 120:180].mean()), 40.0, "大面积实心黑发/阴影绝不可被漂白")
 
-        # 模拟实机复现流程：弹窗打开时主界面只有 200‰ -> 生成 45° 排线混合层 -> 主界面改 800‰ / 30 mm/s 导出
+        # 模拟实机复现流程：弹窗打开时给较低参考功率 200‰ -> 生成自动组合的 45° 排线 + 主墨线层 ->
+        # 分对象在右侧各自独立设定功率与速度（排线 640‰ / 30 mm/s，主墨线 800‰ / 30 mm/s），绝不能焊死在 140‰!
         win = PcMainWindow(host="127.0.0.1", port=8090)
         try:
-            win.pwr_spin.setValue(200)
-            win.spd_spin.setValue(40.0)
             ref = win.canvas.add_raster_image(im, width_mm=50.0, name="anime_hair", x_mm=20.0, y_mm=20.0)
             dlg = HybridComicDialog(im, 50.0, 50.0, base_power_permille=200, speed_mm_s=40.0)
             try:
@@ -405,21 +410,41 @@ class ArtisticFillTests(unittest.TestCase):
                 dlg.hatch_pwr_spin.setValue(80)
                 dlg.run_preview_now()
                 self.assertGreater(len(dlg.result_fill_paths), 40, "保留实心黑发后 45° 排线应生成充沛上色段")
-                # 按主窗口确认逻辑添加到画布（双层独立 + 清除写死功率）
-                win.canvas.add_aligned_vector_paths(
-                    dlg.result_fill_paths, ref, name="anime_45°上色排线",
-                    replace_ref=True, power_scale=dlg.hatch_power_scale(), clear_per_path_overrides=True,
+                # 按主窗口确认逻辑添加到画布（双层独立 + 清除写死功率 + 自动组合）
+                fill_obj = win.canvas.add_aligned_vector_paths(
+                    dlg.result_fill_paths,
+                    ref,
+                    name="anime_45°上色排线",
+                    replace_ref=True,
+                    process_type="vector_engrave",
+                    power_scale=dlg.hatch_power_scale(),
+                    clear_per_path_overrides=True,
+                    group_id="grp_anime",
+                    group_name="anime_hair",
                 )
-                win.canvas.add_aligned_vector_paths(
-                    dlg.result_outline_paths, ref, name="anime_主墨线层",
-                    replace_ref=False, power_scale=1.0, clear_per_path_overrides=True,
+                outline_obj = win.canvas.add_aligned_vector_paths(
+                    dlg.result_outline_paths,
+                    ref,
+                    name="anime_主墨线层",
+                    replace_ref=False,
+                    process_type="vector_engrave",
+                    power_scale=1.0,
+                    clear_per_path_overrides=True,
+                    group_id="grp_anime",
+                    group_name="anime_hair",
                 )
             finally:
                 dlg.close()
 
-            # 用户在主界面将功率调高到 800‰、速度调至 30 mm/s -> 两层必须同步响应，绝不能卡在 140‰!
-            win.pwr_spin.setValue(800)
-            win.spd_spin.setValue(30.0)
+            # 用户展开组合分别选中主墨线与 45° 排线独立调参（主墨线 800‰ / 30 mm/s，排线 640‰ / 30 mm/s）
+            win.canvas.select_object(outline_obj.obj_id)
+            app.processEvents()
+            win.obj_pwr_spin.setValue(800)
+            win.obj_spd_spin.setValue(30.0)
+            win.canvas.select_object(fill_obj.obj_id)
+            app.processEvents()
+            win.obj_pwr_spin.setValue(640)
+            win.obj_spd_spin.setValue(30.0)
             app.processEvents()
             with tempfile.TemporaryDirectory() as tmp:
                 pkg = Path(tmp) / "hybrid_repower.mtjob"
@@ -434,8 +459,8 @@ class ArtisticFillTests(unittest.TestCase):
                 segs = [s for _, s in mt_job.iter_mtjob_segments(pkg) if s.laser_permille > 0]
                 pwrs = {s.laser_permille for s in segs}
                 feeds = {s.feed_um_s for s in segs}
-                self.assertIn(800, pwrs, f"主墨线功率应随主界面更新为 800‰，实际 {pwrs}")
-                self.assertIn(640, pwrs, f"45° 上色排线功率应按 80% 联动为 640‰（不再死锁 140‰），实际 {pwrs}")
+                self.assertIn(800, pwrs, f"主墨线功率应独立设为 800‰，实际 {pwrs}")
+                self.assertIn(640, pwrs, f"45° 上色排线功率应独立设为 640‰（不再死锁 140‰），实际 {pwrs}")
                 self.assertNotIn(140, pwrs)
                 self.assertEqual(feeds, {30000}, f"两层速度应同步响应为 30 mm/s，实际 {feeds}")
         finally:

@@ -275,7 +275,6 @@ class PcClientEndToEndTests(unittest.TestCase):
 
             # 7. 一键加载「双向对齐标尺」（Y 扫）：验证 144 列预置光栅 + 矢量刻度、强制 backlash=0 & 单遍、以及越界拦截
             win.raster_scan_axis_combo.setCurrentIndex(1)
-            win.passes_spin.setValue(3)
             win.backlash_spin.setValue(0.50)
             win.load_bidir_calibration()
             self._app.processEvents()

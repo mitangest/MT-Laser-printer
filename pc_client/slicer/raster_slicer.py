@@ -550,6 +550,297 @@ def slice_composite_raster_items(
     )
 
 
+def _scale_raster_row_to_gray8(mt_job, row, scale: float):
+    """按比例缩放光栅行像素强度并升格为 8-bit 灰度行（实现单作业多图独立激光功率）。"""
+    if scale >= 0.999:
+        return row
+    clamped = max(0.01, min(1.0, float(scale)))
+    levels = []
+    for i in range(row.npix):
+        lv255 = row.pixel_level_255(i)
+        if lv255 <= 0:
+            levels.append(0)
+        else:
+            levels.append(max(1, min(255, int(round(lv255 * clamped)))))
+    return mt_job.RasterRow.from_levels(
+        y_um=row.y_um,
+        x0_um=row.x0_um,
+        pw_um=row.pw_um,
+        levels=levels,
+        direction=row.direction,
+        fmt=mt_job.RASTER_FMT_GRAY8,
+    )
+
+
+def _preprocess_sig(cfg: HalftonePreprocessConfig | None) -> tuple:
+    if cfg is None:
+        return (None,)
+    return (
+        round(float(cfg.gamma), 4),
+        round(float(cfg.dot_gain), 4),
+        round(float(cfg.sharpen_amount), 4),
+        int(cfg.brightness),
+        round(float(cfg.contrast), 4),
+        int(cfg.white_clip),
+    )
+
+
+def _extract_item_raster_params(item: dict, defaults: dict) -> dict:
+    """从位图条目提取对象级光栅参数（支持 dict 或带属性的 dataclass），缺省项回退 defaults。"""
+    raw = item.get("params")
+    if raw is None:
+        return dict(defaults)
+
+    def _get(key: str, default_val):
+        if isinstance(raw, dict):
+            val = raw.get(key, default_val)
+        else:
+            val = getattr(raw, key, default_val)
+        return default_val if val is None else val
+
+    dither_mode = str(_get("dither_mode", defaults["dither_mode"]) or "grayscale_256").strip().lower()
+    if hasattr(raw, "to_preprocess_cfg") and callable(raw.to_preprocess_cfg):
+        pre_cfg = raw.to_preprocess_cfg(dither_mode)
+    else:
+        pre_cfg = _get("preprocess_cfg", defaults["preprocess_cfg"])
+
+    return {
+        "line_interval_mm": max(0.05, min(1.0, float(_get("line_interval_mm", defaults["line_interval_mm"])))),
+        "dither_mode": dither_mode,
+        "threshold": max(1, min(254, int(_get("threshold", defaults["threshold"])))),
+        "overscan_mm": max(1.0, min(15.0, float(_get("overscan_mm", defaults["overscan_mm"])))),
+        "backlash_mm": max(0.0, min(3.0, float(_get("backlash_mm", defaults["backlash_mm"])))),
+        "power_permille": max(1, min(1000, int(_get("power_permille", defaults["power_permille"])))),
+        "speed_mm_s": max(5.0, min(100.0, float(_get("speed_mm_s", defaults["speed_mm_s"])))),
+        "sweep_mode": 1 if int(_get("sweep_mode", defaults["sweep_mode"])) == 1 else 0,
+        "bidirectional": bool(_get("bidirectional", defaults["bidirectional"])),
+        "scan_axis": str(_get("scan_axis", defaults["scan_axis"]) or "x").strip().lower(),
+        "preserve_native_res": bool(_get("preserve_native_res", defaults["preserve_native_res"])),
+        "preprocess_cfg": pre_cfg,
+        "am_lpi": max(20.0, min(90.0, float(_get("am_lpi", defaults["am_lpi"])))),
+        "am_angle_deg": max(0.0, min(90.0, float(_get("am_angle_deg", defaults["am_angle_deg"])))),
+        "fm_isotropic": bool(_get("fm_isotropic", defaults["fm_isotropic"])),
+        "island_mode": bool(_get("island_mode", defaults["island_mode"])),
+        "island_gap_mm": max(2.0, min(20.0, float(_get("island_gap_mm", defaults["island_gap_mm"])))),
+    }
+
+
+def slice_multi_param_raster_items(
+    items: list[dict],
+    line_interval_mm: float = DEFAULT_LINE_INTERVAL_MM,
+    dither_mode: str = "grayscale_256",
+    threshold: int = 128,
+    invert: bool = False,
+    overscan_mm: float = DEFAULT_OVERSCAN_MM,
+    backlash_mm: float = 0.0,
+    power_permille: int = 140,
+    speed_mm_s: float = 70.0,
+    sweep_mode: int = 0,
+    bidirectional: bool = True,
+    scan_axis: str | int = "x",
+    preserve_native_res: bool = True,
+    preprocess_cfg: HalftonePreprocessConfig | None = None,
+    am_lpi: float = 45.0,
+    am_angle_deg: float = 45.0,
+    fm_isotropic: bool = True,
+    island_mode: bool = False,
+    island_gap_mm: float = 6.0,
+) -> tuple[list, dict]:
+    """支持每张位图携带独立光栅/加网/功率参数的多图切片器。
+
+    - 若仅 1 张位图：直接使用该图自身独立参数切片；
+    - 若多张位图参数完全一致：走 `slice_composite_raster_items` 高精度合成画布（避免重叠区重复烧灼）；
+    - 若多张位图参数存在差异（不同功率/加网模式/预处理/行距/孤岛）：
+      逐图按各自参数切片，统一采用最高基准功率与共享扫描轴，并把较低功率或高速图按等能量密度
+      精确缩放映射到 8-bit 灰度行，确保单份 `.mtjob` 完整表达每张图的差异化效果。
+    """
+    valid = [it for it in (items or []) if it.get("image") is not None and it.get("visible", True)]
+    if not valid:
+        return [], {}
+
+    defaults = {
+        "line_interval_mm": line_interval_mm,
+        "dither_mode": dither_mode,
+        "threshold": threshold,
+        "overscan_mm": overscan_mm,
+        "backlash_mm": backlash_mm,
+        "power_permille": power_permille,
+        "speed_mm_s": speed_mm_s,
+        "sweep_mode": sweep_mode,
+        "bidirectional": bidirectional,
+        "scan_axis": scan_axis,
+        "preserve_native_res": preserve_native_res,
+        "preprocess_cfg": preprocess_cfg,
+        "am_lpi": am_lpi,
+        "am_angle_deg": am_angle_deg,
+        "fm_isotropic": fm_isotropic,
+        "island_mode": island_mode,
+        "island_gap_mm": island_gap_mm,
+    }
+    p_list = [_extract_item_raster_params(it, defaults) for it in valid]
+
+    if len(valid) == 1:
+        it = valid[0]
+        p = p_list[0]
+        return slice_raster_rows(
+            it["image"],
+            origin_x_mm=float(it["x_mm"]),
+            origin_y_mm=float(it["y_mm"]),
+            width_mm=float(it["width_mm"]),
+            height_mm=float(it["height_mm"]),
+            line_interval_mm=p["line_interval_mm"],
+            dither_mode=p["dither_mode"],
+            threshold=p["threshold"],
+            invert=bool(invert) ^ bool(it.get("invert", False)),
+            overscan_mm=p["overscan_mm"],
+            backlash_mm=p["backlash_mm"],
+            power_permille=p["power_permille"],
+            speed_mm_s=p["speed_mm_s"],
+            sweep_mode=p["sweep_mode"],
+            rotation_deg=float(it.get("rotation_deg", 0.0)),
+            bidirectional=p["bidirectional"],
+            scan_axis=p["scan_axis"],
+            crop_box=it.get("crop_box"),
+            preserve_native_res=p["preserve_native_res"],
+            preprocess_cfg=p["preprocess_cfg"],
+            am_lpi=p["am_lpi"],
+            am_angle_deg=p["am_angle_deg"],
+            fm_isotropic=p["fm_isotropic"],
+            island_mode=p["island_mode"],
+            island_gap_mm=p["island_gap_mm"],
+        )
+
+    def _param_sig(p: dict) -> tuple:
+        return (
+            round(p["line_interval_mm"], 4),
+            p["dither_mode"],
+            p["threshold"],
+            round(p["overscan_mm"], 3),
+            round(p["backlash_mm"], 3),
+            p["power_permille"],
+            round(p["speed_mm_s"], 2),
+            p["sweep_mode"],
+            p["bidirectional"],
+            p["scan_axis"],
+            p["preserve_native_res"],
+            _preprocess_sig(p["preprocess_cfg"]),
+            round(p["am_lpi"], 2),
+            round(p["am_angle_deg"], 2),
+            p["fm_isotropic"],
+            p["island_mode"],
+            round(p["island_gap_mm"], 2),
+        )
+
+    if len({_param_sig(p) for p in p_list}) == 1:
+        p0 = p_list[0]
+        return slice_composite_raster_items(
+            valid,
+            line_interval_mm=p0["line_interval_mm"],
+            dither_mode=p0["dither_mode"],
+            threshold=p0["threshold"],
+            invert=invert,
+            overscan_mm=p0["overscan_mm"],
+            backlash_mm=p0["backlash_mm"],
+            power_permille=p0["power_permille"],
+            speed_mm_s=p0["speed_mm_s"],
+            sweep_mode=p0["sweep_mode"],
+            bidirectional=p0["bidirectional"],
+            scan_axis=p0["scan_axis"],
+            preserve_native_res=p0["preserve_native_res"],
+            preprocess_cfg=p0["preprocess_cfg"],
+            am_lpi=p0["am_lpi"],
+            am_angle_deg=p0["am_angle_deg"],
+            fm_isotropic=p0["fm_isotropic"],
+            island_mode=p0["island_mode"],
+            island_gap_mm=p0["island_gap_mm"],
+        )
+
+    # 多图差异化参数：逐图独立切片并按等能量密度统一映射到共享最大功率与扫描轴
+    mt_job = ensure_shared_mt_job()
+    eff_axis = mt_job.normalize_raster_scan_axis(p_list[0]["scan_axis"])
+    eff_overscan = max(p["overscan_mm"] for p in p_list)
+    eff_backlash = p_list[0]["backlash_mm"]
+    eff_speed = min(p["speed_mm_s"] for p in p_list)
+    eff_max_pwr = max(p["power_permille"] for p in p_list)
+    eff_sweep = p_list[0]["sweep_mode"]
+
+    merged_rows: list = []
+    min_pw_um = mt_job.RASTER_MAX_PW_UM
+    total_islands = 0
+    any_island = False
+    modes_used: list[str] = []
+
+    for it, p in zip(valid, p_list):
+        sub_rows, sub_cfg = slice_raster_rows(
+            it["image"],
+            origin_x_mm=float(it["x_mm"]),
+            origin_y_mm=float(it["y_mm"]),
+            width_mm=float(it["width_mm"]),
+            height_mm=float(it["height_mm"]),
+            line_interval_mm=p["line_interval_mm"],
+            dither_mode=p["dither_mode"],
+            threshold=p["threshold"],
+            invert=bool(invert) ^ bool(it.get("invert", False)),
+            overscan_mm=eff_overscan,
+            backlash_mm=eff_backlash,
+            power_permille=p["power_permille"],
+            speed_mm_s=p["speed_mm_s"],
+            sweep_mode=eff_sweep,
+            rotation_deg=float(it.get("rotation_deg", 0.0)),
+            bidirectional=p["bidirectional"],
+            scan_axis=eff_axis,
+            crop_box=it.get("crop_box"),
+            preserve_native_res=p["preserve_native_res"],
+            preprocess_cfg=p["preprocess_cfg"],
+            am_lpi=p["am_lpi"],
+            am_angle_deg=p["am_angle_deg"],
+            fm_isotropic=p["fm_isotropic"],
+            island_mode=p["island_mode"],
+            island_gap_mm=p["island_gap_mm"],
+        )
+        if not sub_rows:
+            continue
+        ratio = (p["power_permille"] / max(1.0, float(eff_max_pwr))) * (eff_speed / max(1.0, p["speed_mm_s"]))
+        ratio = max(0.01, min(1.0, ratio))
+        if ratio < 0.999:
+            sub_rows = [_scale_raster_row_to_gray8(mt_job, r, ratio) for r in sub_rows]
+        merged_rows.extend(sub_rows)
+        min_pw_um = min(min_pw_um, int(sub_cfg.get("pw_um", min_pw_um)))
+        if sub_cfg.get("island_mode"):
+            any_island = True
+            total_islands += int(sub_cfg.get("island_count", 0))
+        if p["dither_mode"] not in modes_used:
+            modes_used.append(p["dither_mode"])
+
+    if not merged_rows:
+        return [], {}
+
+    max_bits = 1
+    for r in merged_rows:
+        if r.fmt == mt_job.RASTER_FMT_GRAY8:
+            max_bits = 8
+            break
+        if r.fmt == mt_job.RASTER_FMT_GRAY4:
+            max_bits = max(max_bits, 4)
+
+    rpm = max(15, min(220, int(round(float(eff_speed) * 60.0 / 40.0))))
+    merged_cfg = {
+        "rpm": rpm,
+        "max_permille": max(1, min(1000, int(eff_max_pwr))),
+        "overscan_mm": round(max(1.0, min(15.0, float(eff_overscan))), 2),
+        "backlash_mm": round(max(0.0, min(3.0, float(eff_backlash))), 3),
+        "sweep_mode": eff_sweep,
+        "scan_axis": mt_job.raster_scan_axis_name(eff_axis),
+        "pw_um": int(min_pw_um),
+        "gray_bits": max_bits,
+        "dither_mode": modes_used[0] if len(modes_used) == 1 else "multi",
+        "island_mode": any_island,
+        "island_count": total_islands,
+        "multi_param": True,
+    }
+    return merged_rows, merged_cfg
+
+
 # 简洁等宽折线矢量数字字模（单位坐标 [0..1] × [0..1]，用于校准标尺直接烧录毫米读数）
 _VECTOR_GLYPHS: dict[str, tuple[tuple[tuple[float, float], ...], ...]] = {
     "0": (((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)),),

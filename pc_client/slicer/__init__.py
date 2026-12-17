@@ -35,6 +35,7 @@ from .raster_slicer import (
     generate_bidir_calibration_pattern,
     normalize_crop_box,
     slice_composite_raster_items,
+    slice_multi_param_raster_items,
     slice_raster_image,
     slice_raster_rows,
 )
@@ -118,6 +119,7 @@ __all__ = [
     "slice_raster_image",
     "slice_raster_rows",
     "slice_composite_raster_items",
+    "slice_multi_param_raster_items",
     "VectorizeConfig",
     "adaptive_threshold_mask",
     "otsu_threshold",

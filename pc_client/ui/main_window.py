@@ -10,13 +10,18 @@ from __future__ import annotations
 
 import tempfile
 import threading
+import uuid
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -38,7 +43,10 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -83,11 +91,17 @@ QPushButton#estop { background: #dc2626; border: none; font-weight: 700; color: 
 QPushButton[drawTool="true"] { min-height: 29px; padding: 3px 6px; font-size: 12px; }
 QPushButton[drawTool="true"]:checked { background: #0284c7; border-color: #7dd3fc; color: #ffffff; font-weight: 700; }
 QPushButton[procBtn="engrave"]:checked { background: #b45309; border-color: #fbbf24; color: #ffffff; font-weight: 700; }
+QPushButton[procBtn="fill"]:checked { background: #c2410c; border-color: #fb923c; color: #ffffff; font-weight: 700; }
 QPushButton[procBtn="halfcut"]:checked { background: #7e22ce; border-color: #d8b4fe; color: #ffffff; font-weight: 700; }
 QPushButton[procBtn="cut"]:checked { background: #0369a1; border-color: #38bdf8; color: #ffffff; font-weight: 700; }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget {
+QPushButton[groupBtn="true"] { background: #312e81; border-color: #818cf8; color: #e0e7ff; font-weight: 600; }
+QPushButton[groupBtn="true"]:hover { background: #4338ca; }
+QPushButton[groupBtn="true"]:disabled { background: #1e293b; border-color: #334155; color: #64748b; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget, QTreeWidget {
     background: #1e293b; border: 1px solid #475569; border-radius: 5px; padding: 3px 6px; color: #f8fafc;
 }
+QTreeWidget::item { padding: 3px 4px; border-radius: 4px; }
+QTreeWidget::item:selected { background: #0e7490; color: #ffffff; }
 QTabWidget::pane { border: 1px solid #334155; border-radius: 6px; }
 QTabBar::tab { background: #1e293b; color: #94a3b8; padding: 7px 12px; border-top-left-radius: 6px; border-top-right-radius: 6px; }
 QTabBar::tab:selected { background: #0f766e; color: #ffffff; font-weight: 700; }
@@ -118,9 +132,8 @@ class PcMainWindow(QMainWindow):
         self._validation_ok: bool = False
         self._uploading: bool = False
         self._syncing_transform = False
-        self._dot_gain_user_edited = False
-        self._halftone_brightness: int = 0
-        self._halftone_contrast: float = 1.0
+        self._syncing_obj_params = False
+        self._group_row_widgets: list[QWidget] = []
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -474,10 +487,10 @@ class PcMainWindow(QMainWindow):
         self.asyncMessage.connect(self._set_status_msg)
         self.discoveredEndpoint.connect(self._apply_discovered_endpoint)
         self.uploadFinished.connect(self._on_upload_finished)
-        self._apply_material_defaults()
+        self._on_material_changed()
         self._refresh_object_list()
 
-    # ======================== 右侧排版与工艺页 ========================
+    # ======================== 右侧排版与工艺页（材料功率基准 + 组合树 + 分对象专属参数） ========================
 
     def _build_process_tab(self) -> QWidget:
         outer_w = QWidget()
@@ -495,31 +508,426 @@ class PcMainWindow(QMainWindow):
         lay.setContentsMargins(6, 4, 12, 4)
         lay.setSpacing(6)
 
-        # 0. 多图画布对象管理 & 裁剪精调
-        obj_box = QGroupBox("画布图稿列表（多图自由排版与裁剪）")
+        # 1. 材料档案与功率基准（仅保留材料与安全功率，取消全局统一打印参数）
+        mat_box = QGroupBox("材料档案与功率基准")
+        mlay = QVBoxLayout(mat_box)
+        mlay.setSpacing(5)
+
+        mat_row1 = QHBoxLayout()
+        mat_row1.setSpacing(5)
+        mat_lbl = QLabel("料板材质:")
+        self.mat_combo = QComboBox()
+        self.mat_combo.setMinimumWidth(0)
+        self.mat_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.mat_combo.setMinimumContentsLength(8)
+        self.mat_combo.addItems(get_material_names())
+        self.mat_combo.currentTextChanged.connect(self._on_material_changed)
+        self.mat_pcap_badge = QLabel("上限 1000‰")
+        self.mat_pcap_badge.setStyleSheet(
+            "background:#1e3a5f; color:#93c5fd; border:1px solid #3b82f6; border-radius:5px; padding:2px 7px; font-size:11px; font-weight:700;"
+        )
+        mat_row1.addWidget(mat_lbl)
+        mat_row1.addWidget(self.mat_combo, 1)
+        mat_row1.addWidget(self.mat_pcap_badge)
+        mlay.addLayout(mat_row1)
+
+        mat_row2 = QHBoxLayout()
+        mat_row2.setSpacing(5)
+        self.global_power_scale_spin = QSpinBox()
+        self.global_power_scale_spin.setRange(20, 200)
+        self.global_power_scale_spin.setSingleStep(5)
+        self.global_power_scale_spin.setValue(100)
+        self.global_power_scale_spin.setPrefix("功率倍率 ")
+        self.global_power_scale_spin.setSuffix("%")
+        self.global_power_scale_spin.setMinimumWidth(0)
+        self.global_power_scale_spin.setToolTip(
+            "在各对象独立功率基础上按比例微调（100% 为原设定值，自动受当前料板安全功率上限 P_cap 保护）"
+        )
+        self.global_power_scale_spin.valueChanged.connect(self._on_global_power_scale_changed)
+
+        self.apply_mat_all_btn = QPushButton("全对象套用料板默认")
+        self.apply_mat_all_btn.setMinimumWidth(0)
+        self.apply_mat_all_btn.setToolTip("将画布上全部对象的功率、速度与遍数重置为当前料板各工艺的推荐基准")
+        self.apply_mat_all_btn.clicked.connect(self._apply_material_to_all_objects)
+        mat_row2.addWidget(self.global_power_scale_spin, 1)
+        mat_row2.addWidget(self.apply_mat_all_btn, 1)
+        mlay.addLayout(mat_row2)
+
+        self.mat_ref_lbl = QLabel("")
+        self.mat_ref_lbl.setWordWrap(True)
+        self.mat_ref_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        mlay.addWidget(self.mat_ref_lbl)
+        lay.addWidget(mat_box)
+
+        # 2. 画布图稿与组合列表（支持组合折叠/展开与多选编组）
+        obj_box = QGroupBox("画布图稿与组合（拖动整组联动 · 点击子层单独调参）")
         obj_lay = QVBoxLayout(obj_box)
         obj_lay.setSpacing(5)
-        self.object_list = QListWidget()
-        self.object_list.setMaximumHeight(96)
-        self.object_list.currentRowChanged.connect(self._on_object_list_row_changed)
-        obj_lay.addWidget(self.object_list)
 
-        obj_ops = QHBoxLayout()
-        obj_ops.setSpacing(4)
+        self.object_tree = QTreeWidget()
+        self.object_tree.setHeaderHidden(True)
+        self.object_tree.setIndentation(16)
+        self.object_tree.setRootIsDecorated(True)
+        self.object_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.object_tree.setMinimumHeight(96)
+        self.object_tree.setMaximumHeight(140)
+        self.object_tree.itemSelectionChanged.connect(self._on_object_tree_selection_changed)
+        obj_lay.addWidget(self.object_tree)
+
+        obj_ops1 = QGridLayout()
+        obj_ops1.setSpacing(4)
+        self.obj_group_btn = QPushButton("组合")
+        self.obj_group_btn.setProperty("groupBtn", True)
+        self.obj_group_btn.setToolTip("将多选的对象（或点击弹出勾选）组合为一个整体，画布拖动同步、参数可分对象设置")
+        self.obj_group_btn.clicked.connect(self._on_group_clicked)
+
+        self.obj_ungroup_btn = QPushButton("解散")
+        self.obj_ungroup_btn.setProperty("groupBtn", True)
+        self.obj_ungroup_btn.setToolTip("解散当前组合，恢复各子对象独立自由拖动 (Ctrl+Shift+G)")
+        self.obj_ungroup_btn.clicked.connect(self._on_ungroup_clicked)
+
         self.obj_dup_btn = QPushButton("复制")
+        self.obj_dup_btn.setToolTip("复制当前选中对象（属于组合时自动整组复制）")
+        self.obj_dup_btn.clicked.connect(lambda: self.canvas.duplicate_selected_object())
+
+        self.obj_del_btn = QPushButton("删除")
+        self.obj_del_btn.setToolTip("删除选中组合（选组节点时）或当前单个子层")
+        self.obj_del_btn.clicked.connect(lambda: self.canvas.remove_selected_object())
+
         self.obj_up_btn = QPushButton("上移")
         self.obj_dn_btn = QPushButton("下移")
-        self.obj_del_btn = QPushButton("删除")
         self.obj_clr_btn = QPushButton("清空")
-        self.obj_dup_btn.clicked.connect(lambda: self.canvas.duplicate_selected_object())
-        self.obj_up_btn.clicked.connect(lambda: self.canvas.move_selected_order(1))
-        self.obj_dn_btn.clicked.connect(lambda: self.canvas.move_selected_order(-1))
-        self.obj_del_btn.clicked.connect(lambda: self.canvas.remove_selected_object())
+        self.obj_up_btn.clicked.connect(lambda: self.canvas.move_selected_order(-1))
+        self.obj_dn_btn.clicked.connect(lambda: self.canvas.move_selected_order(1))
         self.obj_clr_btn.clicked.connect(lambda: self.canvas.clear_all_objects())
-        for b in (self.obj_dup_btn, self.obj_up_btn, self.obj_dn_btn, self.obj_del_btn, self.obj_clr_btn):
-            obj_ops.addWidget(b)
-        obj_lay.addLayout(obj_ops)
 
+        for idx, b in enumerate((self.obj_group_btn, self.obj_ungroup_btn, self.obj_dup_btn, self.obj_del_btn)):
+            b.setMinimumWidth(0)
+            obj_ops1.addWidget(b, 0, idx)
+        for idx, b in enumerate((self.obj_up_btn, self.obj_dn_btn, self.obj_clr_btn)):
+            b.setMinimumWidth(0)
+            obj_ops1.addWidget(b, 1, idx)
+        self.obj_count_lbl = QLabel("0 对象")
+        self.obj_count_lbl.setAlignment(Qt.AlignCenter)
+        self.obj_count_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        obj_ops1.addWidget(self.obj_count_lbl, 1, 3)
+        obj_lay.addLayout(obj_ops1)
+        lay.addWidget(obj_box)
+
+        # 3. 当前选中对象的专属打印参数面板（按空态 / 组合 / 位图 / 矢量 / 标尺动态切换）
+        self.obj_param_box = QGroupBox("对象打印参数（分对象独立设置）")
+        op_lay = QVBoxLayout(self.obj_param_box)
+        op_lay.setSpacing(5)
+
+        self.obj_param_stack = QStackedWidget()
+        self.obj_param_stack.setMinimumWidth(0)
+        op_lay.addWidget(self.obj_param_stack)
+
+        # ---- 页 0：未选中对象空态 ----
+        self.obj_page_empty = QWidget()
+        empty_lay = QVBoxLayout(self.obj_page_empty)
+        empty_lay.setContentsMargins(4, 10, 4, 10)
+        empty_lbl = QLabel(
+            "尚未选中对象。\n"
+            "请点击顶部导入位图 / SVG / G-code，或使用左侧绘图工具绘制图形。\n"
+            "选中任意对象（或展开组合点击单个子层）即可在此单独设置其工艺、功率与速度。"
+        )
+        empty_lbl.setWordWrap(True)
+        empty_lbl.setStyleSheet("color:#94a3b8; font-size:12px; line-height:1.45;")
+        empty_lay.addWidget(empty_lbl)
+        empty_lay.addStretch()
+        self.obj_param_stack.addWidget(self.obj_page_empty)  # index 0
+
+        # ---- 页 1：组合整体概览页 ----
+        self.obj_page_group = QWidget()
+        glay = QVBoxLayout(self.obj_page_group)
+        glay.setContentsMargins(0, 0, 0, 0)
+        glay.setSpacing(6)
+
+        grp_name_row = QHBoxLayout()
+        grp_name_row.setSpacing(4)
+        self.grp_name_edit = QLineEdit()
+        self.grp_name_edit.setPlaceholderText("组合名称")
+        self.grp_name_edit.setMinimumWidth(0)
+        self.grp_rename_btn = QPushButton("重命名")
+        self.grp_rename_btn.setMinimumWidth(0)
+        self.grp_rename_btn.clicked.connect(self._on_rename_active_group)
+        self.grp_ungroup_inline_btn = QPushButton("解散组合")
+        self.grp_ungroup_inline_btn.setProperty("groupBtn", True)
+        self.grp_ungroup_inline_btn.setMinimumWidth(0)
+        self.grp_ungroup_inline_btn.clicked.connect(self._on_ungroup_clicked)
+        grp_name_row.addWidget(self.grp_name_edit, 1)
+        grp_name_row.addWidget(self.grp_rename_btn)
+        grp_name_row.addWidget(self.grp_ungroup_inline_btn)
+        glay.addLayout(grp_name_row)
+
+        grp_tip = QLabel("拖动/缩放/旋转画布时组内各层严格同步对齐；点击下方任一子层可单独设置打印参数：")
+        grp_tip.setWordWrap(True)
+        grp_tip.setStyleSheet("color:#c4b5fd; font-size:11px;")
+        glay.addWidget(grp_tip)
+
+        self.grp_members_box = QWidget()
+        self.grp_members_lay = QVBoxLayout(self.grp_members_box)
+        self.grp_members_lay.setContentsMargins(0, 0, 0, 0)
+        self.grp_members_lay.setSpacing(4)
+        glay.addWidget(self.grp_members_box)
+
+        self.grp_reset_mat_btn = QPushButton("整组套用当前料板推荐参数")
+        self.grp_reset_mat_btn.setMinimumWidth(0)
+        self.grp_reset_mat_btn.clicked.connect(self._apply_material_to_active_group)
+        glay.addWidget(self.grp_reset_mat_btn)
+        glay.addStretch()
+        self.obj_param_stack.addWidget(self.obj_page_group)  # index 1
+
+        # ---- 页 2：位图对象专属光栅与加网参数页 ----
+        self.obj_page_raster = QWidget()
+        rlay = QVBoxLayout(self.obj_page_raster)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.setSpacing(5)
+
+        self.ras_group_bar = QFrame()
+        self.ras_group_bar.setStyleSheet(
+            "QFrame { background:#2e1065; border:1px solid #7c3aed; border-radius:6px; padding:2px 6px; }"
+        )
+        rgb_lay = QHBoxLayout(self.ras_group_bar)
+        rgb_lay.setContentsMargins(4, 2, 4, 2)
+        rgb_lay.setSpacing(6)
+        self.ras_group_bar_lbl = QLabel("所属组合")
+        self.ras_group_bar_lbl.setStyleSheet("color:#ddd6fe; font-size:11px; border:none; background:transparent;")
+        self.ras_back_grp_btn = QPushButton("查看组合")
+        self.ras_back_grp_btn.setProperty("groupBtn", True)
+        self.ras_back_grp_btn.setMinimumWidth(0)
+        self.ras_back_grp_btn.clicked.connect(self._on_back_to_parent_group)
+        rgb_lay.addWidget(self.ras_group_bar_lbl, 1)
+        rgb_lay.addWidget(self.ras_back_grp_btn)
+        self.ras_group_bar.setVisible(False)
+        rlay.addWidget(self.ras_group_bar)
+
+        # 位图对象独立功率 / 扫描速度行
+        rp_grid = QGridLayout()
+        rp_grid.setSpacing(4)
+        self.raster_pwr_spin = QSpinBox()
+        self.raster_pwr_spin.setRange(0, 1000)
+        self.raster_pwr_spin.setValue(550)
+        self.raster_pwr_spin.setPrefix("功率 ")
+        self.raster_pwr_spin.setSuffix(" ‰")
+        self.raster_pwr_spin.setToolTip("当前位图对象的独立光栅最大功率 (0..P_cap ‰)")
+        self.raster_pwr_spin.valueChanged.connect(self._on_raster_power_speed_changed)
+
+        self.raster_spd_spin = QDoubleSpinBox()
+        self.raster_spd_spin.setRange(5.0, 100.0)
+        self.raster_spd_spin.setSingleStep(5.0)
+        self.raster_spd_spin.setDecimals(1)
+        self.raster_spd_spin.setValue(30.0)
+        self.raster_spd_spin.setPrefix("速度 ")
+        self.raster_spd_spin.setSuffix("mm/s")
+        self.raster_spd_spin.setToolTip("当前位图对象的独立光栅扫描速度 (mm/s)")
+        self.raster_spd_spin.valueChanged.connect(self._on_raster_power_speed_changed)
+
+        self.raster_reset_mat_btn = QPushButton("料板默认")
+        self.raster_reset_mat_btn.setToolTip("将当前位图功率与速度重置为当前料板推荐值")
+        self.raster_reset_mat_btn.clicked.connect(self._reset_selected_raster_to_material)
+
+        for ctl in (self.raster_pwr_spin, self.raster_spd_spin, self.raster_reset_mat_btn):
+            ctl.setMinimumWidth(0)
+        rp_grid.addWidget(self.raster_pwr_spin, 0, 0)
+        rp_grid.addWidget(self.raster_spd_spin, 0, 1)
+        rp_grid.addWidget(self.raster_reset_mat_btn, 0, 2)
+        rp_grid.setColumnStretch(0, 2)
+        rp_grid.setColumnStretch(1, 2)
+        rp_grid.setColumnStretch(2, 1)
+        rlay.addLayout(rp_grid)
+
+        rform = QFormLayout()
+        rform.setSpacing(5)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(4)
+        self.raster_mode_combo = QComboBox()
+        self.raster_mode_combo.setMinimumWidth(0)
+        self.raster_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.raster_mode_combo.setMinimumContentsLength(10)
+        for label, key in RASTER_MODE_CHOICES:
+            self.raster_mode_combo.addItem(label, key)
+        self.raster_mode_combo.currentIndexChanged.connect(self._on_raster_mode_changed)
+        self.halftone_preview_btn = QPushButton("网点预览…")
+        self.halftone_preview_btn.setToolTip("打开原图 vs 实时加网/0.10mm 光斑烧蚀模拟对比弹窗")
+        self.halftone_preview_btn.setEnabled(False)
+        self.halftone_preview_btn.clicked.connect(self._open_halftone_preview)
+        mode_row.addWidget(self.raster_mode_combo, 1)
+        mode_row.addWidget(self.halftone_preview_btn)
+        rform.addRow("灰度/加网:", mode_row)
+
+        pre_row = QHBoxLayout()
+        pre_row.setSpacing(4)
+        self.gamma_spin = QDoubleSpinBox()
+        self.gamma_spin.setRange(0.40, 2.50)
+        self.gamma_spin.setSingleStep(0.05)
+        self.gamma_spin.setDecimals(2)
+        self.gamma_spin.setValue(1.00)
+        self.gamma_spin.setPrefix("γ ")
+        self.gamma_spin.setToolTip("Gamma 中间调校正（>1.0 提亮中间调对抗木材/纸板偏黑）")
+        self.gamma_spin.valueChanged.connect(self._on_raster_param_changed)
+
+        self.dot_gain_spin = QSpinBox()
+        self.dot_gain_spin.setRange(0, 45)
+        self.dot_gain_spin.setSingleStep(1)
+        self.dot_gain_spin.setValue(0)
+        self.dot_gain_spin.setPrefix("扩点 ")
+        self.dot_gain_spin.setSuffix("%")
+        self.dot_gain_spin.setToolTip("物理网点扩大预补偿 Dot-Gain（纸板/椴木 FM/AM 推荐 15–25%）")
+        self.dot_gain_spin.valueChanged.connect(self._on_dot_gain_changed)
+
+        self.sharpen_spin = QDoubleSpinBox()
+        self.sharpen_spin.setRange(0.0, 2.0)
+        self.sharpen_spin.setSingleStep(0.1)
+        self.sharpen_spin.setDecimals(1)
+        self.sharpen_spin.setValue(0.0)
+        self.sharpen_spin.setPrefix("锐化 ")
+        self.sharpen_spin.setToolTip("USM 局部锐化强度（增强人像与线条细节）")
+        self.sharpen_spin.valueChanged.connect(self._on_raster_param_changed)
+
+        for sp in (self.gamma_spin, self.dot_gain_spin, self.sharpen_spin):
+            sp.setMinimumWidth(0)
+            pre_row.addWidget(sp)
+        rform.addRow("预处理:", pre_row)
+
+        self.threshold_row_w = QWidget()
+        th_lay = QHBoxLayout(self.threshold_row_w)
+        th_lay.setContentsMargins(0, 0, 0, 0)
+        th_lay.setSpacing(6)
+        self.threshold_spin = QSpinBox()
+        self.threshold_spin.setRange(1, 254)
+        self.threshold_spin.setValue(128)
+        self.threshold_spin.setPrefix("二值阈值 ")
+        self.threshold_spin.valueChanged.connect(self._on_raster_param_changed)
+        th_lay.addWidget(self.threshold_spin)
+        th_lay.addStretch()
+        self.threshold_row_w.setVisible(False)
+        rform.addRow(self.threshold_row_w)
+
+        self.fm_isotropic_chk = QCheckBox("FM 按行距等方网格（防孤点糊黑 · 推荐）")
+        self.fm_isotropic_chk.setChecked(True)
+        self.fm_isotropic_chk.toggled.connect(self._on_raster_param_changed)
+        self.fm_isotropic_chk.setVisible(False)
+        rform.addRow(self.fm_isotropic_chk)
+
+        self.am_row_w = QWidget()
+        am_lay = QHBoxLayout(self.am_row_w)
+        am_lay.setContentsMargins(0, 0, 0, 0)
+        am_lay.setSpacing(6)
+        self.am_lpi_spin = QDoubleSpinBox()
+        self.am_lpi_spin.setRange(20.0, 90.0)
+        self.am_lpi_spin.setSingleStep(5.0)
+        self.am_lpi_spin.setDecimals(1)
+        self.am_lpi_spin.setValue(45.0)
+        self.am_lpi_spin.setPrefix("网频 ")
+        self.am_lpi_spin.setSuffix(" LPI")
+        self.am_lpi_spin.valueChanged.connect(self._on_raster_param_changed)
+
+        self.am_angle_spin = QDoubleSpinBox()
+        self.am_angle_spin.setRange(0.0, 90.0)
+        self.am_angle_spin.setSingleStep(5.0)
+        self.am_angle_spin.setDecimals(1)
+        self.am_angle_spin.setValue(45.0)
+        self.am_angle_spin.setPrefix("网角 ")
+        self.am_angle_spin.setSuffix("°")
+        self.am_angle_spin.valueChanged.connect(self._on_raster_param_changed)
+
+        am_lay.addWidget(self.am_lpi_spin)
+        am_lay.addWidget(self.am_angle_spin)
+        self.am_row_w.setVisible(False)
+        rform.addRow(self.am_row_w)
+
+        self.preserve_native_res_chk = QCheckBox("保持原图分辨率（最高 50µm / 508 DPI）")
+        self.preserve_native_res_chk.setChecked(True)
+        self.preserve_native_res_chk.toggled.connect(self._on_raster_param_changed)
+        rform.addRow(self.preserve_native_res_chk)
+
+        island_row = QHBoxLayout()
+        island_row.setSpacing(6)
+        self.island_mode_chk = QCheckBox("孤岛智能分区（跳过空白）")
+        self.island_mode_chk.setChecked(False)
+        self.island_mode_chk.setToolTip("对分离图文自动分岛逐块扫描并 TSP 排序，大幅跳过空白")
+        self.island_gap_spin = QDoubleSpinBox()
+        self.island_gap_spin.setRange(2.0, 20.0)
+        self.island_gap_spin.setSingleStep(1.0)
+        self.island_gap_spin.setDecimals(1)
+        self.island_gap_spin.setValue(6.0)
+        self.island_gap_spin.setPrefix("间距 ")
+        self.island_gap_spin.setSuffix("mm")
+        self.island_gap_spin.setMinimumWidth(0)
+        self.island_gap_spin.setEnabled(False)
+        self.island_mode_chk.toggled.connect(self.island_gap_spin.setEnabled)
+        self.island_mode_chk.toggled.connect(self._on_raster_param_changed)
+        self.island_gap_spin.valueChanged.connect(self._on_raster_param_changed)
+        island_row.addWidget(self.island_mode_chk, 1)
+        island_row.addWidget(self.island_gap_spin)
+        rform.addRow(island_row)
+
+        ras_row = QHBoxLayout()
+        ras_row.setSpacing(4)
+        self.line_interval_spin = QDoubleSpinBox()
+        self.line_interval_spin.setRange(0.05, 0.50)
+        self.line_interval_spin.setSingleStep(0.05)
+        self.line_interval_spin.setValue(0.15)
+        self.line_interval_spin.setPrefix("行距 ")
+        self.line_interval_spin.setSuffix("mm")
+        self.line_interval_spin.valueChanged.connect(self._on_raster_param_changed)
+
+        self.overscan_spin = QDoubleSpinBox()
+        self.overscan_spin.setRange(1.0, 15.0)
+        self.overscan_spin.setSingleStep(0.5)
+        self.overscan_spin.setValue(6.0)
+        self.overscan_spin.setPrefix("过冲 ")
+        self.overscan_spin.setSuffix("mm")
+        self.overscan_spin.valueChanged.connect(self._on_raster_param_changed)
+
+        self.backlash_spin = QDoubleSpinBox()
+        self.backlash_spin.setRange(0.0, 3.0)
+        self.backlash_spin.setSingleStep(0.05)
+        self.backlash_spin.setDecimals(2)
+        self.backlash_spin.setValue(0.00)
+        self.backlash_spin.setPrefix("回差 ")
+        self.backlash_spin.setSuffix("mm")
+        self.backlash_spin.valueChanged.connect(self._on_raster_param_changed)
+
+        for sp in (self.line_interval_spin, self.overscan_spin, self.backlash_spin):
+            sp.setMinimumWidth(0)
+            ras_row.addWidget(sp)
+        rform.addRow(ras_row)
+
+        self.raster_scan_axis_combo = QComboBox()
+        self.raster_scan_axis_combo.setMinimumWidth(0)
+        self.raster_scan_axis_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.raster_scan_axis_combo.setMinimumContentsLength(10)
+        self.raster_scan_axis_combo.addItem("沿 X 轴横向扫描 (默认)", "x")
+        self.raster_scan_axis_combo.addItem("沿 Y 轴纵向扫描 (抑制 X 轴微振)", "y")
+        self.raster_scan_axis_combo.currentIndexChanged.connect(self._on_scan_axis_changed)
+        rform.addRow("扫描轴向:", self.raster_scan_axis_combo)
+
+        self.raster_scan_dir_combo = QComboBox()
+        self.raster_scan_dir_combo.setMinimumWidth(0)
+        self.raster_scan_dir_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.raster_scan_dir_combo.setMinimumContentsLength(10)
+        self.raster_scan_dir_combo.addItem("单向高精度 (消波浪/零回差 · 推荐)", False)
+        self.raster_scan_dir_combo.addItem("双向扫描 (更快)", True)
+        self.raster_scan_dir_combo.currentIndexChanged.connect(self._on_raster_param_changed)
+        rform.addRow("扫描方向:", self.raster_scan_dir_combo)
+
+        self.raster_ghost_hint = QLabel(
+            "提示：当前为「双向扫描」且回差为 0.00 mm。若实机出现重影，请先点击顶部「双向对齐标尺」"
+            "标定基准相位延迟 RLAG，精细图优先用「单向高精度」。"
+        )
+        self.raster_ghost_hint.setWordWrap(True)
+        self.raster_ghost_hint.setStyleSheet(
+            "background:#451a03; color:#fde68a; border:1px solid #d97706; border-radius:5px; padding:5px 8px; font-size:11px;"
+        )
+        self.raster_ghost_hint.setVisible(False)
+        rform.addRow(self.raster_ghost_hint)
+        rlay.addLayout(rform)
+
+        # 位图裁剪精调（直接归属位图对象参数页）
         crop_row = QGridLayout()
         crop_row.setSpacing(4)
         self.crop_l_spin = QSpinBox(); self.crop_l_spin.setRange(0, 95); self.crop_l_spin.setPrefix("左 "); self.crop_l_spin.setSuffix("%")
@@ -533,55 +941,117 @@ class PcMainWindow(QMainWindow):
         crop_row.addWidget(self.crop_t_spin, 0, 1)
         crop_row.addWidget(self.crop_r_spin, 0, 2)
         crop_row.addWidget(self.crop_b_spin, 0, 3)
-        obj_lay.addLayout(crop_row)
+        rlay.addLayout(crop_row)
 
         self.res_info_lbl = QLabel("原图分辨率：—")
         self.res_info_lbl.setWordWrap(True)
         self.res_info_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
-        obj_lay.addWidget(self.res_info_lbl)
-        lay.addWidget(obj_box)
+        rlay.addWidget(self.res_info_lbl)
+        rlay.addStretch()
+        self.obj_param_stack.addWidget(self.obj_page_raster)  # index 2
 
-        # 0.5 选中矢量图形 / 手绘对象的独立雕刻与切割工艺面板
-        self.vec_proc_box = QGroupBox("选中图形 / 手绘工艺（线条雕刻 · 切割）")
-        vlay = QVBoxLayout(self.vec_proc_box)
-        vlay.setSpacing(5)
+        # ---- 页 3：矢量 / 手绘 / 排线对象专属工艺与参数页 ----
+        self.obj_page_vector = QWidget()
+        vlay = QVBoxLayout(self.obj_page_vector)
+        vlay.setContentsMargins(0, 0, 0, 0)
+        vlay.setSpacing(6)
+
+        self.vec_group_bar = QFrame()
+        self.vec_group_bar.setStyleSheet(
+            "QFrame { background:#2e1065; border:1px solid #7c3aed; border-radius:6px; padding:2px 6px; }"
+        )
+        vgb_lay = QHBoxLayout(self.vec_group_bar)
+        vgb_lay.setContentsMargins(4, 2, 4, 2)
+        vgb_lay.setSpacing(6)
+        self.vec_group_bar_lbl = QLabel("所属组合")
+        self.vec_group_bar_lbl.setStyleSheet("color:#ddd6fe; font-size:11px; border:none; background:transparent;")
+        self.vec_back_grp_btn = QPushButton("查看组合")
+        self.vec_back_grp_btn.setProperty("groupBtn", True)
+        self.vec_back_grp_btn.setMinimumWidth(0)
+        self.vec_back_grp_btn.clicked.connect(self._on_back_to_parent_group)
+        vgb_lay.addWidget(self.vec_group_bar_lbl, 1)
+        vgb_lay.addWidget(self.vec_back_grp_btn)
+        self.vec_group_bar.setVisible(False)
+        vlay.addWidget(self.vec_group_bar)
 
         proc_grid = QGridLayout()
         proc_grid.setSpacing(4)
         self.obj_proc_engrave_btn = QPushButton("线条雕刻")
         self.obj_proc_engrave_btn.setCheckable(True)
         self.obj_proc_engrave_btn.setProperty("procBtn", "engrave")
-        self.obj_proc_engrave_btn.setToolTip("将当前选中的图形/手绘路径设为「线条雕刻」工艺（优先于切割执行）")
+        self.obj_proc_engrave_btn.setToolTip("将当前对象设为「线条雕刻」工艺（优先于切割执行）")
         self.obj_proc_engrave_btn.clicked.connect(lambda: self._apply_selected_vector_process("vector_engrave"))
+
+        self.obj_proc_fill_btn = QPushButton("填充深雕")
+        self.obj_proc_fill_btn.setCheckable(True)
+        self.obj_proc_fill_btn.setProperty("procBtn", "fill")
+        self.obj_proc_fill_btn.setToolTip("将当前对象设为「填充深雕」工艺")
+        self.obj_proc_fill_btn.clicked.connect(lambda: self._apply_selected_vector_process("fill_engrave"))
 
         self.obj_proc_halfcut_btn = QPushButton("折痕半切")
         self.obj_proc_halfcut_btn.setCheckable(True)
         self.obj_proc_halfcut_btn.setProperty("procBtn", "halfcut")
-        self.obj_proc_halfcut_btn.setToolTip("将当前选中图形设为「折痕半切」工艺")
+        self.obj_proc_halfcut_btn.setToolTip("将当前对象设为「折痕半切」工艺")
         self.obj_proc_halfcut_btn.clicked.connect(lambda: self._apply_selected_vector_process("score_halfcut"))
 
         self.obj_proc_cut_btn = QPushButton("贯穿切割")
         self.obj_proc_cut_btn.setCheckable(True)
         self.obj_proc_cut_btn.setProperty("procBtn", "cut")
-        self.obj_proc_cut_btn.setToolTip("将当前选中图形/闭合手绘设为「贯穿切割」（自动内孔优先、最后切断外框）")
+        self.obj_proc_cut_btn.setToolTip("将当前对象设为「贯穿切割」（自动内孔优先、最后切断外框）")
         self.obj_proc_cut_btn.clicked.connect(lambda: self._apply_selected_vector_process("through_cut"))
-
-        self.obj_proc_global_btn = QPushButton("随全局")
-        self.obj_proc_global_btn.setCheckable(True)
-        self.obj_proc_global_btn.setToolTip("清除独立工艺标记，完全跟随下方全局料板档案与内容类型设置")
-        self.obj_proc_global_btn.clicked.connect(lambda: self._apply_selected_vector_process(None))
 
         for col_i, b in enumerate(
             (
                 self.obj_proc_engrave_btn,
+                self.obj_proc_fill_btn,
                 self.obj_proc_halfcut_btn,
                 self.obj_proc_cut_btn,
-                self.obj_proc_global_btn,
             )
         ):
             b.setMinimumWidth(0)
             proc_grid.addWidget(b, col_i // 2, col_i % 2)
         vlay.addLayout(proc_grid)
+
+        # 矢量对象独立打印参数（始终直接可编辑，改即生效！）
+        self.obj_custom_grid_w = QWidget()
+        cg = QGridLayout(self.obj_custom_grid_w)
+        cg.setContentsMargins(0, 0, 0, 0)
+        cg.setSpacing(4)
+        self.obj_pwr_spin = QSpinBox(); self.obj_pwr_spin.setRange(0, 1000); self.obj_pwr_spin.setPrefix("功率 "); self.obj_pwr_spin.setSuffix(" ‰")
+        self.obj_min_pwr_spin = QSpinBox(); self.obj_min_pwr_spin.setRange(0, 1000); self.obj_min_pwr_spin.setPrefix("底限 "); self.obj_min_pwr_spin.setSuffix(" ‰")
+        self.obj_min_pwr_spin.setToolTip("拐角动态调光底限功率（默认 0‰ 启用恒定线能量密度）")
+        self.obj_spd_spin = QDoubleSpinBox(); self.obj_spd_spin.setRange(0.5, 100.0); self.obj_spd_spin.setSingleStep(0.5); self.obj_spd_spin.setDecimals(1); self.obj_spd_spin.setPrefix("速度 "); self.obj_spd_spin.setSuffix("mm/s")
+        self.obj_spd_spin.setToolTip("矢量切割/雕刻速度（最低 0.5 mm/s，对应实机最低 1 RPM ≈ 0.67 mm/s）")
+        self.obj_passes_spin = QSpinBox(); self.obj_passes_spin.setRange(1, 50); self.obj_passes_spin.setPrefix("遍数 ")
+        self.obj_passes_spin.setToolTip("多遍重复切割遍数（最高 50 遍）")
+        self.obj_zstep_spin = QDoubleSpinBox(); self.obj_zstep_spin.setRange(0.0, 10.0); self.obj_zstep_spin.setSingleStep(0.5); self.obj_zstep_spin.setPrefix("下沉 "); self.obj_zstep_spin.setSuffix("mm")
+        self.obj_reset_mat_btn = QPushButton("套用料板推荐")
+        self.obj_reset_mat_btn.setToolTip("按当前所选料板档案重置本对象的功率、速度、遍数与下沉")
+        self.obj_reset_mat_btn.clicked.connect(self._reset_selected_vector_to_material)
+
+        for ctl in (
+            self.obj_pwr_spin,
+            self.obj_min_pwr_spin,
+            self.obj_spd_spin,
+            self.obj_passes_spin,
+            self.obj_zstep_spin,
+            self.obj_reset_mat_btn,
+        ):
+            ctl.setMinimumWidth(0)
+        for sp in (self.obj_pwr_spin, self.obj_min_pwr_spin, self.obj_spd_spin, self.obj_passes_spin, self.obj_zstep_spin):
+            sp.valueChanged.connect(self._on_obj_custom_param_changed)
+        cg.addWidget(self.obj_pwr_spin, 0, 0)
+        cg.addWidget(self.obj_min_pwr_spin, 0, 1)
+        cg.addWidget(self.obj_spd_spin, 1, 0)
+        cg.addWidget(self.obj_passes_spin, 1, 1)
+        cg.addWidget(self.obj_zstep_spin, 2, 0)
+        cg.addWidget(self.obj_reset_mat_btn, 2, 1)
+        vlay.addWidget(self.obj_custom_grid_w)
+
+        self.obj_custom_proc_chk = QCheckBox("锁定自定义参数（切换料板时不重置）")
+        self.obj_custom_proc_chk.setToolTip("修改上方任意参数将自动勾选；取消勾选将恢复跟随当前料板推荐值")
+        self.obj_custom_proc_chk.toggled.connect(self._on_obj_custom_proc_toggled)
+        vlay.addWidget(self.obj_custom_proc_chk)
 
         geom_row = QHBoxLayout()
         geom_row.setSpacing(4)
@@ -610,260 +1080,48 @@ class PcMainWindow(QMainWindow):
             geom_row.addWidget(ctl, 1)
         vlay.addLayout(geom_row)
 
-        self.obj_custom_proc_chk = QCheckBox("独立覆盖功率/速度/遍数（默认随料板）")
-        self.obj_custom_proc_chk.setToolTip("勾选后可为当前选中的图形/手绘单独设定功率、速度、遍数与逐遍 Z 下沉")
-        self.obj_custom_proc_chk.toggled.connect(self._on_obj_custom_proc_toggled)
-        vlay.addWidget(self.obj_custom_proc_chk)
-
-        self.obj_custom_grid_w = QWidget()
-        cg = QGridLayout(self.obj_custom_grid_w)
-        cg.setContentsMargins(0, 0, 0, 0)
-        cg.setSpacing(4)
-        self.obj_pwr_spin = QSpinBox(); self.obj_pwr_spin.setRange(0, 1000); self.obj_pwr_spin.setPrefix("功率 "); self.obj_pwr_spin.setSuffix("‰")
-        self.obj_spd_spin = QDoubleSpinBox(); self.obj_spd_spin.setRange(0.5, 100.0); self.obj_spd_spin.setSingleStep(0.5); self.obj_spd_spin.setDecimals(1); self.obj_spd_spin.setPrefix("速度 "); self.obj_spd_spin.setSuffix("mm/s")
-        self.obj_spd_spin.setToolTip("矢量切割/雕刻速度（最低 0.5 mm/s，对应实机最低 1 RPM ≈ 0.67 mm/s）")
-        self.obj_passes_spin = QSpinBox(); self.obj_passes_spin.setRange(1, 50); self.obj_passes_spin.setPrefix("遍数 ")
-        self.obj_passes_spin.setToolTip("多遍重复切割遍数（最高支持 50 遍，切厚纸板/木板推荐配合慢速多遍）")
-        self.obj_zstep_spin = QDoubleSpinBox(); self.obj_zstep_spin.setRange(0.0, 10.0); self.obj_zstep_spin.setSingleStep(0.5); self.obj_zstep_spin.setPrefix("下沉 "); self.obj_zstep_spin.setSuffix("mm")
-        for sp in (self.obj_pwr_spin, self.obj_spd_spin, self.obj_passes_spin, self.obj_zstep_spin):
-            sp.setMinimumWidth(0)
-            sp.valueChanged.connect(self._on_obj_custom_param_changed)
-        cg.addWidget(self.obj_pwr_spin, 0, 0)
-        cg.addWidget(self.obj_spd_spin, 0, 1)
-        cg.addWidget(self.obj_passes_spin, 1, 0)
-        cg.addWidget(self.obj_zstep_spin, 1, 1)
-        self.obj_custom_grid_w.setVisible(False)
-        vlay.addWidget(self.obj_custom_grid_w)
-
-        self.obj_proc_summary_lbl = QLabel("绘制或选中矢量图形/手绘后，可一键切换为线条雕刻或贯穿切割")
+        self.obj_proc_summary_lbl = QLabel("")
         self.obj_proc_summary_lbl.setWordWrap(True)
         self.obj_proc_summary_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
         vlay.addWidget(self.obj_proc_summary_lbl)
-        lay.addWidget(self.vec_proc_box)
+        vlay.addStretch()
+        self.obj_param_stack.addWidget(self.obj_page_vector)  # index 3
 
-        # 1. 原生硬件光栅参数（256 级真灰度 / FM 调频 / 45° AM 调幅 / Dot-Gain 补偿 / 行距 / 过冲 / 回差）
-        ras_box = QGroupBox("位图硬件光栅与加网参数 (256级 / FM调频 / 45°AM)")
-        rform = QFormLayout(ras_box)
-        rform.setSpacing(5)
+        # ---- 页 4：双向对齐标尺专属参数页 ----
+        self.obj_page_preset = QWidget()
+        play = QFormLayout(self.obj_page_preset)
+        play.setContentsMargins(0, 0, 0, 0)
+        play.setSpacing(5)
+        self.preset_pwr_spin = QSpinBox(); self.preset_pwr_spin.setRange(60, 1000); self.preset_pwr_spin.setValue(300); self.preset_pwr_spin.setSuffix(" ‰")
+        self.preset_spd_spin = QDoubleSpinBox(); self.preset_spd_spin.setRange(10.0, 100.0); self.preset_spd_spin.setSingleStep(5.0); self.preset_spd_spin.setValue(40.0); self.preset_spd_spin.setSuffix(" mm/s")
+        self.preset_overscan_spin = QDoubleSpinBox(); self.preset_overscan_spin.setRange(1.0, 15.0); self.preset_overscan_spin.setSingleStep(0.5); self.preset_overscan_spin.setValue(6.0); self.preset_overscan_spin.setSuffix(" mm")
+        self.preset_axis_combo = QComboBox()
+        self.preset_axis_combo.addItem("沿 X 轴横向校准", "x")
+        self.preset_axis_combo.addItem("沿 Y 轴纵向校准", "y")
+        self.preset_pwr_spin.valueChanged.connect(self._on_preset_param_changed)
+        self.preset_spd_spin.valueChanged.connect(self._on_preset_param_changed)
+        self.preset_overscan_spin.valueChanged.connect(self._on_preset_param_changed)
+        self.preset_axis_combo.currentIndexChanged.connect(self._on_preset_axis_changed)
+        play.addRow("标尺功率:", self.preset_pwr_spin)
+        play.addRow("扫描速度:", self.preset_spd_spin)
+        play.addRow("加减速过冲:", self.preset_overscan_spin)
+        play.addRow("校准轴向:", self.preset_axis_combo)
+        preset_tip = QLabel("提示：标尺锁定 1:1 比例、单遍雕刻且强制 0 mm 回差，支持拖动至安全区内任意位置。")
+        preset_tip.setWordWrap(True)
+        preset_tip.setStyleSheet("color:#94a3b8; font-size:11px;")
+        play.addRow(preset_tip)
+        self.obj_param_stack.addWidget(self.obj_page_preset)  # index 4
 
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(4)
-        self.raster_mode_combo = QComboBox()
-        self.raster_mode_combo.setMinimumWidth(0)
-        self.raster_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.raster_mode_combo.setMinimumContentsLength(10)
-        for label, key in RASTER_MODE_CHOICES:
-            self.raster_mode_combo.addItem(label, key)
-        self.raster_mode_combo.currentIndexChanged.connect(self._on_raster_mode_changed)
-        self.halftone_preview_btn = QPushButton("1:1 网点预览…")
-        self.halftone_preview_btn.setToolTip("打开原图 vs 实时加网/0.10mm 光斑烧蚀模拟对比弹窗，支持滚轮放大查看单个网点")
-        self.halftone_preview_btn.setEnabled(False)
-        self.halftone_preview_btn.clicked.connect(self._open_halftone_preview)
-        mode_row.addWidget(self.raster_mode_combo, 1)
-        mode_row.addWidget(self.halftone_preview_btn)
-        rform.addRow("灰度/加网:", mode_row)
+        lay.addWidget(self.obj_param_box)
 
-        # 预处理紧凑调节行：Gamma / Dot-Gain 网点扩大补偿 / USM 锐化
-        pre_row = QHBoxLayout()
-        pre_row.setSpacing(4)
-        self.gamma_spin = QDoubleSpinBox()
-        self.gamma_spin.setRange(0.40, 2.50)
-        self.gamma_spin.setSingleStep(0.05)
-        self.gamma_spin.setDecimals(2)
-        self.gamma_spin.setValue(1.00)
-        self.gamma_spin.setPrefix("γ ")
-        self.gamma_spin.setToolTip("Gamma 中间调校正（>1.0 提亮中间调对抗激光木材/纸板偏黑）")
-
-        self.dot_gain_spin = QSpinBox()
-        self.dot_gain_spin.setRange(0, 45)
-        self.dot_gain_spin.setSingleStep(1)
-        self.dot_gain_spin.setValue(0)
-        self.dot_gain_spin.setPrefix("扩点 ")
-        self.dot_gain_spin.setSuffix("%")
-        self.dot_gain_spin.setToolTip("物理网点扩大预补偿 Dot-Gain（纸板/椴木 FM/AM 推荐 15–25%）")
-        self.dot_gain_spin.valueChanged.connect(self._on_dot_gain_changed)
-
-        self.sharpen_spin = QDoubleSpinBox()
-        self.sharpen_spin.setRange(0.0, 2.0)
-        self.sharpen_spin.setSingleStep(0.1)
-        self.sharpen_spin.setDecimals(1)
-        self.sharpen_spin.setValue(0.0)
-        self.sharpen_spin.setPrefix("锐化 ")
-        self.sharpen_spin.setToolTip("USM 局部锐化强度（增强人像与线条细节）")
-
-        for sp in (self.gamma_spin, self.dot_gain_spin, self.sharpen_spin):
-            sp.setMinimumWidth(0)
-            pre_row.addWidget(sp)
-        rform.addRow("预处理:", pre_row)
-
-        # 条件联动区：二值阈值（仅 threshold 显示）
-        self.threshold_row_w = QWidget()
-        th_lay = QHBoxLayout(self.threshold_row_w)
-        th_lay.setContentsMargins(0, 0, 0, 0)
-        th_lay.setSpacing(6)
-        self.threshold_spin = QSpinBox()
-        self.threshold_spin.setRange(1, 254)
-        self.threshold_spin.setValue(128)
-        self.threshold_spin.setPrefix("二值阈值 ")
-        th_lay.addWidget(self.threshold_spin)
-        th_lay.addStretch()
-        self.threshold_row_w.setVisible(False)
-        rform.addRow(self.threshold_row_w)
-
-        # 条件联动区：FM 等方网格开关（仅 FM 模式显示）
-        self.fm_isotropic_chk = QCheckBox("FM 按行距等方网格（防孤点糊黑 · 推荐）")
-        self.fm_isotropic_chk.setChecked(True)
-        self.fm_isotropic_chk.toggled.connect(self._update_res_info_label)
-        self.fm_isotropic_chk.setVisible(False)
-        rform.addRow(self.fm_isotropic_chk)
-
-        # 条件联动区：AM 网屏参数（仅 AM 模式显示）
-        self.am_row_w = QWidget()
-        am_lay = QHBoxLayout(self.am_row_w)
-        am_lay.setContentsMargins(0, 0, 0, 0)
-        am_lay.setSpacing(6)
-        self.am_lpi_spin = QDoubleSpinBox()
-        self.am_lpi_spin.setRange(20.0, 90.0)
-        self.am_lpi_spin.setSingleStep(5.0)
-        self.am_lpi_spin.setDecimals(1)
-        self.am_lpi_spin.setValue(45.0)
-        self.am_lpi_spin.setPrefix("网频 ")
-        self.am_lpi_spin.setSuffix(" LPI")
-
-        self.am_angle_spin = QDoubleSpinBox()
-        self.am_angle_spin.setRange(0.0, 90.0)
-        self.am_angle_spin.setSingleStep(5.0)
-        self.am_angle_spin.setDecimals(1)
-        self.am_angle_spin.setValue(45.0)
-        self.am_angle_spin.setPrefix("网角 ")
-        self.am_angle_spin.setSuffix("°")
-
-        am_lay.addWidget(self.am_lpi_spin)
-        am_lay.addWidget(self.am_angle_spin)
-        self.am_row_w.setVisible(False)
-        rform.addRow(self.am_row_w)
-
-        self.preserve_native_res_chk = QCheckBox("保持原图分辨率（最高 50µm / 508 DPI）")
-        self.preserve_native_res_chk.setChecked(True)
-        self.preserve_native_res_chk.setToolTip("开启后沿扫描轴尽量保留导入图片的原始像素密度（AM 自动提升至 50 µm，单行上限 2240 px）")
-        self.preserve_native_res_chk.toggled.connect(self._update_res_info_label)
-        rform.addRow(self.preserve_native_res_chk)
-
-        # 3A 孤岛式智能分区光栅（跳过大片空白，支持合并间距调节）
-        island_row = QHBoxLayout()
-        island_row.setSpacing(6)
-        self.island_mode_chk = QCheckBox("孤岛智能分区扫描（跳过空白）")
-        self.island_mode_chk.setChecked(False)
-        self.island_mode_chk.setToolTip("对分离图文/多图排版自动分岛逐块扫描并 TSP 排序，大幅跳过中间空白且零拼接缝")
-        self.island_gap_spin = QDoubleSpinBox()
-        self.island_gap_spin.setRange(2.0, 20.0)
-        self.island_gap_spin.setSingleStep(1.0)
-        self.island_gap_spin.setDecimals(1)
-        self.island_gap_spin.setValue(6.0)
-        self.island_gap_spin.setPrefix("合并间距 ")
-        self.island_gap_spin.setSuffix(" mm")
-        self.island_gap_spin.setEnabled(False)
-        self.island_mode_chk.toggled.connect(self.island_gap_spin.setEnabled)
-        island_row.addWidget(self.island_mode_chk, 1)
-        island_row.addWidget(self.island_gap_spin)
-        rform.addRow(island_row)
-
-        ras_row = QHBoxLayout()
-        self.line_interval_spin = QDoubleSpinBox()
-        self.line_interval_spin.setRange(0.05, 0.50)
-        self.line_interval_spin.setSingleStep(0.05)
-        self.line_interval_spin.setValue(0.15)
-        self.line_interval_spin.setPrefix("行距 ")
-        self.line_interval_spin.setSuffix(" mm")
-        self.line_interval_spin.valueChanged.connect(self._update_res_info_label)
-
-        self.overscan_spin = QDoubleSpinBox()
-        self.overscan_spin.setRange(1.0, 15.0)
-        self.overscan_spin.setSingleStep(0.5)
-        self.overscan_spin.setValue(6.0)
-        self.overscan_spin.setPrefix("过冲 ")
-        self.overscan_spin.setSuffix(" mm")
-
-        self.backlash_spin = QDoubleSpinBox()
-        self.backlash_spin.setRange(0.0, 3.0)
-        self.backlash_spin.setSingleStep(0.05)
-        self.backlash_spin.setDecimals(2)
-        self.backlash_spin.setValue(0.00)
-        self.backlash_spin.setPrefix("回差 ")
-        self.backlash_spin.setSuffix(" mm")
-
-        for sp in (self.line_interval_spin, self.overscan_spin, self.backlash_spin):
-            sp.setMinimumWidth(0)
-            ras_row.addWidget(sp)
-        rform.addRow(ras_row)
-
-        self.raster_scan_axis_combo = QComboBox()
-        self.raster_scan_axis_combo.setMinimumWidth(0)
-        self.raster_scan_axis_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.raster_scan_axis_combo.setMinimumContentsLength(10)
-        self.raster_scan_axis_combo.addItem("沿 X 轴横向扫描 (默认)", "x")
-        self.raster_scan_axis_combo.addItem("沿 Y 轴纵向扫描 (抑制 X 轴微振)", "y")
-        self.raster_scan_axis_combo.currentIndexChanged.connect(self._on_scan_axis_changed)
-        rform.addRow("扫描轴向:", self.raster_scan_axis_combo)
-
-        self.raster_scan_dir_combo = QComboBox()
-        self.raster_scan_dir_combo.setMinimumWidth(0)
-        self.raster_scan_dir_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.raster_scan_dir_combo.setMinimumContentsLength(10)
-        self.raster_scan_dir_combo.addItem("单向高精度 (消波浪/零回差 · 推荐)", False)
-        self.raster_scan_dir_combo.addItem("双向扫描 (更快)", True)
-        self.raster_scan_dir_combo.currentIndexChanged.connect(self._update_raster_ghost_hint)
-        self.backlash_spin.valueChanged.connect(self._update_raster_ghost_hint)
-        rform.addRow("扫描方向:", self.raster_scan_dir_combo)
-
-        self.raster_ghost_hint = QLabel(
-            "提示：当前为「双向扫描」且回差为 0.00 mm。若实机出现重影，请先点击顶部「双向对齐标尺」"
-            "在 40 mm/s 下标定基准相位延迟 RLAG（其余速度固件自动适配），精细图优先用「单向高精度」。"
-        )
-        self.raster_ghost_hint.setWordWrap(True)
-        self.raster_ghost_hint.setStyleSheet(
-            "background:#451a03; color:#fde68a; border:1px solid #d97706; border-radius:5px; padding:5px 8px; font-size:11px;"
-        )
-        self.raster_ghost_hint.setVisible(False)
-        rform.addRow(self.raster_ghost_hint)
-        lay.addWidget(ras_box)
-
-        # 2. 40W 材料与内容工艺参数
-        mat_box = QGroupBox("40W 料板档案 × 内容类型动态调光")
-        form = QFormLayout(mat_box)
-        form.setSpacing(5)
-        self.mat_combo = QComboBox()
-        self.mat_combo.addItems(get_material_names())
-        self.mat_combo.currentTextChanged.connect(self._apply_material_defaults)
-        form.addRow("料板材质:", self.mat_combo)
-
-        self.content_combo = QComboBox()
-        for key, info in CONTENT_TYPES.items():
-            self.content_combo.addItem(info["label"], key)
-        self.content_combo.setCurrentIndex(1)
-        self.content_combo.currentIndexChanged.connect(self._apply_material_defaults)
-        form.addRow("内容类型:", self.content_combo)
-
-        self.pwr_spin = QSpinBox(); self.pwr_spin.setRange(0, 1000); self.pwr_spin.setSuffix(" ‰ (×0.04W)")
-        self.min_pwr_spin = QSpinBox(); self.min_pwr_spin.setRange(0, 1000); self.min_pwr_spin.setSuffix(" ‰")
-        self.spd_spin = QDoubleSpinBox(); self.spd_spin.setRange(0.5, 100.0); self.spd_spin.setSingleStep(0.5); self.spd_spin.setDecimals(1); self.spd_spin.setSuffix(" mm/s")
-        self.spd_spin.setToolTip("加工线速度（最低 0.5 mm/s，对应实机最低 1 RPM ≈ 0.67 mm/s）")
-        self.passes_spin = QSpinBox(); self.passes_spin.setRange(1, 50)
-        self.passes_spin.setToolTip("多遍切割/雕刻遍数（最高 50 遍）")
-        self.z_step_spin = QDoubleSpinBox(); self.z_step_spin.setRange(0.0, 10.0); self.z_step_spin.setSingleStep(0.5); self.z_step_spin.setSuffix(" mm")
-
-        form.addRow("基准功率:", self.pwr_spin)
-        form.addRow("拐角底限:", self.min_pwr_spin)
-        form.addRow("加工速度:", self.spd_spin)
-        form.addRow("加工遍数:", self.passes_spin)
-        form.addRow("逐遍下沉:", self.z_step_spin)
-        lay.addWidget(mat_box)
-
-        # 3. 打印前选项：料高模式 + 本次延时摄影开关（严格默认关闭）
+        # 4. 打印前选项：料高模式 + 本次延时摄影开关（严格默认关闭）
         opt_box = QGroupBox("打印前选项（料高 & 延时摄影）")
         oform = QFormLayout(opt_box)
         oform.setSpacing(5)
         self.z_mode_combo = QComboBox()
+        self.z_mode_combo.setMinimumWidth(0)
+        self.z_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.z_mode_combo.setMinimumContentsLength(10)
         self.z_mode_combo.addItem("自动多触测高对焦 (auto_probe)", "auto_probe")
         self.z_mode_combo.addItem("沿用已锁存手动焦面 (manual_direct)", "manual_direct")
         self.z_mode_combo.addItem("按料板厚度推算焦面 (manual_thickness)", "manual_thickness")
@@ -954,83 +1212,521 @@ class PcMainWindow(QMainWindow):
         lay.addLayout(q_ops)
         return w
 
-    # ======================== 多图列表、变换、裁剪与围栏联动 ========================
+    # ======================== 材料基准、组合树、变换与分对象参数联动 ========================
 
     def _set_status_msg(self, msg: str) -> None:
         self.footer_lbl.setText(msg)
 
-    def _apply_material_defaults(self) -> None:
+    def _material_p_cap(self, material_name: str | None = None, content_type: str = "vector_engrave") -> int:
+        mat = material_name or self.mat_combo.currentText()
+        return resolve_process(mat, content_type).p_cap_permille
+
+    def _effective_vector_params(self, obj: CanvasObject, *, apply_global_scale: bool = True) -> dict:
+        """解析单个矢量对象的当前生效工艺参数（与导出 `.mtjob` 保持 100% 一致）。"""
         mat = self.mat_combo.currentText()
-        ctype = self.content_combo.currentData() or "vector_engrave"
-        proc = resolve_process(mat, ctype)
-        self.pwr_spin.setMaximum(proc.p_cap_permille)
-        self.pwr_spin.setValue(proc.power_permille)
-        self.min_pwr_spin.setValue(proc.min_power_permille)
-        self.spd_spin.setValue(proc.speed_mm_s)
-        self.passes_spin.setValue(proc.passes)
-        self.z_step_spin.setValue(proc.z_step_mm)
-        self.thick_spin.setValue(proc.thickness_mm)
-        self._update_selected_vector_summary(self.canvas.selected_object())
+        ctype = obj.process_type or (obj.raw_paths[0].content_type if obj.raw_paths else "vector_engrave")
+        if ctype not in CONTENT_TYPES or ctype == "raster_engrave":
+            ctype = "vector_engrave"
+        g_scale = (self.global_power_scale_spin.value() / 100.0) if apply_global_scale else 1.0
+
+        if obj.custom_process:
+            proc = resolve_process(
+                mat,
+                ctype,
+                power_override=obj.power_permille,
+                speed_override=obj.speed_mm_s,
+                min_power_override=obj.min_power_permille,
+                passes_override=obj.passes,
+                z_step_override=obj.z_step_mm,
+            )
+            eff_pwr = proc.power_permille
+        else:
+            proc = resolve_process(mat, ctype)
+            ps = max(0.1, min(1.0, float(obj.power_scale)))
+            eff_pwr = proc.power_permille if abs(ps - 1.0) < 1e-3 else max(1, int(round(proc.power_permille * ps)))
+
+        if apply_global_scale and abs(g_scale - 1.0) >= 1e-3:
+            eff_pwr = max(0, min(proc.p_cap_permille, int(round(eff_pwr * g_scale))))
+
+        return {
+            "content_type": ctype,
+            "power": eff_pwr,
+            "min_power": min(eff_pwr, proc.min_power_permille),
+            "speed": proc.speed_mm_s,
+            "passes": proc.passes,
+            "z_step": proc.z_step_mm,
+            "p_cap": proc.p_cap_permille,
+        }
+
+    def _effective_raster_power(self, obj: CanvasObject, *, apply_global_scale: bool = True) -> int:
+        p_cap = self._material_p_cap(content_type="raster_engrave")
+        g_scale = (self.global_power_scale_spin.value() / 100.0) if apply_global_scale else 1.0
+        raw_p = int(obj.raster_params.power_permille)
+        return max(0, min(p_cap, int(round(raw_p * g_scale))))
+
+    def _format_object_node_text(self, obj: CanvasObject) -> str:
+        ew, eh = obj.effective_size_mm()
+        if obj.kind == "raster":
+            rp = obj.raster_params
+            eff_p = self._effective_raster_power(obj)
+            mode_short = {
+                "grayscale_256": "256灰",
+                "grayscale_16": "16灰",
+                "blue_noise": "蓝噪声",
+                "ostromoukhov": "FM",
+                "jarvis": "Jarvis",
+                "stucki": "Stucki",
+                "floyd_steinberg": "FS",
+                "atkinson": "Atkinson",
+                "am_euclidean": "45°AM",
+                "am_ellipse": "椭圆AM",
+                "am_diamond": "菱形AM",
+                "am_line": "线网AM",
+                "threshold": "二值",
+            }.get(rp.dither_mode, rp.dither_mode)
+            isl = "·孤岛" if rp.island_mode else ""
+            return f"[光栅] {obj.name} · {eff_p}‰·{rp.speed_mm_s:g}mm/s ({mode_short}{isl})"
+        if obj.kind == "preset_raster":
+            rp = obj.raster_params
+            return f"[标尺] {obj.name} · {rp.power_permille}‰·{rp.speed_mm_s:g}mm/s"
+        ep = self._effective_vector_params(obj)
+        proc_tag = PROCESS_SHORT_TAGS.get(ep["content_type"], "矢量")
+        if obj.shape_kind in ("sketch", "freehand"):
+            prefix = f"[{proc_tag}·手绘]"
+        elif obj.shape_kind:
+            prefix = f"[{proc_tag}·{SHAPE_LABELS.get(obj.shape_kind, '图形')}]"
+        else:
+            prefix = f"[{proc_tag}]"
+        pass_txt = f"·{ep['passes']}遍" if ep["passes"] > 1 else ""
+        return f"{prefix} {obj.name} · {ep['power']}‰·{ep['speed']:g}mm/s{pass_txt} ({ew:.0f}×{eh:.0f})"
+
+    def _on_material_changed(self) -> None:
+        mat = self.mat_combo.currentText()
+        self.canvas.set_default_material(mat)
+        p_ras = resolve_process(mat, "raster_engrave")
+        p_vec = resolve_process(mat, "vector_engrave")
+        p_cut = resolve_process(mat, "through_cut")
+        max_cap = max(p_ras.p_cap_permille, p_vec.p_cap_permille, p_cut.p_cap_permille)
+        self.mat_pcap_badge.setText(f"上限 {max_cap}‰ ({max_cap * 0.04:.0f}W)")
+        self.mat_ref_lbl.setText(
+            f"推荐基准：光栅 {p_ras.power_permille}‰·{p_ras.speed_mm_s:g} ｜ "
+            f"线雕 {p_vec.power_permille}‰·{p_vec.speed_mm_s:g} ｜ "
+            f"切割 {p_cut.power_permille}‰·{p_cut.speed_mm_s:g}·{p_cut.passes}遍 (mm/s)"
+        )
+        self.thick_spin.setValue(p_vec.thickness_mm)
+
+        # 更新未自定义锁定的位图对象至新料板推荐，并将超限对象安全钳位到 P_cap
+        for obj in self.canvas.objects:
+            if obj.kind == "raster":
+                if not obj.raster_params.custom_power_speed:
+                    obj.raster_params.power_permille = p_ras.power_permille
+                    obj.raster_params.speed_mm_s = p_ras.speed_mm_s
+                else:
+                    obj.raster_params.power_permille = min(p_ras.p_cap_permille, obj.raster_params.power_permille)
+            elif obj.kind == "vector" and obj.custom_process and obj.power_permille is not None:
+                v_cap = self._material_p_cap(mat, obj.process_type or "vector_engrave")
+                obj.power_permille = min(v_cap, obj.power_permille)
+
+        self._refresh_object_list()
+
+    def _apply_material_defaults(self) -> None:
+        """兼容入口：刷新料板默认基准。"""
+        self._on_material_changed()
+
+    def _on_global_power_scale_changed(self, _val: int) -> None:
+        self._refresh_object_list()
+
+    def _apply_material_to_all_objects(self) -> None:
+        if not self.canvas.objects:
+            self._set_status_msg("当前画布暂无对象")
+            return
+        mat = self.mat_combo.currentText()
+        p_ras = resolve_process(mat, "raster_engrave")
+        self.canvas._push_undo_snapshot()
+        for obj in self.canvas.objects:
+            if obj.kind == "raster":
+                obj.raster_params.power_permille = p_ras.power_permille
+                obj.raster_params.speed_mm_s = p_ras.speed_mm_s
+                obj.raster_params.custom_power_speed = False
+            elif obj.kind == "vector":
+                ctype = obj.process_type or "vector_engrave"
+                base = resolve_process(mat, ctype)
+                obj.custom_process = False
+                obj.power_permille = None
+                obj.speed_mm_s = None
+                obj.min_power_permille = None
+                obj.passes = None
+                obj.z_step_mm = None
+                _ = base
+        self.global_power_scale_spin.blockSignals(True)
+        self.global_power_scale_spin.setValue(100)
+        self.global_power_scale_spin.blockSignals(False)
+        self._refresh_object_list()
+        self._set_status_msg(f"已将画布全部 {len(self.canvas.objects)} 个对象重置为「{mat}」推荐参数")
+
+    def _apply_material_to_active_group(self) -> None:
+        gid = self.canvas.get_active_group_id()
+        if not gid:
+            return
+        members = self.canvas.get_group_members(gid)
+        if not members:
+            return
+        mat = self.mat_combo.currentText()
+        p_ras = resolve_process(mat, "raster_engrave")
+        self.canvas._push_undo_snapshot()
+        for obj in members:
+            if obj.kind == "raster":
+                obj.raster_params.power_permille = p_ras.power_permille
+                obj.raster_params.speed_mm_s = p_ras.speed_mm_s
+                obj.raster_params.custom_power_speed = False
+            elif obj.kind == "vector":
+                obj.custom_process = False
+                obj.power_permille = None
+                obj.speed_mm_s = None
+                obj.min_power_permille = None
+                obj.passes = None
+                obj.z_step_mm = None
+        self._refresh_object_list()
+        self._set_status_msg(f"已将组合「{members[0].group_name or '组合'}」全部子层重置为「{mat}」推荐参数")
 
     def _refresh_object_list(self) -> None:
-        self.object_list.blockSignals(True)
-        self.object_list.clear()
+        self.object_tree.blockSignals(True)
+        self.object_tree.clear()
+
         sel = self.canvas.selected_object()
-        sel_row = -1
-        for idx, obj in enumerate(self.canvas.objects):
-            ew, eh = obj.effective_size_mm()
-            if obj.kind == "raster":
-                pw, ph = obj.src_resolution_px()
-                tag = f"[图 {pw}×{ph}px]"
-            elif obj.kind == "preset_raster":
-                tag = "[标尺]"
+        sel_gid = self.canvas.selected_group_id
+        seen_groups: set[str] = set()
+        target_item: QTreeWidgetItem | None = None
+        grp_count = 0
+
+        for obj in self.canvas.objects:
+            if obj.group_id and len(self.canvas.get_group_members(obj.group_id)) >= 2:
+                gid = obj.group_id
+                if gid in seen_groups:
+                    continue
+                seen_groups.add(gid)
+                grp_count += 1
+                members = self.canvas.get_group_members(gid)
+                gb = self.canvas.group_bounds_mm(gid) or obj.bounds_mm()
+                gw = max(1.0, gb[2] - gb[0])
+                gh = max(1.0, gb[3] - gb[1])
+                gname = members[0].group_name or "组合"
+                g_item = QTreeWidgetItem([f"[组合·{len(members)}层] {gname} ({gw:.1f}×{gh:.1f}mm)"])
+                g_item.setData(0, Qt.UserRole, ("group", gid))
+                f = g_item.font(0)
+                f.setBold(True)
+                g_item.setFont(0, f)
+                g_item.setForeground(0, QColor("#c4b5fd"))
+                self.object_tree.addTopLevelItem(g_item)
+                g_item.setExpanded(True)
+                if sel_gid == gid:
+                    target_item = g_item
+
+                for m in members:
+                    c_item = QTreeWidgetItem([self._format_object_node_text(m)])
+                    c_item.setData(0, Qt.UserRole, ("obj", m.obj_id))
+                    g_item.addChild(c_item)
+                    if sel_gid is None and sel is not None and m.obj_id == sel.obj_id:
+                        target_item = c_item
             else:
-                proc_tag = PROCESS_SHORT_TAGS.get(obj.process_type or "", "矢量")
-                if obj.shape_kind in ("sketch", "freehand"):
-                    tag = f"[{proc_tag}·手绘 {len(obj.raw_paths)}笔]"
-                elif obj.shape_kind:
-                    tag = f"[{proc_tag}·{SHAPE_LABELS.get(obj.shape_kind, '图形')}]"
-                else:
-                    tag = f"[{proc_tag} {len(obj.raw_paths)}段]"
-            it = QListWidgetItem(f"{idx + 1}. {tag} {obj.name} ({ew:.1f}×{eh:.1f}mm)")
-            it.setData(Qt.UserRole, obj.obj_id)
-            self.object_list.addItem(it)
-            if sel is not None and obj.obj_id == sel.obj_id:
-                sel_row = idx
-        if sel_row >= 0:
-            self.object_list.setCurrentRow(sel_row)
-        self.object_list.blockSignals(False)
+                it = QTreeWidgetItem([self._format_object_node_text(obj)])
+                it.setData(0, Qt.UserRole, ("obj", obj.obj_id))
+                self.object_tree.addTopLevelItem(it)
+                if sel_gid is None and sel is not None and obj.obj_id == sel.obj_id:
+                    target_item = it
+
+        if target_item is not None:
+            self.object_tree.setCurrentItem(target_item)
+            target_item.setSelected(True)
+        self.object_tree.blockSignals(False)
+
+        n_obj = len(self.canvas.objects)
+        self.obj_count_lbl.setText(f"{n_obj} 对象" + (f" · {grp_count} 组" if grp_count else ""))
+        self._update_group_action_buttons()
         self._sync_selected_controls(sel)
 
-    def _on_object_list_row_changed(self, row: int) -> None:
-        if row < 0 or row >= self.object_list.count():
+    def _update_group_action_buttons(self) -> None:
+        non_preset = [o for o in self.canvas.objects if o.kind != "preset_raster"]
+        self.obj_group_btn.setEnabled(len(non_preset) >= 2)
+        self.obj_ungroup_btn.setEnabled(self.canvas.get_active_group_id() is not None)
+        has_sel = self.canvas.selected_object() is not None
+        self.obj_dup_btn.setEnabled(has_sel and self.canvas.selected_object().kind != "preset_raster")
+        self.obj_del_btn.setEnabled(has_sel)
+        self.obj_up_btn.setEnabled(has_sel and len(self.canvas.objects) >= 2)
+        self.obj_dn_btn.setEnabled(has_sel and len(self.canvas.objects) >= 2)
+        self.obj_clr_btn.setEnabled(bool(self.canvas.objects))
+
+    def _collect_tree_selected_obj_ids(self) -> list[str]:
+        ids: list[str] = []
+        seen: set[str] = set()
+        for it in self.object_tree.selectedItems():
+            payload = it.data(0, Qt.UserRole)
+            if not isinstance(payload, tuple) or len(payload) != 2:
+                continue
+            kind, ident = payload
+            if kind == "group":
+                for m in self.canvas.get_group_members(ident):
+                    if m.obj_id not in seen:
+                        seen.add(m.obj_id)
+                        ids.append(m.obj_id)
+            elif kind == "obj":
+                if ident not in seen:
+                    seen.add(ident)
+                    ids.append(ident)
+        return ids
+
+    def _on_object_tree_selection_changed(self) -> None:
+        items = self.object_tree.selectedItems()
+        self._update_group_action_buttons()
+        if not items:
             return
-        it = self.object_list.item(row)
-        oid = it.data(Qt.UserRole) if it is not None else None
-        if oid:
-            self.canvas.select_object(oid)
+        # 多选时保留多选状态供用户点击「组合」，仅聚焦最后一项到画布
+        last = items[-1]
+        payload = last.data(0, Qt.UserRole)
+        if not isinstance(payload, tuple) or len(payload) != 2:
+            return
+        kind, ident = payload
+        if len(items) == 1:
+            if kind == "group":
+                self.canvas.select_group(ident)
+            elif kind == "obj":
+                self.canvas.select_object(ident)
+
+    def _on_group_clicked(self) -> None:
+        selected_ids = self._collect_tree_selected_obj_ids()
+        # 若树中直接多选了 >= 2 个非标尺对象，直接组合
+        valid_sel = [
+            oid for oid in selected_ids
+            if (o := self.canvas.get_object(oid)) is not None and o.kind != "preset_raster"
+        ]
+        # 仅当选中对象尚未全属于同一个组时直接合并
+        gids_in_sel = {self.canvas.get_object(oid).group_id for oid in valid_sel if self.canvas.get_object(oid)}
+        already_same_group = len(gids_in_sel) == 1 and next(iter(gids_in_sel)) is not None
+        if len(valid_sel) >= 2 and not already_same_group:
+            gid = self.canvas.group_objects(valid_sel, select_group=True)
+            if gid:
+                members = self.canvas.get_group_members(gid)
+                self._set_status_msg(
+                    f"已将 {len(members)} 个对象组合为「{members[0].group_name}」（拖动整体联动，点击子层可单独调参）"
+                )
+            return
+
+        # 单选或平板触屏下：弹出简洁的复选组合对话框
+        candidates = [o for o in self.canvas.objects if o.kind != "preset_raster"]
+        if len(candidates) < 2:
+            self._set_status_msg("画布上至少需要 2 个对象才能组合")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("组合画布对象")
+        dlg.setMinimumWidth(340)
+        dlay = QVBoxLayout(dlg)
+        dlay.addWidget(QLabel("勾选要组合为一个整体的对象（不同打印方式可自由组合，参数仍可分对象单独设置）："))
+
+        name_edit = QLineEdit()
+        cur_sel = self.canvas.selected_object()
+        default_gname = self.canvas._clean_group_base_name(cur_sel.name if cur_sel else candidates[0].name)
+        name_edit.setText(default_gname)
+        name_edit.setPlaceholderText("输入组合名称")
+        dlay.addWidget(name_edit)
+
+        chk_list = QListWidget()
+        chk_list.setMaximumHeight(220)
+        cur_id = cur_sel.obj_id if cur_sel is not None else None
+        for o in candidates:
+            it = QListWidgetItem(self._format_object_node_text(o))
+            it.setData(Qt.UserRole, o.obj_id)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            checked = (o.obj_id == cur_id) or (len(candidates) == 2)
+            it.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            chk_list.addItem(it)
+        dlay.addWidget(chk_list)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Ok).setText("确认组合")
+        btns.button(QDialogButtonBox.Cancel).setText("取消")
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        dlay.addWidget(btns)
+
+        if dlg.exec() == QDialog.Accepted:
+            chosen = [
+                chk_list.item(i).data(Qt.UserRole)
+                for i in range(chk_list.count())
+                if chk_list.item(i).checkState() == Qt.Checked
+            ]
+            if len(chosen) < 2:
+                self._set_status_msg("请至少勾选 2 个对象进行组合")
+                return
+            gid = self.canvas.group_objects(chosen, name=name_edit.text().strip() or None, select_group=True)
+            if gid:
+                members = self.canvas.get_group_members(gid)
+                self._set_status_msg(
+                    f"已将 {len(members)} 个对象组合为「{members[0].group_name}」（拖动整体联动，点击子层可单独调参）"
+                )
+
+    def _on_ungroup_clicked(self) -> None:
+        gid = self.canvas.get_active_group_id()
+        if not gid:
+            return
+        members = self.canvas.get_group_members(gid)
+        gname = members[0].group_name if members else "组合"
+        if self.canvas.ungroup_objects(gid):
+            self._set_status_msg(f"已解散组合「{gname}」，{len(members)} 个对象已恢复独立移动")
+
+    def _on_rename_active_group(self) -> None:
+        gid = self.canvas.get_active_group_id()
+        if not gid:
+            return
+        new_name = self.grp_name_edit.text().strip()
+        if new_name and self.canvas.rename_group(gid, new_name):
+            self._set_status_msg(f"组合已重命名为「{new_name}」")
+
+    def _on_back_to_parent_group(self) -> None:
+        gid = self.canvas.get_active_group_id()
+        if gid:
+            self.canvas.select_group(gid)
 
     def _on_canvas_selection_changed(self, obj: CanvasObject | None) -> None:
         self._refresh_object_list()
         self._sync_selected_controls(obj)
 
+    def _sync_group_overview_page(self, gid: str) -> None:
+        members = self.canvas.get_group_members(gid)
+        if len(members) < 2:
+            self.obj_param_stack.setCurrentIndex(0)
+            return
+        gname = members[0].group_name or "组合"
+        self.obj_param_box.setTitle(f"组合整体：{gname}（{len(members)} 层 · 拖动联动）")
+        self.grp_name_edit.setText(gname)
+
+        # 清空旧成员卡片行并重新渲染
+        for w in self._group_row_widgets:
+            self.grp_members_lay.removeWidget(w)
+            w.setParent(None)
+            w.deleteLater()
+        self._group_row_widgets.clear()
+
+        for m in members:
+            row_f = QFrame()
+            row_f.setStyleSheet(
+                "QFrame { background:#1e293b; border:1px solid #334155; border-radius:6px; }"
+            )
+            rl = QHBoxLayout(row_f)
+            rl.setContentsMargins(7, 4, 5, 4)
+            rl.setSpacing(6)
+            lbl = QLabel(self._format_object_node_text(m))
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("color:#e2e8f0; font-size:11px; border:none; background:transparent;")
+            btn = QPushButton("调参 →")
+            btn.setMinimumWidth(0)
+            btn.setFixedWidth(60)
+            btn.setToolTip(f"单独编辑「{m.name}」的打印参数（拖动仍整组同步）")
+            btn.clicked.connect(lambda _chk=False, oid=m.obj_id: self.canvas.select_object(oid))
+            rl.addWidget(lbl, 1)
+            rl.addWidget(btn)
+            self.grp_members_lay.addWidget(row_f)
+            self._group_row_widgets.append(row_f)
+
+        self.obj_param_stack.setCurrentIndex(1)
+
+    def _sync_raster_object_controls(self, sel: CanvasObject) -> None:
+        self._syncing_obj_params = True
+        try:
+            rp = sel.raster_params
+            in_grp = self.canvas.is_grouped(sel)
+            self.ras_group_bar.setVisible(in_grp)
+            if in_grp:
+                gname = sel.group_name or "组合"
+                self.ras_group_bar_lbl.setText(f"属于组合「{gname}」· 画布拖动整组联动")
+                self.obj_param_box.setTitle(f"位图参数：{sel.name}（组：{gname}）")
+            else:
+                self.obj_param_box.setTitle(f"位图光栅参数：{sel.name}")
+
+            p_cap = self._material_p_cap(content_type="raster_engrave")
+            self.raster_pwr_spin.setMaximum(p_cap)
+            self.raster_pwr_spin.setValue(min(p_cap, int(rp.power_permille)))
+            self.raster_spd_spin.setValue(float(rp.speed_mm_s))
+
+            idx_m = self.raster_mode_combo.findData(rp.dither_mode)
+            if idx_m >= 0:
+                self.raster_mode_combo.setCurrentIndex(idx_m)
+            self.gamma_spin.setValue(float(rp.gamma))
+            self.dot_gain_spin.setValue(int(rp.dot_gain_pct))
+            self.sharpen_spin.setValue(float(rp.sharpen))
+            self.threshold_spin.setValue(int(rp.threshold))
+            self.fm_isotropic_chk.setChecked(bool(rp.fm_isotropic))
+            self.am_lpi_spin.setValue(float(rp.am_lpi))
+            self.am_angle_spin.setValue(float(rp.am_angle_deg))
+            self.preserve_native_res_chk.setChecked(bool(rp.preserve_native_res))
+            self.island_mode_chk.setChecked(bool(rp.island_mode))
+            self.island_gap_spin.setValue(float(rp.island_gap_mm))
+            self.island_gap_spin.setEnabled(bool(rp.island_mode))
+            self.line_interval_spin.setValue(float(rp.line_interval_mm))
+            self.overscan_spin.setValue(float(rp.overscan_mm))
+            self.backlash_spin.setValue(float(rp.backlash_mm))
+
+            idx_ax = self.raster_scan_axis_combo.findData(rp.scan_axis)
+            if idx_ax >= 0:
+                self.raster_scan_axis_combo.setCurrentIndex(idx_ax)
+            idx_dir = self.raster_scan_dir_combo.findData(bool(rp.bidirectional))
+            if idx_dir >= 0:
+                self.raster_scan_dir_combo.setCurrentIndex(idx_dir)
+
+            mode = str(rp.dither_mode or "grayscale_256").lower()
+            self.threshold_row_w.setVisible(mode == "threshold")
+            self.fm_isotropic_chk.setVisible(is_fm_mode(mode))
+            self.am_row_w.setVisible(is_am_mode(mode))
+
+            l, t, r, b = sel.crop_box
+            self.crop_l_spin.setValue(int(round(l * 100)))
+            self.crop_t_spin.setValue(int(round(t * 100)))
+            self.crop_r_spin.setValue(int(round(r * 100)))
+            self.crop_b_spin.setValue(int(round(b * 100)))
+        finally:
+            self._syncing_obj_params = False
+        self.obj_param_stack.setCurrentIndex(2)
+        self._update_raster_ghost_hint()
+        self._update_res_info_label()
+
+    def _sync_preset_object_controls(self, sel: CanvasObject) -> None:
+        self._syncing_obj_params = True
+        try:
+            rp = sel.raster_params
+            p_cap = self._material_p_cap(content_type="raster_engrave")
+            self.obj_param_box.setTitle(f"校准标尺参数：{sel.name}")
+            self.preset_pwr_spin.setMaximum(p_cap)
+            self.preset_pwr_spin.setValue(min(p_cap, max(60, int(rp.power_permille))))
+            self.preset_spd_spin.setValue(float(rp.speed_mm_s))
+            self.preset_overscan_spin.setValue(float(rp.overscan_mm))
+            idx_ax = self.preset_axis_combo.findData(rp.scan_axis)
+            if idx_ax >= 0:
+                self.preset_axis_combo.setCurrentIndex(idx_ax)
+        finally:
+            self._syncing_obj_params = False
+        self.obj_param_stack.setCurrentIndex(4)
+
     def _sync_selected_controls(self, sel: CanvasObject | None) -> None:
         self._syncing_transform = True
-        is_raster = sel is not None and sel.kind == "raster"
+        is_raster_focus = sel is not None and sel.kind == "raster" and self.canvas.selected_group_id is None
+        any_raster_in_focus = is_raster_focus or (
+            self.canvas.selected_group_id is not None
+            and any(m.kind == "raster" for m in self.canvas.get_group_members(self.canvas.selected_group_id))
+        )
         for sp in (self.crop_l_spin, self.crop_t_spin, self.crop_r_spin, self.crop_b_spin):
-            sp.setEnabled(is_raster)
-        self.crop_mode_btn.setEnabled(is_raster)
-        self.reset_crop_btn.setEnabled(is_raster)
-        self.vectorize_btn.setEnabled(is_raster)
-        self.cross_hatch_btn.setEnabled(is_raster)
-        self.hybrid_comic_btn.setEnabled(is_raster)
+            sp.setEnabled(is_raster_focus)
+        self.crop_mode_btn.setEnabled(is_raster_focus)
+        self.reset_crop_btn.setEnabled(is_raster_focus)
+        self.vectorize_btn.setEnabled(any_raster_in_focus)
+        self.cross_hatch_btn.setEnabled(any_raster_in_focus)
+        self.hybrid_comic_btn.setEnabled(any_raster_in_focus)
         self.halftone_preview_btn.setEnabled(self.canvas.get_selected_raster_source() is not None)
-        if not is_raster and self.crop_mode_btn.isChecked():
+        if not is_raster_focus and self.crop_mode_btn.isChecked():
             self.crop_mode_btn.setChecked(False)
             self.crop_mode_btn.setText("裁剪图片")
 
         if sel is not None:
-            bx0, by0, bx1, by1 = sel.bounds_mm()
+            ab = self.canvas.active_selection_bounds_mm() or sel.bounds_mm()
+            bx0, by0, bx1, by1 = ab
             self.x_spin.setValue(round(bx0, 2))
             self.y_spin.setValue(round(by0, 2))
             self.w_spin.setValue(round(max(1.0, bx1 - bx0), 2))
@@ -1038,15 +1734,22 @@ class PcMainWindow(QMainWindow):
             self.scale_spin.setValue(round(sel.scale_x, 2))
             self.rot_spin.setValue(round(sel.rotation_deg, 1))
             self.lock_aspect_chk.setChecked(bool(sel.lock_aspect))
-            if is_raster:
-                l, t, r, b = sel.crop_box
-                self.crop_l_spin.setValue(int(round(l * 100)))
-                self.crop_t_spin.setValue(int(round(t * 100)))
-                self.crop_r_spin.setValue(int(round(r * 100)))
-                self.crop_b_spin.setValue(int(round(b * 100)))
         self._syncing_transform = False
-        self._sync_vector_process_controls(sel)
-        self._update_res_info_label()
+
+        # 根据当前焦点类型切换右侧「对象打印参数」专属页面
+        if sel is None:
+            self.obj_param_box.setTitle("对象打印参数（分对象独立设置）")
+            self.obj_param_stack.setCurrentIndex(0)
+            return
+
+        if self.canvas.selected_group_id and len(self.canvas.get_group_members(self.canvas.selected_group_id)) >= 2:
+            self._sync_group_overview_page(self.canvas.selected_group_id)
+        elif sel.kind == "raster":
+            self._sync_raster_object_controls(sel)
+        elif sel.kind == "preset_raster":
+            self._sync_preset_object_controls(sel)
+        else:
+            self._sync_vector_process_controls(sel)
 
     # ======================== 交互式绘图工具与选中图形工艺联动 ========================
 
@@ -1072,7 +1775,7 @@ class PcMainWindow(QMainWindow):
         self.polyline_opt_w.setVisible(mode == "polyline")
 
         hints = {
-            "select": "左键拖图/缩放 · 右键拖画布 · 双指缩放平移",
+            "select": "左键拖图/拖组合同步移动 · 右键拖画布 · 双指缩放平移",
             "pan": "单指/左键拖动画布 · 双指捏合缩放",
             "line": "拖拽画线 · Shift 吸附 0°/45°/90°",
             "rect": "拖拽画矩形 · Shift 正方形",
@@ -1119,32 +1822,24 @@ class PcMainWindow(QMainWindow):
             )
 
     def _sync_vector_process_controls(self, sel: CanvasObject | None) -> None:
-        is_vec = sel is not None and sel.kind == "vector"
-        self.vec_proc_box.setEnabled(is_vec)
-        self._syncing_transform = True
+        if sel is None or sel.kind != "vector":
+            return
+        self._syncing_obj_params = True
         try:
-            if not is_vec:
-                for b in (
-                    self.obj_proc_engrave_btn,
-                    self.obj_proc_halfcut_btn,
-                    self.obj_proc_cut_btn,
-                    self.obj_proc_global_btn,
-                ):
-                    b.setChecked(False)
-                self.obj_custom_proc_chk.setChecked(False)
-                self.obj_custom_grid_w.setVisible(False)
-                self.obj_radius_spin.setEnabled(False)
-                self.obj_split_strokes_btn.setEnabled(False)
-                self.obj_close_path_btn.setEnabled(False)
-                self.obj_open_path_btn.setEnabled(False)
-                self._update_selected_vector_summary(None)
-                return
+            in_grp = self.canvas.is_grouped(sel)
+            self.vec_group_bar.setVisible(in_grp)
+            if in_grp:
+                gname = sel.group_name or "组合"
+                self.vec_group_bar_lbl.setText(f"属于组合「{gname}」· 画布拖动整组联动")
+                self.obj_param_box.setTitle(f"矢量参数：{sel.name}（组：{gname}）")
+            else:
+                self.obj_param_box.setTitle(f"矢量工艺参数：{sel.name}")
 
-            ptype = sel.process_type
+            ptype = sel.process_type or "vector_engrave"
             self.obj_proc_engrave_btn.setChecked(ptype == "vector_engrave")
+            self.obj_proc_fill_btn.setChecked(ptype == "fill_engrave")
             self.obj_proc_halfcut_btn.setChecked(ptype == "score_halfcut")
             self.obj_proc_cut_btn.setChecked(ptype == "through_cut")
-            self.obj_proc_global_btn.setChecked(ptype is None)
 
             is_rect_like = sel.shape_kind in ("rect", "round_rect")
             self.obj_radius_spin.setEnabled(is_rect_like)
@@ -1155,70 +1850,55 @@ class PcMainWindow(QMainWindow):
             self.obj_close_path_btn.setEnabled(can_close_toggle)
             self.obj_open_path_btn.setEnabled(can_close_toggle and any(vp.closed for vp in sel.raw_paths))
 
-            mat = self.mat_combo.currentText()
-            eff_ctype = ptype or (self.content_combo.currentData() or "vector_engrave")
-            if eff_ctype == "raster_engrave":
-                eff_ctype = "vector_engrave"
-            base_proc = resolve_process(mat, eff_ctype)
-
-            self.obj_custom_proc_chk.setEnabled(ptype is not None)
-            self.obj_custom_proc_chk.setChecked(bool(sel.custom_process and ptype is not None))
-            self.obj_custom_grid_w.setVisible(bool(sel.custom_process and ptype is not None))
-            self.obj_pwr_spin.setMaximum(base_proc.p_cap_permille)
-            self.obj_pwr_spin.setValue(
-                int(sel.power_permille) if sel.power_permille is not None else base_proc.power_permille
-            )
-            self.obj_spd_spin.setValue(
-                float(sel.speed_mm_s) if sel.speed_mm_s is not None else base_proc.speed_mm_s
-            )
-            self.obj_passes_spin.setValue(
-                int(sel.passes) if sel.passes is not None else base_proc.passes
-            )
-            self.obj_zstep_spin.setValue(
-                float(sel.z_step_mm) if sel.z_step_mm is not None else base_proc.z_step_mm
-            )
+            ep = self._effective_vector_params(sel, apply_global_scale=False)
+            self.obj_custom_proc_chk.setEnabled(True)
+            self.obj_custom_proc_chk.setChecked(bool(sel.custom_process))
+            self.obj_pwr_spin.setMaximum(ep["p_cap"])
+            self.obj_pwr_spin.setValue(int(ep["power"]))
+            self.obj_min_pwr_spin.setMaximum(ep["p_cap"])
+            self.obj_min_pwr_spin.setValue(int(ep["min_power"]))
+            self.obj_spd_spin.setValue(float(ep["speed"]))
+            self.obj_passes_spin.setValue(int(ep["passes"]))
+            self.obj_zstep_spin.setValue(float(ep["z_step"]))
         finally:
-            self._syncing_transform = False
+            self._syncing_obj_params = False
+        self.obj_param_stack.setCurrentIndex(3)
         self._update_selected_vector_summary(sel)
 
     def _update_selected_vector_summary(self, sel: CanvasObject | None) -> None:
         if sel is None or sel.kind != "vector":
-            self.obj_proc_summary_lbl.setText("绘制或选中矢量图形/手绘后，可一键切换为线条雕刻或贯穿切割")
+            self.obj_proc_summary_lbl.setText("")
             return
         mat = self.mat_combo.currentText()
-        if sel.process_type is None:
-            gtype = self.content_combo.currentData() or "vector_engrave"
-            self.obj_proc_summary_lbl.setText(
-                f"当前「{sel.name}」跟随全局工艺（{CONTENT_TYPES.get(gtype, {}).get('label', gtype)} · "
-                f"{self.pwr_spin.value()}‰ · {self.spd_spin.value():g} mm/s）"
-            )
-            return
-        proc = resolve_process(
-            mat,
-            sel.process_type,
-            power_override=(sel.power_permille if sel.custom_process else None),
-            speed_override=(sel.speed_mm_s if sel.custom_process else None),
-            passes_override=(sel.passes if sel.custom_process else None),
-            z_step_override=(sel.z_step_mm if sel.custom_process else None),
-        )
-        mode_tag = "自定义覆盖" if sel.custom_process else f"{mat}推荐"
+        ep = self._effective_vector_params(sel, apply_global_scale=True)
+        g_pct = self.global_power_scale_spin.value()
+        mode_tag = "已自定义锁定" if sel.custom_process else f"跟随{mat}推荐"
+        scale_note = f"（含全局倍率 {g_pct}%）" if g_pct != 100 else ""
+        z_note = f"（每遍下沉 {ep['z_step']:g}mm）" if ep["passes"] > 1 and ep["z_step"] > 0 else ""
         self.obj_proc_summary_lbl.setText(
-            f"生效工艺（{mode_tag}）：{CONTENT_TYPES[sel.process_type]['label']} · "
-            f"{proc.power_permille}‰ · {proc.speed_mm_s:g} mm/s · {proc.passes}遍"
-            + (f"（每遍下沉 {proc.z_step_mm:g}mm）" if proc.passes > 1 and proc.z_step_mm > 0 else "")
+            f"生效参数（{mode_tag}）：{CONTENT_TYPES[ep['content_type']]['label']} · "
+            f"{ep['power']}‰{scale_note} · {ep['speed']:g} mm/s · {ep['passes']}遍{z_note}"
         )
 
-    def _apply_selected_vector_process(self, process_type: str | None) -> None:
+    def _apply_selected_vector_process(self, process_type: str) -> None:
         sel = self.canvas.selected_object()
         if sel is None or sel.kind != "vector":
             return
+        mat = self.mat_combo.currentText()
+        base = resolve_process(mat, process_type)
         kwargs: dict = {}
-        if process_type is None:
-            kwargs["custom_process"] = False
-        elif not sel.custom_process:
-            mat = self.mat_combo.currentText()
-            base = resolve_process(mat, process_type)
+        if not sel.custom_process:
             kwargs.update(
+                power_permille=None,
+                speed_mm_s=None,
+                min_power_permille=None,
+                passes=None,
+                z_step_mm=None,
+            )
+        else:
+            # 切换工艺类型时若已自定义，把新工艺默认值填给未超出范围的合理初始并保持可立即微调
+            kwargs.update(
+                custom_process=False,
                 power_permille=base.power_permille,
                 speed_mm_s=base.speed_mm_s,
                 min_power_permille=base.min_power_permille,
@@ -1226,35 +1906,63 @@ class PcMainWindow(QMainWindow):
                 z_step_mm=base.z_step_mm,
             )
         self.canvas.set_selected_process(process_type, **kwargs)
-        label = CONTENT_TYPES[process_type]["label"] if process_type in CONTENT_TYPES else "跟随全局工艺"
-        self._set_status_msg(f"已将「{sel.name}」切换为：{label}")
+        label = CONTENT_TYPES[process_type]["label"] if process_type in CONTENT_TYPES else process_type
+        self._set_status_msg(f"已将「{sel.name}」切换为：{label}（{base.power_permille}‰ · {base.speed_mm_s:g} mm/s）")
+
+    def _reset_selected_vector_to_material(self) -> None:
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "vector":
+            return
+        ptype = sel.process_type or "vector_engrave"
+        self.canvas._push_undo_snapshot()
+        sel.custom_process = False
+        sel.power_permille = None
+        sel.speed_mm_s = None
+        sel.min_power_permille = None
+        sel.passes = None
+        sel.z_step_mm = None
+        self._refresh_object_list()
+        self._set_status_msg(f"已将「{sel.name}」重置为「{self.mat_combo.currentText()}」推荐参数")
 
     def _on_obj_custom_proc_toggled(self, checked: bool) -> None:
-        if self._syncing_transform:
+        if self._syncing_obj_params:
             return
         sel = self.canvas.selected_object()
-        if sel is None or sel.kind != "vector" or sel.process_type is None:
+        if sel is None or sel.kind != "vector":
             return
-        self.canvas.set_selected_process(
-            sel.process_type,
-            custom_process=checked,
-            power_permille=self.obj_pwr_spin.value(),
-            speed_mm_s=self.obj_spd_spin.value(),
-            passes=self.obj_passes_spin.value(),
-            z_step_mm=self.obj_zstep_spin.value(),
-            record_undo=False,
-        )
+        ptype = sel.process_type or "vector_engrave"
+        if checked:
+            self.canvas.set_selected_process(
+                ptype,
+                custom_process=True,
+                power_permille=self.obj_pwr_spin.value(),
+                min_power_permille=self.obj_min_pwr_spin.value(),
+                speed_mm_s=self.obj_spd_spin.value(),
+                passes=self.obj_passes_spin.value(),
+                z_step_mm=self.obj_zstep_spin.value(),
+                record_undo=False,
+            )
+        else:
+            sel.custom_process = False
+            sel.power_permille = None
+            sel.speed_mm_s = None
+            sel.min_power_permille = None
+            sel.passes = None
+            sel.z_step_mm = None
+            self._refresh_object_list()
 
     def _on_obj_custom_param_changed(self) -> None:
-        if self._syncing_transform:
+        if self._syncing_obj_params:
             return
         sel = self.canvas.selected_object()
-        if sel is None or sel.kind != "vector" or sel.process_type is None or not sel.custom_process:
+        if sel is None or sel.kind != "vector":
             return
+        ptype = sel.process_type or "vector_engrave"
         self.canvas.set_selected_process(
-            sel.process_type,
+            ptype,
             custom_process=True,
             power_permille=self.obj_pwr_spin.value(),
+            min_power_permille=self.obj_min_pwr_spin.value(),
             speed_mm_s=self.obj_spd_spin.value(),
             passes=self.obj_passes_spin.value(),
             z_step_mm=self.obj_zstep_spin.value(),
@@ -1262,7 +1970,7 @@ class PcMainWindow(QMainWindow):
         )
 
     def _on_selected_radius_changed(self, val: float) -> None:
-        if self._syncing_transform:
+        if self._syncing_obj_params or self._syncing_transform:
             return
         self.canvas.set_selected_corner_radius(val)
 
@@ -1278,22 +1986,23 @@ class PcMainWindow(QMainWindow):
     def _update_res_info_label(self) -> None:
         sel = self.canvas.selected_object()
         if sel is None or sel.kind != "raster":
-            self.res_info_lbl.setText(f"画布共 {len(self.canvas.objects)} 个对象（选中位图可查看原生分辨率与有效 DPI）")
+            self.res_info_lbl.setText("原图分辨率：—")
             return
+        rp = sel.raster_params
         src_w, src_h = sel.src_resolution_px()
         ew, eh = sel.effective_size_mm()
-        axis = self.raster_scan_axis_combo.currentData() or "x"
-        mode = str(self.raster_mode_combo.currentData() or "grayscale_256").lower()
-        step_mm = self.line_interval_spin.value()
+        axis = rp.scan_axis or "x"
+        mode = str(rp.dither_mode or "grayscale_256").lower()
+        step_mm = rp.line_interval_mm
         scan_mm = eh if axis == "y" else ew
         src_scan = src_h if axis == "y" else src_w
         hw_max = max(2, min(2240, int((scan_mm * 1000.0) // 50)))
         base_n = max(2, min(2240, int(round(scan_mm / step_mm))))
-        if is_fm_mode(mode) and self.fm_isotropic_chk.isChecked():
+        if is_fm_mode(mode) and rp.fm_isotropic:
             eff_px = base_n
-        elif is_am_mode(mode) and self.preserve_native_res_chk.isChecked():
+        elif is_am_mode(mode) and rp.preserve_native_res:
             eff_px = max(base_n, hw_max)
-        elif self.preserve_native_res_chk.isChecked():
+        elif rp.preserve_native_res:
             eff_px = min(hw_max, max(base_n, src_scan))
         else:
             eff_px = base_n
@@ -1313,7 +2022,7 @@ class PcMainWindow(QMainWindow):
         sel = self.canvas.selected_object()
         if sel is not None:
             self.scale_spin.setValue(round(sel.scale_x, 2))
-            if sel.kind == "raster":
+            if sel.kind == "raster" and self.canvas.selected_group_id is None:
                 l, t, r, b = sel.crop_box
                 self.crop_l_spin.setValue(int(round(l * 100)))
                 self.crop_t_spin.setValue(int(round(t * 100)))
@@ -1358,7 +2067,7 @@ class PcMainWindow(QMainWindow):
         )
 
     def _on_crop_spin_changed(self) -> None:
-        if self._syncing_transform:
+        if self._syncing_transform or self._syncing_obj_params:
             return
         l = self.crop_l_spin.value() / 100.0
         t = self.crop_t_spin.value() / 100.0
@@ -1386,11 +2095,12 @@ class PcMainWindow(QMainWindow):
             QMessageBox.information(self, "暂无位图", "请先导入或选中一张位图，再执行「转为线条雕刻」。")
             return
         ref_obj, img, eff_w, eff_h = src
+        vec_def = resolve_process(self.mat_combo.currentText(), "vector_engrave")
         dlg = VectorizeDialog(
             img,
             eff_w,
             eff_h,
-            speed_mm_s=self.spd_spin.value(),
+            speed_mm_s=vec_def.speed_mm_s,
             parent=self,
         )
         if dlg.exec() == VectorizeDialog.Accepted and dlg.result_paths:
@@ -1401,9 +2111,13 @@ class PcMainWindow(QMainWindow):
                 ref_obj,
                 name=f"{ref_obj.name}_{mode_tag}矢量",
                 replace_ref=is_replace,
+                process_type="vector_engrave",
+                clear_per_path_overrides=True,
+                auto_group=(not is_replace),
+                select_group=(not is_replace),
             )
             st = dlg.result_stats
-            verb = "原位替换为" if is_replace else "原位叠加"
+            verb = "原位替换为" if is_replace else "原位叠加并自动组合"
             self._set_status_msg(
                 f"已{verb}{mode_tag}矢量对象：{st.get('path_count', len(dlg.result_paths))} 条路径 / "
                 f"{st.get('segment_count', 0)} 段折线（总长 {st.get('total_length_mm', 0):.1f} mm）"
@@ -1415,12 +2129,13 @@ class PcMainWindow(QMainWindow):
             QMessageBox.information(self, "暂无位图", "请先导入或选中一张位图，再生成 45° 艺术排线。")
             return
         ref_obj, img, eff_w, eff_h = src
+        vec_def = resolve_process(self.mat_combo.currentText(), "vector_engrave")
         dlg = CrossHatchDialog(
             img,
             eff_w,
             eff_h,
-            base_power_permille=self.pwr_spin.value(),
-            speed_mm_s=self.spd_spin.value(),
+            base_power_permille=vec_def.power_permille,
+            speed_mm_s=vec_def.speed_mm_s,
             parent=self,
         )
         if dlg.exec() == CrossHatchDialog.Accepted and dlg.result_paths:
@@ -1431,14 +2146,17 @@ class PcMainWindow(QMainWindow):
                 ref_obj,
                 name=f"{ref_obj.name}_45°排线",
                 replace_ref=is_replace,
+                process_type="vector_engrave",
                 power_scale=scale,
                 clear_per_path_overrides=True,
+                auto_group=(not is_replace),
+                select_group=(not is_replace),
             )
             st = dlg.result_stats
-            verb = "原位替换为" if is_replace else "原位叠加"
+            verb = "原位替换为" if is_replace else "原位叠加并自动组合"
             self._set_status_msg(
                 f"已{verb} 45° 艺术排线：{st.get('path_count', len(dlg.result_paths))} 条斜线"
-                f"（总长 {st.get('total_length_mm', 0):.1f} mm，功率按主界面 {int(round(scale * 100))}% 动态联动）"
+                f"（总长 {st.get('total_length_mm', 0):.1f} mm，点击对象可单独调节功率与速度）"
             )
 
     def _open_hybrid_comic_dialog(self) -> None:
@@ -1447,65 +2165,85 @@ class PcMainWindow(QMainWindow):
             QMessageBox.information(self, "暂无位图", "请先导入或选中一张位图，再使用「先勾线后上色」混合模式。")
             return
         ref_obj, img, eff_w, eff_h = src
+        vec_def = resolve_process(self.mat_combo.currentText(), "vector_engrave")
         dlg = HybridComicDialog(
             img,
             eff_w,
             eff_h,
-            base_power_permille=self.pwr_spin.value(),
-            speed_mm_s=self.spd_spin.value(),
+            base_power_permille=vec_def.power_permille,
+            speed_mm_s=vec_def.speed_mm_s,
             parent=self,
         )
         if dlg.exec() == HybridComicDialog.Accepted:
             cfg = dlg.current_config()
+            base_gname = self.canvas._clean_group_base_name(ref_obj.name)
             if cfg.fill_mode == "cross_hatch":
-                # 拆分为独立对齐的「45° 上色排线层」与「主墨线层」，并清除逐段写死功率，
-                # 既支持在主界面统一改功率/速度实时联动，也支持在画布对象列表选中任意一层单独微调！
+                # 拆分为独立可单独调参的「45° 上色排线层」与「主墨线层」，并自动组合为一个整体！
                 h_scale = dlg.hatch_power_scale()
+                shared_gid = (
+                    uuid.uuid4().hex[:8]
+                    if (dlg.result_fill_paths and dlg.result_outline_paths)
+                    else None
+                )
                 replaced = False
                 if dlg.result_fill_paths:
                     self.canvas.add_aligned_vector_paths(
                         dlg.result_fill_paths,
                         ref_obj,
-                        name=f"{ref_obj.name}_45°上色排线",
+                        name=f"{base_gname}_45°上色排线",
                         replace_ref=True,
+                        process_type="vector_engrave",
                         power_scale=h_scale,
                         clear_per_path_overrides=True,
+                        group_id=shared_gid,
+                        group_name=base_gname,
                     )
                     replaced = True
                 if dlg.result_outline_paths:
                     self.canvas.add_aligned_vector_paths(
                         dlg.result_outline_paths,
                         ref_obj,
-                        name=f"{ref_obj.name}_主墨线层",
+                        name=f"{base_gname}_主墨线层",
                         replace_ref=(not replaced),
+                        process_type="vector_engrave",
                         power_scale=1.0,
                         clear_per_path_overrides=True,
+                        group_id=shared_gid,
+                        group_name=base_gname,
+                        select_group=bool(shared_gid),
+                        record_undo=(not replaced),
                     )
                 self._set_status_msg(
-                    f"已生成纯矢量混合排版：主墨线 {len(dlg.result_outline_paths)} 条 + "
-                    f"45° 上色排线 {len(dlg.result_fill_paths)} 条（上色按主功率 {int(round(h_scale * 100))}% 实时联动，也可选中单独改参数）"
+                    f"已生成组合「{base_gname}」：45° 上色排线 {len(dlg.result_fill_paths)} 条 + "
+                    f"主墨线 {len(dlg.result_outline_paths)} 条（拖动整组同步，右侧可分别调整各层功率与速度）"
                 )
             else:
-                # 光栅上色 + 矢量勾线：更新原位图对象为保留实心黑发/暗部的淡化阴影图，原位叠加主墨线矢量层，自动开启孤岛扫描
+                # 光栅上色 + 矢量勾线：淡化阴影底图 + 主墨线自动组合为同一整体，并自动开启该底图孤岛扫描
                 if cfg.mask_outline_from_fill and dlg.result_fill_image is not None:
                     self.canvas.update_raster_object_image(
                         ref_obj,
                         dlg.result_fill_image,
                         eff_w,
                         eff_h,
-                        new_name=f"{ref_obj.name}_阴影底图",
+                        new_name=f"{base_gname}_阴影底图",
                     )
+                ref_obj.raster_params.island_mode = True
                 if dlg.result_outline_paths:
                     self.canvas.add_aligned_vector_paths(
                         dlg.result_outline_paths,
                         ref_obj,
-                        name=f"{ref_obj.name}_主墨线层",
+                        name=f"{base_gname}_主墨线层",
                         replace_ref=False,
+                        process_type="vector_engrave",
                         clear_per_path_overrides=True,
+                        auto_group=True,
+                        group_name=base_gname,
+                        select_group=True,
                     )
-                self.island_mode_chk.setChecked(True)
+                else:
+                    self._refresh_object_list()
                 self._set_status_msg(
-                    f"已生成「先勾线后上色」混合排版：阴影底图 + 主墨线 {len(dlg.result_outline_paths)} 条矢量路径（实心暗部已保留，导出时先扫底图上色再勾线）"
+                    f"已生成组合「{base_gname}」：阴影底图 + 主墨线 {len(dlg.result_outline_paths)} 条矢量（拖动整组联动，可点子层独立调参）"
                 )
 
     def _toggle_quick_fence_edit(self) -> None:
@@ -1577,13 +2315,12 @@ class PcMainWindow(QMainWindow):
         if not paths_sel:
             return
         try:
-            self.content_combo.setCurrentIndex(0)
             for path in paths_sel:
                 stem = Path(path).stem
                 self.design_name = stem if len(self.canvas.objects) == 0 else f"{self.design_name}+{stem}"
                 self.canvas.add_raster_image(path, width_mm=60.0, name=stem)
             self._set_status_msg(
-                f"已添加 {len(paths_sel)} 张位图至画布（当前共 {len(self.canvas.objects)} 个对象，256 级真灰度 + 原图分辨率保持）"
+                f"已添加 {len(paths_sel)} 张位图至画布（当前共 {len(self.canvas.objects)} 个对象，可在右侧单独设置每张图的功率与加网）"
             )
         except Exception as exc:
             QMessageBox.warning(self, "位图导入失败", str(exc))
@@ -1601,112 +2338,197 @@ class PcMainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "G-code 导入失败", str(exc))
 
-    def _on_dot_gain_changed(self, _val: int) -> None:
-        if not self._syncing_transform:
-            self._dot_gain_user_edited = True
+    # ======================== 位图对象独立光栅参数槽函数 ========================
+
+    def _on_raster_power_speed_changed(self) -> None:
+        if self._syncing_obj_params:
+            return
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "raster":
+            return
+        self.canvas.set_selected_raster_params(
+            power_permille=self.raster_pwr_spin.value(),
+            speed_mm_s=self.raster_spd_spin.value(),
+            custom_power_speed=True,
+        )
+
+    def _reset_selected_raster_to_material(self) -> None:
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "raster":
+            return
+        p_ras = resolve_process(self.mat_combo.currentText(), "raster_engrave")
+        self.canvas.set_selected_raster_params(
+            power_permille=p_ras.power_permille,
+            speed_mm_s=p_ras.speed_mm_s,
+            custom_power_speed=False,
+            record_undo=True,
+        )
+        self._set_status_msg(f"已将「{sel.name}」光栅功率与速度重置为「{self.mat_combo.currentText()}」推荐值")
+
+    def _on_dot_gain_changed(self, val: int) -> None:
+        if self._syncing_obj_params:
+            return
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "raster":
+            return
+        self.canvas.set_selected_raster_params(
+            dot_gain_pct=int(val),
+            dot_gain_user_edited=True,
+        )
 
     def _on_raster_mode_changed(self) -> None:
         mode = str(self.raster_mode_combo.currentData() or "grayscale_256").lower()
         self.threshold_row_w.setVisible(mode == "threshold")
         self.fm_isotropic_chk.setVisible(is_fm_mode(mode))
         self.am_row_w.setVisible(is_am_mode(mode))
-        # FM/AM 模式下自动推荐 15% Dot-Gain（若用户尚未手动改过）
-        if not self._dot_gain_user_edited:
-            self._syncing_transform = True
-            self.dot_gain_spin.setValue(15 if (is_fm_mode(mode) or is_am_mode(mode)) else 0)
-            self._syncing_transform = False
+        if self._syncing_obj_params:
+            self._update_res_info_label()
+            return
+        sel = self.canvas.selected_object()
+        if sel is not None and sel.kind == "raster":
+            dg = sel.raster_params.dot_gain_pct
+            if not sel.raster_params.dot_gain_user_edited:
+                dg = 15 if (is_fm_mode(mode) or is_am_mode(mode)) else 0
+                self._syncing_obj_params = True
+                self.dot_gain_spin.setValue(dg)
+                self._syncing_obj_params = False
+            self.canvas.set_selected_raster_params(dither_mode=mode, dot_gain_pct=dg)
         self._update_res_info_label()
 
+    def _on_raster_param_changed(self, *_args) -> None:
+        if self._syncing_obj_params:
+            return
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "raster":
+            return
+        self.canvas.set_selected_raster_params(
+            gamma=float(self.gamma_spin.value()),
+            sharpen=float(self.sharpen_spin.value()),
+            threshold=int(self.threshold_spin.value()),
+            fm_isotropic=bool(self.fm_isotropic_chk.isChecked()),
+            am_lpi=float(self.am_lpi_spin.value()),
+            am_angle_deg=float(self.am_angle_spin.value()),
+            preserve_native_res=bool(self.preserve_native_res_chk.isChecked()),
+            island_mode=bool(self.island_mode_chk.isChecked()),
+            island_gap_mm=float(self.island_gap_spin.value()),
+            line_interval_mm=float(self.line_interval_spin.value()),
+            overscan_mm=float(self.overscan_spin.value()),
+            backlash_mm=float(self.backlash_spin.value()),
+            bidirectional=bool(self.raster_scan_dir_combo.currentData()),
+        )
+        self._update_raster_ghost_hint()
+        self._update_res_info_label()
+
+    def _on_scan_axis_changed(self) -> None:
+        if self._syncing_obj_params:
+            self._update_res_info_label()
+            return
+        axis = str(self.raster_scan_axis_combo.currentData() or "x")
+        sel = self.canvas.selected_object()
+        if sel is not None and sel.kind == "raster":
+            self.canvas.set_selected_raster_params(scan_axis=axis)
+        self._update_res_info_label()
+        if self.canvas.has_preset_raster():
+            self.load_bidir_calibration(scan_axis=axis)
+
+    def _on_preset_param_changed(self) -> None:
+        if self._syncing_obj_params:
+            return
+        sel = self.canvas.selected_object()
+        if sel is None or sel.kind != "preset_raster":
+            return
+        self.canvas.set_selected_raster_params(
+            power_permille=self.preset_pwr_spin.value(),
+            speed_mm_s=self.preset_spd_spin.value(),
+            overscan_mm=self.preset_overscan_spin.value(),
+        )
+
+    def _on_preset_axis_changed(self) -> None:
+        if self._syncing_obj_params:
+            return
+        axis = str(self.preset_axis_combo.currentData() or "y")
+        if self.canvas.has_preset_raster():
+            self.load_bidir_calibration(scan_axis=axis)
+
     def _current_preprocess_cfg(self) -> HalftonePreprocessConfig | None:
-        gamma = float(self.gamma_spin.value())
-        dg = float(self.dot_gain_spin.value()) * 0.01
-        sh = float(self.sharpen_spin.value())
-        br = int(self._halftone_brightness)
-        co = float(self._halftone_contrast)
-        mode = str(self.raster_mode_combo.currentData() or "grayscale_256").lower()
-        is_default = (
-            abs(gamma - 1.0) < 1e-4
-            and dg < 1e-4
-            and sh < 1e-4
-            and br == 0
-            and abs(co - 1.0) < 1e-4
-        )
-        if is_default and mode in ("grayscale_256", "grayscale_16", "threshold"):
-            return None
-        return HalftonePreprocessConfig(
-            gamma=gamma,
-            dot_gain=dg,
-            sharpen_amount=sh,
-            brightness=br,
-            contrast=co,
-            white_clip=247,
-        )
+        sel = self.canvas.selected_object()
+        if sel is not None and sel.kind == "raster":
+            return sel.raster_params.to_preprocess_cfg()
+        return None
 
     def _open_halftone_preview(self) -> None:
         src = self.canvas.get_selected_raster_source()
         if src is None:
             QMessageBox.information(self, "暂无位图", "请先导入或选中一张位图，再打开 1:1 网点预览。")
             return
-        _obj, img, eff_w, eff_h = src
+        target_obj, img, eff_w, eff_h = src
+        rp = target_obj.raster_params
         dlg = HalftonePreviewDialog(
             img,
             eff_w,
             eff_h,
-            dither_mode=str(self.raster_mode_combo.currentData() or "grayscale_256"),
-            line_interval_mm=self.line_interval_spin.value(),
-            preserve_native_res=self.preserve_native_res_chk.isChecked(),
-            scan_axis=str(self.raster_scan_axis_combo.currentData() or "x"),
-            preprocess_cfg=self._current_preprocess_cfg() or HalftonePreprocessConfig(),
-            threshold=self.threshold_spin.value(),
-            am_lpi=self.am_lpi_spin.value(),
-            am_angle_deg=self.am_angle_spin.value(),
-            fm_isotropic=self.fm_isotropic_chk.isChecked(),
+            dither_mode=rp.dither_mode,
+            line_interval_mm=rp.line_interval_mm,
+            preserve_native_res=rp.preserve_native_res,
+            scan_axis=rp.scan_axis,
+            preprocess_cfg=rp.to_preprocess_cfg() or HalftonePreprocessConfig(),
+            threshold=rp.threshold,
+            am_lpi=rp.am_lpi,
+            am_angle_deg=rp.am_angle_deg,
+            fm_isotropic=rp.fm_isotropic,
             parent=self,
         )
         if dlg.exec() == HalftonePreviewDialog.Accepted:
             p = dlg.selected_params()
-            self._syncing_transform = True
-            idx = self.raster_mode_combo.findData(p["dither_mode"])
-            if idx >= 0:
-                self.raster_mode_combo.setCurrentIndex(idx)
-            self.line_interval_spin.setValue(p["line_interval_mm"])
-            self.preserve_native_res_chk.setChecked(p["preserve_native_res"])
-            self.fm_isotropic_chk.setChecked(p["fm_isotropic"])
-            self.threshold_spin.setValue(p["threshold"])
-            self.am_lpi_spin.setValue(p["am_lpi"])
-            self.am_angle_spin.setValue(p["am_angle_deg"])
             pre: HalftonePreprocessConfig = p["preprocess_cfg"]
-            self.gamma_spin.setValue(pre.gamma)
-            self.dot_gain_spin.setValue(int(round(pre.dot_gain * 100.0)))
-            self.sharpen_spin.setValue(pre.sharpen_amount)
-            self._halftone_brightness = pre.brightness
-            self._halftone_contrast = pre.contrast
-            self._dot_gain_user_edited = True
-            self._syncing_transform = False
-            self._on_raster_mode_changed()
-            self._set_status_msg(f"已应用 1:1 网点预览参数（模式 {p['dither_mode']}，Dot-Gain {int(round(pre.dot_gain*100))}%，Gamma {pre.gamma:.2f}）")
+            self.canvas._push_undo_snapshot()
+            rp.dither_mode = str(p["dither_mode"])
+            rp.line_interval_mm = float(p["line_interval_mm"])
+            rp.preserve_native_res = bool(p["preserve_native_res"])
+            rp.fm_isotropic = bool(p["fm_isotropic"])
+            rp.threshold = int(p["threshold"])
+            rp.am_lpi = float(p["am_lpi"])
+            rp.am_angle_deg = float(p["am_angle_deg"])
+            rp.gamma = float(pre.gamma)
+            rp.dot_gain_pct = int(round(pre.dot_gain * 100.0))
+            rp.dot_gain_user_edited = True
+            rp.sharpen = float(pre.sharpen_amount)
+            rp.brightness = int(pre.brightness)
+            rp.contrast = float(pre.contrast)
+            self._refresh_object_list()
+            self._set_status_msg(
+                f"已为「{target_obj.name}」应用 1:1 网点参数（模式 {rp.dither_mode}，扩点 {rp.dot_gain_pct}%，γ {rp.gamma:.2f}）"
+            )
 
     def _update_raster_ghost_hint(self) -> None:
         is_bidir = bool(self.raster_scan_dir_combo.currentData())
         zero_backlash = self.backlash_spin.value() < 0.005
         self.raster_ghost_hint.setVisible(is_bidir and zero_backlash)
 
-    def _on_scan_axis_changed(self) -> None:
-        self._update_res_info_label()
-        if self.canvas.has_preset_raster():
-            self.load_bidir_calibration()
-
-    def load_bidir_calibration(self) -> None:
-        axis = self.raster_scan_axis_combo.currentData() or "y"
-        spd = max(10.0, min(100.0, float(self.spd_spin.value())))
-        pwr = max(80, min(1000, int(self.pwr_spin.value())))
+    def load_bidir_calibration(self, *, scan_axis: str | None = None) -> None:
+        sel = self.canvas.selected_object()
+        p_ras = resolve_process(self.mat_combo.currentText(), "raster_engrave")
+        if scan_axis is not None:
+            axis = str(scan_axis)
+        elif sel is not None and sel.kind in ("raster", "preset_raster"):
+            axis = sel.raster_params.scan_axis or "y"
+        else:
+            axis = str(self.raster_scan_axis_combo.currentData() or "y")
+        if sel is not None and sel.kind in ("raster", "preset_raster"):
+            spd = max(10.0, min(100.0, float(sel.raster_params.speed_mm_s)))
+            pwr = max(80, min(p_ras.p_cap_permille, int(sel.raster_params.power_permille)))
+            overscan = float(sel.raster_params.overscan_mm)
+        else:
+            spd = max(10.0, min(100.0, float(p_ras.speed_mm_s)))
+            pwr = max(80, min(p_ras.p_cap_permille, int(p_ras.power_permille)))
+            overscan = 6.0
         rows, cfg, labels = generate_bidir_calibration_pattern(
             origin_x_mm=25.0,
             origin_y_mm=25.0,
             scan_axis=axis,
             speed_mm_s=spd,
             power_permille=pwr,
-            overscan_mm=self.overscan_spin.value(),
+            overscan_mm=overscan,
         )
         self.design_name = f"双向对齐标尺_{str(axis).upper()}扫_{spd:g}mms"
         self.canvas.set_preset_raster(rows, cfg, label_paths=labels, name=self.design_name)
@@ -1728,112 +2550,89 @@ class PcMainWindow(QMainWindow):
             f"已生成测试网格（{mat}）：左→右功率 {p_str}‰ ｜ 上→下速度 {s_str} mm/s（右上最慢最强，左下最快最弱）"
         )
 
-    # ======================== 切片打包与局域网下发 ========================
+    # ======================== 切片打包与局域网下发（全分对象独立参数） ========================
 
     def _build_current_layers(self) -> list[SliceLayerSpec]:
         obj_groups = self.canvas.get_vector_object_paths()
-        ctype = self.content_combo.currentData() or "vector_engrave"
         is_preset = self.canvas.has_preset_raster()
+        g_scale = self.global_power_scale_spin.value() / 100.0
+        has_g_scale = abs(g_scale - 1.0) >= 1e-3
+
+        # 按生效工艺与参数分组归并，相同切割工艺的多个对象（如内孔小圆 + 外框矩形）自动合并启用内孔优先与 TSP
+        typed_groups: dict[tuple, list] = {}
+        for obj, paths in obj_groups:
+            if obj.kind == "preset_raster":
+                key = ("vector_engrave", None, None, None, 1, 0.0)
+                typed_groups.setdefault(key, []).extend(paths)
+                continue
+
+            ctype = obj.process_type or (paths[0].content_type if paths else "vector_engrave")
+            if ctype not in CONTENT_TYPES or ctype == "raster_engrave":
+                ctype = "vector_engrave"
+
+            if obj.custom_process or abs(float(obj.power_scale) - 1.0) >= 1e-3 or has_g_scale:
+                ep = self._effective_vector_params(obj, apply_global_scale=True)
+                key = (
+                    ep["content_type"],
+                    ep["power"],
+                    ep["speed"],
+                    ep["min_power"],
+                    1 if is_preset else ep["passes"],
+                    0.0 if is_preset else ep["z_step"],
+                )
+            else:
+                key = (
+                    ctype,
+                    None,
+                    None,
+                    None,
+                    1 if is_preset else None,
+                    0.0 if is_preset else None,
+                )
+            typed_groups.setdefault(key, []).extend(paths)
 
         specs: list[SliceLayerSpec] = []
-        # 1. 带对象级工艺配置的基础图形 / 手绘对象：按生效工艺与参数分组，
-        #    相同切割工艺的多个图形（如内孔小圆 + 外框矩形）归并至同一图层以启用跨对象内孔优先与 TSP 优化
-        typed_groups: dict[tuple, list] = {}
-        legacy_by_key: dict[tuple[str, float], list] = {}
-
-        for obj, paths in obj_groups:
-            if obj.process_type in CONTENT_TYPES:
-                if obj.custom_process:
-                    key = (
-                        obj.process_type,
-                        obj.power_permille,
-                        obj.speed_mm_s,
-                        obj.min_power_permille,
-                        obj.passes,
-                        obj.z_step_mm,
-                    )
-                else:
-                    key = (obj.process_type, None, None, None, None, None)
-                typed_groups.setdefault(key, []).extend(paths)
-            else:
-                pscale = round(max(0.1, min(1.0, float(obj.power_scale))), 3)
-                for vp in paths:
-                    legacy_by_key.setdefault((vp.layer_id, pscale), []).append(vp)
-
         for idx, (key, plist) in enumerate(typed_groups.items()):
             eff_type, pwr_ov, spd_ov, min_ov, pass_ov, zstep_ov = key
             specs.append(
                 SliceLayerSpec(
-                    layer_id=f"draw_{eff_type}_{idx}",
+                    layer_id=f"obj_{eff_type}_{idx}",
                     content_type=eff_type,
                     paths=plist,
                     power_override=pwr_ov,
                     speed_override=spd_ov,
                     min_power_override=min_ov,
-                    passes_override=1 if is_preset else pass_ov,
-                    z_step_override=0.0 if is_preset else zstep_ov,
-                )
-            )
-
-        # 2. 传统导入的 SVG / G-code / 测试网格 / 双向对齐标尺 / 45°排线与先勾线后上色层（未设对象独立工艺）：
-        #    实时跟随主界面全局功率/速度（排线层自动乘以 power_scale 防交叉过烧，绝不再被旧弹窗功率锁死）
-        for (lid, pscale), plist in legacy_by_key.items():
-            if all(p.is_raster for p in plist):
-                eff_type = "raster_engrave"
-            elif ctype == "raster_engrave" and plist[0].content_type in CONTENT_TYPES:
-                # 混合排版（光栅+矢量勾线/排线）时，保留矢量路径自身的雕刻内容类型
-                eff_type = plist[0].content_type
-            elif plist[0].content_type == "fill_engrave":
-                eff_type = "fill_engrave"
-            else:
-                eff_type = ctype
-            scaled_pwr = (
-                self.pwr_spin.value()
-                if abs(pscale - 1.0) < 1e-3
-                else max(1, int(round(self.pwr_spin.value() * pscale)))
-            )
-            specs.append(
-                SliceLayerSpec(
-                    layer_id=lid,
-                    content_type=eff_type,
-                    paths=plist,
-                    power_override=scaled_pwr,
-                    speed_override=self.spd_spin.value(),
-                    min_power_override=self.min_pwr_spin.value(),
-                    passes_override=1 if is_preset else self.passes_spin.value(),
-                    z_step_override=0.0 if is_preset else self.z_step_spin.value(),
+                    passes_override=pass_ov,
+                    z_step_override=zstep_ov,
                 )
             )
         return specs
 
     def _build_z_policy(self) -> dict:
         mode = self.z_mode_combo.currentData() or "auto_probe"
+        max_z_step = 0.0
+        for obj in self.canvas.objects:
+            if obj.visible and obj.kind == "vector":
+                ep = self._effective_vector_params(obj, apply_global_scale=False)
+                if ep["passes"] > 1:
+                    max_z_step = max(max_z_step, float(ep["z_step"]))
         return {
             "mode": mode,
             "thickness_mm": round(self.thick_spin.value(), 2),
-            "z_step_mm": round(self.z_step_spin.value(), 2),
+            "z_step_mm": round(max_z_step, 2),
         }
 
     def _build_current_raster(self) -> tuple[list, dict]:
         if not self.canvas.has_raster_image():
             return [], {}
+        p_ras = resolve_process(self.mat_combo.currentText(), "raster_engrave")
+        g_scale = self.global_power_scale_spin.value() / 100.0
         return self.canvas.get_transformed_raster_rows(
-            line_interval_mm=self.line_interval_spin.value(),
-            dither_mode=self.raster_mode_combo.currentData() or "grayscale_256",
-            overscan_mm=self.overscan_spin.value(),
-            backlash_mm=self.backlash_spin.value(),
-            power_permille=self.pwr_spin.value(),
-            speed_mm_s=self.spd_spin.value(),
-            bidirectional=bool(self.raster_scan_dir_combo.currentData()),
-            scan_axis=self.raster_scan_axis_combo.currentData() or "x",
-            preserve_native_res=self.preserve_native_res_chk.isChecked(),
-            threshold=self.threshold_spin.value(),
-            preprocess_cfg=self._current_preprocess_cfg(),
-            am_lpi=self.am_lpi_spin.value(),
-            am_angle_deg=self.am_angle_spin.value(),
-            fm_isotropic=self.fm_isotropic_chk.isChecked(),
-            island_mode=self.island_mode_chk.isChecked(),
-            island_gap_mm=self.island_gap_spin.value(),
+            power_permille=p_ras.power_permille,
+            speed_mm_s=p_ras.speed_mm_s,
+            use_object_params=True,
+            global_power_scale=g_scale,
+            p_cap_permille=p_ras.p_cap_permille,
         )
 
     def _export_local_mtjob(self) -> None:

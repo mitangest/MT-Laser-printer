@@ -21,7 +21,14 @@ from PySide6.QtWidgets import (
 )
 
 from pc_client import ensure_shared_mt_job
-from pc_client.slicer.raster_slicer import crop_pil_image, normalize_crop_box, slice_composite_raster_items
+from pc_client.slicer.halftone import HalftonePreprocessConfig
+from pc_client.slicer.material_presets import resolve_process
+from pc_client.slicer.raster_slicer import (
+    crop_pil_image,
+    normalize_crop_box,
+    slice_composite_raster_items,
+    slice_multi_param_raster_items,
+)
 from pc_client.slicer.shapes import (
     build_freehand_path,
     constrain_line_endpoint,
@@ -103,6 +110,81 @@ def _clone_vector_path(vp: VectorPath) -> VectorPath:
 
 
 @dataclass
+class RasterObjectParams:
+    """单个位图（或校准标尺）对象的独立硬件光栅与加网打印参数。"""
+
+    power_permille: int = 550
+    speed_mm_s: float = 30.0
+    dither_mode: str = "grayscale_256"
+    line_interval_mm: float = 0.15
+    overscan_mm: float = 6.0
+    backlash_mm: float = 0.0
+    scan_axis: str = "x"
+    bidirectional: bool = False
+    preserve_native_res: bool = True
+    threshold: int = 128
+    gamma: float = 1.0
+    dot_gain_pct: int = 0
+    dot_gain_user_edited: bool = False
+    sharpen: float = 0.0
+    brightness: int = 0
+    contrast: float = 1.0
+    am_lpi: float = 45.0
+    am_angle_deg: float = 45.0
+    fm_isotropic: bool = True
+    island_mode: bool = False
+    island_gap_mm: float = 6.0
+    custom_power_speed: bool = False
+
+    def clone(self) -> RasterObjectParams:
+        return RasterObjectParams(
+            power_permille=self.power_permille,
+            speed_mm_s=self.speed_mm_s,
+            dither_mode=self.dither_mode,
+            line_interval_mm=self.line_interval_mm,
+            overscan_mm=self.overscan_mm,
+            backlash_mm=self.backlash_mm,
+            scan_axis=self.scan_axis,
+            bidirectional=self.bidirectional,
+            preserve_native_res=self.preserve_native_res,
+            threshold=self.threshold,
+            gamma=self.gamma,
+            dot_gain_pct=self.dot_gain_pct,
+            dot_gain_user_edited=self.dot_gain_user_edited,
+            sharpen=self.sharpen,
+            brightness=self.brightness,
+            contrast=self.contrast,
+            am_lpi=self.am_lpi,
+            am_angle_deg=self.am_angle_deg,
+            fm_isotropic=self.fm_isotropic,
+            island_mode=self.island_mode,
+            island_gap_mm=self.island_gap_mm,
+            custom_power_speed=self.custom_power_speed,
+        )
+
+    def to_preprocess_cfg(self, mode: str | None = None) -> HalftonePreprocessConfig | None:
+        m = str(mode or self.dither_mode or "grayscale_256").strip().lower()
+        dg = float(self.dot_gain_pct) * 0.01
+        is_default = (
+            abs(float(self.gamma) - 1.0) < 1e-4
+            and dg < 1e-4
+            and float(self.sharpen) < 1e-4
+            and int(self.brightness) == 0
+            and abs(float(self.contrast) - 1.0) < 1e-4
+        )
+        if is_default and m in ("grayscale_256", "grayscale_16", "threshold"):
+            return None
+        return HalftonePreprocessConfig(
+            gamma=float(self.gamma),
+            dot_gain=dg,
+            sharpen_amount=float(self.sharpen),
+            brightness=int(self.brightness),
+            contrast=float(self.contrast),
+            white_clip=247,
+        )
+
+
+@dataclass
 class CanvasObject:
     """画布上单个独立可排版对象（位图 / 矢量图形 / 手绘草图 / 预设校准标尺）。"""
 
@@ -124,7 +206,12 @@ class CanvasObject:
     raw_paths: list[VectorPath] = field(default_factory=list)
     preset_rows: list = field(default_factory=list)
     preset_cfg: dict = field(default_factory=dict)
-    # 矢量/手绘对象级工艺与几何元数据（process_type=None 表示沿用右侧全局工艺设置）
+    # 组合分组元数据（同组对象在画布中整体同步拖动/缩放/旋转，右侧支持逐子层单独调参）
+    group_id: str | None = None
+    group_name: str = ""
+    # 位图对象级独立光栅/加网打印参数
+    raster_params: RasterObjectParams = field(default_factory=RasterObjectParams)
+    # 矢量/手绘对象级工艺与几何元数据
     process_type: str | None = None
     custom_process: bool = False
     power_permille: int | None = None
@@ -132,7 +219,7 @@ class CanvasObject:
     min_power_permille: int | None = None
     passes: int | None = None
     z_step_mm: float | None = None
-    power_scale: float = 1.0  # 跟随全局工艺时的相对功率系数（如 45° 排线上色默认 0.75~0.80，主界面改功率实时联动）
+    power_scale: float = 1.0  # 相对料板默认功率的比例系数（如 45° 排线上色默认 0.70~0.80）
     shape_kind: str = ""
     corner_radius_mm: float = 0.0
 
@@ -157,6 +244,9 @@ class CanvasObject:
             raw_paths=[_clone_vector_path(vp) for vp in self.raw_paths],
             preset_rows=list(self.preset_rows),
             preset_cfg=dict(self.preset_cfg),
+            group_id=self.group_id,
+            group_name=self.group_name,
+            raster_params=self.raster_params.clone(),
             process_type=self.process_type,
             custom_process=self.custom_process,
             power_permille=self.power_permille,
@@ -242,6 +332,8 @@ class WorkspaceCanvas(QGraphicsView):
 
         self.objects: list[CanvasObject] = []
         self.selected_id: str | None = None
+        self.selected_group_id: str | None = None
+        self.default_material_name: str = "3mm 椴木板"
         self.crop_mode: bool = False
         self.fence_edit_mode: bool = False
         self.fence_edit_kind: str = "rect"  # "rect" | "polygon"
@@ -258,10 +350,10 @@ class WorkspaceCanvas(QGraphicsView):
         self._shape_seq: int = 0
 
         # 撤销 / 重做历史栈（最多保存 50 步快照）
-        self._undo_stack: list[tuple[list[CanvasObject], str | None, str | None]] = []
-        self._redo_stack: list[tuple[list[CanvasObject], str | None, str | None]] = []
+        self._undo_stack: list[tuple[list[CanvasObject], str | None, str | None, str | None]] = []
+        self._redo_stack: list[tuple[list[CanvasObject], str | None, str | None, str | None]] = []
         self._max_history: int = 50
-        self._pending_drag_undo: tuple[list[CanvasObject], str | None, str | None] | None = None
+        self._pending_drag_undo: tuple[list[CanvasObject], str | None, str | None, str | None] | None = None
         self._drag_mutated: bool = False
 
         # 实时绘制草稿预览图元（独立于主场景重绘，确保手绘高频采样丝滑不卡顿）
@@ -273,7 +365,7 @@ class WorkspaceCanvas(QGraphicsView):
         self._drawing_active: bool = False
         self._erasing_active: bool = False
         self._erase_mutated: bool = False
-        self._erase_undo_snapshot: tuple[list[CanvasObject], str | None, str | None] | None = None
+        self._erase_undo_snapshot: tuple[list[CanvasObject], str | None, str | None, str | None] | None = None
 
         # 平板双指手势状态
         self._touch_two_finger: bool = False
@@ -302,7 +394,26 @@ class WorkspaceCanvas(QGraphicsView):
         self._draw_bed()
         self.fit_bed()
 
-    # ======================== 兼容旧属性与对象访问器 ========================
+    # ======================== 兼容旧属性、组合查询与对象访问器 ========================
+
+    def set_default_material(self, material_name: str) -> None:
+        if material_name:
+            self.default_material_name = str(material_name)
+
+    def _make_default_raster_params(self) -> RasterObjectParams:
+        proc = resolve_process(self.default_material_name, "raster_engrave")
+        return RasterObjectParams(
+            power_permille=proc.power_permille,
+            speed_mm_s=proc.speed_mm_s,
+        )
+
+    def get_object(self, obj_id: str | None) -> CanvasObject | None:
+        if not obj_id:
+            return None
+        for obj in self.objects:
+            if obj.obj_id == obj_id:
+                return obj
+        return None
 
     def selected_object(self) -> CanvasObject | None:
         if self.selected_id:
@@ -310,6 +421,187 @@ class WorkspaceCanvas(QGraphicsView):
                 if obj.obj_id == self.selected_id:
                     return obj
         return self.objects[-1] if self.objects else None
+
+    def get_group_members(self, group_id: str | None) -> list[CanvasObject]:
+        if not group_id:
+            return []
+        return [o for o in self.objects if o.group_id == group_id]
+
+    def is_grouped(self, obj: CanvasObject | None) -> bool:
+        if obj is None or not obj.group_id:
+            return False
+        return len(self.get_group_members(obj.group_id)) >= 2
+
+    def get_active_group_id(self) -> str | None:
+        if self.selected_group_id and len(self.get_group_members(self.selected_group_id)) >= 2:
+            return self.selected_group_id
+        sel = self.selected_object()
+        if sel is not None and self.is_grouped(sel):
+            return sel.group_id
+        return None
+
+    def group_bounds_mm(self, group_id: str) -> tuple[float, float, float, float] | None:
+        members = [m for m in self.get_group_members(group_id) if m.visible]
+        if not members:
+            members = self.get_group_members(group_id)
+        if not members:
+            return None
+        b_list = [m.bounds_mm() for m in members]
+        return (
+            min(b[0] for b in b_list),
+            min(b[1] for b in b_list),
+            max(b[2] for b in b_list),
+            max(b[3] for b in b_list),
+        )
+
+    def get_active_transform_members(self, obj: CanvasObject | None = None) -> list[CanvasObject]:
+        """返回参与当前平移/缩放/旋转的对象集合（属于组合且未裁剪时自动联动整组）。"""
+        target = self.selected_object() if obj is None else obj
+        if target is None:
+            return []
+        if self.crop_mode and target.kind == "raster":
+            return [target]
+        if target.group_id:
+            members = self.get_group_members(target.group_id)
+            if len(members) >= 2:
+                return members
+        return [target]
+
+    def active_selection_bounds_mm(self) -> tuple[float, float, float, float] | None:
+        members = self.get_active_transform_members()
+        if not members:
+            return None
+        b_list = [m.bounds_mm() for m in members]
+        return (
+            min(b[0] for b in b_list),
+            min(b[1] for b in b_list),
+            max(b[2] for b in b_list),
+            max(b[3] for b in b_list),
+        )
+
+    def _cleanup_singleton_groups(self) -> None:
+        counts: dict[str, int] = {}
+        for o in self.objects:
+            if o.group_id:
+                counts[o.group_id] = counts.get(o.group_id, 0) + 1
+        for o in self.objects:
+            if o.group_id and counts.get(o.group_id, 0) < 2:
+                o.group_id = None
+                o.group_name = ""
+        if self.selected_group_id and counts.get(self.selected_group_id, 0) < 2:
+            self.selected_group_id = None
+
+    @staticmethod
+    def _clean_group_base_name(raw_name: str) -> str:
+        s = str(raw_name or "组合").strip()
+        for suffix in (
+            "_阴影底图",
+            "_主墨线层",
+            "_主墨线",
+            "_45°上色排线",
+            "_45°排线",
+            "_轮廓矢量",
+            "_单线矢量",
+            "_副本",
+        ):
+            if s.endswith(suffix) and len(s) > len(suffix):
+                s = s[: -len(suffix)]
+        return s or "组合"
+
+    def group_objects(
+        self,
+        obj_ids: Sequence[str],
+        name: str | None = None,
+        *,
+        record_undo: bool = True,
+        select_group: bool = True,
+    ) -> str | None:
+        """将多个不同打印方式的对象组合为一个整体（拖动/缩放/旋转严格同步，支持子层独立调参）。"""
+        id_set = {str(oid) for oid in obj_ids if oid}
+        if not id_set:
+            return None
+        # 若选中对象已属于某个组合，自动把该组合其余成员一并纳入合并
+        expanded_gids = {o.group_id for o in self.objects if o.obj_id in id_set and o.group_id}
+        members = [
+            o
+            for o in self.objects
+            if o.kind != "preset_raster" and (o.obj_id in id_set or (o.group_id and o.group_id in expanded_gids))
+        ]
+        if len(members) < 2:
+            return None
+
+        if record_undo:
+            self._push_undo_snapshot()
+
+        gid = uuid.uuid4().hex[:8]
+        gname = str(name or "").strip() or self._clean_group_base_name(members[0].name)
+        member_ids = {m.obj_id for m in members}
+        first_idx = next(i for i, o in enumerate(self.objects) if o.obj_id in member_ids)
+        others = [o for o in self.objects if o.obj_id not in member_ids]
+        for m in members:
+            m.group_id = gid
+            m.group_name = gname
+        # 将同组成员在顺序列表中相邻聚拢，保持位图在下、矢量在上的清晰层级
+        insert_at = min(first_idx, len(others))
+        self.objects = others[:insert_at] + members + others[insert_at:]
+        self._cleanup_singleton_groups()
+
+        self.crop_mode = False
+        self.selected_id = members[0].obj_id
+        self.selected_group_id = gid if select_group else None
+        self.objectsChanged.emit()
+        self.selectionChanged.emit(self.selected_object())
+        self.rebuild_and_validate()
+        return gid
+
+    def ungroup_objects(self, group_id: str | None = None, *, record_undo: bool = True) -> bool:
+        """解散组合，恢复组内各对象独立拖动与编辑（坐标与参数原样保留）。"""
+        gid = group_id or self.get_active_group_id()
+        if not gid:
+            return False
+        members = self.get_group_members(gid)
+        if not members:
+            return False
+        if record_undo:
+            self._push_undo_snapshot()
+        for m in members:
+            m.group_id = None
+            m.group_name = ""
+        if self.selected_group_id == gid:
+            self.selected_group_id = None
+        if self.selected_id is None and members:
+            self.selected_id = members[0].obj_id
+        self.objectsChanged.emit()
+        self.selectionChanged.emit(self.selected_object())
+        self.rebuild_and_validate()
+        return True
+
+    def rename_group(self, group_id: str, new_name: str, *, record_undo: bool = True) -> bool:
+        members = self.get_group_members(group_id)
+        cleaned = str(new_name or "").strip()
+        if not members or not cleaned:
+            return False
+        if record_undo:
+            self._push_undo_snapshot()
+        for m in members:
+            m.group_name = cleaned
+        self.objectsChanged.emit()
+        return True
+
+    def select_group(self, group_id: str | None) -> list[CanvasObject]:
+        """选中组合整体节点（右侧切至组合概览，画布显示组合整体 8 手柄）。"""
+        members = self.get_group_members(group_id)
+        if len(members) < 2:
+            self.selected_group_id = None
+            self.selectionChanged.emit(self.selected_object())
+            self.rebuild_and_validate()
+            return []
+        self.selected_group_id = group_id
+        self.selected_id = members[0].obj_id
+        self.crop_mode = False
+        self.selectionChanged.emit(members[0])
+        self.rebuild_and_validate()
+        return members
 
     @property
     def raw_paths(self) -> list[VectorPath]:
@@ -428,13 +720,20 @@ class WorkspaceCanvas(QGraphicsView):
 
     # ======================== 撤销 / 重做快照与绘图工具控制 ========================
 
-    def _capture_snapshot(self) -> tuple[list[CanvasObject], str | None, str | None]:
-        return ([o.clone(copy_image=False) for o in self.objects], self.selected_id, self._active_sketch_id)
+    def _capture_snapshot(self) -> tuple[list[CanvasObject], str | None, str | None, str | None]:
+        return (
+            [o.clone(copy_image=False) for o in self.objects],
+            self.selected_id,
+            self._active_sketch_id,
+            self.selected_group_id,
+        )
 
     def _emit_history_state(self) -> None:
         self.historyChanged.emit(bool(self._undo_stack), bool(self._redo_stack))
 
-    def _push_undo_snapshot(self, snap: tuple[list[CanvasObject], str | None, str | None] | None = None) -> None:
+    def _push_undo_snapshot(
+        self, snap: tuple[list[CanvasObject], str | None, str | None, str | None] | None = None
+    ) -> None:
         entry = self._capture_snapshot() if snap is None else snap
         self._undo_stack.append(entry)
         if len(self._undo_stack) > self._max_history:
@@ -449,15 +748,16 @@ class WorkspaceCanvas(QGraphicsView):
         return bool(self._redo_stack)
 
     def undo(self) -> bool:
-        """撤销最近一次画布对象/绘图/变换操作。"""
+        """撤销最近一次画布对象/绘图/组合/变换操作。"""
         if not self._undo_stack:
             return False
         self._clear_draft_preview()
         self._redo_stack.append(self._capture_snapshot())
-        objs, sel_id, sketch_id = self._undo_stack.pop()
+        objs, sel_id, sketch_id, grp_id = self._undo_stack.pop()
         self.objects = [o.clone(copy_image=False) for o in objs]
         self.selected_id = sel_id
         self._active_sketch_id = sketch_id
+        self.selected_group_id = grp_id
         self.crop_mode = False
         self._emit_history_state()
         self.objectsChanged.emit()
@@ -471,10 +771,11 @@ class WorkspaceCanvas(QGraphicsView):
             return False
         self._clear_draft_preview()
         self._undo_stack.append(self._capture_snapshot())
-        objs, sel_id, sketch_id = self._redo_stack.pop()
+        objs, sel_id, sketch_id, grp_id = self._redo_stack.pop()
         self.objects = [o.clone(copy_image=False) for o in objs]
         self.selected_id = sel_id
         self._active_sketch_id = sketch_id
+        self.selected_group_id = grp_id
         self.crop_mode = False
         self._emit_history_state()
         self.objectsChanged.emit()
@@ -816,10 +1117,12 @@ class WorkspaceCanvas(QGraphicsView):
             if len(world_paths) <= 1:
                 removed_id = obj.obj_id
                 self.objects.pop(idx)
+                self._cleanup_singleton_groups()
                 if self._active_sketch_id == removed_id:
                     self._active_sketch_id = None
                 if self.selected_id == removed_id:
                     self.selected_id = self.objects[-1].obj_id if self.objects else None
+                    self.selected_group_id = None
             else:
                 remain = [wp for i, wp in enumerate(world_paths) if i != hit_sub]
                 xs = [pt[0] for p in remain for pt in p.points]
@@ -882,6 +1185,30 @@ class WorkspaceCanvas(QGraphicsView):
         self.selectionChanged.emit(sel)
         self.rebuild_and_validate()
         return True
+
+    def set_selected_raster_params(
+        self,
+        *,
+        record_undo: bool = False,
+        **kwargs,
+    ) -> bool:
+        """更新当前选中位图（或校准标尺）对象的独立硬件光栅与加网打印参数。"""
+        sel = self.selected_object()
+        if sel is None or sel.kind not in ("raster", "preset_raster"):
+            return False
+        if record_undo:
+            self._push_undo_snapshot()
+        rp = sel.raster_params
+        changed = False
+        for key, val in kwargs.items():
+            if not hasattr(rp, key):
+                continue
+            if getattr(rp, key) != val:
+                setattr(rp, key, val)
+                changed = True
+        if changed:
+            self.objectsChanged.emit()
+        return changed
 
     def set_selected_corner_radius(self, radius_mm: float) -> bool:
         """实时调整选中矩形/圆角矩形的圆角半径（保持台面外框尺寸与旋转角度）。"""
@@ -963,6 +1290,8 @@ class WorkspaceCanvas(QGraphicsView):
                 base_w_mm=w_mm,
                 base_h_mm=h_mm,
                 raw_paths=norm,
+                group_id=sel.group_id,
+                group_name=sel.group_name,
                 process_type=sel.process_type,
                 custom_process=sel.custom_process,
                 power_permille=sel.power_permille,
@@ -1166,9 +1495,17 @@ class WorkspaceCanvas(QGraphicsView):
         auto_select: bool = True,
         *,
         process_type: str | None = None,
+        custom_process: bool = False,
+        power_permille: int | None = None,
+        speed_mm_s: float | None = None,
+        min_power_permille: int | None = None,
+        passes: int | None = None,
+        z_step_mm: float | None = None,
         power_scale: float = 1.0,
         shape_kind: str = "",
         corner_radius_mm: float = 0.0,
+        group_id: str | None = None,
+        group_name: str = "",
         record_undo: bool = True,
     ) -> CanvasObject | None:
         if not paths:
@@ -1187,9 +1524,14 @@ class WorkspaceCanvas(QGraphicsView):
             norm, w_mm, h_mm = self._normalize_vector_paths(paths)
             ox, oy = min_x, min_y
 
-        if process_type in ("vector_engrave", "fill_engrave", "score_halfcut", "through_cut"):
+        eff_ptype = process_type
+        if eff_ptype is None:
+            first_ct = norm[0].content_type if norm else "vector_engrave"
+            eff_ptype = first_ct if first_ct in ("vector_engrave", "fill_engrave", "score_halfcut", "through_cut") else "vector_engrave"
+
+        if eff_ptype in ("vector_engrave", "fill_engrave", "score_halfcut", "through_cut"):
             for vp in norm:
-                vp.content_type = process_type
+                vp.content_type = eff_ptype
 
         obj = CanvasObject(
             obj_id=uuid.uuid4().hex[:8],
@@ -1200,7 +1542,15 @@ class WorkspaceCanvas(QGraphicsView):
             base_w_mm=w_mm,
             base_h_mm=h_mm,
             raw_paths=norm,
-            process_type=process_type,
+            group_id=group_id,
+            group_name=str(group_name or ""),
+            process_type=eff_ptype,
+            custom_process=bool(custom_process),
+            power_permille=(None if power_permille is None else max(0, min(1000, int(power_permille)))),
+            speed_mm_s=(None if speed_mm_s is None else max(0.5, min(100.0, float(speed_mm_s)))),
+            min_power_permille=(None if min_power_permille is None else max(0, min(1000, int(min_power_permille)))),
+            passes=(None if passes is None else max(1, min(50, int(passes)))),
+            z_step_mm=(None if z_step_mm is None else max(0.0, min(10.0, float(z_step_mm)))),
             power_scale=max(0.1, min(1.0, float(power_scale))),
             shape_kind=str(shape_kind or ""),
             corner_radius_mm=float(corner_radius_mm),
@@ -1208,6 +1558,7 @@ class WorkspaceCanvas(QGraphicsView):
         self.objects.append(obj)
         if auto_select:
             self.selected_id = obj.obj_id
+            self.selected_group_id = None
             self.crop_mode = False
         self.objectsChanged.emit()
         self.selectionChanged.emit(self.selected_object())
@@ -1264,10 +1615,12 @@ class WorkspaceCanvas(QGraphicsView):
             base_w_mm=w_mm,
             base_h_mm=h_mm,
             raw_image=img,
+            raster_params=self._make_default_raster_params(),
         )
         self.objects.append(obj)
         if auto_select:
             self.selected_id = obj.obj_id
+            self.selected_group_id = None
             self.crop_mode = False
         self.objectsChanged.emit()
         self.selectionChanged.emit(self.selected_object())
@@ -1359,6 +1712,16 @@ class WorkspaceCanvas(QGraphicsView):
         w_mm = max(1.0, max_x - min_x)
         h_mm = max(1.0, max_y - min_y)
         ox, oy = self._default_place_xy(w_mm, h_mm, stagger_idx=0)
+        preset_rp = self._make_default_raster_params()
+        if raster_cfg:
+            if "max_permille" in raster_cfg:
+                preset_rp.power_permille = max(60, min(1000, int(raster_cfg["max_permille"])))
+            if "rpm" in raster_cfg:
+                preset_rp.speed_mm_s = round(max(10.0, min(100.0, float(raster_cfg["rpm"]) * 40.0 / 60.0)), 1)
+            if "overscan_mm" in raster_cfg:
+                preset_rp.overscan_mm = float(raster_cfg["overscan_mm"])
+            if "scan_axis" in raster_cfg:
+                preset_rp.scan_axis = str(raster_cfg["scan_axis"])
         obj = CanvasObject(
             obj_id=uuid.uuid4().hex[:8],
             name=name,
@@ -1370,9 +1733,11 @@ class WorkspaceCanvas(QGraphicsView):
             raw_paths=labels,
             preset_rows=norm_rows,
             preset_cfg=dict(raster_cfg or {}),
+            raster_params=preset_rp,
         )
         self.objects.append(obj)
         self.selected_id = obj.obj_id
+        self.selected_group_id = None
         self.objectsChanged.emit()
         self.selectionChanged.emit(obj)
         self.rebuild_and_validate()
@@ -1385,13 +1750,24 @@ class WorkspaceCanvas(QGraphicsView):
         name: str = "矢量化线稿",
         replace_ref: bool = False,
         process_type: str | None = None,
+        custom_process: bool = False,
+        power_permille: int | None = None,
+        speed_mm_s: float | None = None,
+        min_power_permille: int | None = None,
+        passes: int | None = None,
+        z_step_mm: float | None = None,
         power_scale: float = 1.0,
         clear_per_path_overrides: bool = False,
+        auto_group: bool = False,
+        group_id: str | None = None,
+        group_name: str | None = None,
+        select_group: bool = False,
+        record_undo: bool = True,
     ) -> CanvasObject | None:
         """将局部坐标 `[0..eff_w, 0..eff_h]` 的矢量路径与参照位图 `ref_obj` 原位精准对齐添加到画布。
 
         `replace_ref=True` 时原位替换参照位图；`False` 时保留原图并在其上方叠加为线稿层。
-        `clear_per_path_overrides=True` 时清除每条路径上写死的功率/速度，使主界面调参或对象工艺实时生效。
+        `auto_group=True`（或传入 `group_id`）时自动将同图生成的多个打印层组合为一个整体，便于整体拖动与分对象调参。
         """
         if not local_paths:
             return None
@@ -1414,16 +1790,47 @@ class WorkspaceCanvas(QGraphicsView):
         if not shifted:
             return None
 
+        if record_undo:
+            self._push_undo_snapshot()
+
+        eff_gid = group_id
+        eff_gname = str(group_name or "").strip()
+        if not replace_ref and auto_group:
+            if ref_obj.group_id:
+                eff_gid = ref_obj.group_id
+                eff_gname = eff_gname or ref_obj.group_name or self._clean_group_base_name(ref_obj.name)
+            else:
+                eff_gid = eff_gid or uuid.uuid4().hex[:8]
+                eff_gname = eff_gname or self._clean_group_base_name(ref_obj.name)
+                ref_obj.group_id = eff_gid
+                ref_obj.group_name = eff_gname
+        elif eff_gid and not eff_gname:
+            eff_gname = self._clean_group_base_name(ref_obj.name)
+
         if replace_ref:
             self.objects = [o for o in self.objects if o.obj_id != ref_obj.obj_id]
-        return self.add_design_paths(
+        created = self.add_design_paths(
             shifted,
             name=name,
             reset_transform=False,
             auto_select=True,
             process_type=process_type,
+            custom_process=custom_process,
+            power_permille=power_permille,
+            speed_mm_s=speed_mm_s,
+            min_power_permille=min_power_permille,
+            passes=passes,
+            z_step_mm=z_step_mm,
             power_scale=power_scale,
+            group_id=eff_gid,
+            group_name=eff_gname,
+            record_undo=False,
         )
+        if created is not None and eff_gid and select_group and len(self.get_group_members(eff_gid)) >= 2:
+            self.selected_group_id = eff_gid
+            self.selectionChanged.emit(created)
+            self.rebuild_and_validate()
+        return created
 
     def update_raster_object_image(
         self,
@@ -1448,16 +1855,44 @@ class WorkspaceCanvas(QGraphicsView):
         self.objectsChanged.emit()
         self.rebuild_and_validate()
 
-    def select_object(self, obj_id: str | None) -> CanvasObject | None:
+    def select_object(self, obj_id: str | None, *, focus_group: bool = False) -> CanvasObject | None:
         self.selected_id = obj_id
         sel = self.selected_object()
+        if focus_group and sel is not None and self.is_grouped(sel):
+            self.selected_group_id = sel.group_id
+        else:
+            self.selected_group_id = None
         if self.crop_mode and (sel is None or sel.kind != "raster"):
             self.crop_mode = False
         self.selectionChanged.emit(sel)
         self.rebuild_and_validate()
         return sel
 
+    def remove_selected_group(self) -> bool:
+        """删除当前选中组合（若未分组则删除当前单个对象）。"""
+        gid = self.get_active_group_id()
+        if not gid:
+            return self.remove_selected_object()
+        members = self.get_group_members(gid)
+        if not members:
+            return False
+        self._push_undo_snapshot()
+        rem_ids = {m.obj_id for m in members}
+        if self._active_sketch_id in rem_ids:
+            self._active_sketch_id = None
+        self.objects = [o for o in self.objects if o.obj_id not in rem_ids]
+        self.selected_group_id = None
+        self.selected_id = self.objects[-1].obj_id if self.objects else None
+        self.crop_mode = False
+        self._cleanup_singleton_groups()
+        self.objectsChanged.emit()
+        self.selectionChanged.emit(self.selected_object())
+        self.rebuild_and_validate()
+        return True
+
     def remove_selected_object(self) -> bool:
+        if self.selected_group_id and len(self.get_group_members(self.selected_group_id)) >= 2:
+            return self.remove_selected_group()
         sel = self.selected_object()
         if sel is None:
             return False
@@ -1465,7 +1900,9 @@ class WorkspaceCanvas(QGraphicsView):
         if self._active_sketch_id == sel.obj_id:
             self._active_sketch_id = None
         self.objects = [o for o in self.objects if o.obj_id != sel.obj_id]
+        self._cleanup_singleton_groups()
         self.selected_id = self.objects[-1].obj_id if self.objects else None
+        self.selected_group_id = None
         self.crop_mode = False
         self.objectsChanged.emit()
         self.selectionChanged.emit(self.selected_object())
@@ -1478,29 +1915,80 @@ class WorkspaceCanvas(QGraphicsView):
         self._clear_draft_preview()
         self.objects.clear()
         self.selected_id = None
+        self.selected_group_id = None
         self._active_sketch_id = None
         self.crop_mode = False
         self.objectsChanged.emit()
         self.selectionChanged.emit(None)
         self.rebuild_and_validate()
 
-    def duplicate_selected_object(self) -> CanvasObject | None:
+    def duplicate_selected_object(self, *, whole_group: bool = True) -> CanvasObject | None:
         sel = self.selected_object()
         if sel is None or sel.kind == "preset_raster":
             return None
+        members = self.get_active_transform_members(sel) if whole_group else [sel]
+        if len(members) >= 2:
+            self._push_undo_snapshot()
+            new_gid = uuid.uuid4().hex[:8]
+            base_gname = members[0].group_name or self._clean_group_base_name(members[0].name)
+            new_gname = f"{base_gname}_副本"
+            gb = self.group_bounds_mm(members[0].group_id or "")
+            dx = 10.0 if (gb is None or gb[2] + 10.0 <= self.mt_job.WORK_X_MAX_MM) else max(0.0, self.mt_job.WORK_X_MAX_MM - gb[2])
+            dy = 10.0 if (gb is None or gb[3] + 10.0 <= self.mt_job.WORK_Y_MAX_MM) else max(0.0, self.mt_job.WORK_Y_MAX_MM - gb[3])
+            dups: list[CanvasObject] = []
+            for m in members:
+                d = m.clone(new_id=uuid.uuid4().hex[:8], copy_image=True)
+                d.group_id = new_gid
+                d.group_name = new_gname
+                d.x_mm = round(d.x_mm + dx, 2)
+                d.y_mm = round(d.y_mm + dy, 2)
+                self.objects.append(d)
+                dups.append(d)
+            self.selected_id = dups[0].obj_id
+            self.selected_group_id = new_gid
+            self.objectsChanged.emit()
+            self.selectionChanged.emit(dups[0])
+            self.rebuild_and_validate()
+            return dups[0]
+
         self._push_undo_snapshot()
         dup = sel.clone(new_id=uuid.uuid4().hex[:8], copy_image=True)
+        dup.group_id = None
+        dup.group_name = ""
         dup.name = f"{sel.name}_副本"
         dup.x_mm = round(min(self.mt_job.WORK_X_MAX_MM - 5.0, sel.x_mm + 10.0), 2)
         dup.y_mm = round(min(self.mt_job.WORK_Y_MAX_MM - 5.0, sel.y_mm + 10.0), 2)
         self.objects.append(dup)
         self.selected_id = dup.obj_id
+        self.selected_group_id = None
         self.objectsChanged.emit()
         self.selectionChanged.emit(dup)
         self.rebuild_and_validate()
         return dup
 
     def move_selected_order(self, delta: int) -> bool:
+        if self.selected_group_id and len(self.get_group_members(self.selected_group_id)) >= 2:
+            gid = self.selected_group_id
+            idxs = [i for i, o in enumerate(self.objects) if o.group_id == gid]
+            if not idxs:
+                return False
+            first, last = idxs[0], idxs[-1]
+            block = [o for o in self.objects if o.group_id == gid]
+            rest = [o for o in self.objects if o.group_id != gid]
+            if delta < 0:
+                if first == 0:
+                    return False
+                new_pos = max(0, first - 1)
+            else:
+                if last >= len(self.objects) - 1:
+                    return False
+                new_pos = min(len(rest), first + 1)
+            self._push_undo_snapshot()
+            self.objects = rest[:new_pos] + block + rest[new_pos:]
+            self.objectsChanged.emit()
+            self.rebuild_and_validate()
+            return True
+
         sel = self.selected_object()
         if sel is None:
             return False
@@ -1526,6 +2014,72 @@ class WorkspaceCanvas(QGraphicsView):
         sel = self.selected_object()
         if sel is None:
             return
+        members = self.get_active_transform_members(sel)
+        if len(members) >= 2:
+            b_list = [m.bounds_mm() for m in members]
+            gx0 = min(b[0] for b in b_list)
+            gy0 = min(b[1] for b in b_list)
+            gx1 = max(b[2] for b in b_list)
+            gy1 = max(b[3] for b in b_list)
+            gw = max(1.0, gx1 - gx0)
+            gh = max(1.0, gy1 - gy0)
+
+            if lock_aspect is not None:
+                for m in members:
+                    m.lock_aspect = bool(lock_aspect)
+
+            if x_mm is not None:
+                dx = float(x_mm) - gx0
+                for m in members:
+                    m.x_mm = round(m.x_mm + dx, 2)
+                gx0 += dx
+                gx1 += dx
+            if y_mm is not None:
+                dy = float(y_mm) - gy0
+                for m in members:
+                    m.y_mm = round(m.y_mm + dy, 2)
+                gy0 += dy
+                gy1 += dy
+
+            if width_mm is not None or height_mm is not None:
+                rx = max(0.05, float(width_mm) / gw) if width_mm is not None else 1.0
+                ry = max(0.05, float(height_mm) / gh) if height_mm is not None else 1.0
+                if width_mm is not None and height_mm is None and sel.lock_aspect:
+                    ry = rx
+                elif height_mm is not None and width_mm is None and sel.lock_aspect:
+                    rx = ry
+                for m in members:
+                    if m.kind == "preset_raster":
+                        continue
+                    m.x_mm = round(gx0 + (m.x_mm - gx0) * rx, 2)
+                    m.y_mm = round(gy0 + (m.y_mm - gy0) * ry, 2)
+                    m.scale_x = max(0.05, min(20.0, m.scale_x * rx))
+                    m.scale_y = max(0.05, min(20.0, m.scale_y * ry))
+
+            if rotation_deg is not None:
+                d_deg = float(rotation_deg) - float(sel.rotation_deg)
+                if abs(d_deg) > 1e-4:
+                    b2 = [m.bounds_mm() for m in members]
+                    gcx = 0.5 * (min(b[0] for b in b2) + max(b[2] for b in b2))
+                    gcy = 0.5 * (min(b[1] for b in b2) + max(b[3] for b in b2))
+                    rad = math.radians(d_deg)
+                    co, si = math.cos(rad), math.sin(rad)
+                    for m in members:
+                        if m.kind == "preset_raster":
+                            continue
+                        mx0, my0, mx1, my1 = m.bounds_mm()
+                        mcx, mcy = 0.5 * (mx0 + mx1), 0.5 * (my0 + my1)
+                        ddx, ddy = mcx - gcx, mcy - gcy
+                        ncx = gcx + ddx * co - ddy * si
+                        ncy = gcy + ddx * si + ddy * co
+                        ang = ((m.rotation_deg + d_deg + 180.0) % 360.0) - 180.0
+                        m.rotation_deg = round(ang, 2)
+                        nw, nh = m.effective_size_mm()
+                        m.x_mm = round(ncx - 0.5 * nw, 2)
+                        m.y_mm = round(ncy - 0.5 * nh, 2)
+            self.rebuild_and_validate()
+            return
+
         if x_mm is not None:
             sel.x_mm = float(x_mm)
         if y_mm is not None:
@@ -1575,9 +2129,23 @@ class WorkspaceCanvas(QGraphicsView):
         self.set_selected_crop(0.0, 0.0, 1.0, 1.0)
 
     def set_transform(self, offset_x: float, offset_y: float, scale_factor: float, rotation_deg: float) -> None:
-        """兼容接口：修改当前选中对象的平移、等比缩放与旋转。"""
+        """兼容接口：修改当前选中对象（或所属组合）的平移、等比缩放与旋转。"""
         sel = self.selected_object()
         if sel is None:
+            return
+        members = self.get_active_transform_members(sel)
+        if len(members) >= 2:
+            b_list = [m.bounds_mm() for m in members]
+            gx0 = min(b[0] for b in b_list)
+            gy0 = min(b[1] for b in b_list)
+            gw = max(1.0, max(b[2] for b in b_list) - gx0)
+            ratio = max(0.05, min(20.0, float(scale_factor))) / max(1e-6, sel.scale_x)
+            self.set_selected_geometry(
+                x_mm=float(offset_x),
+                y_mm=float(offset_y),
+                width_mm=gw * ratio,
+                rotation_deg=float(rotation_deg),
+            )
             return
         sel.x_mm = float(offset_x)
         sel.y_mm = float(offset_y)
@@ -1664,17 +2232,28 @@ class WorkspaceCanvas(QGraphicsView):
         fm_isotropic: bool = True,
         island_mode: bool = False,
         island_gap_mm: float = 6.0,
+        *,
+        use_object_params: bool = False,
+        global_power_scale: float = 1.0,
+        p_cap_permille: int = 1000,
     ) -> tuple[list, dict]:
-        """按画布全部可见位图对象（支持多图合成、裁剪、缩放、旋转）或预设标尺实时切片生成原生 RasterRow。"""
+        """按画布全部可见位图对象（支持分对象独立光栅参数、多图合成、裁剪、缩放、旋转）或预设标尺实时切片生成原生 RasterRow。"""
+        p_scale = max(0.1, min(3.0, float(global_power_scale)))
+        p_cap = max(1, min(1000, int(p_cap_permille)))
+
         preset_objs = [o for o in self.objects if o.visible and o.kind == "preset_raster" and o.preset_rows]
         if preset_objs:
             pobj = preset_objs[-1]
             shifted = self._get_shifted_preset_rows(pobj)
             cfg = dict(pobj.preset_cfg)
-            rpm = max(15, min(220, int(round(float(speed_mm_s) * 60.0 / 40.0))))
+            eff_spd = pobj.raster_params.speed_mm_s if use_object_params else speed_mm_s
+            eff_pwr = pobj.raster_params.power_permille if use_object_params else power_permille
+            eff_over = pobj.raster_params.overscan_mm if use_object_params else overscan_mm
+            eff_pwr = max(60, min(p_cap, int(round(eff_pwr * p_scale))))
+            rpm = max(15, min(220, int(round(float(eff_spd) * 60.0 / 40.0))))
             cfg["rpm"] = rpm
-            cfg["max_permille"] = max(60, min(1000, int(power_permille)))
-            cfg["overscan_mm"] = round(max(1.0, min(15.0, float(overscan_mm))), 2)
+            cfg["max_permille"] = eff_pwr
+            cfg["overscan_mm"] = round(max(1.0, min(15.0, float(eff_over))), 2)
             cfg["backlash_mm"] = 0.0
             return shifted, cfg
 
@@ -1683,21 +2262,44 @@ class WorkspaceCanvas(QGraphicsView):
             if not o.visible or o.kind != "raster" or o.raw_image is None:
                 continue
             eff_w, eff_h = o.effective_size_mm()
-            raster_items.append(
-                {
-                    "image": o.raw_image,
-                    "x_mm": o.x_mm,
-                    "y_mm": o.y_mm,
-                    "width_mm": eff_w,
-                    "height_mm": eff_h,
-                    "rotation_deg": o.rotation_deg,
-                    "crop_box": o.crop_box,
-                    "invert": o.invert,
-                    "visible": True,
-                }
-            )
+            item: dict = {
+                "image": o.raw_image,
+                "x_mm": o.x_mm,
+                "y_mm": o.y_mm,
+                "width_mm": eff_w,
+                "height_mm": eff_h,
+                "rotation_deg": o.rotation_deg,
+                "crop_box": o.crop_box,
+                "invert": o.invert,
+                "visible": True,
+            }
+            if use_object_params:
+                rp = o.raster_params.clone()
+                rp.power_permille = max(1, min(p_cap, int(round(rp.power_permille * p_scale))))
+                item["params"] = rp
+            raster_items.append(item)
         if not raster_items:
             return [], {}
+        if use_object_params:
+            return slice_multi_param_raster_items(
+                raster_items,
+                line_interval_mm=line_interval_mm,
+                dither_mode=dither_mode,
+                threshold=threshold,
+                overscan_mm=overscan_mm,
+                backlash_mm=backlash_mm,
+                power_permille=power_permille,
+                speed_mm_s=speed_mm_s,
+                bidirectional=bidirectional,
+                scan_axis=scan_axis,
+                preserve_native_res=preserve_native_res,
+                preprocess_cfg=preprocess_cfg,
+                am_lpi=am_lpi,
+                am_angle_deg=am_angle_deg,
+                fm_isotropic=fm_isotropic,
+                island_mode=island_mode,
+                island_gap_mm=island_gap_mm,
+            )
         return slice_composite_raster_items(
             raster_items,
             line_interval_mm=line_interval_mm,
@@ -1811,12 +2413,12 @@ class WorkspaceCanvas(QGraphicsView):
         return pm
 
     def _draw_selection_handles(self, obj: CanvasObject) -> None:
-        x0, y0, x1, y1 = obj.bounds_mm()
-        w_mm = x1 - x0
-        h_mm = y1 - y0
         hs = self._handle_half_mm() * SCENE_SCALE
 
         if self.crop_mode and obj.kind == "raster":
+            x0, y0, x1, y1 = obj.bounds_mm()
+            w_mm = x1 - x0
+            h_mm = y1 - y0
             fx0, fy0, fx1, fy1 = obj.full_uncropped_rect_mm()
             # 全图外框虚线 + 裁剪区金色实框 + 8 个金色裁剪手柄
             full_r = self.scene.addRect(
@@ -1842,7 +2444,54 @@ class WorkspaceCanvas(QGraphicsView):
                 self.overlay_items.append(hi)
             return
 
-        # 常规选中青色高亮框 + 8 个缩放手柄（预设标尺仅高亮框不显示缩放手柄）
+        members = self.get_active_transform_members(obj)
+        is_grp = len(members) >= 2
+        if is_grp:
+            b_list = [m.bounds_mm() for m in members]
+            x0 = min(b[0] for b in b_list)
+            y0 = min(b[1] for b in b_list)
+            x1 = max(b[2] for b in b_list)
+            y1 = max(b[3] for b in b_list)
+            w_mm = x1 - x0
+            h_mm = y1 - y0
+
+            # 组合整体紫青色联合高亮框 + 8 个组合缩放手柄
+            grp_r = self.scene.addRect(
+                x0 * SCENE_SCALE, y0 * SCENE_SCALE, w_mm * SCENE_SCALE, h_mm * SCENE_SCALE,
+                QPen(QColor("#a78bfa"), 2.1, Qt.DashLine),
+            )
+            grp_r.setZValue(22)
+            self.overlay_items.append(grp_r)
+
+            # 若当前聚焦到组合内某个子层调参，给该子层补画高对比度橙金虚线框（浅色/深色底图均清晰可见）
+            if self.selected_group_id is None:
+                sx0, sy0, sx1, sy1 = obj.bounds_mm()
+                sub_bg = self.scene.addRect(
+                    sx0 * SCENE_SCALE, sy0 * SCENE_SCALE, (sx1 - sx0) * SCENE_SCALE, (sy1 - sy0) * SCENE_SCALE,
+                    QPen(QColor("#78350f"), 2.2),
+                )
+                sub_bg.setZValue(21.4)
+                self.overlay_items.append(sub_bg)
+                sub_r = self.scene.addRect(
+                    sx0 * SCENE_SCALE, sy0 * SCENE_SCALE, (sx1 - sx0) * SCENE_SCALE, (sy1 - sy0) * SCENE_SCALE,
+                    QPen(QColor("#fbbf24"), 1.6, Qt.DashLine),
+                )
+                sub_r.setZValue(21.6)
+                self.overlay_items.append(sub_r)
+
+            for hx, hy in self._object_handle_points(x0, y0, x1, y1).values():
+                hi = self.scene.addRect(
+                    hx * SCENE_SCALE - hs, hy * SCENE_SCALE - hs, 2 * hs, 2 * hs,
+                    QPen(QColor("#7c3aed"), 1.5), QBrush(QColor("#f5f3ff")),
+                )
+                hi.setZValue(23)
+                self.overlay_items.append(hi)
+            return
+
+        x0, y0, x1, y1 = obj.bounds_mm()
+        w_mm = x1 - x0
+        h_mm = y1 - y0
+        # 常规单对象选中青色高亮框 + 8 个缩放手柄（预设标尺仅高亮框不显示缩放手柄）
         sel_r = self.scene.addRect(
             x0 * SCENE_SCALE, y0 * SCENE_SCALE, w_mm * SCENE_SCALE, h_mm * SCENE_SCALE,
             QPen(QColor("#38bdf8"), 1.8, Qt.DashLine),
@@ -2018,10 +2667,11 @@ class WorkspaceCanvas(QGraphicsView):
                         if ex_um != check_segs[-1].x_um or ey_um != check_segs[-1].y_um:
                             check_segs.append(JobSegment(ex_um, ey_um, 0, 30000, vp.power_permille or 500))
 
-        # 绘制选中对象控制手柄（围栏编辑模式下隐藏对象手柄以免干扰）
+        # 绘制选中对象（或所属组合整体）控制手柄（围栏编辑模式下隐藏对象手柄以免干扰）
         if sel is not None and sel.visible and not self.fence_edit_mode:
             self._draw_selection_handles(sel)
-            bx0, by0, bx1, by1 = sel.bounds_mm()
+            ab = self.active_selection_bounds_mm() or sel.bounds_mm()
+            bx0, by0, bx1, by1 = ab
             self.transformChanged.emit(bx0, by0, bx1 - bx0, by1 - by0, sel.rotation_deg)
 
         if shifted_preset_rows:
@@ -2140,6 +2790,11 @@ class WorkspaceCanvas(QGraphicsView):
         elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
             if self.tool_mode == "polyline" and len(self._draft_points_mm) >= 2:
                 self.finish_polyline(close_path=False)
+                event.accept()
+                return
+        elif event.key() == Qt.Key_G and bool(event.modifiers() & Qt.ControlModifier) and bool(event.modifiers() & Qt.ShiftModifier):
+            if self.ungroup_objects():
+                self.drawingStatusChanged.emit("已解散当前组合（各子对象已恢复独立移动）")
                 event.accept()
                 return
         elif event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
@@ -2345,9 +3000,11 @@ class WorkspaceCanvas(QGraphicsView):
                 event.accept()
                 return
 
-        # 9. 常规选择模式：优先检测当前选中对象的 8 个缩放手柄
+        # 9. 常规选择模式：优先检测当前选中对象（或所属组合整体）的 8 个缩放手柄
         if sel is not None and sel.visible and sel.kind != "preset_raster":
-            x0, y0, x1, y1 = sel.bounds_mm()
+            members = self.get_active_transform_members(sel)
+            ab = self.active_selection_bounds_mm() or sel.bounds_mm()
+            x0, y0, x1, y1 = ab
             h = self._hit_test_handles(pt_mm, x0, y0, x1, y1)
             if h is not None:
                 self._pending_drag_undo = self._capture_snapshot()
@@ -2356,28 +3013,47 @@ class WorkspaceCanvas(QGraphicsView):
                 self._drag_start_mm = pt_mm
                 self._drag_last_mm = pt_mm
                 self._drag_init_state = {
-                    "x": sel.x_mm,
-                    "y": sel.y_mm,
+                    "x": x0,
+                    "y": y0,
                     "sx": sel.scale_x,
                     "sy": sel.scale_y,
                     "bounds": (x0, y0, x1, y1),
+                    "members": [
+                        (m.obj_id, m.x_mm, m.y_mm, m.scale_x, m.scale_y)
+                        for m in members
+                    ],
                 }
                 self.setCursor(Qt.SizeFDiagCursor)
                 event.accept()
                 return
 
-        # 10. 左键点中任意图片/图形对象 -> 选中并立即开始拖动位置
+        # 10. 左键点中任意图片/图形对象 -> 选中（同组自动联动）并立即开始拖动位置
         hit = self._hit_test_object(pt_mm)
         if hit is not None:
-            if hit.obj_id != self.selected_id:
-                self.selected_id = hit.obj_id
-                self.selectionChanged.emit(hit)
-                self.rebuild_and_validate()
+            if self.is_grouped(hit):
+                # 若尚未选中该组任一成员，点选画布默认聚焦该组合整体；若已在调某子层参数则保持子层焦点但仍整组移动
+                cur_sel = self.selected_object()
+                if cur_sel is None or cur_sel.group_id != hit.group_id:
+                    self.selected_id = hit.obj_id
+                    self.selected_group_id = hit.group_id
+                    self.selectionChanged.emit(hit)
+                    self.rebuild_and_validate()
+                drag_members = self.get_active_transform_members(hit)
+            else:
+                if hit.obj_id != self.selected_id or self.selected_group_id is not None:
+                    self.selected_id = hit.obj_id
+                    self.selected_group_id = None
+                    self.selectionChanged.emit(hit)
+                    self.rebuild_and_validate()
+                drag_members = [hit]
             self._pending_drag_undo = self._capture_snapshot()
             self._drag_mutated = False
             self._drag_mode = "move"
             self._drag_start_mm = pt_mm
             self._drag_last_mm = pt_mm
+            self._drag_init_state = {
+                "member_ids": [m.obj_id for m in drag_members],
+            }
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
@@ -2498,15 +3174,23 @@ class WorkspaceCanvas(QGraphicsView):
         if sel is None or self._drag_last_mm is None:
             return
 
-        # 7. 左键移动选中图片/图稿
+        # 7. 左键移动选中图片/图稿（若属于组合则整组所有成员同步平移，保持像素级对齐）
         if self._drag_mode == "move":
             dx = pt_mm[0] - self._drag_last_mm[0]
             dy = pt_mm[1] - self._drag_last_mm[1]
             self._drag_last_mm = pt_mm
             if abs(dx) > 1e-4 or abs(dy) > 1e-4:
                 self._drag_mutated = True
-            sel.x_mm = round(sel.x_mm + dx, 2)
-            sel.y_mm = round(sel.y_mm + dy, 2)
+            m_ids = self._drag_init_state.get("member_ids")
+            if m_ids:
+                for oid in m_ids:
+                    m = self.get_object(oid)
+                    if m is not None:
+                        m.x_mm = round(m.x_mm + dx, 2)
+                        m.y_mm = round(m.y_mm + dy, 2)
+            else:
+                sel.x_mm = round(sel.x_mm + dx, 2)
+                sel.y_mm = round(sel.y_mm + dy, 2)
             self.rebuild_and_validate()
             event.accept()
             return
@@ -2533,7 +3217,7 @@ class WorkspaceCanvas(QGraphicsView):
             event.accept()
             return
 
-        # 9. 左键拖手柄缩放对象（四角支持锁比例或按住 Shift 自由拉伸，四边单向自由缩放）
+        # 9. 左键拖手柄缩放对象或组合整体（四角支持锁比例或按住 Shift 自由拉伸，四边单向自由缩放）
         if self._drag_mode.startswith("resize:") and sel.kind != "preset_raster":
             h = self._drag_mode.split(":")[1]
             bx0, by0, bx1, by1 = self._drag_init_state["bounds"]
@@ -2565,10 +3249,21 @@ class WorkspaceCanvas(QGraphicsView):
                     ny0 = by1 - init_h * rr
 
             self._drag_mutated = True
-            sel.scale_x = max(0.05, min(20.0, init_sx * rx))
-            sel.scale_y = max(0.05, min(20.0, init_sy * ry))
-            sel.x_mm = round(nx0, 2)
-            sel.y_mm = round(ny0, 2)
+            init_members = self._drag_init_state.get("members") or []
+            if len(init_members) >= 2:
+                for oid, mx0, my0, msx, msy in init_members:
+                    m = self.get_object(oid)
+                    if m is None or m.kind == "preset_raster":
+                        continue
+                    m.scale_x = max(0.05, min(20.0, msx * rx))
+                    m.scale_y = max(0.05, min(20.0, msy * ry))
+                    m.x_mm = round(nx0 + (mx0 - bx0) * rx, 2)
+                    m.y_mm = round(ny0 + (my0 - by0) * ry, 2)
+            else:
+                sel.scale_x = max(0.05, min(20.0, init_sx * rx))
+                sel.scale_y = max(0.05, min(20.0, init_sy * ry))
+                sel.x_mm = round(nx0, 2)
+                sel.y_mm = round(ny0, 2)
             self.rebuild_and_validate()
             event.accept()
             return

@@ -487,16 +487,16 @@ class HybridComicDialog(QDialog):
         self.hatch_pwr_spin.setValue(80)
         self.hatch_pwr_spin.setSuffix(" %")
         self.hatch_pwr_spin.setToolTip(
-            "45° 排线上色层相对主界面基准功率的比例（生成到画布后仍动态跟随主界面功率调整，也支持选中单独覆盖）"
+            "45° 排线上色层相对料板推荐线雕功率的默认比例（生成后自动组合为一个整体，展开组合即可分别调整每层功率与速度）"
         )
         self.hatch_pwr_spin.valueChanged.connect(lambda _: self._debounce.start(80))
         fform.addRow(self.hatch_pwr_lbl, self.hatch_pwr_spin)
         right_lay.addWidget(fill_box)
 
         tip = QLabel(
-            "说明：点击「生成混合排版」后：\n"
-            "• 光栅上色模式：仅淡化细墨线防焦糊，完整保留大面积黑发/阴影给阴影底图，原位叠加主墨线矢量层；导出单份 `.mtjob` 自动先光栅上色再矢量勾线！\n"
-            "• 45° 排线模式：生成「45° 上色排线」与「主墨线」两个独立可调矢量层，主界面调整功率/速度实时生效，亦可分别选中独立调参。"
+            "说明：点击「生成混合排版」后将自动组合为一个整体（画布拖动同步，右侧可展开分对象单独设参数）：\n"
+            "• 光栅上色模式：仅淡化细墨线防焦糊，完整保留大面积黑发/阴影给阴影底图，并叠加主墨线矢量层；导出单份 `.mtjob` 自动先光栅上色再矢量勾线！\n"
+            "• 45° 排线模式：生成「45° 上色排线」与「主墨线」两个子层并自动组合，可分别设置功率、速度与遍数。"
         )
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#94a3b8; font-size:11px; padding:4px;")
