@@ -810,6 +810,34 @@ int main(void)
     assert(g_curve_rpms[1] == 3U);
     assert(max_laser_us1 >= 945U);
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 1-RPM slow cut, 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 14. 实机卡死回归测试：35 mm/s 连续微折线 (seg#171..175，0.055 mm 接 37.9° 拐角) 绝不段中切模式或零余量卡死 */
+    reset_env();
+    g_pos_x_um = 86998; g_pos_y_um = 131397; g_pos_z_um = -48600;
+    PrintJob_t job_micro = { .job_id = 76U, .total_segments = 5U };
+    assert(PrintControl_Begin(&job_micro) == PRINT_RESULT_OK);
+    PrintSegment_t m1 = make_seg(76U, 1U, 86898, 131340, -48600, 35000U, 550U, 1U);
+    PrintSegment_t m2 = make_seg(76U, 2U, 86822, 131340, -48600, 35000U, 550U, 1U);
+    PrintSegment_t m3 = make_seg(76U, 3U, 86769, 131356, -48600, 35000U, 550U, 1U); /* 0.055 mm，随后 37.9° 锐角 */
+    PrintSegment_t m4 = make_seg(76U, 4U, 86708, 131442, -48600, 35000U, 550U, 1U);
+    PrintSegment_t m5 = make_seg(76U, 5U, 86671, 131554, -48600, 35000U, 550U, 1U);
+    assert(PrintControl_Submit(&m1) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&m2) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&m3) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&m4) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&m5) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(76U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(76U) == PRINT_RESULT_OK);
+    now = 30000U;
+    for (unsigned step = 0U; step < 200U; step++)
+    {
+        now += 10U;
+        PrintControl_Tick(now);
+        PrintControl_GetStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 5U && g_laser_permille == 0U);
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 1-RPM slow cut, micro-seg corner no-livelock, 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }

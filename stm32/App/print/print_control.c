@@ -817,8 +817,17 @@ static uint8_t ShouldUseSingleShotCurve(const PrintBlock_t *blk)
     {
         return 1U;
     }
-    /* 若入口已带连续巡航速度或出口与下一平滑微曲线连续衔接，则走零前瞻连续流（按当前标称速度自适应门槛，支持 <1.5 mm/s 慢切曲线） */
+    /* 已在零前瞻连续流中推进过距离的段绝不中途切回单次 0xFD（避免段末减速至 1.5 mm/s 时突发模式翻转或零余量卡死） */
+    if (blk->done_mm > 0.0f)
+    {
+        return 0U;
+    }
+    /* 连续衔接门槛：常规/高速保持 1.5 mm/s（与连续流最低巡航速一致），<3 mm/s 极慢切割自适应下探至 0.4*v_nom */
     float cut_th = CalcLaserCutoffSpeed(blk->nominal_v_mms);
+    if (cut_th > PRINT_LASER_CUTOFF_MM_S)
+    {
+        cut_th = PRINT_LASER_CUTOFF_MM_S;
+    }
     if ((s_p.cur_v_mms >= cut_th) || (blk->exit_v_mms >= cut_th))
     {
         return 0U;
@@ -1742,6 +1751,17 @@ void PrintControl_Tick(uint32_t now_ms)
     {
         if (s_p.ss_active == 0U)
         {
+            if ((s_p.active.length_mm - s_p.active.done_mm) <= 0.0005f)
+            {
+                /* 防御极短残余段：直接收口完成，绝不返回留滞造成 ss_active==0 死循环 */
+                s_p.active.done_mm = s_p.active.length_mm;
+                s_p.cur_x_mm       = s_p.active.end_x_mm;
+                s_p.cur_y_mm       = s_p.active.end_y_mm;
+                s_p.cur_v_mms      = 0.0f;
+                HookSyncPos(s_p.cur_x_mm, s_p.cur_y_mm);
+                CompleteActiveXYSegment(now_ms, 0U);
+                return;
+            }
             if (LaunchSingleShotBlock(now_ms) == 0U)
             {
                 return;
