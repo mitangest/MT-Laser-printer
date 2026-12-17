@@ -58,6 +58,7 @@ from pc_client.ui.camera_panel import CameraMonitorPanel
 from pc_client.ui.canvas import CanvasObject, WorkspaceCanvas
 from pc_client.ui.device_control_panel import DeviceControlPanel
 from pc_client.ui.halftone_preview_dialog import HalftonePreviewDialog, RASTER_MODE_CHOICES
+from pc_client.ui.vectorize_dialog import VectorizeDialog
 
 DARK_STYLE = """
 QMainWindow, QWidget { background: #0f172a; color: #e2e8f0; font-size: 13px; }
@@ -196,6 +197,10 @@ class PcMainWindow(QMainWindow):
         self.crop_mode_btn.clicked.connect(self._toggle_crop_mode)
         self.reset_crop_btn = QPushButton("重置裁剪")
         self.reset_crop_btn.clicked.connect(self._reset_crop)
+        self.vectorize_btn = QPushButton("转为线条雕刻…")
+        self.vectorize_btn.setToolTip("将选中位图提取为中心线单线或亚像素轮廓矢量（线稿雕刻提速 5–20 倍，支持替换或叠加线稿层）")
+        self.vectorize_btn.setEnabled(False)
+        self.vectorize_btn.clicked.connect(self._open_vectorize_dialog)
         self.edit_fence_quick_btn = QPushButton("调节打印板范围")
         self.edit_fence_quick_btn.setCheckable(True)
         self.edit_fence_quick_btn.setToolTip("直接在画布拖拽绿色打印板围栏角点，并在「设备控制与围栏」页同步保存到 RDK")
@@ -205,7 +210,7 @@ class PcMainWindow(QMainWindow):
         hint_lbl = QLabel("左键拖图/拖手柄缩放 · 右键按住拖画布 · 滚轮缩放")
         hint_lbl.setStyleSheet("color:#94a3b8; font-size:12px;")
 
-        for b in (self.crop_mode_btn, self.reset_crop_btn, self.edit_fence_quick_btn, self.fit_btn):
+        for b in (self.crop_mode_btn, self.reset_crop_btn, self.vectorize_btn, self.edit_fence_quick_btn, self.fit_btn):
             t_bar2.addWidget(b)
         t_bar2.addStretch()
         t_bar2.addWidget(hint_lbl)
@@ -660,6 +665,7 @@ class PcMainWindow(QMainWindow):
             sp.setEnabled(is_raster)
         self.crop_mode_btn.setEnabled(is_raster)
         self.reset_crop_btn.setEnabled(is_raster)
+        self.vectorize_btn.setEnabled(is_raster)
         self.halftone_preview_btn.setEnabled(self.canvas.get_selected_raster_source() is not None)
         if not is_raster and self.crop_mode_btn.isChecked():
             self.crop_mode_btn.setChecked(False)
@@ -787,6 +793,35 @@ class PcMainWindow(QMainWindow):
     def _reset_crop(self) -> None:
         self.canvas.reset_selected_crop()
         self._set_status_msg("已重置当前位图裁剪框，恢复 100% 原图")
+
+    def _open_vectorize_dialog(self) -> None:
+        src = self.canvas.get_selected_raster_source()
+        if src is None:
+            QMessageBox.information(self, "暂无位图", "请先导入或选中一张位图，再执行「转为线条雕刻」。")
+            return
+        ref_obj, img, eff_w, eff_h = src
+        dlg = VectorizeDialog(
+            img,
+            eff_w,
+            eff_h,
+            speed_mm_s=self.spd_spin.value(),
+            parent=self,
+        )
+        if dlg.exec() == VectorizeDialog.Accepted and dlg.result_paths:
+            is_replace = dlg.result_action == "replace"
+            mode_tag = "轮廓" if dlg.current_config().mode == "outline" else "单线"
+            self.canvas.add_aligned_vector_paths(
+                dlg.result_paths,
+                ref_obj,
+                name=f"{ref_obj.name}_{mode_tag}矢量",
+                replace_ref=is_replace,
+            )
+            st = dlg.result_stats
+            verb = "原位替换为" if is_replace else "原位叠加"
+            self._set_status_msg(
+                f"已{verb}{mode_tag}矢量对象：{st.get('path_count', len(dlg.result_paths))} 条路径 / "
+                f"{st.get('segment_count', 0)} 段折线（总长 {st.get('total_length_mm', 0):.1f} mm）"
+            )
 
     def _toggle_quick_fence_edit(self) -> None:
         want = self.edit_fence_quick_btn.isChecked()

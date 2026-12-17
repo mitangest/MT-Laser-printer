@@ -38,6 +38,17 @@ from .raster_slicer import (
     slice_raster_image,
     slice_raster_rows,
 )
+from .vectorize import (
+    VectorizeConfig,
+    adaptive_threshold_mask,
+    otsu_threshold,
+    rdp_simplify,
+    remove_small_blobs,
+    smooth_polyline_preserve_corners,
+    vectorize_bitmap,
+    vectorize_bitmap_with_stats,
+    zhang_suen_thin,
+)
 from .path_opt import filter_and_merge_points, optimize_vector_paths
 from .exporter import SliceLayerSpec, build_segments_from_layers, export_mtjob_file
 
@@ -79,6 +90,15 @@ __all__ = [
     "slice_raster_image",
     "slice_raster_rows",
     "slice_composite_raster_items",
+    "VectorizeConfig",
+    "adaptive_threshold_mask",
+    "otsu_threshold",
+    "rdp_simplify",
+    "remove_small_blobs",
+    "smooth_polyline_preserve_corners",
+    "vectorize_bitmap",
+    "vectorize_bitmap_with_stats",
+    "zhang_suen_thin",
     "filter_and_merge_points",
     "optimize_vector_paths",
     "build_segments_from_layers",

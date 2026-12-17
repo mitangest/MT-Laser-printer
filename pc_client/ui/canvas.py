@@ -623,6 +623,43 @@ class WorkspaceCanvas(QGraphicsView):
         self.selectionChanged.emit(obj)
         self.rebuild_and_validate()
 
+    def add_aligned_vector_paths(
+        self,
+        local_paths: Sequence[VectorPath],
+        ref_obj: CanvasObject,
+        *,
+        name: str = "矢量化线稿",
+        replace_ref: bool = False,
+    ) -> CanvasObject | None:
+        """将局部坐标 `[0..eff_w, 0..eff_h]` 的矢量路径与参照位图 `ref_obj` 原位精准对齐添加到画布。
+
+        `replace_ref=True` 时原位替换参照位图；`False` 时保留原图并在其上方叠加为线稿层。
+        """
+        if not local_paths:
+            return None
+        ox, oy = float(ref_obj.x_mm), float(ref_obj.y_mm)
+        shifted = [
+            VectorPath(
+                points=[(px + ox, py + oy) for px, py in vp.points],
+                closed=vp.closed,
+                layer_id=vp.layer_id,
+                content_type=vp.content_type,
+                power_permille=vp.power_permille,
+                speed_mm_s=vp.speed_mm_s,
+                min_power_permille=vp.min_power_permille,
+                is_raster=False,
+                meta=dict(vp.meta),
+            )
+            for vp in local_paths
+            if len(vp.points) >= 2
+        ]
+        if not shifted:
+            return None
+
+        if replace_ref:
+            self.objects = [o for o in self.objects if o.obj_id != ref_obj.obj_id]
+        return self.add_design_paths(shifted, name=name, reset_transform=False, auto_select=True)
+
     def select_object(self, obj_id: str | None) -> CanvasObject | None:
         self.selected_id = obj_id
         sel = self.selected_object()
