@@ -132,6 +132,7 @@ class CanvasObject:
     min_power_permille: int | None = None
     passes: int | None = None
     z_step_mm: float | None = None
+    power_scale: float = 1.0  # 跟随全局工艺时的相对功率系数（如 45° 排线上色默认 0.75~0.80，主界面改功率实时联动）
     shape_kind: str = ""
     corner_radius_mm: float = 0.0
 
@@ -163,6 +164,7 @@ class CanvasObject:
             min_power_permille=self.min_power_permille,
             passes=self.passes,
             z_step_mm=self.z_step_mm,
+            power_scale=self.power_scale,
             shape_kind=self.shape_kind,
             corner_radius_mm=self.corner_radius_mm,
         )
@@ -1164,6 +1166,7 @@ class WorkspaceCanvas(QGraphicsView):
         auto_select: bool = True,
         *,
         process_type: str | None = None,
+        power_scale: float = 1.0,
         shape_kind: str = "",
         corner_radius_mm: float = 0.0,
         record_undo: bool = True,
@@ -1198,6 +1201,7 @@ class WorkspaceCanvas(QGraphicsView):
             base_h_mm=h_mm,
             raw_paths=norm,
             process_type=process_type,
+            power_scale=max(0.1, min(1.0, float(power_scale))),
             shape_kind=str(shape_kind or ""),
             corner_radius_mm=float(corner_radius_mm),
         )
@@ -1380,10 +1384,14 @@ class WorkspaceCanvas(QGraphicsView):
         *,
         name: str = "矢量化线稿",
         replace_ref: bool = False,
+        process_type: str | None = None,
+        power_scale: float = 1.0,
+        clear_per_path_overrides: bool = False,
     ) -> CanvasObject | None:
         """将局部坐标 `[0..eff_w, 0..eff_h]` 的矢量路径与参照位图 `ref_obj` 原位精准对齐添加到画布。
 
         `replace_ref=True` 时原位替换参照位图；`False` 时保留原图并在其上方叠加为线稿层。
+        `clear_per_path_overrides=True` 时清除每条路径上写死的功率/速度，使主界面调参或对象工艺实时生效。
         """
         if not local_paths:
             return None
@@ -1394,8 +1402,8 @@ class WorkspaceCanvas(QGraphicsView):
                 closed=vp.closed,
                 layer_id=vp.layer_id,
                 content_type=vp.content_type,
-                power_permille=vp.power_permille,
-                speed_mm_s=vp.speed_mm_s,
+                power_permille=(None if clear_per_path_overrides else vp.power_permille),
+                speed_mm_s=(None if clear_per_path_overrides else vp.speed_mm_s),
                 min_power_permille=vp.min_power_permille,
                 is_raster=False,
                 meta=dict(vp.meta),
@@ -1408,7 +1416,14 @@ class WorkspaceCanvas(QGraphicsView):
 
         if replace_ref:
             self.objects = [o for o in self.objects if o.obj_id != ref_obj.obj_id]
-        return self.add_design_paths(shifted, name=name, reset_transform=False, auto_select=True)
+        return self.add_design_paths(
+            shifted,
+            name=name,
+            reset_transform=False,
+            auto_select=True,
+            process_type=process_type,
+            power_scale=power_scale,
+        )
 
     def update_raster_object_image(
         self,

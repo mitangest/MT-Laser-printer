@@ -639,26 +639,53 @@ class HybridComicResult:
     stats: dict = field(default_factory=dict)
 
 
+def _box_erode_bool(mask: np.ndarray, rx: int, ry: int) -> np.ndarray:
+    """基于反相膨胀实现 O(HW) 矩形盒腐蚀（用于分离细墨线与大面积实心黑发/暗部填充区）。"""
+    arr = np.asarray(mask, dtype=bool)
+    if (rx <= 0 and ry <= 0) or not arr.any():
+        return arr.copy()
+    return ~_box_dilate_bool(~arr, rx=rx, ry=ry)
+
+
 def build_faded_fill_image(
     source_image: Image.Image,
     *,
     outline_threshold: int = 95,
     dilate_px: int = 1,
     fade_factor: float = 0.85,
+    preserve_solid_fills: bool = True,
 ) -> Image.Image:
-    """将原图中已被矢量黑线覆盖的深黑像素轻度膨胀并按 `fade_factor` 淡化，防矢量+光栅双重焦糊。"""
+    """将原图中已被矢量细墨线覆盖的像素按 `fade_factor` 淡化防重烧，同时保护大面积实心黑发/阴影不被漂白。
+
+    原理：对 `gray < outline_threshold` 执行形态学开运算，提取宽度大于细线阈值的实心暗块核心，
+    仅淡化细墨线与实心暗块外缘 2 px 接缝，完整保留头发、衣物等大块暗部给光栅/45° 排线上色。
+    """
     img = source_image.convert("L")
     fade = max(0.0, min(1.0, float(fade_factor)))
     if fade <= 1e-4:
         return img.copy()
 
     gray = np.asarray(img, dtype=np.float32)
+    h, w = gray.shape
     ink_mask = gray < float(max(1, min(254, int(outline_threshold))))
-    r = max(0, min(6, int(dilate_px)))
-    if r > 0 and ink_mask.any():
-        ink_mask = _box_dilate_bool(ink_mask, rx=r, ry=r)
+    if not ink_mask.any():
+        return img.copy()
 
-    faded = np.where(ink_mask, gray + fade * (255.0 - gray), gray)
+    solid_interior = np.zeros_like(ink_mask, dtype=bool)
+    if preserve_solid_fills and min(h, w) >= 48:
+        # 细线边框通常 <= 12~16 px；仅保留宽于 2*r_solid+1 的大面积实心暗区内部给上色层
+        r_solid = max(6, min(10, int(round(min(h, w) * 0.022))))
+        core = _box_erode_bool(ink_mask, rx=r_solid, ry=r_solid)
+        if core.any():
+            r_recover = max(1, r_solid - 2)
+            solid_interior = _box_dilate_bool(core, rx=r_recover, ry=r_recover) & ink_mask
+
+    fade_mask = ink_mask & (~solid_interior)
+    r = max(0, min(6, int(dilate_px)))
+    if r > 0 and fade_mask.any():
+        fade_mask = _box_dilate_bool(fade_mask, rx=r, ry=r) & (~solid_interior)
+
+    faded = np.where(fade_mask, gray + fade * (255.0 - gray), gray)
     return Image.fromarray(np.clip(np.rint(faded), 0.0, 255.0).astype(np.uint8), mode="L")
 
 

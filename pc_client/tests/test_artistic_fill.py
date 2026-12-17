@@ -370,6 +370,78 @@ class ArtisticFillTests(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_5_hybrid_preserves_solid_dark_hair_and_tracks_main_window_power(self):
+        """验收 5：大面积实心黑发/暗部不被淡化漂白，且 45° 排线上色层不再焊死旧功率、实时跟随主界面调参。"""
+        from PySide6.QtWidgets import QApplication
+        from pc_client.slicer import build_faded_fill_image
+        from pc_client.ui.artistic_fill_dialog import HybridComicDialog
+        from pc_client.ui.main_window import PcMainWindow
+
+        app = QApplication.instance() or QApplication([])
+        mt_job = ensure_shared_mt_job()
+
+        # 构造模拟动漫黑发人物图（300×300）：细黑框 (6 px) + 大面积实心黑发块 (90×90 px, gray=20)
+        im = Image.new("L", (300, 300), 255)
+        d = ImageDraw.Draw(im)
+        d.rectangle([20, 20, 280, 280], outline=15, width=6)
+        d.rectangle([90, 80, 210, 200], fill=20)
+
+        faded = build_faded_fill_image(im, outline_threshold=95, dilate_px=1, fade_factor=0.85)
+        f_arr = np.asarray(faded, dtype=np.float32)
+        # 细黑边框（上边 y=22, x=50..250）应被显著淡化（>180）防重烧
+        self.assertGreater(float(f_arr[22, 50:250].mean()), 180.0, "细黑墨线必须被淡化防双烧")
+        # 实心黑发中心（y=110..170, x=120..180）必须完整保留深黑（<40）给上色层
+        self.assertLess(float(f_arr[110:170, 120:180].mean()), 40.0, "大面积实心黑发/阴影绝不可被漂白")
+
+        # 模拟实机复现流程：弹窗打开时主界面只有 200‰ -> 生成 45° 排线混合层 -> 主界面改 800‰ / 30 mm/s 导出
+        win = PcMainWindow(host="127.0.0.1", port=8090)
+        try:
+            win.pwr_spin.setValue(200)
+            win.spd_spin.setValue(40.0)
+            ref = win.canvas.add_raster_image(im, width_mm=50.0, name="anime_hair", x_mm=20.0, y_mm=20.0)
+            dlg = HybridComicDialog(im, 50.0, 50.0, base_power_permille=200, speed_mm_s=40.0)
+            try:
+                dlg.fill_mode_combo.setCurrentIndex(1)  # cross_hatch
+                dlg.hatch_pwr_spin.setValue(80)
+                dlg.run_preview_now()
+                self.assertGreater(len(dlg.result_fill_paths), 40, "保留实心黑发后 45° 排线应生成充沛上色段")
+                # 按主窗口确认逻辑添加到画布（双层独立 + 清除写死功率）
+                win.canvas.add_aligned_vector_paths(
+                    dlg.result_fill_paths, ref, name="anime_45°上色排线",
+                    replace_ref=True, power_scale=dlg.hatch_power_scale(), clear_per_path_overrides=True,
+                )
+                win.canvas.add_aligned_vector_paths(
+                    dlg.result_outline_paths, ref, name="anime_主墨线层",
+                    replace_ref=False, power_scale=1.0, clear_per_path_overrides=True,
+                )
+            finally:
+                dlg.close()
+
+            # 用户在主界面将功率调高到 800‰、速度调至 30 mm/s -> 两层必须同步响应，绝不能卡在 140‰!
+            win.pwr_spin.setValue(800)
+            win.spd_spin.setValue(30.0)
+            app.processEvents()
+            with tempfile.TemporaryDirectory() as tmp:
+                pkg = Path(tmp) / "hybrid_repower.mtjob"
+                meta, val = export_mtjob_file(
+                    pkg,
+                    name="hybrid_repower",
+                    layers=win._build_current_layers(),
+                    material_name="3mm 椴木板",
+                    region_polygon=[[10, 10], [100, 10], [100, 100], [10, 100]],
+                )
+                self.assertTrue(val.ok, val.summary)
+                segs = [s for _, s in mt_job.iter_mtjob_segments(pkg) if s.laser_permille > 0]
+                pwrs = {s.laser_permille for s in segs}
+                feeds = {s.feed_um_s for s in segs}
+                self.assertIn(800, pwrs, f"主墨线功率应随主界面更新为 800‰，实际 {pwrs}")
+                self.assertIn(640, pwrs, f"45° 上色排线功率应按 80% 联动为 640‰（不再死锁 140‰），实际 {pwrs}")
+                self.assertNotIn(140, pwrs)
+                self.assertEqual(feeds, {30000}, f"两层速度应同步响应为 30 mm/s，实际 {feeds}")
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1425,17 +1425,20 @@ class PcMainWindow(QMainWindow):
         )
         if dlg.exec() == CrossHatchDialog.Accepted and dlg.result_paths:
             is_replace = dlg.result_action == "replace"
+            scale = dlg.current_config().power_scale
             self.canvas.add_aligned_vector_paths(
                 dlg.result_paths,
                 ref_obj,
                 name=f"{ref_obj.name}_45°排线",
                 replace_ref=is_replace,
+                power_scale=scale,
+                clear_per_path_overrides=True,
             )
             st = dlg.result_stats
             verb = "原位替换为" if is_replace else "原位叠加"
             self._set_status_msg(
                 f"已{verb} 45° 艺术排线：{st.get('path_count', len(dlg.result_paths))} 条斜线"
-                f"（总长 {st.get('total_length_mm', 0):.1f} mm，功率已按交叉热叠加折减至 {st.get('recommended_power_permille')}‰）"
+                f"（总长 {st.get('total_length_mm', 0):.1f} mm，功率按主界面 {int(round(scale * 100))}% 动态联动）"
             )
 
     def _open_hybrid_comic_dialog(self) -> None:
@@ -1455,19 +1458,35 @@ class PcMainWindow(QMainWindow):
         if dlg.exec() == HybridComicDialog.Accepted:
             cfg = dlg.current_config()
             if cfg.fill_mode == "cross_hatch":
-                combined = list(dlg.result_fill_paths) + list(dlg.result_outline_paths)
-                if combined:
+                # 拆分为独立对齐的「45° 上色排线层」与「主墨线层」，并清除逐段写死功率，
+                # 既支持在主界面统一改功率/速度实时联动，也支持在画布对象列表选中任意一层单独微调！
+                h_scale = dlg.hatch_power_scale()
+                replaced = False
+                if dlg.result_fill_paths:
                     self.canvas.add_aligned_vector_paths(
-                        combined,
+                        dlg.result_fill_paths,
                         ref_obj,
-                        name=f"{ref_obj.name}_勾线排线混合",
+                        name=f"{ref_obj.name}_45°上色排线",
                         replace_ref=True,
+                        power_scale=h_scale,
+                        clear_per_path_overrides=True,
                     )
-                    self._set_status_msg(
-                        f"已生成纯矢量混合排版：主墨线 {len(dlg.result_outline_paths)} 条 + 45° 排线 {len(dlg.result_fill_paths)} 条"
+                    replaced = True
+                if dlg.result_outline_paths:
+                    self.canvas.add_aligned_vector_paths(
+                        dlg.result_outline_paths,
+                        ref_obj,
+                        name=f"{ref_obj.name}_主墨线层",
+                        replace_ref=(not replaced),
+                        power_scale=1.0,
+                        clear_per_path_overrides=True,
                     )
+                self._set_status_msg(
+                    f"已生成纯矢量混合排版：主墨线 {len(dlg.result_outline_paths)} 条 + "
+                    f"45° 上色排线 {len(dlg.result_fill_paths)} 条（上色按主功率 {int(round(h_scale * 100))}% 实时联动，也可选中单独改参数）"
+                )
             else:
-                # 光栅上色 + 矢量勾线：先用淡化阴影图更新原位图对象，再原位叠加 hybrid_outline 矢量层，并自动开启孤岛扫描
+                # 光栅上色 + 矢量勾线：更新原位图对象为保留实心黑发/暗部的淡化阴影图，原位叠加主墨线矢量层，自动开启孤岛扫描
                 if cfg.mask_outline_from_fill and dlg.result_fill_image is not None:
                     self.canvas.update_raster_object_image(
                         ref_obj,
@@ -1482,10 +1501,11 @@ class PcMainWindow(QMainWindow):
                         ref_obj,
                         name=f"{ref_obj.name}_主墨线层",
                         replace_ref=False,
+                        clear_per_path_overrides=True,
                     )
                 self.island_mode_chk.setChecked(True)
                 self._set_status_msg(
-                    f"已生成「先勾线后上色」混合排版：阴影底图 + 主墨线 {len(dlg.result_outline_paths)} 条矢量路径（已自动开启孤岛跳空白扫描）"
+                    f"已生成「先勾线后上色」混合排版：阴影底图 + 主墨线 {len(dlg.result_outline_paths)} 条矢量路径（实心暗部已保留，导出时先扫底图上色再勾线）"
                 )
 
     def _toggle_quick_fence_edit(self) -> None:
@@ -1719,7 +1739,7 @@ class PcMainWindow(QMainWindow):
         # 1. 带对象级工艺配置的基础图形 / 手绘对象：按生效工艺与参数分组，
         #    相同切割工艺的多个图形（如内孔小圆 + 外框矩形）归并至同一图层以启用跨对象内孔优先与 TSP 优化
         typed_groups: dict[tuple, list] = {}
-        legacy_by_layer: dict[str, list] = {}
+        legacy_by_key: dict[tuple[str, float], list] = {}
 
         for obj, paths in obj_groups:
             if obj.process_type in CONTENT_TYPES:
@@ -1736,8 +1756,9 @@ class PcMainWindow(QMainWindow):
                     key = (obj.process_type, None, None, None, None, None)
                 typed_groups.setdefault(key, []).extend(paths)
             else:
+                pscale = round(max(0.1, min(1.0, float(obj.power_scale))), 3)
                 for vp in paths:
-                    legacy_by_layer.setdefault(vp.layer_id, []).append(vp)
+                    legacy_by_key.setdefault((vp.layer_id, pscale), []).append(vp)
 
         for idx, (key, plist) in enumerate(typed_groups.items()):
             eff_type, pwr_ov, spd_ov, min_ov, pass_ov, zstep_ov = key
@@ -1754,21 +1775,29 @@ class PcMainWindow(QMainWindow):
                 )
             )
 
-        # 2. 传统导入的 SVG / G-code / 测试网格 / 双向对齐标尺（未设对象独立工艺）：100% 沿用全局工艺面板
-        for lid, plist in legacy_by_layer.items():
+        # 2. 传统导入的 SVG / G-code / 测试网格 / 双向对齐标尺 / 45°排线与先勾线后上色层（未设对象独立工艺）：
+        #    实时跟随主界面全局功率/速度（排线层自动乘以 power_scale 防交叉过烧，绝不再被旧弹窗功率锁死）
+        for (lid, pscale), plist in legacy_by_key.items():
             if all(p.is_raster for p in plist):
                 eff_type = "raster_engrave"
             elif ctype == "raster_engrave" and plist[0].content_type in CONTENT_TYPES:
                 # 混合排版（光栅+矢量勾线/排线）时，保留矢量路径自身的雕刻内容类型
                 eff_type = plist[0].content_type
+            elif plist[0].content_type == "fill_engrave":
+                eff_type = "fill_engrave"
             else:
                 eff_type = ctype
+            scaled_pwr = (
+                self.pwr_spin.value()
+                if abs(pscale - 1.0) < 1e-3
+                else max(1, int(round(self.pwr_spin.value() * pscale)))
+            )
             specs.append(
                 SliceLayerSpec(
                     layer_id=lid,
                     content_type=eff_type,
                     paths=plist,
-                    power_override=self.pwr_spin.value(),
+                    power_override=scaled_pwr,
                     speed_override=self.spd_spin.value(),
                     min_power_override=self.min_pwr_spin.value(),
                     passes_override=1 if is_preset else self.passes_spin.value(),

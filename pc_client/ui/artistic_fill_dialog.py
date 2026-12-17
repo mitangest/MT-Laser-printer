@@ -479,12 +479,24 @@ class HybridComicDialog(QDialog):
         self.hatch_sp_spin.setSuffix(" mm")
         self.hatch_sp_spin.valueChanged.connect(lambda _: self._debounce.start(80))
         fform.addRow(self.hatch_sp_lbl, self.hatch_sp_spin)
+
+        self.hatch_pwr_lbl = QLabel("上色功率比:")
+        self.hatch_pwr_spin = QSpinBox()
+        self.hatch_pwr_spin.setRange(40, 100)
+        self.hatch_pwr_spin.setSingleStep(5)
+        self.hatch_pwr_spin.setValue(80)
+        self.hatch_pwr_spin.setSuffix(" %")
+        self.hatch_pwr_spin.setToolTip(
+            "45° 排线上色层相对主界面基准功率的比例（生成到画布后仍动态跟随主界面功率调整，也支持选中单独覆盖）"
+        )
+        self.hatch_pwr_spin.valueChanged.connect(lambda _: self._debounce.start(80))
+        fform.addRow(self.hatch_pwr_lbl, self.hatch_pwr_spin)
         right_lay.addWidget(fill_box)
 
         tip = QLabel(
             "说明：点击「生成混合排版」后：\n"
-            "• 光栅上色模式：将画布位图更新为淡化阴影底图，原位精准叠加 `hybrid_outline` 矢量层，并自动开启孤岛分区扫描；导出单份 `.mtjob` 时先扫上色、再走矢量勾墨线！\n"
-            "• 45° 排线模式：直接替换为「矢量主墨线 + 45° 素描排线」纯矢量双层。"
+            "• 光栅上色模式：仅淡化细墨线防焦糊，完整保留大面积黑发/阴影给阴影底图，原位叠加主墨线矢量层；导出单份 `.mtjob` 自动先光栅上色再矢量勾线！\n"
+            "• 45° 排线模式：生成「45° 上色排线」与「主墨线」两个独立可调矢量层，主界面调整功率/速度实时生效，亦可分别选中独立调参。"
         )
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#94a3b8; font-size:11px; padding:4px;")
@@ -510,7 +522,12 @@ class HybridComicDialog(QDialog):
         is_hatch = (self.fill_mode_combo.currentData() or "raster") == "cross_hatch"
         self.hatch_sp_lbl.setVisible(is_hatch)
         self.hatch_sp_spin.setVisible(is_hatch)
+        self.hatch_pwr_lbl.setVisible(is_hatch)
+        self.hatch_pwr_spin.setVisible(is_hatch)
         self._debounce.start(80)
+
+    def hatch_power_scale(self) -> float:
+        return max(0.4, min(1.0, float(self.hatch_pwr_spin.value()) * 0.01))
 
     def current_config(self) -> HybridComicConfig:
         return HybridComicConfig(
@@ -555,7 +572,11 @@ class HybridComicDialog(QDialog):
 
         fill_paths: list[VectorPath] = []
         if cfg.fill_mode == "cross_hatch":
-            hcfg = CrossHatchConfig(levels=3, base_spacing_mm=float(self.hatch_sp_spin.value()))
+            hcfg = CrossHatchConfig(
+                levels=3,
+                base_spacing_mm=float(self.hatch_sp_spin.value()),
+                power_scale=self.hatch_power_scale(),
+            )
             fill_paths, _ = generate_cross_hatch_paths_with_stats(
                 fill_img,
                 width_mm=self._width_mm,
