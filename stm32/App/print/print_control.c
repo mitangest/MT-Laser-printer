@@ -760,7 +760,7 @@ static uint16_t CalcCornerHoldPwm(uint16_t cmd_permille, uint16_t min_floor)
 static uint16_t SpeedToCoreXYRpm(float speed_mms)
 {
     float rpm_f = (speed_mms * 60.0f) / COREXY_BELT_MM_PER_REV;
-    if (rpm_f < 8.0f) rpm_f = 8.0f;
+    if (rpm_f < (float)PRINT_XY_MIN_RPM) rpm_f = (float)PRINT_XY_MIN_RPM;
     if (rpm_f > (float)MOTION_MAX_RPM) rpm_f = (float)MOTION_MAX_RPM;
     return (uint16_t)(rpm_f + 0.5f);
 }
@@ -817,8 +817,9 @@ static uint8_t ShouldUseSingleShotCurve(const PrintBlock_t *blk)
     {
         return 1U;
     }
-    /* 若入口已带连续巡航速度或出口与下一平滑微曲线连续衔接，则走零前瞻连续流 */
-    if ((s_p.cur_v_mms >= PRINT_LASER_CUTOFF_MM_S) || (blk->exit_v_mms >= PRINT_LASER_CUTOFF_MM_S))
+    /* 若入口已带连续巡航速度或出口与下一平滑微曲线连续衔接，则走零前瞻连续流（按当前标称速度自适应门槛，支持 <1.5 mm/s 慢切曲线） */
+    float cut_th = CalcLaserCutoffSpeed(blk->nominal_v_mms);
+    if ((s_p.cur_v_mms >= cut_th) || (blk->exit_v_mms >= cut_th))
     {
         return 0U;
     }

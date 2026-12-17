@@ -620,8 +620,10 @@ class PcMainWindow(QMainWindow):
         cg.setContentsMargins(0, 0, 0, 0)
         cg.setSpacing(4)
         self.obj_pwr_spin = QSpinBox(); self.obj_pwr_spin.setRange(0, 1000); self.obj_pwr_spin.setPrefix("功率 "); self.obj_pwr_spin.setSuffix("‰")
-        self.obj_spd_spin = QDoubleSpinBox(); self.obj_spd_spin.setRange(0.5, 100.0); self.obj_spd_spin.setDecimals(1); self.obj_spd_spin.setPrefix("速度 "); self.obj_spd_spin.setSuffix("mm/s")
-        self.obj_passes_spin = QSpinBox(); self.obj_passes_spin.setRange(1, 10); self.obj_passes_spin.setPrefix("遍数 ")
+        self.obj_spd_spin = QDoubleSpinBox(); self.obj_spd_spin.setRange(0.5, 100.0); self.obj_spd_spin.setSingleStep(0.5); self.obj_spd_spin.setDecimals(1); self.obj_spd_spin.setPrefix("速度 "); self.obj_spd_spin.setSuffix("mm/s")
+        self.obj_spd_spin.setToolTip("矢量切割/雕刻速度（最低 0.5 mm/s，对应实机最低 1 RPM ≈ 0.67 mm/s）")
+        self.obj_passes_spin = QSpinBox(); self.obj_passes_spin.setRange(1, 50); self.obj_passes_spin.setPrefix("遍数 ")
+        self.obj_passes_spin.setToolTip("多遍重复切割遍数（最高支持 50 遍，切厚纸板/木板推荐配合慢速多遍）")
         self.obj_zstep_spin = QDoubleSpinBox(); self.obj_zstep_spin.setRange(0.0, 10.0); self.obj_zstep_spin.setSingleStep(0.5); self.obj_zstep_spin.setPrefix("下沉 "); self.obj_zstep_spin.setSuffix("mm")
         for sp in (self.obj_pwr_spin, self.obj_spd_spin, self.obj_passes_spin, self.obj_zstep_spin):
             sp.setMinimumWidth(0)
@@ -844,8 +846,10 @@ class PcMainWindow(QMainWindow):
 
         self.pwr_spin = QSpinBox(); self.pwr_spin.setRange(0, 1000); self.pwr_spin.setSuffix(" ‰ (×0.04W)")
         self.min_pwr_spin = QSpinBox(); self.min_pwr_spin.setRange(0, 1000); self.min_pwr_spin.setSuffix(" ‰")
-        self.spd_spin = QDoubleSpinBox(); self.spd_spin.setRange(0.5, 100.0); self.spd_spin.setSuffix(" mm/s")
-        self.passes_spin = QSpinBox(); self.passes_spin.setRange(1, 10)
+        self.spd_spin = QDoubleSpinBox(); self.spd_spin.setRange(0.5, 100.0); self.spd_spin.setSingleStep(0.5); self.spd_spin.setDecimals(1); self.spd_spin.setSuffix(" mm/s")
+        self.spd_spin.setToolTip("加工线速度（最低 0.5 mm/s，对应实机最低 1 RPM ≈ 0.67 mm/s）")
+        self.passes_spin = QSpinBox(); self.passes_spin.setRange(1, 50)
+        self.passes_spin.setToolTip("多遍切割/雕刻遍数（最高 50 遍）")
         self.z_step_spin = QDoubleSpinBox(); self.z_step_spin.setRange(0.0, 10.0); self.z_step_spin.setSingleStep(0.5); self.z_step_spin.setSuffix(" mm")
 
         form.addRow("基准功率:", self.pwr_spin)

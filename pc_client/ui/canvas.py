@@ -869,7 +869,7 @@ class WorkspaceCanvas(QGraphicsView):
         if min_power_permille is not None:
             sel.min_power_permille = max(0, min(1000, int(min_power_permille)))
         if passes is not None:
-            sel.passes = max(1, min(10, int(passes)))
+            sel.passes = max(1, min(50, int(passes)))
         if z_step_mm is not None:
             sel.z_step_mm = max(0.0, min(10.0, float(z_step_mm)))
 

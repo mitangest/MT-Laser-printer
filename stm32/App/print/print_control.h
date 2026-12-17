@@ -17,8 +17,9 @@ extern "C" {
 #define PRINT_QUEUE_CAPACITY        64U       /* 静态环形规划队列容量（段） */
 #define PRINT_PREFILL_MIN_SEGMENTS  16U       /* Start 前最小预填充段数（不足总段数时取 total_segments） */
 #define PRINT_IDEMP_HISTORY_SIZE    16U       /* 最近 16 段 (segment_id, crc32) 幂等去重历史表 */
-#define PRINT_MIN_FEED_UM_S         500UL     /* 0.5 mm/s 最小合法路径速度 */
+#define PRINT_MIN_FEED_UM_S         500UL     /* 0.5 mm/s 最小合法路径速度（实机 1 RPM ≈ 0.67 mm/s） */
 #define PRINT_MAX_FEED_UM_S         100000UL  /* 100.0 mm/s 最大合法路径速度 */
+#define PRINT_XY_MIN_RPM            1U        /* 矢量慢速切割最小驱动转速 (1 RPM ≈ 0.67 mm/s，不再被 8 RPM = 5.33 mm/s 卡死) */
 #define PRINT_FINAL_SETTLE_MS       60U       /* 末段完成后机械到位稳定窗 (ms) */
 #define PRINT_RAPID_SETTLE_MS       50U       /* 常规空移到位后开光前机械阻尼稳定窗 (ms) */
 #define PRINT_RAPID_Y_SETTLE_MS     100U      /* 含显著 Y 向高速运动后阻尼稳定窗 (ms，覆盖 ~1 个 10 Hz 周期) */

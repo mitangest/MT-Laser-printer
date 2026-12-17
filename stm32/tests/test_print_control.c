@@ -775,6 +775,41 @@ int main(void)
     assert(seg1_first_on_ms == seg1_launch_ms + 10U);
     assert(slow_first_on == slow_launch + 14U);
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 13. 极慢速切割验收：0.67 mm/s (1 RPM) 与 2.0 mm/s (3 RPM) 不再被 8 RPM (5.33 mm/s) 硬钳位，且巡航期间满功率出光 */
+    reset_env();
+    PrintControl_SetPhaseLagMs(2.0f);
+    PrintControl_SetMechBacklashMm(0.0f);
+    PrintJob_t job_ultraslow = { .job_id = 75U, .total_segments = 2U };
+    assert(PrintControl_Begin(&job_ultraslow) == PRINT_RESULT_OK);
+    PrintSegment_t us1 = make_seg(75U, 1U, 2000, 0, 0, 500U, 950U, 1U);   /* 0.5 mm/s -> 1 RPM (0.67 mm/s), 2 mm ≈ 3000 ms */
+    PrintSegment_t us2 = make_seg(75U, 2U, 2000, 4000, 0, 2000U, 900U, 1U); /* 2.0 mm/s -> 3 RPM (2.00 mm/s), 4 mm ≈ 2000 ms */
+    assert(PrintControl_Submit(&us1) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&us2) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(75U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(75U) == PRINT_RESULT_OK);
+    now = 20000U;
+    uint16_t max_laser_us1 = 0U;
+    for (unsigned step = 0U; step < 800U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+            if ((g_move_curve_calls == 1U) && (g_laser_permille > max_laser_us1))
+            {
+                max_laser_us1 = g_laser_permille;
+            }
+        }
+        PrintControl_Tick(now);
+        PrintControl_GetStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_move_curve_calls == 2U && g_laser_permille == 0U);
+    assert(g_curve_rpms[0] == 1U);
+    assert(g_curve_rpms[1] == 3U);
+    assert(max_laser_us1 >= 945U);
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 1-RPM slow cut, 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }

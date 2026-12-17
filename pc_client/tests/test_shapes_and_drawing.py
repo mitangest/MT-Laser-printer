@@ -391,27 +391,31 @@ class ShapesAndDrawingTests(unittest.TestCase):
                 hole_in_front = [s for s in cut_segs[:first_outer_idx] if s.x_um <= 40000 and s.y_um <= 40000]
                 self.assertGreaterEqual(len(hole_in_front), 8, "即使后画小圆孔，切片仍须严格内孔优先、最后切断外框")
 
-                # 5. 验证选中对象自定义多遍切割 + 逐遍 Z 下沉（生成 SEG_FLAG_Z_ONLY 关光换层段且 Z >= -55.5 mm）
+                # 5. 验证选中对象自定义多遍切割 + 逐遍 Z 下沉（含瓦楞纸板档案、0.5 mm/s 极慢速与 >10 遍切割）
                 win.canvas.select_object(outer.obj_id)
                 win.obj_custom_proc_chk.setChecked(True)
-                win.obj_passes_spin.setValue(3)
-                win.obj_zstep_spin.setValue(1.5)
+                win.obj_spd_spin.setValue(0.5)
+                win.obj_passes_spin.setValue(15)
+                win.obj_zstep_spin.setValue(0.5)
                 self._app.processEvents()
+                self.assertAlmostEqual(outer.speed_mm_s, 0.5, places=1)
+                self.assertEqual(outer.passes, 15)
 
                 pkg2 = root / "tag_multipass.mtjob"
                 meta2, val2 = export_mtjob_file(
                     pkg2,
                     name="multipass_cut",
                     layers=win._build_current_layers(),
-                    material_name="3mm 椴木板",
+                    material_name="瓦楞纸板 (3mm)",
                     region_polygon=win.canvas.region_polygon,
                     z_focus_mm=-53.0,
                 )
                 self.assertTrue(val2.ok)
-                self.assertEqual(meta2["passes"], 3)
+                self.assertEqual(meta2["passes"], 15)
                 segs2 = [seg for _idx, seg in mt_job.iter_mtjob_segments(pkg2)]
+                self.assertTrue(any(s.feed_um_s == 500 and s.laser_permille > 0 for s in segs2), "应保留 0.5 mm/s (500 µm/s) 低速切割段")
                 z_only_segs = [s for s in segs2 if (s.flags & mt_job.SEG_FLAG_Z_ONLY)]
-                self.assertGreaterEqual(len(z_only_segs), 2, "3 遍 Z 下沉切割应生成至少 2 个关光 Z 换层段")
+                self.assertGreaterEqual(len(z_only_segs), 5, "多遍 Z 下沉切割应生成关光 Z 换层段")
                 self.assertTrue(all(s.laser_permille == 0 for s in z_only_segs))
                 self.assertTrue(all(s.z_um >= -55500 for s in segs2), "Z 下沉必须严格钳位 >= -55.5 mm")
 

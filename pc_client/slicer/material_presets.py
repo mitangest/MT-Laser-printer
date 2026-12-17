@@ -35,22 +35,29 @@ class MaterialProcess:
 #   - 木材/亚克力/铝开放 1000‰ 满功率上限；易燃牛皮纸/卡纸保留 500~600‰ 防火护栏
 MATERIAL_PRESETS: dict[str, dict[str, MaterialProcess]] = {
     "3mm 椴木板": {
-        "through_cut": MaterialProcess("3mm 椴木板", 3.0, "through_cut", 10.0, 1000, 0, 1000, 1, 0.0, 25),
-        "score_halfcut": MaterialProcess("3mm 椴木板", 3.0, "score_halfcut", 20.0, 850, 0, 1000, 1, 0.0, 20),
+        "through_cut": MaterialProcess("3mm 椴木板", 3.0, "through_cut", 5.0, 1000, 0, 1000, 2, 0.0, 25),
+        "score_halfcut": MaterialProcess("3mm 椴木板", 3.0, "score_halfcut", 18.0, 850, 0, 1000, 1, 0.0, 20),
         "vector_engrave": MaterialProcess("3mm 椴木板", 3.0, "vector_engrave", 35.0, 650, 0, 1000, 1, 0.0, 20),
         "fill_engrave": MaterialProcess("3mm 椴木板", 3.0, "fill_engrave", 40.0, 700, 0, 1000, 1, 0.0, 20),
         "raster_engrave": MaterialProcess("3mm 椴木板", 3.0, "raster_engrave", 30.0, 550, 0, 1000, 1, 0.0, 20),
     },
     "5mm 椴木/胶合板": {
-        "through_cut": MaterialProcess("5mm 椴木/胶合板", 5.0, "through_cut", 10.0, 1000, 0, 1000, 2, 1.5, 30),
-        "score_halfcut": MaterialProcess("5mm 椴木/胶合板", 5.0, "score_halfcut", 20.0, 800, 0, 1000, 1, 0.0, 25),
+        "through_cut": MaterialProcess("5mm 椴木/胶合板", 5.0, "through_cut", 4.0, 1000, 0, 1000, 3, 1.5, 30),
+        "score_halfcut": MaterialProcess("5mm 椴木/胶合板", 5.0, "score_halfcut", 18.0, 800, 0, 1000, 1, 0.0, 25),
         "vector_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "vector_engrave", 45.0, 580, 0, 1000, 1, 0.0, 20),
         "fill_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "fill_engrave", 50.0, 580, 0, 1000, 1, 0.0, 20),
         "raster_engrave": MaterialProcess("5mm 椴木/胶合板", 5.0, "raster_engrave", 55.0, 520, 0, 1000, 1, 0.0, 20),
     },
+    "瓦楞纸板 (3mm)": {
+        "through_cut": MaterialProcess("瓦楞纸板 (3mm)", 3.0, "through_cut", 3.0, 900, 0, 1000, 2, 0.0, 25),
+        "score_halfcut": MaterialProcess("瓦楞纸板 (3mm)", 3.0, "score_halfcut", 15.0, 600, 0, 1000, 1, 0.0, 20),
+        "vector_engrave": MaterialProcess("瓦楞纸板 (3mm)", 3.0, "vector_engrave", 40.0, 320, 0, 1000, 1, 0.0, 15),
+        "fill_engrave": MaterialProcess("瓦楞纸板 (3mm)", 3.0, "fill_engrave", 45.0, 320, 0, 1000, 1, 0.0, 15),
+        "raster_engrave": MaterialProcess("瓦楞纸板 (3mm)", 3.0, "raster_engrave", 45.0, 260, 0, 1000, 1, 0.0, 15),
+    },
     "牛皮纸 / 卡纸": {
-        "through_cut": MaterialProcess("牛皮纸 / 卡纸", 0.4, "through_cut", 35.0, 420, 0, 600, 1, 0.0, 15),
-        "score_halfcut": MaterialProcess("牛皮纸 / 卡纸", 0.4, "score_halfcut", 50.0, 320, 0, 550, 1, 0.0, 15),
+        "through_cut": MaterialProcess("牛皮纸 / 卡纸", 0.4, "through_cut", 12.0, 520, 0, 600, 2, 0.0, 15),
+        "score_halfcut": MaterialProcess("牛皮纸 / 卡纸", 0.4, "score_halfcut", 35.0, 320, 0, 550, 1, 0.0, 15),
         "vector_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "vector_engrave", 60.0, 250, 0, 500, 1, 0.0, 15),
         "fill_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "fill_engrave", 60.0, 250, 0, 500, 1, 0.0, 15),
         "raster_engrave": MaterialProcess("牛皮纸 / 卡纸", 0.4, "raster_engrave", 60.0, 220, 0, 500, 1, 0.0, 15),
@@ -102,7 +109,7 @@ def resolve_process(
     min_pwr = max(0, min(pwr, min_pwr))
     spd = base.speed_mm_s if speed_override is None else float(speed_override)
     spd = max(0.5, min(100.0, spd))
-    passes = base.passes if passes_override is None else max(1, min(10, int(passes_override)))
+    passes = base.passes if passes_override is None else max(1, min(50, int(passes_override)))
     z_step = base.z_step_mm if z_step_override is None else max(0.0, min(10.0, float(z_step_override)))
 
     return MaterialProcess(
