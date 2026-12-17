@@ -508,9 +508,9 @@ class PcMainWindow(QMainWindow):
         lay.setContentsMargins(6, 4, 12, 4)
         lay.setSpacing(6)
 
-        # 1. 材料档案与功率基准（仅保留材料与安全功率，取消全局统一打印参数）
-        mat_box = QGroupBox("材料档案与功率基准")
-        mlay = QVBoxLayout(mat_box)
+        # 1. 全局参数区：料板材质、定料高/板厚与功率基准（取消统一打印参数，分对象单独设置）
+        self.global_box = QGroupBox("全局参数（材料 · 定料高 · 功率基准）")
+        mlay = QVBoxLayout(self.global_box)
         mlay.setSpacing(5)
 
         mat_row1 = QHBoxLayout()
@@ -530,6 +530,34 @@ class PcMainWindow(QMainWindow):
         mat_row1.addWidget(self.mat_combo, 1)
         mat_row1.addWidget(self.mat_pcap_badge)
         mlay.addLayout(mat_row1)
+
+        # 全局定料高模式与料板厚度（紧随材料档案展示，切换材质自动联动默认板厚）
+        z_row = QHBoxLayout()
+        z_row.setSpacing(5)
+        z_lbl = QLabel("定料高:")
+        self.z_mode_combo = QComboBox()
+        self.z_mode_combo.setMinimumWidth(0)
+        self.z_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.z_mode_combo.setMinimumContentsLength(8)
+        self.z_mode_combo.addItem("自动多触测高 (auto_probe)", "auto_probe")
+        self.z_mode_combo.addItem("沿用手动焦面 (manual_direct)", "manual_direct")
+        self.z_mode_combo.addItem("按板厚推算 (manual_thickness)", "manual_thickness")
+        self.z_mode_combo.setToolTip("打印前 Z 轴自动定料高对焦策略（全局作用于本次任务）")
+
+        self.thick_spin = QDoubleSpinBox()
+        self.thick_spin.setRange(0.0, 55.5)
+        self.thick_spin.setSingleStep(0.5)
+        self.thick_spin.setDecimals(1)
+        self.thick_spin.setValue(3.0)
+        self.thick_spin.setPrefix("板厚 ")
+        self.thick_spin.setSuffix(" mm")
+        self.thick_spin.setMinimumWidth(0)
+        self.thick_spin.setToolTip("当前放置料板的厚度（mm），按板厚推算焦面时生效")
+
+        z_row.addWidget(z_lbl)
+        z_row.addWidget(self.z_mode_combo, 3)
+        z_row.addWidget(self.thick_spin, 2)
+        mlay.addLayout(z_row)
 
         mat_row2 = QHBoxLayout()
         mat_row2.setSpacing(5)
@@ -557,7 +585,7 @@ class PcMainWindow(QMainWindow):
         self.mat_ref_lbl.setWordWrap(True)
         self.mat_ref_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
         mlay.addWidget(self.mat_ref_lbl)
-        lay.addWidget(mat_box)
+        lay.addWidget(self.global_box)
 
         # 2. 画布图稿与组合列表（支持组合折叠/展开与多选编组）
         obj_box = QGroupBox("画布图稿与组合（拖动整组联动 · 点击子层单独调参）")
@@ -1113,45 +1141,36 @@ class PcMainWindow(QMainWindow):
         self.obj_param_stack.addWidget(self.obj_page_preset)  # index 4
 
         lay.addWidget(self.obj_param_box)
-
-        # 4. 打印前选项：料高模式 + 本次延时摄影开关（严格默认关闭）
-        opt_box = QGroupBox("打印前选项（料高 & 延时摄影）")
-        oform = QFormLayout(opt_box)
-        oform.setSpacing(5)
-        self.z_mode_combo = QComboBox()
-        self.z_mode_combo.setMinimumWidth(0)
-        self.z_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.z_mode_combo.setMinimumContentsLength(10)
-        self.z_mode_combo.addItem("自动多触测高对焦 (auto_probe)", "auto_probe")
-        self.z_mode_combo.addItem("沿用已锁存手动焦面 (manual_direct)", "manual_direct")
-        self.z_mode_combo.addItem("按料板厚度推算焦面 (manual_thickness)", "manual_thickness")
-        oform.addRow("定料高模式:", self.z_mode_combo)
-
-        self.thick_spin = QDoubleSpinBox(); self.thick_spin.setRange(0.0, 55.5); self.thick_spin.setValue(3.0); self.thick_spin.setSuffix(" mm")
-        oform.addRow("料板厚度:", self.thick_spin)
-
-        tl_row = QHBoxLayout()
-        self.timelapse_chk = QCheckBox("开启本次延时摄影（默认关闭）")
-        self.timelapse_chk.setChecked(False)
-        self.timelapse_iv_combo = QComboBox()
-        for sec in (5, 15, 30, 60):
-            self.timelapse_iv_combo.addItem(f"每 {sec} 秒", sec)
-        self.timelapse_iv_combo.setEnabled(False)
-        self.timelapse_chk.toggled.connect(self.timelapse_iv_combo.setEnabled)
-        tl_row.addWidget(self.timelapse_chk)
-        tl_row.addWidget(self.timelapse_iv_combo)
-        oform.addRow(tl_row)
-        lay.addWidget(opt_box)
         lay.addStretch()
 
         scroll.setWidget(w)
         outer_lay.addWidget(scroll, 1)
 
-        # 底部常驻下发按钮（越界时强制禁用）
+        # 底部常驻区：本次延时摄影开关（默认关闭） + 下发与导出按钮（越界时强制禁用）
         foot = QWidget()
         flay = QVBoxLayout(foot)
         flay.setContentsMargins(6, 4, 6, 4)
         flay.setSpacing(5)
+
+        foot_sep = QFrame()
+        foot_sep.setFrameShape(QFrame.HLine)
+        foot_sep.setStyleSheet("color:#334155;")
+        flay.addWidget(foot_sep)
+
+        tl_row = QHBoxLayout()
+        tl_row.setSpacing(6)
+        self.timelapse_chk = QCheckBox("开启本次延时摄影（默认关闭）")
+        self.timelapse_chk.setChecked(False)
+        self.timelapse_iv_combo = QComboBox()
+        self.timelapse_iv_combo.setMinimumWidth(0)
+        for sec in (5, 15, 30, 60):
+            self.timelapse_iv_combo.addItem(f"每 {sec} 秒", sec)
+        self.timelapse_iv_combo.setEnabled(False)
+        self.timelapse_chk.toggled.connect(self.timelapse_iv_combo.setEnabled)
+        tl_row.addWidget(self.timelapse_chk, 1)
+        tl_row.addWidget(self.timelapse_iv_combo)
+        flay.addLayout(tl_row)
+
         self.export_btn = QPushButton("导出本地 .mtjob 切片包")
         self.export_btn.clicked.connect(self._export_local_mtjob)
         self.queue_only_btn = QPushButton("仅加入 RDK 队列")

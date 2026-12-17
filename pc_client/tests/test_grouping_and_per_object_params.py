@@ -303,11 +303,13 @@ class GroupingAndPerObjectParamsTests(unittest.TestCase):
             root = Path(tmp)
             win = self._make_window(root)
             try:
-                # 1. 确认旧统一全局参数控件已从 UI 彻底移除
+                # 1. 确认旧统一全局参数控件已从 UI 彻底移除；全局参数区包含材料、定料高、板厚与功率倍率
                 for removed in ("content_combo", "pwr_spin", "spd_spin", "passes_spin", "z_step_spin"):
                     self.assertFalse(hasattr(win, removed), f"旧统一参数控件 {removed} 应已取消")
                 self.assertTrue(hasattr(win, "mat_combo"))
                 self.assertTrue(hasattr(win, "global_power_scale_spin"))
+                self.assertIs(win.z_mode_combo.parentWidget(), win.global_box)
+                self.assertIs(win.thick_spin.parentWidget(), win.global_box)
 
                 win.canvas.set_region_polygon([[10, 10], [220, 10], [220, 160], [10, 160]])
                 v1 = win.canvas.add_basic_shape("rect", width_mm=20.0, height_mm=20.0, center_mm=(40.0, 40.0), content_type="vector_engrave")
