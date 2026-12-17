@@ -50,22 +50,29 @@ static void App_OnMotionEvent(const char *event_code, const char *detail)
         return;
     }
 
-    if (strcmp(event_code, "HOME_DONE") == 0)
+    if (strcmp(event_code, "PRINT_DONE") == 0)
     {
-        AppBuzzer_NotifyHomingDone(HAL_GetTick());
+        /* 打印任务完成：0.5 s 短鸣 */
+        AppBuzzer_NotifyPrintDone();
+    }
+    else if (strcmp(event_code, "HOME_DONE") == 0)
+    {
+        /* 校准完成（XYZ/XY/X/Y）：0.5 s 短鸣 */
+        AppBuzzer_NotifyCalibDone();
     }
     else if ((strcmp(event_code, "Z_HOME_DONE") == 0) &&
              (Motion_GetMode() != MOTION_MODE_HOMING))
     {
-        /* 单独 Z 轴回零完成时触发 2 s 提示音；一键 XYZ 回零的 Z 阶段结束后仍处于 HOMING，待 HOME_DONE,XYZ 统一提示 */
-        AppBuzzer_NotifyHomingDone(HAL_GetTick());
+        /* 单独 Z 轴校准完成时短鸣 0.5 s；一键 XYZ 校准的 Z 阶段结束后仍处于 HOMING，待 HOME_DONE 统一提示 */
+        AppBuzzer_NotifyCalibDone();
     }
     else if ((strcmp(event_code, "HOME_FAIL") == 0) ||
              (strcmp(event_code, "HOME_ABORT") == 0) ||
              (strcmp(event_code, "Z_HOME_FAIL") == 0) ||
-             (strcmp(event_code, "Z_HOME_ABORT") == 0))
+             (strcmp(event_code, "Z_HOME_ABORT") == 0) ||
+             (strcmp(event_code, "PRINT_FAULT") == 0))
     {
-        AppBuzzer_NotifyHomingStopped();
+        AppBuzzer_NotifyStop();
     }
 }
 
@@ -136,9 +143,10 @@ void App_RtosInit(void)
 
 void App_TaskComm(void)
 {
-    /* StartDefaultTask 已完成 MX_USB_DEVICE_Init()，此处宣告 App 就绪并放行其余任务 */
+    /* StartDefaultTask 已完成 MX_USB_DEVICE_Init()，此处宣告 App 就绪、放行其余任务并短鸣 0.5 s 提示开机完成 */
     HostLink_SendEvent("BOOT", "APP_READY,VER=" APP_FW_VERSION_STR);
     s_usb_ready = 1U;
+    AppBuzzer_NotifyBootReady();
 
     TickType_t last_wake = xTaskGetTickCount();
     for (;;)
@@ -265,9 +273,7 @@ void App_TaskLed(void)
         AppRgb_SetSystemHint(hint);
         AppRgb_Tick(now, HostLink_IsSessionReady(), motion_active, BspReservedIO_GetLaserDuty());
 
-        uint8_t homing_buzzer_active = ((snap.homing_active != 0U) ||
-                                        (snap.z_op_mode == Z_OP_HOME)) ? 1U : 0U;
-        AppBuzzer_Tick(now, homing_buzzer_active);
+        AppBuzzer_Tick(now);
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(25U));
     }

@@ -406,7 +406,9 @@ int main(void) {
     /* PRINT_BEGIN + 3 段批 PRINT_SEG + PRINT_STAT + PRINT_START + 打印期拒绝手动命令 + OTA_ENTER 优先中止 */
     PrintControl_Init();
     RasterEngine_Init();
+    AppBuzzer_Init();
     clear_output(); send_command(10,"PRINT_BEGIN=7,3,120"); assert(strstr(output,"ACK,10,PRINT_BEGIN,JOB=7,CAP=64,FREE=64,ST=BUF,X=0,Y=0,Z=0"));
+    AppBuzzer_Tick(100U); assert(AppBuzzer_IsSounding() == 0U);
     clear_output(); send_command(11,"PRINT_SEG=7,1,10000,0,0,40000,500,1,20000,0,0,40000,500,1,20000,10000,0,40000,0,1");
     assert(strstr(output,"ACK,11,PRINT_SEG,JOB=7,ACC=3,FREE=61"));
     /* 重复提交同内容幂等；篡改返回 3,SEG_CONFLICT */
@@ -418,12 +420,15 @@ int main(void) {
     assert(strstr(output,"ACK,14,PRINT_STAT,ST=BUF,JOB=7,ACC=3,ACT=0,DONE=0,FREE=61,CLOSED=0,FLT=0"));
     clear_output(); send_command(15,"PRINT_START=7");
     assert(strstr(output,"ACK,15,PRINT_START,JOB=7,ST=RUN"));
+    /* 首次 PRINT_START 触发 0.5 s 短鸣，满 500 ms 自动静音 */
+    AppBuzzer_Tick(200U); assert(AppBuzzer_IsSounding() == 1U && AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_SHORT_BEEP_FREQ_HZ);
+    AppBuzzer_Tick(700U); assert(AppBuzzer_IsSounding() == 0U);
     /* 打印期间手动点动与手动激光必须被互斥拒绝 */
     clear_output(); send_command(16,"STEP=1,1"); assert(strstr(output,"NAK,16,STEP,4,MOTION_BUSY"));
     clear_output(); send_command(17,"LASER=200"); assert(strstr(output,"NAK,17,LASER,4,PRINT_ACTIVE"));
     clear_output(); send_command(18,"PRINT_PAUSE=7"); assert(strstr(output,"ACK,18,PRINT_PAUSE,JOB=7,ST=PAUSING"));
     clear_output(); send_command(19,"PRINT_FIN=7"); assert(strstr(output,"ACK,19,PRINT_FIN,JOB=7,CLOSED=1"));
-    /* OTA_ENTER 必须优先调用 PrintControl_Abort() 并发送 ACK + OTA_REBOOT 后软复位 */
+    /* OTA_ENTER 必须优先调用 PrintControl_Abort() 并发送 ACK + OTA_REBOOT 后软复位（且不再发声） */
     allow_ota_reset = 1U;
     unsigned prev_aborts = print_abort_calls;
     clear_output();
@@ -433,15 +438,19 @@ int main(void) {
     }
     allow_ota_reset = 0U;
     assert(ota_reset_calls == 1U && print_abort_calls == prev_aborts + 1U);
-    assert(bz_boot_beeps == 1U && bz_last_freq == APP_BUZZER_BOOT_FREQ_HZ && bz_last_ms == APP_BUZZER_BOOT_MS);
+    assert(bz_boot_beeps == 0U && bz_last_ms == 0U);
     assert(!PrintControl_IsActive());
     assert(strstr(output,"ACK,20,OTA_ENTER,TRANSPORT=USB,PID=5741") && strstr(output,"EVT,OTA_REBOOT,ENTERING_BL"));
 
     /* 硬件光栅 ENG_BEGIN / ENG_ROW (B/G) / ENG_CONT / ENG_FIN / PRINT_ABORT 路由测试 */
     RasterEngine_Init();
     PrintControl_Init();
+    AppBuzzer_Init();
     clear_output(); send_command(21,"ENG_BEGIN=9,2,90,300,4000,250,0");
     assert(strstr(output,"ACK,21,ENG_BEGIN,JOB=9,CAP=16,FREE=16,ST=BUF,X=0,Y=0,Z=0"));
+    /* 首次 ENG_BEGIN 触发 0.5 s 短鸣，满 500 ms 静音 */
+    AppBuzzer_Tick(1000U); assert(AppBuzzer_IsSounding() == 1U && AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_SHORT_BEEP_FREQ_HZ);
+    AppBuzzer_Tick(1500U); assert(AppBuzzer_IsSounding() == 0U);
     clear_output(); send_command(22,"ENG_ROW=9,1,10000,20000,150,8,0,G,048C");
     assert(strstr(output,"ACK,22,ENG_ROW,JOB=9,ROW=1,DONE_ROW=0,RCV=4,ACC=0,FREE=16"));
     clear_output(); send_command(23,"ENG_CONT=9,1,4,F840");
@@ -454,6 +463,7 @@ int main(void) {
     assert(strstr(output,"ACK,26,PRINT_STAT,ST=RUN,JOB=9,ACC=2,"));
     clear_output(); send_command(27,"PRINT_ABORT");
     assert(strstr(output,"ACK,27,PRINT_ABORT,ST=ABORTED") && !RasterEngine_IsActive());
+    AppBuzzer_Tick(1700U); assert(AppBuzzer_IsSounding() == 0U);
 
     /* MDRV 驱动诊断查询、细分切换、开/闭环模式切换与 SHZ 越界校验 */
     clear_output(); send_command(28,"Z_CFG=SHZ=4.9"); assert(strstr(output,"NAK,28,Z_CFG,3,Z_CFG_RANGE"));
@@ -511,6 +521,38 @@ int main(void) {
     clear_output(); send_command(52,"Z_CFG=RBL=3.05"); assert(strstr(output,"NAK,52,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(53,"Z_CFG=RBL=-0.10"); assert(strstr(output,"NAK,53,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(54,"Z_CFG=RBL=0.42"); assert(strstr(output,"ACK,54,Z_CFG,") && strstr(output,"RBL=0.42") && xy_oc_cfg.raster_bl_um==420U && strlen(output) < HOST_FRAME_CAPACITY);
+
+    /* 蜂鸣器 0.5 s 打印开始触发：幂等重试不重复鸣叫、PRINT_RESUME 不误鸣、PRINT_ABORT 立即静音 */
+    PrintControl_Init();
+    RasterEngine_Init();
+    AppBuzzer_Init();
+    clear_output(); send_command(55,"ENG_BEGIN=13,1,60,300,4000,0,0,0"); assert(strstr(output,"ACK,55,ENG_BEGIN,JOB=13"));
+    AppBuzzer_Tick(2000U); assert(AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(2500U); assert(AppBuzzer_IsSounding() == 0U);
+    clear_output(); send_command(56,"ENG_BEGIN=13,1,60,300,4000,0,0,0"); assert(strstr(output,"ACK,56,ENG_BEGIN,JOB=13"));
+    AppBuzzer_Tick(2600U); assert(AppBuzzer_IsSounding() == 0U);
+    clear_output(); send_command(57,"PRINT_ABORT"); assert(strstr(output,"ACK,57,PRINT_ABORT,ST=ABORTED"));
+
+    clear_output(); send_command(58,"PRINT_BEGIN=14,1,100"); assert(strstr(output,"ACK,58,PRINT_BEGIN,JOB=14"));
+    clear_output(); send_command(59,"PRINT_SEG=14,1,10000,0,0,40000,500,1"); assert(strstr(output,"ACK,59,PRINT_SEG,JOB=14"));
+    clear_output(); send_command(60,"PRINT_START=14"); assert(strstr(output,"ACK,60,PRINT_START,JOB=14,ST=RUN"));
+    AppBuzzer_Tick(3000U); assert(AppBuzzer_IsSounding() == 1U);
+    clear_output(); send_command(61,"PRINT_ABORT"); assert(strstr(output,"ACK,61,PRINT_ABORT,ST=ABORTED"));
+    AppBuzzer_Tick(3025U); assert(AppBuzzer_IsSounding() == 0U); /* 中止打印立刻静音 */
+
+    clear_output(); send_command(62,"PRINT_BEGIN=15,1,100"); assert(strstr(output,"ACK,62,PRINT_BEGIN,JOB=15"));
+    clear_output(); send_command(63,"PRINT_SEG=15,1,10000,0,0,40000,500,1"); assert(strstr(output,"ACK,63,PRINT_SEG,JOB=15"));
+    clear_output(); send_command(64,"PRINT_START=15"); assert(strstr(output,"ACK,64,PRINT_START,JOB=15,ST=RUN"));
+    AppBuzzer_Tick(4000U); assert(AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(4500U); assert(AppBuzzer_IsSounding() == 0U);
+    clear_output(); send_command(65,"PRINT_START=15"); assert(strstr(output,"ACK,65,PRINT_START,JOB=15,ST=RUN"));
+    AppBuzzer_Tick(4600U); assert(AppBuzzer_IsSounding() == 0U); /* 幂等重发不重鸣 */
+    clear_output(); send_command(66,"PRINT_PAUSE=15"); assert(strstr(output,"ACK,66,PRINT_PAUSE,JOB=15"));
+    PrintControl_Tick(4610U);
+    PrintControl_Tick(4620U);
+    clear_output(); send_command(67,"PRINT_RESUME=15"); assert(strstr(output,"ACK,67,PRINT_RESUME,JOB=15,ST=RUN"));
+    AppBuzzer_Tick(4700U); assert(AppBuzzer_IsSounding() == 0U); /* 暂停后恢复不误鸣 */
+    clear_output(); send_command(68,"PRINT_ABORT"); assert(strstr(output,"ACK,68,PRINT_ABORT,ST=ABORTED"));
 
     puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*(X+Y+G8)/MDRV/SHZ/RLAG/RBL & OTA abort passed");
     return 0;

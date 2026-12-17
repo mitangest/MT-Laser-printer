@@ -335,8 +335,7 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
     HostLink_SendAck(seq, "OTA_ENTER", "TRANSPORT=USB,PID=5741");
     HostLink_SendEvent("OTA_REBOOT", "ENTERING_BL");
     (void)BspUsbCdc_FlushTx(150U);
-    /* 从 App 进入 Bootloader 提示音（短鸣一下后静音），并留出 25 ms 给主机 cdc_acm 完整取走 ACK */
-    AppBuzzer_PlayBootloaderEnterBlocking();
+    /* 留出 25 ms 给主机 cdc_acm 完整取走 ACK 与 OTA_REBOOT 事件 */
     HAL_Delay(25U);
     BspUsbCdc_DeInitForReset(40U);
     BootMailbox_WriteRequest(BOOT_REASON_APP_CMD, 0U);
@@ -352,9 +351,9 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
 static void Cmd_Estop(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
-    /* 急停最高安全优先级：先强制关光、停止蜂鸣器归零提示、锁存 WS2812B 全红警示，再停三轴电机 */
+    /* 急停最高安全优先级：先强制关光、停止蜂鸣器、锁存 WS2812B 全红警示，再停三轴电机 */
     (void)BspReservedIO_SetLaserDuty(0U);
-    AppBuzzer_NotifyHomingStopped();
+    AppBuzzer_NotifyStop();
     AppRgb_SetEstopActive(1U);
     MotionCmd_t cmd = { .type = MOTION_CMD_ESTOP };
     HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
@@ -1886,11 +1885,17 @@ static void Cmd_PrintStart(uint32_t seq, const char *arg, uint32_t now)
         return;
     }
 
+    PrintStatus_t prev_pst;
+    Motion_PrintGetStatus(&prev_pst);
     PrintResult_t res = Motion_PrintStart(job_id);
     if (res != PRINT_RESULT_OK)
     {
         ReplyPrintResultError(seq, "PRINT_START", res);
         return;
+    }
+    if (prev_pst.state == PRINT_STATE_BUFFERING)
+    {
+        AppBuzzer_NotifyPrintStart();
     }
     AppRgb_ClearEstop();
     char extra[40];
@@ -1976,6 +1981,7 @@ static void Cmd_PrintAbort(uint32_t seq, const char *arg, uint32_t now)
     (void)arg;
     (void)now;
     (void)BspReservedIO_SetLaserDuty(0U);
+    AppBuzzer_NotifyStop();
     Motion_PrintAbort();
     Telemetry_RequestUrgent();
     HostLink_SendAck(seq, "PRINT_ABORT", "ST=ABORTED");
@@ -2059,11 +2065,19 @@ static void Cmd_EngBegin(uint32_t seq, const char *arg, uint32_t now)
         .sweep_mode   = (uint8_t)sweep_mode,
         .scan_axis    = (uint8_t)scan_axis
     };
+    PrintStatus_t prev_pst;
+    Motion_PrintGetStatus(&prev_pst);
+    uint8_t is_idempotent = ((prev_pst.state == PRINT_STATE_BUFFERING) &&
+                             (prev_pst.job_id == job_id)) ? 1U : 0U;
     PrintResult_t res = Motion_RasterBegin(&cfg);
     if (res != PRINT_RESULT_OK)
     {
         ReplyPrintResultError(seq, "ENG_BEGIN", res);
         return;
+    }
+    if (is_idempotent == 0U)
+    {
+        AppBuzzer_NotifyPrintStart();
     }
 
     AppRgb_ClearEstop();

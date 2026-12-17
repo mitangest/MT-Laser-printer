@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    app_buzzer.h
-  * @brief   无源蜂鸣器业务提示音状态机（单次定频 / 周期脉冲 / 多音符序列 / OTA 与归零提示音）
+  * @brief   无源蜂鸣器业务提示音状态机（单次定频 / 周期脉冲 / 多音符序列与统一 0.5 s 业务提示音）
   ******************************************************************************
   */
 #ifndef APP_BUZZER_H
@@ -13,16 +13,9 @@
 extern "C" {
 #endif
 
-/* 预置业务提示音参数（适配常见 2.4–2.7 kHz 无源蜂鸣器谐振峰） */
-#define APP_BUZZER_BOOT_FREQ_HZ          2700U   /* App 进入 Bootloader 短鸣频率 (Hz) */
-#define APP_BUZZER_BOOT_MS               120U    /* App 进入 Bootloader 短鸣时长 (ms) */
-
-#define APP_BUZZER_HOME_TICK_FREQ_HZ     2400U   /* 归零进行中提示音频率 (Hz) */
-#define APP_BUZZER_HOME_TICK_ON_MS       120U    /* 归零进行中单次短鸣时长 (ms) */
-#define APP_BUZZER_HOME_TICK_PERIOD_MS   2000U   /* 归零进行中提示周期：每 2 秒叫一下 */
-
-#define APP_BUZZER_HOME_DONE_FREQ_HZ     2700U   /* 归零完成长提示音频率 (Hz) */
-#define APP_BUZZER_HOME_DONE_MS          2000U   /* 归零完成提示音时长：2 秒 */
+/* 统一业务短鸣参数（适配常见 2.4–2.7 kHz 无源蜂鸣器谐振峰，统一 0.5 秒短叫） */
+#define APP_BUZZER_SHORT_BEEP_FREQ_HZ    2700U   /* 业务短鸣频率 (Hz) */
+#define APP_BUZZER_SHORT_BEEP_MS         500U    /* 业务短鸣时长：0.5 秒 (500 ms) */
 
 #define APP_BUZZER_MAX_SEQ_NOTES         8U      /* 多音符序列最大步数（预留扩展） */
 
@@ -30,7 +23,7 @@ typedef enum
 {
     APP_BUZZER_MODE_IDLE     = 0U,  /* 空闲静音 */
     APP_BUZZER_MODE_ONESHOT  = 1U,  /* 单次定频定时提示音 */
-    APP_BUZZER_MODE_REPEAT   = 2U,  /* 周期脉冲提示音（如归零中每 2 s 叫一次） */
+    APP_BUZZER_MODE_REPEAT   = 2U,  /* 周期脉冲提示音（预留扩展） */
     APP_BUZZER_MODE_SEQUENCE = 3U   /* 多音符序列（预留扩展：开机音/完成音/告警音） */
 } AppBuzzerMode_t;
 
@@ -49,13 +42,16 @@ void AppBuzzer_PlayTone(uint16_t freq_hz, uint32_t duration_ms, uint32_t now_ms)
 void AppBuzzer_PlayRepeat(uint16_t freq_hz, uint32_t on_ms, uint32_t period_ms, uint32_t now_ms);
 void AppBuzzer_PlaySequence(const AppBuzzerNote_t *notes, uint8_t count, uint32_t now_ms);
 
-/* 业务快捷接口（跨任务安全，通过待处理标志交由 ledTask 统一驱动 TIM2） */
-void AppBuzzer_PlayBootloaderEnterBlocking(void);   /* 从 App 进入 Bootloader 时叫一下（阻塞并静音） */
-void AppBuzzer_NotifyHomingDone(uint32_t now_ms);   /* 归零完成：触发 2 秒提示音 */
-void AppBuzzer_NotifyHomingStopped(void);           /* 归零失败/中止/急停：立即静音 */
+/* 业务快捷接口（跨任务安全，通过待处理标志交由 ledTask 统一驱动 TIM2，统一 0.5 秒短叫） */
+void AppBuzzer_NotifyShortBeep(void);               /* 触发一次统一 0.5 秒短鸣 */
+void AppBuzzer_NotifyBootReady(void);               /* 上电启动完成后：0.5 秒短鸣 */
+void AppBuzzer_NotifyCalibDone(void);               /* 校准完成时：0.5 秒短鸣 */
+void AppBuzzer_NotifyPrintStart(void);              /* 收到打印任务开始打印时：0.5 秒短鸣 */
+void AppBuzzer_NotifyPrintDone(void);               /* 打印任务完成时：0.5 秒短鸣 */
+void AppBuzzer_NotifyStop(void);                    /* 急停/中止/故障：立即静音 */
 
-/* 周期驱动入口（在 ledTask 25 ms 周期调用，自动跟踪归零状态并驱动硬件 PWM） */
-void AppBuzzer_Tick(uint32_t now_ms, uint8_t homing_active);
+/* 周期驱动入口（在 ledTask 25 ms 周期调用，统一消费待处理事件并驱动硬件 PWM） */
+void AppBuzzer_Tick(uint32_t now_ms);
 
 /* 状态查询（供诊断与单元测试使用） */
 AppBuzzerMode_t AppBuzzer_GetMode(void);

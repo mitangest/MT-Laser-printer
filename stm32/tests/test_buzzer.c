@@ -5,10 +5,9 @@
   *
   * 覆盖验证：
   *   1. BspBuzzer_Init/SetTone/On/Off/BeepBlocking 对 TIM2 ARR/CCR4/CNT/EGR 的精确控制与越界拦截
-  *   2. 从 App 进入 Bootloader 提示音（短鸣一下后自动静音）
-  *   3. 归零进行中每 2 秒鸣叫一次（120 ms ON / 1880 ms OFF 周期精确）
-  *   4. 归零完成后发出持续 2 秒的提示音（不受归零标志异步清零提前截断，满 2000 ms 自动静音）
-  *   5. 归零中止/急停立即静音，不误发 2 秒完成提示音；预留 PlayTone/PlaySequence 通用接口正常
+  *   2. 四类业务提示音统一为 0.5 秒 (500 ms) 短鸣：上电启动完成 / 开始打印 / 打印完成 / 校准完成
+  *   3. 无事件期间保持全程静音（不再在归零过程中每 2 秒鸣叫）
+  *   4. 急停/中止立即静音、重复触发完整续满 500 ms；基础 PlayTone/PlayRepeat/PlaySequence 接口正常
   ******************************************************************************
   */
 #include <assert.h>
@@ -119,94 +118,96 @@ static void Test_BspBuzzerLowLevel(void)
     assert(test_tim2.ARR == 499U && test_tim2.CCR4 == 125U);
     BspBuzzer_Off();
     assert(BspBuzzer_IsActive() == 0U && test_tim2.CCR4 == 0U);
-}
 
-static void Test_BootloaderEnterBeep(void)
-{
-    AppBuzzer_Init();
-    s_sim_tick = 100U;
+    /* 验证基础阻塞短鸣接口：延时期间发声，返回前自动静音 */
     s_delay_calls = 0U;
     s_delay_ccr4_snapshot = 0U;
-
-    /* 即使此前正在播归零音，进 Bootloader 时也应清晰短鸣一次后彻底静音 */
-    AppBuzzer_Tick(100U, 1U);
-    assert(AppBuzzer_IsSounding() == 1U);
-
-    AppBuzzer_PlayBootloaderEnterBlocking();
-    assert(s_delay_calls == 1U);
-    assert(s_last_delay_ms == APP_BUZZER_BOOT_MS);
-    assert(s_delay_ccr4_snapshot > 0U); /* 延时期间 TIM2_CH4 正在发声 */
+    BspBuzzer_BeepBlocking(2700U, 150U);
+    assert(s_delay_calls == 1U && s_last_delay_ms == 150U);
+    assert(s_delay_ccr4_snapshot > 0U);
     assert(test_tim2.CCR4 == 0U && BspBuzzer_IsActive() == 0U);
-    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE && AppBuzzer_IsSounding() == 0U);
 }
 
-static void Test_HomingPeriodicAndDoneTone(void)
+static void AssertSingleHalfSecondBeep(void (*trigger_fn)(void), uint32_t t0)
+{
+    trigger_fn();
+    AppBuzzer_Tick(t0);
+    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_ONESHOT);
+    assert(AppBuzzer_IsSounding() == 1U);
+    assert(AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_SHORT_BEEP_FREQ_HZ);
+    assert(test_tim2.CCR4 > 0U);
+
+    /* 0..475 ms 全程稳定发声，不得提前熄音 */
+    for (uint32_t dt = 25U; dt < APP_BUZZER_SHORT_BEEP_MS; dt += 25U)
+    {
+        AppBuzzer_Tick(t0 + dt);
+        assert(AppBuzzer_IsSounding() == 1U);
+        assert(AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_SHORT_BEEP_FREQ_HZ);
+        assert(test_tim2.CCR4 > 0U);
+    }
+
+    /* 满 500 ms (0.5 s) 精准自动静音 */
+    AppBuzzer_Tick(t0 + APP_BUZZER_SHORT_BEEP_MS);
+    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE);
+    assert(AppBuzzer_IsSounding() == 0U && test_tim2.CCR4 == 0U);
+}
+
+static void Test_UnifiedShortBeepTriggers(void)
 {
     AppBuzzer_Init();
 
-    /* 空闲态持续静音 */
-    for (uint32_t t = 0U; t < 500U; t += 25U)
+    /* 无触发事件时持续静音（即使运行超过数秒也不应出现周期性鸣叫） */
+    for (uint32_t t = 0U; t <= 5000U; t += 25U)
     {
-        AppBuzzer_Tick(t, 0U);
+        AppBuzzer_Tick(t);
+        assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE);
         assert(AppBuzzer_IsSounding() == 0U && test_tim2.CCR4 == 0U);
     }
 
-    /* t=1000 开始归零：统计 0..5500 ms 内每 2000 ms 触发的发声窗口 */
-    unsigned beep_edges = 0U;
-    uint8_t  prev_on = 0U;
-    uint32_t edge_times[8];
-    for (uint32_t t = 1000U; t <= 5300U; t += 25U)
-    {
-        AppBuzzer_Tick(t, 1U);
-        uint8_t on = AppBuzzer_IsSounding();
-        if ((on != 0U) && (prev_on == 0U))
-        {
-            assert(beep_edges < 8U);
-            edge_times[beep_edges++] = t;
-            assert(AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_HOME_TICK_FREQ_HZ);
-        }
-        prev_on = on;
-    }
-    /* t=1000, 3000, 5000 精确每 2 秒叫一下，共 3 次 */
-    assert(beep_edges == 3U);
-    assert(edge_times[0] == 1000U);
-    assert(edge_times[1] == 3000U);
-    assert(edge_times[2] == 5000U);
-    /* t=5300 时单次 120 ms 短鸣已结束，处于静音间隔期 */
-    assert(AppBuzzer_IsSounding() == 0U);
-
-    /* 模拟 motionTask 在 t=5310 通知归零完成，即便下一拍 ledTask 拿到陈旧 homing=1 也不得打断 2 秒提示音 */
-    AppBuzzer_NotifyHomingDone(5310U);
-    AppBuzzer_Tick(5325U, 1U);
-    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_ONESHOT);
-    assert(AppBuzzer_IsSounding() == 1U && AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_HOME_DONE_FREQ_HZ);
-
-    /* 随后 homing_active 变为 0：2 秒提示音必须持续满 2000 ms (5325..7300 全程发声，7325 自动停音) */
-    for (uint32_t t = 5350U; t < 7325U; t += 25U)
-    {
-        AppBuzzer_Tick(t, 0U);
-        assert(AppBuzzer_IsSounding() == 1U);
-        assert(AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_HOME_DONE_FREQ_HZ);
-        assert(test_tim2.CCR4 > 0U);
-    }
-    AppBuzzer_Tick(7325U, 0U);
-    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE);
-    assert(AppBuzzer_IsSounding() == 0U && test_tim2.CCR4 == 0U);
+    /* 依次验证全部四类统一 0.5 秒短鸣事件 */
+    AssertSingleHalfSecondBeep(AppBuzzer_NotifyBootReady,  6000U);
+    AssertSingleHalfSecondBeep(AppBuzzer_NotifyCalibDone,  7000U);
+    AssertSingleHalfSecondBeep(AppBuzzer_NotifyPrintStart, 8000U);
+    AssertSingleHalfSecondBeep(AppBuzzer_NotifyPrintDone,  9000U);
 }
 
-static void Test_HomingAbortAndSequenceApi(void)
+static void Test_StopRetriggerAndFoundationApis(void)
 {
     AppBuzzer_Init();
 
-    /* 归零开始后收到失败/急停中止：立即静音，不播 2 秒完成音 */
-    AppBuzzer_Tick(10000U, 1U);
+    /* 1. 发声中途收到急停/中止通知：立即静音 */
+    AppBuzzer_NotifyPrintStart();
+    AppBuzzer_Tick(10000U);
     assert(AppBuzzer_IsSounding() == 1U);
-    AppBuzzer_NotifyHomingStopped();
-    AppBuzzer_Tick(10025U, 0U);
+    AppBuzzer_NotifyStop();
+    AppBuzzer_Tick(10025U);
     assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE);
     assert(AppBuzzer_IsSounding() == 0U && test_tim2.CCR4 == 0U);
 
-    /* 验证基础多音符序列扩展接口（音符1 -> 休止 -> 音符2 -> 自动结束） */
+    /* 2. 短鸣尚未结束时再次触发短鸣：重新计满完整 500 ms */
+    AppBuzzer_NotifyPrintStart();
+    AppBuzzer_Tick(11000U);
+    assert(AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(11200U);
+    AppBuzzer_NotifyPrintDone();
+    AppBuzzer_Tick(11225U);
+    assert(AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(11700U); /* 距 11225 仅 475 ms，仍应发声 */
+    assert(AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(11725U); /* 距 11225 满 500 ms，精准静音 */
+    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE && AppBuzzer_IsSounding() == 0U);
+
+    /* 3. 验证保留的基础周期脉冲扩展接口 (PlayRepeat) */
+    AppBuzzer_PlayRepeat(2400U, 100U, 1000U, 15000U);
+    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_REPEAT && AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(15100U);
+    assert(AppBuzzer_IsSounding() == 0U);
+    AppBuzzer_Tick(16000U);
+    assert(AppBuzzer_IsSounding() == 1U && AppBuzzer_GetCurrentFreqHz() == 2400U);
+    AppBuzzer_Stop();
+    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE && AppBuzzer_IsSounding() == 0U);
+
+    /* 4. 验证保留的基础多音符序列扩展接口 (PlaySequence) */
     static const AppBuzzerNote_t melody[3] = {
         { 2000U, 100U },
         { 0U,     50U },
@@ -216,22 +217,21 @@ static void Test_HomingAbortAndSequenceApi(void)
     assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_SEQUENCE);
     assert(AppBuzzer_IsSounding() == 1U && AppBuzzer_GetCurrentFreqHz() == 2000U);
 
-    AppBuzzer_Tick(20100U, 0U);
+    AppBuzzer_Tick(20100U);
     assert(AppBuzzer_IsSounding() == 0U && test_tim2.CCR4 == 0U);
 
-    AppBuzzer_Tick(20150U, 0U);
+    AppBuzzer_Tick(20150U);
     assert(AppBuzzer_IsSounding() == 1U && AppBuzzer_GetCurrentFreqHz() == 3000U);
 
-    AppBuzzer_Tick(20250U, 0U);
+    AppBuzzer_Tick(20250U);
     assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE && AppBuzzer_IsSounding() == 0U);
 }
 
 int main(void)
 {
     Test_BspBuzzerLowLevel();
-    Test_BootloaderEnterBeep();
-    Test_HomingPeriodicAndDoneTone();
-    Test_HomingAbortAndSequenceApi();
-    puts("buzzer: PB11/TIM2_CH4 PWM driver, OTA enter beep, homing 2s tick, homing done 2s tone and sequence API passed");
+    Test_UnifiedShortBeepTriggers();
+    Test_StopRetriggerAndFoundationApis();
+    puts("buzzer: PB11/TIM2_CH4 PWM driver, unified 0.5s beeps (boot/calib/print_start/print_done), stop and foundation APIs passed");
     return 0;
 }
