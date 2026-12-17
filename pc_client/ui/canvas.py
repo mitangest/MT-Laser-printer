@@ -660,6 +660,29 @@ class WorkspaceCanvas(QGraphicsView):
             self.objects = [o for o in self.objects if o.obj_id != ref_obj.obj_id]
         return self.add_design_paths(shifted, name=name, reset_transform=False, auto_select=True)
 
+    def update_raster_object_image(
+        self,
+        ref_obj: CanvasObject,
+        new_image: Image.Image,
+        eff_w_mm: float,
+        eff_h_mm: float,
+        *,
+        new_name: str | None = None,
+    ) -> None:
+        """用已裁剪/旋转后的新位图（如混合模式淡化阴影层）原位更新指定位图对象，保持台面物理矩形丝毫不差。"""
+        ref_obj.raw_image = new_image.convert("L")
+        ref_obj.base_w_mm = max(1.0, float(eff_w_mm))
+        ref_obj.base_h_mm = max(1.0, float(eff_h_mm))
+        ref_obj.scale_x = 1.0
+        ref_obj.scale_y = 1.0
+        ref_obj.rotation_deg = 0.0
+        ref_obj.crop_box = (0.0, 0.0, 1.0, 1.0)
+        ref_obj.invert = False
+        if new_name:
+            ref_obj.name = str(new_name)
+        self.objectsChanged.emit()
+        self.rebuild_and_validate()
+
     def select_object(self, obj_id: str | None) -> CanvasObject | None:
         self.selected_id = obj_id
         sel = self.selected_object()
@@ -892,6 +915,8 @@ class WorkspaceCanvas(QGraphicsView):
         am_lpi: float = 45.0,
         am_angle_deg: float = 45.0,
         fm_isotropic: bool = True,
+        island_mode: bool = False,
+        island_gap_mm: float = 6.0,
     ) -> tuple[list, dict]:
         """按画布全部可见位图对象（支持多图合成、裁剪、缩放、旋转）或预设标尺实时切片生成原生 RasterRow。"""
         preset_objs = [o for o in self.objects if o.visible and o.kind == "preset_raster" and o.preset_rows]
@@ -942,6 +967,8 @@ class WorkspaceCanvas(QGraphicsView):
             am_lpi=am_lpi,
             am_angle_deg=am_angle_deg,
             fm_isotropic=fm_isotropic,
+            island_mode=island_mode,
+            island_gap_mm=island_gap_mm,
         )
 
     def _transform_object_paths(self, obj: CanvasObject) -> list[VectorPath]:

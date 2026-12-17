@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image
 
 from pc_client import ensure_shared_mt_job
+from .artistic_fill import slice_levels_into_island_rows
 from .halftone import (
     HalftonePreprocessConfig,
     apply_halftone,
@@ -187,6 +188,8 @@ def slice_raster_rows(
     am_lpi: float = 45.0,
     am_angle_deg: float = 45.0,
     fm_isotropic: bool = True,
+    island_mode: bool = False,
+    island_gap_mm: float = 6.0,
 ) -> tuple[list, dict]:
     """将位图切片为 STM32 硬件光栅引擎原生 `RasterRow` 列表与 `raster_cfg` 参数。
 
@@ -294,52 +297,69 @@ def slice_raster_rows(
         levels_2d = (mask * 15).astype(np.uint8)
         fmt = mt_job.RASTER_FMT_BINARY
 
-    out_rows = []
-    scan_idx = 0
-    if is_y_axis:
-        for c in range(cols):
-            col = levels_2d[:, c]
-            nz = np.nonzero(col)[0]
-            if nz.size == 0:
-                continue
-            r0 = int(nz[0])
-            r1 = int(nz[-1]) + 1
-            x0_um = int(round((origin_x_mm + (c + 0.5) * dx_mm) * 1000.0))
-            y_um = int(round(origin_y_mm * 1000.0)) + r0 * pw_um
-            col_levels = col[r0:r1].tolist()
-            out_rows.append(
-                mt_job.RasterRow.from_levels(
-                    y_um=y_um,
-                    x0_um=x0_um,
-                    pw_um=pw_um,
-                    levels=col_levels,
-                    direction=((scan_idx & 1) if bidirectional else 0),
-                    fmt=fmt,
-                )
-            )
-            scan_idx += 1
+    island_count = 0
+    if island_mode:
+        out_rows, isl_stats = slice_levels_into_island_rows(
+            levels_2d,
+            origin_x_mm=origin_x_mm,
+            origin_y_mm=origin_y_mm,
+            dx_mm=dx_mm,
+            dy_mm=dy_mm,
+            pw_um=pw_um,
+            fmt=fmt,
+            is_y_axis=is_y_axis,
+            bidirectional=bidirectional,
+            island_gap_mm=island_gap_mm,
+            start_xy_mm=(origin_x_mm, origin_y_mm),
+        )
+        island_count = int(isl_stats.get("island_count", 0))
     else:
-        for r in range(rows_n):
-            line = levels_2d[r]
-            nz = np.nonzero(line)[0]
-            if nz.size == 0:
-                continue
-            c0 = int(nz[0])
-            c1 = int(nz[-1]) + 1
-            y_um = int(round((origin_y_mm + (r + 0.5) * dy_mm) * 1000.0))
-            x0_um = int(round(origin_x_mm * 1000.0)) + c0 * pw_um
-            row_levels = line[c0:c1].tolist()
-            out_rows.append(
-                mt_job.RasterRow.from_levels(
-                    y_um=y_um,
-                    x0_um=x0_um,
-                    pw_um=pw_um,
-                    levels=row_levels,
-                    direction=((scan_idx & 1) if bidirectional else 0),
-                    fmt=fmt,
+        out_rows = []
+        scan_idx = 0
+        if is_y_axis:
+            for c in range(cols):
+                col = levels_2d[:, c]
+                nz = np.nonzero(col)[0]
+                if nz.size == 0:
+                    continue
+                r0 = int(nz[0])
+                r1 = int(nz[-1]) + 1
+                x0_um = int(round((origin_x_mm + (c + 0.5) * dx_mm) * 1000.0))
+                y_um = int(round(origin_y_mm * 1000.0)) + r0 * pw_um
+                col_levels = col[r0:r1].tolist()
+                out_rows.append(
+                    mt_job.RasterRow.from_levels(
+                        y_um=y_um,
+                        x0_um=x0_um,
+                        pw_um=pw_um,
+                        levels=col_levels,
+                        direction=((scan_idx & 1) if bidirectional else 0),
+                        fmt=fmt,
+                    )
                 )
-            )
-            scan_idx += 1
+                scan_idx += 1
+        else:
+            for r in range(rows_n):
+                line = levels_2d[r]
+                nz = np.nonzero(line)[0]
+                if nz.size == 0:
+                    continue
+                c0 = int(nz[0])
+                c1 = int(nz[-1]) + 1
+                y_um = int(round((origin_y_mm + (r + 0.5) * dy_mm) * 1000.0))
+                x0_um = int(round(origin_x_mm * 1000.0)) + c0 * pw_um
+                row_levels = line[c0:c1].tolist()
+                out_rows.append(
+                    mt_job.RasterRow.from_levels(
+                        y_um=y_um,
+                        x0_um=x0_um,
+                        pw_um=pw_um,
+                        levels=row_levels,
+                        direction=((scan_idx & 1) if bidirectional else 0),
+                        fmt=fmt,
+                    )
+                )
+                scan_idx += 1
 
     rpm = max(15, min(220, int(round(float(speed_mm_s) * 60.0 / 40.0))))
     raster_cfg = {
@@ -352,6 +372,8 @@ def slice_raster_rows(
         "pw_um": int(pw_um),
         "gray_bits": 8 if fmt == mt_job.RASTER_FMT_GRAY8 else (4 if fmt == mt_job.RASTER_FMT_GRAY4 else 1),
         "dither_mode": mode,
+        "island_mode": bool(island_mode),
+        "island_count": island_count,
     }
     return out_rows, raster_cfg
 
@@ -374,6 +396,8 @@ def slice_composite_raster_items(
     am_lpi: float = 45.0,
     am_angle_deg: float = 45.0,
     fm_isotropic: bool = True,
+    island_mode: bool = False,
+    island_gap_mm: float = 6.0,
 ) -> tuple[list, dict]:
     """将多张独立排版的位图按 Z-order 合成到统一高精度画布后切片（避免重叠区重复烧灼，保持原图细节）。
 
@@ -413,6 +437,8 @@ def slice_composite_raster_items(
             am_lpi=am_lpi,
             am_angle_deg=am_angle_deg,
             fm_isotropic=fm_isotropic,
+            island_mode=island_mode,
+            island_gap_mm=island_gap_mm,
         )
 
     mt_job = ensure_shared_mt_job()
@@ -519,6 +545,8 @@ def slice_composite_raster_items(
         am_lpi=am_lpi,
         am_angle_deg=am_angle_deg,
         fm_isotropic=fm_isotropic,
+        island_mode=island_mode,
+        island_gap_mm=island_gap_mm,
     )
 
 

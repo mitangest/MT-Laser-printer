@@ -57,6 +57,7 @@ from pc_client.slicer import (
 from pc_client.ui.camera_panel import CameraMonitorPanel
 from pc_client.ui.canvas import CanvasObject, WorkspaceCanvas
 from pc_client.ui.device_control_panel import DeviceControlPanel
+from pc_client.ui.artistic_fill_dialog import CrossHatchDialog, HybridComicDialog
 from pc_client.ui.halftone_preview_dialog import HalftonePreviewDialog, RASTER_MODE_CHOICES
 from pc_client.ui.vectorize_dialog import VectorizeDialog
 
@@ -201,6 +202,14 @@ class PcMainWindow(QMainWindow):
         self.vectorize_btn.setToolTip("将选中位图提取为中心线单线或亚像素轮廓矢量（线稿雕刻提速 5–20 倍，支持替换或叠加线稿层）")
         self.vectorize_btn.setEnabled(False)
         self.vectorize_btn.clicked.connect(self._open_vectorize_dialog)
+        self.cross_hatch_btn = QPushButton("45° 艺术排线…")
+        self.cross_hatch_btn.setToolTip("利用 CoreXY ±45° 单电机零振动红利生成多级素描交叉排线")
+        self.cross_hatch_btn.setEnabled(False)
+        self.cross_hatch_btn.clicked.connect(self._open_cross_hatch_dialog)
+        self.hybrid_comic_btn = QPushButton("先勾线后上色…")
+        self.hybrid_comic_btn.setToolTip("动漫/插画混合模式：矢量主墨线 + 淡化阴影光栅/排线上色，单份 .mtjob 自动先上色再勾线")
+        self.hybrid_comic_btn.setEnabled(False)
+        self.hybrid_comic_btn.clicked.connect(self._open_hybrid_comic_dialog)
         self.edit_fence_quick_btn = QPushButton("调节打印板范围")
         self.edit_fence_quick_btn.setCheckable(True)
         self.edit_fence_quick_btn.setToolTip("直接在画布拖拽绿色打印板围栏角点，并在「设备控制与围栏」页同步保存到 RDK")
@@ -210,7 +219,15 @@ class PcMainWindow(QMainWindow):
         hint_lbl = QLabel("左键拖图/拖手柄缩放 · 右键按住拖画布 · 滚轮缩放")
         hint_lbl.setStyleSheet("color:#94a3b8; font-size:12px;")
 
-        for b in (self.crop_mode_btn, self.reset_crop_btn, self.vectorize_btn, self.edit_fence_quick_btn, self.fit_btn):
+        for b in (
+            self.crop_mode_btn,
+            self.reset_crop_btn,
+            self.vectorize_btn,
+            self.cross_hatch_btn,
+            self.hybrid_comic_btn,
+            self.edit_fence_quick_btn,
+            self.fit_btn,
+        ):
             t_bar2.addWidget(b)
         t_bar2.addStretch()
         t_bar2.addWidget(hint_lbl)
@@ -427,6 +444,25 @@ class PcMainWindow(QMainWindow):
         self.preserve_native_res_chk.setToolTip("开启后沿扫描轴尽量保留导入图片的原始像素密度（AM 自动提升至 50 µm，单行上限 2240 px）")
         self.preserve_native_res_chk.toggled.connect(self._update_res_info_label)
         rform.addRow(self.preserve_native_res_chk)
+
+        # 3A 孤岛式智能分区光栅（跳过大片空白，支持合并间距调节）
+        island_row = QHBoxLayout()
+        island_row.setSpacing(6)
+        self.island_mode_chk = QCheckBox("孤岛智能分区扫描（跳过空白）")
+        self.island_mode_chk.setChecked(False)
+        self.island_mode_chk.setToolTip("对分离图文/多图排版自动分岛逐块扫描并 TSP 排序，大幅跳过中间空白且零拼接缝")
+        self.island_gap_spin = QDoubleSpinBox()
+        self.island_gap_spin.setRange(2.0, 20.0)
+        self.island_gap_spin.setSingleStep(1.0)
+        self.island_gap_spin.setDecimals(1)
+        self.island_gap_spin.setValue(6.0)
+        self.island_gap_spin.setPrefix("合并间距 ")
+        self.island_gap_spin.setSuffix(" mm")
+        self.island_gap_spin.setEnabled(False)
+        self.island_mode_chk.toggled.connect(self.island_gap_spin.setEnabled)
+        island_row.addWidget(self.island_mode_chk, 1)
+        island_row.addWidget(self.island_gap_spin)
+        rform.addRow(island_row)
 
         ras_row = QHBoxLayout()
         self.line_interval_spin = QDoubleSpinBox()
@@ -666,6 +702,8 @@ class PcMainWindow(QMainWindow):
         self.crop_mode_btn.setEnabled(is_raster)
         self.reset_crop_btn.setEnabled(is_raster)
         self.vectorize_btn.setEnabled(is_raster)
+        self.cross_hatch_btn.setEnabled(is_raster)
+        self.hybrid_comic_btn.setEnabled(is_raster)
         self.halftone_preview_btn.setEnabled(self.canvas.get_selected_raster_source() is not None)
         if not is_raster and self.crop_mode_btn.isChecked():
             self.crop_mode_btn.setChecked(False)
@@ -822,6 +860,85 @@ class PcMainWindow(QMainWindow):
                 f"已{verb}{mode_tag}矢量对象：{st.get('path_count', len(dlg.result_paths))} 条路径 / "
                 f"{st.get('segment_count', 0)} 段折线（总长 {st.get('total_length_mm', 0):.1f} mm）"
             )
+
+    def _open_cross_hatch_dialog(self) -> None:
+        src = self.canvas.get_selected_raster_source()
+        if src is None:
+            QMessageBox.information(self, "暂无位图", "请先导入或选中一张位图，再生成 45° 艺术排线。")
+            return
+        ref_obj, img, eff_w, eff_h = src
+        dlg = CrossHatchDialog(
+            img,
+            eff_w,
+            eff_h,
+            base_power_permille=self.pwr_spin.value(),
+            speed_mm_s=self.spd_spin.value(),
+            parent=self,
+        )
+        if dlg.exec() == CrossHatchDialog.Accepted and dlg.result_paths:
+            is_replace = dlg.result_action == "replace"
+            self.canvas.add_aligned_vector_paths(
+                dlg.result_paths,
+                ref_obj,
+                name=f"{ref_obj.name}_45°排线",
+                replace_ref=is_replace,
+            )
+            st = dlg.result_stats
+            verb = "原位替换为" if is_replace else "原位叠加"
+            self._set_status_msg(
+                f"已{verb} 45° 艺术排线：{st.get('path_count', len(dlg.result_paths))} 条斜线"
+                f"（总长 {st.get('total_length_mm', 0):.1f} mm，功率已按交叉热叠加折减至 {st.get('recommended_power_permille')}‰）"
+            )
+
+    def _open_hybrid_comic_dialog(self) -> None:
+        src = self.canvas.get_selected_raster_source()
+        if src is None:
+            QMessageBox.information(self, "暂无位图", "请先导入或选中一张位图，再使用「先勾线后上色」混合模式。")
+            return
+        ref_obj, img, eff_w, eff_h = src
+        dlg = HybridComicDialog(
+            img,
+            eff_w,
+            eff_h,
+            base_power_permille=self.pwr_spin.value(),
+            speed_mm_s=self.spd_spin.value(),
+            parent=self,
+        )
+        if dlg.exec() == HybridComicDialog.Accepted:
+            cfg = dlg.current_config()
+            if cfg.fill_mode == "cross_hatch":
+                combined = list(dlg.result_fill_paths) + list(dlg.result_outline_paths)
+                if combined:
+                    self.canvas.add_aligned_vector_paths(
+                        combined,
+                        ref_obj,
+                        name=f"{ref_obj.name}_勾线排线混合",
+                        replace_ref=True,
+                    )
+                    self._set_status_msg(
+                        f"已生成纯矢量混合排版：主墨线 {len(dlg.result_outline_paths)} 条 + 45° 排线 {len(dlg.result_fill_paths)} 条"
+                    )
+            else:
+                # 光栅上色 + 矢量勾线：先用淡化阴影图更新原位图对象，再原位叠加 hybrid_outline 矢量层，并自动开启孤岛扫描
+                if cfg.mask_outline_from_fill and dlg.result_fill_image is not None:
+                    self.canvas.update_raster_object_image(
+                        ref_obj,
+                        dlg.result_fill_image,
+                        eff_w,
+                        eff_h,
+                        new_name=f"{ref_obj.name}_阴影底图",
+                    )
+                if dlg.result_outline_paths:
+                    self.canvas.add_aligned_vector_paths(
+                        dlg.result_outline_paths,
+                        ref_obj,
+                        name=f"{ref_obj.name}_主墨线层",
+                        replace_ref=False,
+                    )
+                self.island_mode_chk.setChecked(True)
+                self._set_status_msg(
+                    f"已生成「先勾线后上色」混合排版：阴影底图 + 主墨线 {len(dlg.result_outline_paths)} 条矢量路径（已自动开启孤岛跳空白扫描）"
+                )
 
     def _toggle_quick_fence_edit(self) -> None:
         want = self.edit_fence_quick_btn.isChecked()
@@ -1054,7 +1171,13 @@ class PcMainWindow(QMainWindow):
         specs = []
         is_preset = self.canvas.has_preset_raster()
         for lid, plist in by_layer.items():
-            eff_type = "raster_engrave" if all(p.is_raster for p in plist) else ctype
+            if all(p.is_raster for p in plist):
+                eff_type = "raster_engrave"
+            elif ctype == "raster_engrave" and plist[0].content_type in CONTENT_TYPES:
+                # 混合排版（光栅+矢量勾线/排线）时，保留矢量路径自身的雕刻内容类型
+                eff_type = plist[0].content_type
+            else:
+                eff_type = ctype
             specs.append(
                 SliceLayerSpec(
                     layer_id=lid,
@@ -1095,6 +1218,8 @@ class PcMainWindow(QMainWindow):
             am_lpi=self.am_lpi_spin.value(),
             am_angle_deg=self.am_angle_spin.value(),
             fm_isotropic=self.fm_isotropic_chk.isChecked(),
+            island_mode=self.island_mode_chk.isChecked(),
+            island_gap_mm=self.island_gap_spin.value(),
         )
 
     def _export_local_mtjob(self) -> None:

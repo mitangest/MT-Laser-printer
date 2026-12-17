@@ -49,6 +49,16 @@ from .vectorize import (
     vectorize_bitmap_with_stats,
     zhang_suen_thin,
 )
+from .artistic_fill import (
+    CrossHatchConfig,
+    HybridComicConfig,
+    HybridComicResult,
+    build_faded_fill_image,
+    build_hybrid_comic_job,
+    generate_cross_hatch_paths,
+    generate_cross_hatch_paths_with_stats,
+    slice_levels_into_island_rows,
+)
 from .path_opt import filter_and_merge_points, optimize_vector_paths
 from .exporter import SliceLayerSpec, build_segments_from_layers, export_mtjob_file
 
@@ -99,6 +109,14 @@ __all__ = [
     "vectorize_bitmap",
     "vectorize_bitmap_with_stats",
     "zhang_suen_thin",
+    "CrossHatchConfig",
+    "HybridComicConfig",
+    "HybridComicResult",
+    "build_faded_fill_image",
+    "build_hybrid_comic_job",
+    "generate_cross_hatch_paths",
+    "generate_cross_hatch_paths_with_stats",
+    "slice_levels_into_island_rows",
     "filter_and_merge_points",
     "optimize_vector_paths",
     "build_segments_from_layers",
