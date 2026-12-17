@@ -508,8 +508,8 @@ class PcMainWindow(QMainWindow):
         lay.setContentsMargins(6, 4, 12, 4)
         lay.setSpacing(6)
 
-        # 1. 全局参数区：料板材质、定料高/板厚与功率基准（取消统一打印参数，分对象单独设置）
-        self.global_box = QGroupBox("全局参数（材料 · 定料高 · 功率基准）")
+        # 1. 全局参数区：料板材质（仅提供建议功率/板厚）与定料高策略；实际功率完全由各对象独立设定
+        self.global_box = QGroupBox("全局参数（材料 · 定料高）")
         mlay = QVBoxLayout(self.global_box)
         mlay.setSpacing(5)
 
@@ -522,13 +522,14 @@ class PcMainWindow(QMainWindow):
         self.mat_combo.setMinimumContentsLength(8)
         self.mat_combo.addItems(get_material_names())
         self.mat_combo.currentTextChanged.connect(self._on_material_changed)
-        self.mat_pcap_badge = QLabel("上限 1000‰")
-        self.mat_pcap_badge.setStyleSheet(
-            "background:#1e3a5f; color:#93c5fd; border:1px solid #3b82f6; border-radius:5px; padding:2px 7px; font-size:11px; font-weight:700;"
-        )
+
+        self.apply_mat_all_btn = QPushButton("全对象套用建议")
+        self.apply_mat_all_btn.setMinimumWidth(0)
+        self.apply_mat_all_btn.setToolTip("将画布上全部对象的功率、速度与遍数重置为当前料板的建议参数")
+        self.apply_mat_all_btn.clicked.connect(self._apply_material_to_all_objects)
         mat_row1.addWidget(mat_lbl)
         mat_row1.addWidget(self.mat_combo, 1)
-        mat_row1.addWidget(self.mat_pcap_badge)
+        mat_row1.addWidget(self.apply_mat_all_btn)
         mlay.addLayout(mat_row1)
 
         # 全局定料高模式与料板厚度（紧随材料档案展示，切换材质自动联动默认板厚）
@@ -558,28 +559,6 @@ class PcMainWindow(QMainWindow):
         z_row.addWidget(self.z_mode_combo, 3)
         z_row.addWidget(self.thick_spin, 2)
         mlay.addLayout(z_row)
-
-        mat_row2 = QHBoxLayout()
-        mat_row2.setSpacing(5)
-        self.global_power_scale_spin = QSpinBox()
-        self.global_power_scale_spin.setRange(20, 200)
-        self.global_power_scale_spin.setSingleStep(5)
-        self.global_power_scale_spin.setValue(100)
-        self.global_power_scale_spin.setPrefix("功率倍率 ")
-        self.global_power_scale_spin.setSuffix("%")
-        self.global_power_scale_spin.setMinimumWidth(0)
-        self.global_power_scale_spin.setToolTip(
-            "在各对象独立功率基础上按比例微调（100% 为原设定值，自动受当前料板安全功率上限 P_cap 保护）"
-        )
-        self.global_power_scale_spin.valueChanged.connect(self._on_global_power_scale_changed)
-
-        self.apply_mat_all_btn = QPushButton("全对象套用料板默认")
-        self.apply_mat_all_btn.setMinimumWidth(0)
-        self.apply_mat_all_btn.setToolTip("将画布上全部对象的功率、速度与遍数重置为当前料板各工艺的推荐基准")
-        self.apply_mat_all_btn.clicked.connect(self._apply_material_to_all_objects)
-        mat_row2.addWidget(self.global_power_scale_spin, 1)
-        mat_row2.addWidget(self.apply_mat_all_btn, 1)
-        mlay.addLayout(mat_row2)
 
         self.mat_ref_lbl = QLabel("")
         self.mat_ref_lbl.setWordWrap(True)
@@ -739,7 +718,7 @@ class PcMainWindow(QMainWindow):
         self.raster_pwr_spin.setValue(550)
         self.raster_pwr_spin.setPrefix("功率 ")
         self.raster_pwr_spin.setSuffix(" ‰")
-        self.raster_pwr_spin.setToolTip("当前位图对象的独立光栅最大功率 (0..P_cap ‰)")
+        self.raster_pwr_spin.setToolTip("当前位图对象的独立光栅最大功率 (0..1000 ‰)")
         self.raster_pwr_spin.valueChanged.connect(self._on_raster_power_speed_changed)
 
         self.raster_spd_spin = QDoubleSpinBox()
@@ -1236,17 +1215,12 @@ class PcMainWindow(QMainWindow):
     def _set_status_msg(self, msg: str) -> None:
         self.footer_lbl.setText(msg)
 
-    def _material_p_cap(self, material_name: str | None = None, content_type: str = "vector_engrave") -> int:
-        mat = material_name or self.mat_combo.currentText()
-        return resolve_process(mat, content_type).p_cap_permille
-
-    def _effective_vector_params(self, obj: CanvasObject, *, apply_global_scale: bool = True) -> dict:
-        """解析单个矢量对象的当前生效工艺参数（与导出 `.mtjob` 保持 100% 一致）。"""
+    def _effective_vector_params(self, obj: CanvasObject) -> dict:
+        """解析单个矢量对象的当前生效工艺参数（与导出 `.mtjob` 100% 严格一致，无隐式倍率或材料截断）。"""
         mat = self.mat_combo.currentText()
         ctype = obj.process_type or (obj.raw_paths[0].content_type if obj.raw_paths else "vector_engrave")
         if ctype not in CONTENT_TYPES or ctype == "raster_engrave":
             ctype = "vector_engrave"
-        g_scale = (self.global_power_scale_spin.value() / 100.0) if apply_global_scale else 1.0
 
         if obj.custom_process:
             proc = resolve_process(
@@ -1264,24 +1238,17 @@ class PcMainWindow(QMainWindow):
             ps = max(0.1, min(1.0, float(obj.power_scale)))
             eff_pwr = proc.power_permille if abs(ps - 1.0) < 1e-3 else max(1, int(round(proc.power_permille * ps)))
 
-        if apply_global_scale and abs(g_scale - 1.0) >= 1e-3:
-            eff_pwr = max(0, min(proc.p_cap_permille, int(round(eff_pwr * g_scale))))
-
         return {
             "content_type": ctype,
-            "power": eff_pwr,
+            "power": max(0, min(1000, int(eff_pwr))),
             "min_power": min(eff_pwr, proc.min_power_permille),
             "speed": proc.speed_mm_s,
             "passes": proc.passes,
             "z_step": proc.z_step_mm,
-            "p_cap": proc.p_cap_permille,
         }
 
-    def _effective_raster_power(self, obj: CanvasObject, *, apply_global_scale: bool = True) -> int:
-        p_cap = self._material_p_cap(content_type="raster_engrave")
-        g_scale = (self.global_power_scale_spin.value() / 100.0) if apply_global_scale else 1.0
-        raw_p = int(obj.raster_params.power_permille)
-        return max(0, min(p_cap, int(round(raw_p * g_scale))))
+    def _effective_raster_power(self, obj: CanvasObject) -> int:
+        return max(0, min(1000, int(obj.raster_params.power_permille)))
 
     def _format_object_node_text(self, obj: CanvasObject) -> str:
         ew, eh = obj.effective_size_mm()
@@ -1325,35 +1292,24 @@ class PcMainWindow(QMainWindow):
         p_ras = resolve_process(mat, "raster_engrave")
         p_vec = resolve_process(mat, "vector_engrave")
         p_cut = resolve_process(mat, "through_cut")
-        max_cap = max(p_ras.p_cap_permille, p_vec.p_cap_permille, p_cut.p_cap_permille)
-        self.mat_pcap_badge.setText(f"上限 {max_cap}‰ ({max_cap * 0.04:.0f}W)")
         self.mat_ref_lbl.setText(
-            f"推荐基准：光栅 {p_ras.power_permille}‰·{p_ras.speed_mm_s:g} ｜ "
+            f"建议功率：光栅 {p_ras.power_permille}‰·{p_ras.speed_mm_s:g} ｜ "
             f"线雕 {p_vec.power_permille}‰·{p_vec.speed_mm_s:g} ｜ "
             f"切割 {p_cut.power_permille}‰·{p_cut.speed_mm_s:g}·{p_cut.passes}遍 (mm/s)"
         )
         self.thick_spin.setValue(p_vec.thickness_mm)
 
-        # 更新未自定义锁定的位图对象至新料板推荐，并将超限对象安全钳位到 P_cap
+        # 仅更新未自定义锁定的位图对象至新料板建议值；已由用户手动设定的对象功率完整保留、绝不截断
         for obj in self.canvas.objects:
-            if obj.kind == "raster":
-                if not obj.raster_params.custom_power_speed:
-                    obj.raster_params.power_permille = p_ras.power_permille
-                    obj.raster_params.speed_mm_s = p_ras.speed_mm_s
-                else:
-                    obj.raster_params.power_permille = min(p_ras.p_cap_permille, obj.raster_params.power_permille)
-            elif obj.kind == "vector" and obj.custom_process and obj.power_permille is not None:
-                v_cap = self._material_p_cap(mat, obj.process_type or "vector_engrave")
-                obj.power_permille = min(v_cap, obj.power_permille)
+            if obj.kind == "raster" and not obj.raster_params.custom_power_speed:
+                obj.raster_params.power_permille = p_ras.power_permille
+                obj.raster_params.speed_mm_s = p_ras.speed_mm_s
 
         self._refresh_object_list()
 
     def _apply_material_defaults(self) -> None:
-        """兼容入口：刷新料板默认基准。"""
+        """兼容入口：刷新料板建议基准。"""
         self._on_material_changed()
-
-    def _on_global_power_scale_changed(self, _val: int) -> None:
-        self._refresh_object_list()
 
     def _apply_material_to_all_objects(self) -> None:
         if not self.canvas.objects:
@@ -1368,20 +1324,14 @@ class PcMainWindow(QMainWindow):
                 obj.raster_params.speed_mm_s = p_ras.speed_mm_s
                 obj.raster_params.custom_power_speed = False
             elif obj.kind == "vector":
-                ctype = obj.process_type or "vector_engrave"
-                base = resolve_process(mat, ctype)
                 obj.custom_process = False
                 obj.power_permille = None
                 obj.speed_mm_s = None
                 obj.min_power_permille = None
                 obj.passes = None
                 obj.z_step_mm = None
-                _ = base
-        self.global_power_scale_spin.blockSignals(True)
-        self.global_power_scale_spin.setValue(100)
-        self.global_power_scale_spin.blockSignals(False)
         self._refresh_object_list()
-        self._set_status_msg(f"已将画布全部 {len(self.canvas.objects)} 个对象重置为「{mat}」推荐参数")
+        self._set_status_msg(f"已将画布全部 {len(self.canvas.objects)} 个对象套用「{mat}」建议参数")
 
     def _apply_material_to_active_group(self) -> None:
         gid = self.canvas.get_active_group_id()
@@ -1661,9 +1611,8 @@ class PcMainWindow(QMainWindow):
             else:
                 self.obj_param_box.setTitle(f"位图光栅参数：{sel.name}")
 
-            p_cap = self._material_p_cap(content_type="raster_engrave")
-            self.raster_pwr_spin.setMaximum(p_cap)
-            self.raster_pwr_spin.setValue(min(p_cap, int(rp.power_permille)))
+            self.raster_pwr_spin.setMaximum(1000)
+            self.raster_pwr_spin.setValue(max(0, min(1000, int(rp.power_permille))))
             self.raster_spd_spin.setValue(float(rp.speed_mm_s))
 
             idx_m = self.raster_mode_combo.findData(rp.dither_mode)
@@ -1711,10 +1660,9 @@ class PcMainWindow(QMainWindow):
         self._syncing_obj_params = True
         try:
             rp = sel.raster_params
-            p_cap = self._material_p_cap(content_type="raster_engrave")
             self.obj_param_box.setTitle(f"校准标尺参数：{sel.name}")
-            self.preset_pwr_spin.setMaximum(p_cap)
-            self.preset_pwr_spin.setValue(min(p_cap, max(60, int(rp.power_permille))))
+            self.preset_pwr_spin.setMaximum(1000)
+            self.preset_pwr_spin.setValue(min(1000, max(60, int(rp.power_permille))))
             self.preset_spd_spin.setValue(float(rp.speed_mm_s))
             self.preset_overscan_spin.setValue(float(rp.overscan_mm))
             idx_ax = self.preset_axis_combo.findData(rp.scan_axis)
@@ -1869,12 +1817,12 @@ class PcMainWindow(QMainWindow):
             self.obj_close_path_btn.setEnabled(can_close_toggle)
             self.obj_open_path_btn.setEnabled(can_close_toggle and any(vp.closed for vp in sel.raw_paths))
 
-            ep = self._effective_vector_params(sel, apply_global_scale=False)
+            ep = self._effective_vector_params(sel)
             self.obj_custom_proc_chk.setEnabled(True)
             self.obj_custom_proc_chk.setChecked(bool(sel.custom_process))
-            self.obj_pwr_spin.setMaximum(ep["p_cap"])
+            self.obj_pwr_spin.setMaximum(1000)
             self.obj_pwr_spin.setValue(int(ep["power"]))
-            self.obj_min_pwr_spin.setMaximum(ep["p_cap"])
+            self.obj_min_pwr_spin.setMaximum(1000)
             self.obj_min_pwr_spin.setValue(int(ep["min_power"]))
             self.obj_spd_spin.setValue(float(ep["speed"]))
             self.obj_passes_spin.setValue(int(ep["passes"]))
@@ -1889,14 +1837,12 @@ class PcMainWindow(QMainWindow):
             self.obj_proc_summary_lbl.setText("")
             return
         mat = self.mat_combo.currentText()
-        ep = self._effective_vector_params(sel, apply_global_scale=True)
-        g_pct = self.global_power_scale_spin.value()
-        mode_tag = "已自定义锁定" if sel.custom_process else f"跟随{mat}推荐"
-        scale_note = f"（含全局倍率 {g_pct}%）" if g_pct != 100 else ""
-        z_note = f"（每遍下沉 {ep['z_step']:g}mm）" if ep["passes"] > 1 and ep["z_step"] > 0 else ""
+        ep = self._effective_vector_params(sel)
+        mode_tag = "独立设定" if sel.custom_process else f"{mat}建议"
+        z_note = f"（下沉 {ep['z_step']:g}mm）" if ep["passes"] > 1 and ep["z_step"] > 0 else ""
         self.obj_proc_summary_lbl.setText(
-            f"生效参数（{mode_tag}）：{CONTENT_TYPES[ep['content_type']]['label']} · "
-            f"{ep['power']}‰{scale_note} · {ep['speed']:g} mm/s · {ep['passes']}遍{z_note}"
+            f"当前生效（{mode_tag}）：{CONTENT_TYPES[ep['content_type']]['label']} · "
+            f"{ep['power']}‰ · {ep['speed']:g} mm/s · {ep['passes']}遍{z_note}"
         )
 
     def _apply_selected_vector_process(self, process_type: str) -> None:
@@ -2535,11 +2481,11 @@ class PcMainWindow(QMainWindow):
             axis = str(self.raster_scan_axis_combo.currentData() or "y")
         if sel is not None and sel.kind in ("raster", "preset_raster"):
             spd = max(10.0, min(100.0, float(sel.raster_params.speed_mm_s)))
-            pwr = max(80, min(p_ras.p_cap_permille, int(sel.raster_params.power_permille)))
+            pwr = max(80, min(1000, int(sel.raster_params.power_permille)))
             overscan = float(sel.raster_params.overscan_mm)
         else:
             spd = max(10.0, min(100.0, float(p_ras.speed_mm_s)))
-            pwr = max(80, min(p_ras.p_cap_permille, int(p_ras.power_permille)))
+            pwr = max(80, min(1000, int(p_ras.power_permille)))
             overscan = 6.0
         rows, cfg, labels = generate_bidir_calibration_pattern(
             origin_x_mm=25.0,
@@ -2574,8 +2520,6 @@ class PcMainWindow(QMainWindow):
     def _build_current_layers(self) -> list[SliceLayerSpec]:
         obj_groups = self.canvas.get_vector_object_paths()
         is_preset = self.canvas.has_preset_raster()
-        g_scale = self.global_power_scale_spin.value() / 100.0
-        has_g_scale = abs(g_scale - 1.0) >= 1e-3
 
         # 按生效工艺与参数分组归并，相同切割工艺的多个对象（如内孔小圆 + 外框矩形）自动合并启用内孔优先与 TSP
         typed_groups: dict[tuple, list] = {}
@@ -2589,8 +2533,8 @@ class PcMainWindow(QMainWindow):
             if ctype not in CONTENT_TYPES or ctype == "raster_engrave":
                 ctype = "vector_engrave"
 
-            if obj.custom_process or abs(float(obj.power_scale) - 1.0) >= 1e-3 or has_g_scale:
-                ep = self._effective_vector_params(obj, apply_global_scale=True)
+            if obj.custom_process or abs(float(obj.power_scale) - 1.0) >= 1e-3:
+                ep = self._effective_vector_params(obj)
                 key = (
                     ep["content_type"],
                     ep["power"],
@@ -2632,7 +2576,7 @@ class PcMainWindow(QMainWindow):
         max_z_step = 0.0
         for obj in self.canvas.objects:
             if obj.visible and obj.kind == "vector":
-                ep = self._effective_vector_params(obj, apply_global_scale=False)
+                ep = self._effective_vector_params(obj)
                 if ep["passes"] > 1:
                     max_z_step = max(max_z_step, float(ep["z_step"]))
         return {
@@ -2645,13 +2589,10 @@ class PcMainWindow(QMainWindow):
         if not self.canvas.has_raster_image():
             return [], {}
         p_ras = resolve_process(self.mat_combo.currentText(), "raster_engrave")
-        g_scale = self.global_power_scale_spin.value() / 100.0
         return self.canvas.get_transformed_raster_rows(
             power_permille=p_ras.power_permille,
             speed_mm_s=p_ras.speed_mm_s,
             use_object_params=True,
-            global_power_scale=g_scale,
-            p_cap_permille=p_ras.p_cap_permille,
         )
 
     def _export_local_mtjob(self) -> None:

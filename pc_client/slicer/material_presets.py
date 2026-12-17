@@ -21,9 +21,9 @@ class MaterialProcess:
     thickness_mm: float
     content_type: str
     speed_mm_s: float
-    power_permille: int       # 0..1000（40W -> 0.04 W/档）
+    power_permille: int       # 0..1000（40W -> 0.04 W/档），材料建议功率
     min_power_permille: int   # 拐角动态功率底限（给 STM32 第二级速度联动 PWM）
-    p_cap_permille: int       # 材料安全功率上限（防过烧起火）
+    p_cap_permille: int       # 材料建议功率上限参考（仅用于测试网格默认刻度参考，不强行限制对象功率）
     passes: int = 1
     z_step_mm: float = 0.0    # 多遍切割逐遍下沉量 (mm)
     fan_cooldown_s: int = 25  # 打印结束后排烟延时 (s)
@@ -99,12 +99,12 @@ def resolve_process(
     passes_override: int | None = None,
     z_step_override: float | None = None,
 ) -> MaterialProcess:
-    """按材料档案与内容类型解析 40W 工艺参数，并强制受材料 P_cap 安全上限约束。"""
+    """按材料档案与内容类型解析 40W 工艺建议参数；用户手动指定的对象功率仅受硬件 0..1000‰ 约束，不再被材料上限截断。"""
     mat_map = MATERIAL_PRESETS.get(material_name) or MATERIAL_PRESETS["3mm 椴木板"]
     base = mat_map.get(content_type) or mat_map["vector_engrave"]
 
     pwr = base.power_permille if power_override is None else int(power_override)
-    pwr = max(0, min(base.p_cap_permille, min(1000, pwr)))
+    pwr = max(0, min(1000, pwr))
     min_pwr = base.min_power_permille if min_power_override is None else int(min_power_override)
     min_pwr = max(0, min(pwr, min_pwr))
     spd = base.speed_mm_s if speed_override is None else float(speed_override)

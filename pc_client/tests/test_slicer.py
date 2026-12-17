@@ -205,10 +205,12 @@ class SlicerTests(unittest.TestCase):
         self.assertIn("3mm 椴木板", names)
         self.assertIn("牛皮纸 / 卡纸", names)
 
-        # 验证 P_cap 功率上限强约束（牛皮纸保留防火护栏，3mm 椴木板全功率 1000‰ 开放且默认 M4 min_power=0）
-        paper = resolve_process("牛皮纸 / 卡纸", "through_cut", power_override=1000, min_power_override=500)
-        self.assertEqual(paper.power_permille, 600)
-        self.assertLessEqual(paper.min_power_permille, paper.power_permille)
+        # 验证材料仅提供建议功率（不再截断用户对象手调的 0..1000‰ 实际功率，且默认 M4 min_power=0）
+        paper_def = resolve_process("牛皮纸 / 卡纸", "through_cut")
+        self.assertEqual(paper_def.power_permille, 520)
+        paper_ov = resolve_process("牛皮纸 / 卡纸", "through_cut", power_override=1000, min_power_override=500)
+        self.assertEqual(paper_ov.power_permille, 1000)
+        self.assertLessEqual(paper_ov.min_power_permille, paper_ov.power_permille)
 
         wood = resolve_process("3mm 椴木板", "vector_engrave", power_override=999)
         self.assertEqual(wood.power_permille, 999)

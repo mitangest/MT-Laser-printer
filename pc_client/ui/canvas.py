@@ -2234,13 +2234,8 @@ class WorkspaceCanvas(QGraphicsView):
         island_gap_mm: float = 6.0,
         *,
         use_object_params: bool = False,
-        global_power_scale: float = 1.0,
-        p_cap_permille: int = 1000,
     ) -> tuple[list, dict]:
         """按画布全部可见位图对象（支持分对象独立光栅参数、多图合成、裁剪、缩放、旋转）或预设标尺实时切片生成原生 RasterRow。"""
-        p_scale = max(0.1, min(3.0, float(global_power_scale)))
-        p_cap = max(1, min(1000, int(p_cap_permille)))
-
         preset_objs = [o for o in self.objects if o.visible and o.kind == "preset_raster" and o.preset_rows]
         if preset_objs:
             pobj = preset_objs[-1]
@@ -2249,7 +2244,7 @@ class WorkspaceCanvas(QGraphicsView):
             eff_spd = pobj.raster_params.speed_mm_s if use_object_params else speed_mm_s
             eff_pwr = pobj.raster_params.power_permille if use_object_params else power_permille
             eff_over = pobj.raster_params.overscan_mm if use_object_params else overscan_mm
-            eff_pwr = max(60, min(p_cap, int(round(eff_pwr * p_scale))))
+            eff_pwr = max(60, min(1000, int(eff_pwr)))
             rpm = max(15, min(220, int(round(float(eff_spd) * 60.0 / 40.0))))
             cfg["rpm"] = rpm
             cfg["max_permille"] = eff_pwr
@@ -2275,7 +2270,7 @@ class WorkspaceCanvas(QGraphicsView):
             }
             if use_object_params:
                 rp = o.raster_params.clone()
-                rp.power_permille = max(1, min(p_cap, int(round(rp.power_permille * p_scale))))
+                rp.power_permille = max(1, min(1000, int(rp.power_permille)))
                 item["params"] = rp
             raster_items.append(item)
         if not raster_items:

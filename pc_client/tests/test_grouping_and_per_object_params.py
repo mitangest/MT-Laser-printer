@@ -297,52 +297,84 @@ class GroupingAndPerObjectParamsTests(unittest.TestCase):
                 win.close()
                 self._app.processEvents()
 
-    def test_4_no_unified_params_panel_material_cap_and_global_power_scale(self):
-        """验收 4：取消统一全局参数设定，仅保留材料与功率基准；材料 P_cap 与全局功率倍率正确作用于各独立对象。"""
+    def test_4_no_unified_params_no_power_multiplier_and_no_material_power_cap(self):
+        """验收 4：全局区仅保留材料建议与定料高，已删功率倍率且取消材料功率上限限制，对象独立功率原样生效。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             win = self._make_window(root)
             try:
-                # 1. 确认旧统一全局参数控件已从 UI 彻底移除；全局参数区包含材料、定料高、板厚与功率倍率
-                for removed in ("content_combo", "pwr_spin", "spd_spin", "passes_spin", "z_step_spin"):
-                    self.assertFalse(hasattr(win, removed), f"旧统一参数控件 {removed} 应已取消")
+                # 1. 确认旧统一全局参数控件、全局功率倍率与材料上限徽标均已彻底移除
+                for removed in (
+                    "content_combo",
+                    "pwr_spin",
+                    "spd_spin",
+                    "passes_spin",
+                    "z_step_spin",
+                    "global_power_scale_spin",
+                    "mat_pcap_badge",
+                ):
+                    self.assertFalse(hasattr(win, removed), f"旧控件 {removed} 应已移除")
                 self.assertTrue(hasattr(win, "mat_combo"))
-                self.assertTrue(hasattr(win, "global_power_scale_spin"))
                 self.assertIs(win.z_mode_combo.parentWidget(), win.global_box)
                 self.assertIs(win.thick_spin.parentWidget(), win.global_box)
 
                 win.canvas.set_region_polygon([[10, 10], [220, 10], [220, 160], [10, 160]])
                 v1 = win.canvas.add_basic_shape("rect", width_mm=20.0, height_mm=20.0, center_mm=(40.0, 40.0), content_type="vector_engrave")
                 v2 = win.canvas.add_basic_shape("rect", width_mm=20.0, height_mm=20.0, center_mm=(90.0, 40.0), content_type="through_cut")
+                bmp = Image.fromarray(np.full((32, 32), 40, dtype=np.uint8), mode="L")
+                r1 = win.canvas.add_raster_image(bmp, width_mm=24.0, name="测试位图", x_mm=130.0, y_mm=30.0)
                 self._app.processEvents()
 
-                # 独立设置 v1=500‰ @ 40 mm/s, v2=900‰ @ 4 mm/s · 3 遍
-                win.canvas.select_object(v1.obj_id)
-                self._app.processEvents()
-                win.obj_pwr_spin.setValue(500)
-                win.obj_spd_spin.setValue(40.0)
-                win.canvas.select_object(v2.obj_id)
-                self._app.processEvents()
-                win.obj_pwr_spin.setValue(900)
-                win.obj_spd_spin.setValue(4.0)
-                win.obj_passes_spin.setValue(3)
-                self._app.processEvents()
-
-                # 调整全局功率倍率为 80% -> 500 -> 400‰，900 -> 720‰
-                win.global_power_scale_spin.setValue(80)
-                self._app.processEvents()
-                layers = win._build_current_layers()
-                pwrs_80 = {lyr.power_override for lyr in layers}
-                self.assertEqual(pwrs_80, {400, 720})
-
-                # 切到易燃「牛皮纸 / 卡纸」-> 必须安全钳位到 P_cap (线雕<=500, 切割<=600)
-                win.global_power_scale_spin.setValue(100)
+                # 切到「牛皮纸 / 卡纸」：材料仅提供建议功率，绝不截断用户独立设定的高功率 (0..1000‰)
                 idx_kraft = win.mat_combo.findText("牛皮纸 / 卡纸")
                 self.assertGreaterEqual(idx_kraft, 0)
                 win.mat_combo.setCurrentIndex(idx_kraft)
                 self._app.processEvents()
-                self.assertLessEqual(v1.power_permille, 500)
-                self.assertLessEqual(v2.power_permille, 600)
+
+                win.canvas.select_object(v1.obj_id)
+                self._app.processEvents()
+                self.assertEqual(win.obj_pwr_spin.maximum(), 1000)
+                win.obj_pwr_spin.setValue(780)
+                win.obj_spd_spin.setValue(40.0)
+
+                win.canvas.select_object(v2.obj_id)
+                self._app.processEvents()
+                self.assertEqual(win.obj_pwr_spin.maximum(), 1000)
+                win.obj_pwr_spin.setValue(1000)
+                win.obj_spd_spin.setValue(4.0)
+                win.obj_passes_spin.setValue(3)
+
+                win.canvas.select_object(r1.obj_id)
+                self._app.processEvents()
+                self.assertEqual(win.raster_pwr_spin.maximum(), 1000)
+                win.raster_pwr_spin.setValue(860)
+                self._app.processEvents()
+
+                # 再次切换材料不会截断已自定义对象的功率
+                win.mat_combo.setCurrentIndex(0)
+                win.mat_combo.setCurrentIndex(idx_kraft)
+                self._app.processEvents()
+                self.assertEqual(v1.power_permille, 780)
+                self.assertEqual(v2.power_permille, 1000)
+                self.assertEqual(r1.raster_params.power_permille, 860)
+
+                # 导出 .mtjob 校验：牛皮纸材料下实际激光功率严格等于各对象独立设定值
+                pkg = root / "no_cap_per_obj.mtjob"
+                r_rows, r_cfg = win._build_current_raster()
+                meta, val = export_mtjob_file(
+                    pkg,
+                    name="no_cap_per_obj",
+                    layers=win._build_current_layers(),
+                    material_name=win.mat_combo.currentText(),
+                    region_polygon=win.canvas.region_polygon,
+                    raster_rows=r_rows,
+                    raster_cfg=r_cfg,
+                )
+                self.assertTrue(val.ok, val.summary)
+                self.assertEqual(r_cfg["max_permille"], 860)
+                segs = [s for _, s in mt_job.iter_mtjob_segments(pkg) if s.laser_permille > 0]
+                self.assertEqual({s.laser_permille for s in segs}, {780, 1000})
+                self.assertEqual(meta["passes"], 3)
             finally:
                 win.close()
                 self._app.processEvents()
