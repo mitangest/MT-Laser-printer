@@ -97,9 +97,13 @@ typedef struct
     float              sweep_end_s;         /* 扫描轴过冲终点 (mm) */
     float              sweep_dist_mm;       /* 扫描轴物理长度 (mm) */
     float              sweep_motor_dist_mm; /* 主电机等效行程（Y扫含斜切补偿比例） */
-    float              sweep_v_mm_ms;       /* 扫描轴真实物理巡航速度 (mm/ms) */
+    float              sweep_v_mm_ms;       /* 扫描轴真实物理巡航速度 (mm/ms，Y扫含斜切时为双电机均值) */
+    float              sweep_t_acc_ms;      /* 扫描轴真实物理加速斜坡时长 (ms，Y扫含斜切时为双电机均值) */
+    float              sweep_total_ms;      /* 扫描轴连续浮点总时长 (ms，消除整数向上取整偏置) */
     uint16_t           sweep_dom_rpm;       /* 下发给驱动器的主电机转速 (RPM) */
+    uint16_t           sweep_sub_rpm;       /* 从电机协同转速 (RPM，Y扫含斜切时经 Diophantine 最优配对) */
     uint8_t            sweep_acc;
+    uint8_t            sweep_sub_acc;
     float              sweep_lag_ms;        /* 本次扫描锁存的相位滞后对齐时长 (ms) */
     uint32_t           row_settle_ms;
     uint32_t           phase_start_ms;
@@ -442,30 +446,32 @@ static float CalcMotorScale(float ux, float uy)
     return (s > 0.01f) ? s : 1.0f;
 }
 
+static float CalcCurveMoveMsFloat(float dist_mm, float v_mm_ms, float t_acc_ms)
+{
+    if ((dist_mm <= 0.0f) || (v_mm_ms <= 0.00001f))
+    {
+        return 0.0f;
+    }
+    if (t_acc_ms <= 0.01f)
+    {
+        return dist_mm / v_mm_ms;
+    }
+    if (dist_mm >= (v_mm_ms * t_acc_ms))
+    {
+        return (dist_mm / v_mm_ms) + t_acc_ms;
+    }
+    return 2.0f * sqrtf((dist_mm * t_acc_ms) / v_mm_ms);
+}
+
 static uint32_t CalcCurveMoveMs(float motor_dist_mm, uint16_t dom_rpm, uint8_t acc)
 {
     if ((motor_dist_mm <= 0.0f) || (dom_rpm == 0U))
     {
         return 0U;
     }
-    float v_mm_ms = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
-    float total_ms;
-    if (acc == 0U)
-    {
-        total_ms = motor_dist_mm / v_mm_ms;
-    }
-    else
-    {
-        float t_acc_ms = (float)(256U - (uint32_t)acc) * 0.05f * (float)dom_rpm;
-        if (motor_dist_mm >= (v_mm_ms * t_acc_ms))
-        {
-            total_ms = (motor_dist_mm / v_mm_ms) + t_acc_ms;
-        }
-        else
-        {
-            total_ms = 2.0f * sqrtf((motor_dist_mm * t_acc_ms) / v_mm_ms);
-        }
-    }
+    float v_mm_ms  = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    float t_acc_ms = (acc == 0U) ? 0.0f : ((float)(256U - (uint32_t)acc) * 0.05f * (float)dom_rpm);
+    float total_ms = CalcCurveMoveMsFloat(motor_dist_mm, v_mm_ms, t_acc_ms);
     return (uint32_t)(total_ms + 0.999f);
 }
 
@@ -591,31 +597,117 @@ static int32_t DecodeHexChunk(RasterRowSlot_t *dst, uint8_t fmt, uint16_t start_
     return (int32_t)(px - start_px);
 }
 
-/* 跨速度一致单周期 ZV 零振动斜坡整形（Sinc(f * t_acc) 零点原理）：
- *   - 全速域 (15..75 mm/s) 统一锁定单周期 1.0 * T0 零振斜坡（10 Hz -> 100 ms，14 Hz -> 71.4 ms），
- *     彻底消除旧版 50↔60 mm/s 处 200 ms -> 100 ms 阶跃跳变导致的加减速相位突变；
- *   - 强制加速段位移 d_acc <= 0.65 * avail_margin（6 mm 过冲下在 40/50/60 mm/s 均保留 3.0~4.0 mm
- *     即 50~100 ms 纯匀速巡航稳态窗），确保 Emm42 FOC 位置环在首像素点火前彻底脱离加速暂态。
+/* CoreXY Y 轴斜切补偿下的主/从电机 Diophantine 最优整数转速配对：
+ *   - Y 轴扫描且 skew_xy != 0 时，M1/M2 目标行程比为 (1 - |skew|) / (1 + |skew|)；
+ *   - Emm42 0xFD 仅支持整数 RPM，若直接取 dom_rpm = round(cfg.rpm * (1+|skew|))，
+ *     最坏会产生 ±0.5 RPM（~0.4%~1.0%）的长期巡航速度失配，在长列 (50~150 mm) 上累积成
+ *     0.20~0.60 mm 的 X 成对聚拢白缝与 Y 双向重影（短标尺 10 mm 不明显，长图打印中段突然显现）；
+ *   - 在目标主轴转速 ±12%（至少 ±8 RPM）内寻找最优整数对 (r1, r2) 使 r2/r1 最逼近真实行程比，
+ *     且仅依赖会话级 (cfg_rpm, skew_xy) 保持整幅恒定巡航速度（零列间曝光条带）。
  */
-static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t dom_rpm, float v_scan_mm_ms)
+static void SelectSweepDualRpm(uint16_t cfg_rpm, float abs_skew,
+                               uint16_t *out_dom_rpm, uint16_t *out_sub_rpm)
+{
+    float skew_scale = 1.0f + abs_skew;
+    float target_dom = (float)cfg_rpm * skew_scale;
+    int32_t dom0     = (int32_t)(target_dom + 0.5f);
+    if (dom0 < (int32_t)RASTER_MIN_RPM) dom0 = (int32_t)RASTER_MIN_RPM;
+    if (dom0 > (int32_t)RASTER_MAX_RPM) dom0 = (int32_t)RASTER_MAX_RPM;
+
+    if (abs_skew <= 1e-4f)
+    {
+        *out_dom_rpm = (uint16_t)dom0;
+        *out_sub_rpm = (uint16_t)dom0;
+        return;
+    }
+
+    float ratio = (1.0f - abs_skew) / (1.0f + abs_skew);
+    int32_t half_win = (int32_t)(target_dom * 0.12f + 0.5f);
+    if (half_win < 8) half_win = 8;
+
+    int32_t lo = dom0 - half_win;
+    int32_t hi = dom0 + half_win;
+    if (lo < (int32_t)RASTER_MIN_RPM) lo = (int32_t)RASTER_MIN_RPM;
+    if (hi > (int32_t)RASTER_MAX_RPM) hi = (int32_t)RASTER_MAX_RPM;
+
+    uint16_t best_r1 = (uint16_t)dom0;
+    int32_t  r2_init = (int32_t)((float)dom0 * ratio + 0.5f);
+    if (r2_init < 1) r2_init = 1;
+    if (r2_init > dom0) r2_init = dom0;
+    uint16_t best_r2 = (uint16_t)r2_init;
+    float best_cost  = 1e9f;
+
+    for (int32_t r1 = lo; r1 <= hi; r1++)
+    {
+        int32_t r2 = (int32_t)((float)r1 * ratio + 0.5f);
+        if (r2 < 1)  r2 = 1;
+        if (r2 > r1) r2 = r1;
+
+        float rel_err   = fabsf(((float)r2 / (float)r1) - ratio);
+        float speed_dev = fabsf((float)r1 - target_dom) / ((target_dom > 1.0f) ? target_dom : 1.0f);
+        float cost      = rel_err + (0.0008f * speed_dev);
+        if (cost < best_cost)
+        {
+            best_cost = cost;
+            best_r1   = (uint16_t)r1;
+            best_r2   = (uint16_t)r2;
+        }
+    }
+
+    *out_dom_rpm = best_r1;
+    *out_sub_rpm = best_r2;
+}
+
+/* 跨速度一致单周期 ZV 零振动斜坡整形（Sinc(f * t_acc) 零点原理）+ 双电机斜坡时长协同对齐：
+ *   - 全速域 (15..80 mm/s) 统一锁定单周期 1.0 * T0 零振斜坡（10 Hz -> 100 ms，14 Hz -> 71.4 ms），
+ *     彻底消除旧版 50↔60 mm/s 处 200 ms -> 100 ms 阶跃跳变导致的加减速相位突变；
+ *   - 当 Y 扫含斜切 (sub_rpm < dom_rpm) 时，在满足过冲余量约束的窗口内微调主轴 acc1，
+ *     使从轴按 CoreXYKin 同一取整公式得到的 t_acc2 与 t_acc1 误差趋近 0 ms，消除起步偏斜与边界限幅突变。
+ */
+static uint8_t SelectSweepCurveAccDual(float avail_margin_mm, uint16_t dom_rpm, uint16_t sub_rpm,
+                                       float v_scan_mm_ms, uint8_t *out_sub_acc)
 {
     if ((v_scan_mm_ms <= 0.0001f) || (dom_rpm == 0U))
     {
+        if (out_sub_acc != NULL) *out_sub_acc = RASTER_SWEEP_CURVE_ACC;
         return RASTER_SWEEP_CURVE_ACC;
     }
 
     /* 极低速段 (<22 RPM) 动能极低，保持温和加速即可 */
     if (dom_rpm < 22U)
     {
-        return RASTER_SWEEP_CURVE_ACC;
+        uint8_t acc1 = RASTER_SWEEP_CURVE_ACC;
+        uint8_t acc2 = acc1;
+        if ((sub_rpm > 0U) && (sub_rpm < dom_rpm))
+        {
+            float delta2 = ((float)(256U - (uint32_t)acc1) * (float)dom_rpm) / (float)sub_rpm;
+            int32_t a2   = 256 - (int32_t)(delta2 + 0.5f);
+            if (a2 < 1)   a2 = 1;
+            if (a2 > 255) a2 = 255;
+            acc2 = (uint8_t)a2;
+        }
+        if (out_sub_acc != NULL) *out_sub_acc = acc2;
+        return acc1;
     }
 
-    float t0_ms    = CalcRasterShaperT0Ms();
-    float t_target = t0_ms; /* 跨速度统一锁定 1.0 * T0 单周期 ZV 零振点，兼顾全速相位一致性与过冲稳态余量 */
+    float t0_ms = CalcRasterShaperT0Ms();
+    uint8_t dual_asym = ((sub_rpm > 0U) && (sub_rpm < dom_rpm)) ? 1U : 0U;
+
+    /* 常规单轴等速保持 d_acc <= 0.65 * margin；双电机斜切异步匹配时允许放宽至 min(0.88*margin, margin-0.50mm)
+     * 以便边界轻微限幅（如 4.39 mm）仍能守住 1.0*T0 零振点与 Δt_acc ≈ 0 ms，且严守 >= 0.50 mm 纯匀速稳态窗。
+     */
+    float d_acc_cap = 0.65f * avail_margin_mm;
+    if ((dual_asym != 0U) && (avail_margin_mm > 0.70f))
+    {
+        float c1 = 0.88f * avail_margin_mm;
+        float c2 = avail_margin_mm - 0.50f;
+        d_acc_cap = (c1 < c2) ? c1 : c2;
+    }
+
+    float t_target = t0_ms;
     if (avail_margin_mm > 0.25f)
     {
-        /* 保证加速距离 d_acc = 0.5 * v_scan * t_acc <= 0.65 * avail_margin，预留 >=35% 过冲作纯匀速稳态窗 */
-        float t_acc_max = (1.30f * avail_margin_mm) / v_scan_mm_ms;
+        float t_acc_max = (2.0f * d_acc_cap) / v_scan_mm_ms;
         if (t_acc_max < t_target)
         {
             t_target = t_acc_max;
@@ -634,11 +726,61 @@ static uint8_t SelectSweepCurveAcc(float avail_margin_mm, uint16_t dom_rpm, floa
     }
     if (t_target < 20.0f) t_target = 20.0f;
 
-    float delta_f = t_target / (0.05f * (float)dom_rpm);
-    int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
-    if (acc < 150) acc = 150;
-    if (acc > 248) acc = 248;
-    return (uint8_t)acc;
+    float delta_f  = t_target / (0.05f * (float)dom_rpm);
+    int32_t base_d = (int32_t)(delta_f + 0.5f);
+    if (base_d < 8)   base_d = 8;   /* acc <= 248 */
+    if (base_d > 106) base_d = 106; /* acc >= 150 */
+
+    if (dual_asym == 0U)
+    {
+        uint8_t acc = (uint8_t)(256 - base_d);
+        if (out_sub_acc != NULL) *out_sub_acc = acc;
+        return acc;
+    }
+
+    int32_t d_lo = base_d - 3;
+    int32_t d_hi = base_d + 5;
+    if (d_lo < 8)   d_lo = 8;
+    if (d_hi > 106) d_hi = 106;
+
+    uint8_t best_acc1 = (uint8_t)(256 - base_d);
+    uint8_t best_acc2 = best_acc1;
+    float   best_cost = 1e9f;
+
+    for (int32_t d1 = d_lo; d1 <= d_hi; d1++)
+    {
+        float ta1 = (float)d1 * 0.05f * (float)dom_rpm;
+        if ((avail_margin_mm > 0.25f) && ((0.5f * v_scan_mm_ms * ta1) > (d_acc_cap + 0.05f)))
+        {
+            continue;
+        }
+        float d2_f  = ((float)d1 * (float)dom_rpm) / (float)sub_rpm;
+        int32_t d2  = (int32_t)(d2_f + 0.5f);
+        if (d2 < 1)   d2 = 1;
+        if (d2 > 255) d2 = 255;
+        float ta2   = (float)d2 * 0.05f * (float)sub_rpm;
+        float cost  = fabsf(ta2 - ta1) + (0.02f * fabsf(ta1 - t_target));
+        if (cost < best_cost)
+        {
+            best_cost = cost;
+            best_acc1 = (uint8_t)(256 - d1);
+            best_acc2 = (uint8_t)(256 - d2);
+        }
+    }
+
+    /* 若候选全部超限，回退 base_d 并按统一公式算 acc2 */
+    if (best_cost >= 1e8f)
+    {
+        float d2_f = ((float)base_d * (float)dom_rpm) / (float)sub_rpm;
+        int32_t d2 = (int32_t)(d2_f + 0.5f);
+        if (d2 < 1)   d2 = 1;
+        if (d2 > 255) d2 = 255;
+        best_acc1 = (uint8_t)(256 - base_d);
+        best_acc2 = (uint8_t)(256 - d2);
+    }
+
+    if (out_sub_acc != NULL) *out_sub_acc = best_acc2;
+    return best_acc1;
 }
 
 static uint8_t SelectRapidCurveAcc(uint16_t dom_rpm, uint8_t has_y)
@@ -684,21 +826,39 @@ static void PrepareActiveRowGeometry(void)
     }
     s_r.sweep_dist_mm = fabsf(s_r.sweep_end_s - s_r.sweep_start_s);
 
-    /* Y 轴扫描若开启 CoreXY 斜切补偿 (skew_xy != 0)，主电机行程为 (1 + |skew|) * dy，按比例对齐主电机转速保证 1 kHz 亚像素零漂移 */
-    float skew_scale = (IsYAxisScan() != 0U) ? (1.0f + fabsf(HookGetSkewXY())) : 1.0f;
-    float dom_rpm_f  = (float)s_r.cfg.rpm * skew_scale;
-    if (dom_rpm_f > (float)RASTER_MAX_RPM) dom_rpm_f = (float)RASTER_MAX_RPM;
-    uint16_t dom_rpm = (uint16_t)(dom_rpm_f + 0.5f);
-    if (dom_rpm < RASTER_MIN_RPM) dom_rpm = RASTER_MIN_RPM;
+    /* Y 轴扫描若开启 CoreXY 斜切补偿 (skew_xy != 0)：
+     *   1. 主/从电机采用会话级 Diophantine 最优整数 RPM 配对，彻底消除长列 0.4%~1.0% 巡航速度漂移导致的
+     *      X 成对聚拢白缝与 Y 双向重影；
+     *   2. 以双电机真实均值速度 (v1+v2)/2 与真实均值斜坡时长 (t_acc1+t_acc2)/2 驱动 1 kHz ISR 正演，
+     *      彻底消除旧版单看主电机 dom_rpm/(1+|skew|) 的系统速度偏差。
+     */
+    float abs_skew   = (IsYAxisScan() != 0U) ? fabsf(HookGetSkewXY()) : 0.0f;
+    float skew_scale = 1.0f + abs_skew;
+    uint16_t dom_rpm = s_r.cfg.rpm;
+    uint16_t sub_rpm = s_r.cfg.rpm;
+    SelectSweepDualRpm(s_r.cfg.rpm, abs_skew, &dom_rpm, &sub_rpm);
+
+    float v1_mm_ms = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    float v2_mm_ms = ((float)sub_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    float v_phys   = (abs_skew > 1e-4f) ? (0.5f * (v1_mm_ms + v2_mm_ms)) : v1_mm_ms;
 
     s_r.sweep_dom_rpm       = dom_rpm;
+    s_r.sweep_sub_rpm       = sub_rpm;
     s_r.sweep_motor_dist_mm = s_r.sweep_dist_mm * skew_scale;
-    s_r.sweep_v_mm_ms       = (((float)dom_rpm / skew_scale) * COREXY_BELT_MM_PER_REV) / 60000.0f;
+    s_r.sweep_v_mm_ms       = v_phys;
 
     float margin_in  = (s_r.active.dir == 0U) ? (s0 - low_s) : (high_s - s1);
     float margin_out = (s_r.active.dir == 0U) ? (high_s - s1) : (s0 - low_s);
     float min_margin = (margin_in < margin_out) ? margin_in : margin_out;
-    s_r.sweep_acc    = SelectSweepCurveAcc(min_margin, dom_rpm, s_r.sweep_v_mm_ms);
+    uint8_t sub_acc  = RASTER_SWEEP_CURVE_ACC;
+    s_r.sweep_acc     = SelectSweepCurveAccDual(min_margin, dom_rpm, sub_rpm, v_phys, &sub_acc);
+    s_r.sweep_sub_acc = sub_acc;
+
+    float ta1 = (float)(256U - (uint32_t)s_r.sweep_acc) * 0.05f * (float)dom_rpm;
+    float ta2 = (float)(256U - (uint32_t)s_r.sweep_sub_acc) * 0.05f * (float)sub_rpm;
+    s_r.sweep_t_acc_ms = (abs_skew > 1e-4f) ? (0.5f * (ta1 + ta2)) : ta1;
+    s_r.sweep_total_ms = CalcCurveMoveMsFloat(s_r.sweep_dist_mm, s_r.sweep_v_mm_ms, s_r.sweep_t_acc_ms);
+    if (s_r.sweep_total_ms < 1.0f) s_r.sweep_total_ms = 1.0f;
 }
 
 static uint8_t StartRowRapid(uint32_t now_ms)
@@ -795,9 +955,22 @@ static uint8_t EnterRowSweep(uint32_t now_ms)
 
     if (s_r.cfg.sweep_mode == (uint8_t)RASTER_SWEEP_SINGLE_SHOT)
     {
-        uint32_t total_ms = CalcCurveMoveMs(s_r.sweep_motor_dist_mm, s_r.sweep_dom_rpm, s_r.sweep_acc);
+        float abs_skew = (IsYAxisScan() != 0U) ? fabsf(HookGetSkewXY()) : 0.0f;
+        float v1_mm_ms = ((float)s_r.sweep_dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+        float ta1_ms   = (float)(256U - (uint32_t)s_r.sweep_acc) * 0.05f * (float)s_r.sweep_dom_rpm;
+        float t1_ms    = CalcCurveMoveMsFloat(s_r.sweep_dist_mm * (1.0f + abs_skew), v1_mm_ms, ta1_ms);
+        float est_ms_f = t1_ms;
+        if (abs_skew > 1e-4f)
+        {
+            float v2_mm_ms = ((float)s_r.sweep_sub_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+            float ta2_ms   = (float)(256U - (uint32_t)s_r.sweep_sub_acc) * 0.05f * (float)s_r.sweep_sub_rpm;
+            float t2_ms    = CalcCurveMoveMsFloat(s_r.sweep_dist_mm * (1.0f - abs_skew), v2_mm_ms, ta2_ms);
+            if (t2_ms > est_ms_f) est_ms_f = t2_ms;
+        }
+        uint32_t total_ms = (uint32_t)(est_ms_f + 0.999f);
         if (total_ms < 1U) total_ms = 1U;
-        float t_acc_ms = (float)(256U - (uint32_t)s_r.sweep_acc) * 0.05f * (float)s_r.sweep_dom_rpm;
+        float isr_total_f = (s_r.sweep_total_ms >= 1.0f) ? s_r.sweep_total_ms : (float)total_ms;
+        float t_acc_ms    = s_r.sweep_t_acc_ms;
 
         float end_x = 0.0f;
         float end_y = 0.0f;
@@ -826,7 +999,7 @@ static uint8_t EnterRowSweep(uint32_t now_ms)
         s_r.isr_start_s        = s_r.sweep_start_s;
         s_r.isr_dir_sign       = dir_sign;
         s_r.isr_sweep_dist     = s_r.sweep_dist_mm;
-        s_r.isr_total_ms       = (float)total_ms;
+        s_r.isr_total_ms       = isr_total_f;
         s_r.isr_v_mm_ms        = v_mm_ms;
         s_r.isr_t_acc_ms       = t_acc_ms;
         s_r.isr_bcomp_mm       = bcomp;
@@ -1686,8 +1859,8 @@ void RasterEngine_Tick(uint32_t now_ms)
             uint32_t elapsed = (uint32_t)(now_ms - s_r.phase_start_ms);
             float t_eff = (float)elapsed - s_r.sweep_lag_ms;
             if (t_eff < 0.0f) t_eff = 0.0f;
-            float t_acc = (float)(256U - (uint32_t)s_r.sweep_acc) * 0.05f * (float)s_r.sweep_dom_rpm;
-            float dist  = EvalTrapDist(t_eff, s_r.sweep_dist_mm, (float)s_r.phase_est_ms, s_r.sweep_v_mm_ms, t_acc);
+            float dist  = EvalTrapDist(t_eff, s_r.sweep_dist_mm, s_r.sweep_total_ms,
+                                       s_r.sweep_v_mm_ms, s_r.sweep_t_acc_ms);
             float dir_s = (s_r.active.dir == 0U) ? 1.0f : -1.0f;
             float cur_s = s_r.sweep_start_s + (dir_s * dist);
             ScanCrossToXY(cur_s, s_r.active.cross_mm, &s_r.cur_x_mm, &s_r.cur_y_mm);

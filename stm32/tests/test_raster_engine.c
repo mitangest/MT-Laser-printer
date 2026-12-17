@@ -963,6 +963,138 @@ int main(void)
         for (unsigned i = 0U; i < g_burn_cnt; i++) assert(g_burn_log[i].pm == 0U);
     }
 
-    puts("raster_engine: 16-row ring, X/Y-axis ZV dynamic SHZ 0xFD sweep, 2-param RLAG+RBL, 20ms 0x3A gap guard, 0xFD ACK laser interlock & faults passed");
+    /* 14. CoreXY Y 轴斜切补偿 (skew=±0.0271) 长列打印双电机整数 RPM/ACC 协同防重影回归：
+     *     复现 02c0c3b0（span=52 mm, cfg_rpm=120, 含底部 180 mm 限幅 4.40 mm）场景，
+     *     校验全速档 (45/60/75/90/105/120/135 RPM) 在独立双电机梯形轨迹下的 X 成对聚拢 < 0.05 mm、
+     *     Y 双向重影 < 0.005 mm，且 120 RPM 在非限幅与底部限幅列间保持整幅恒定 dom_rpm 与 Δt_acc <= 0.1 ms。 */
+    {
+        const float skew_cases[2] = { 0.0271f, -0.0271f };
+        for (unsigned sk_i = 0U; sk_i < 2U; sk_i++)
+        {
+            const uint16_t rpms[7] = { 45U, 60U, 75U, 90U, 105U, 120U, 135U };
+            for (unsigned ri = 0U; ri < 7U; ri++)
+            {
+                reset_env();
+                g_skew_xy = skew_cases[sk_i];
+                /* 列 1：非限幅 52 mm 长列 (Y=122..174, margin=6.0 mm)；列 2：底部限幅 52.1 mm 长列 (Y=123.5..175.6, margin=4.4 mm) */
+                g_cur_x_mm = 160.0f; g_cur_y_mm = 116.0f;
+                RasterSessionCfg_t sk_cfg = {
+                    .job_id = 90U + sk_i * 10U + ri, .total_rows = 2U, .rpm = rpms[ri], .max_permille = 800U,
+                    .overscan_um = 6000UL, .backlash_um = 0UL,
+                    .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_Y
+                };
+                assert(RasterEngine_Begin(&sk_cfg) == PRINT_RESULT_OK);
+                /* 52 mm = 520 px * 100 um，使用二值 fmt=0 仅需 130 hex 字符一包提交 */
+                char col_hex[131];
+                memset(col_hex, 'F', 130U);
+                col_hex[130] = '\0';
+                RasterRowHeader_t c1 = {
+                    .job_id = sk_cfg.job_id, .row_id = 1U, .y_um = 122000, .x0_um = 160000,
+                    .pw_um = 100UL, .npix = 520U, .dir = 0U, .fmt = RASTER_FMT_BINARY_1BIT
+                };
+                RasterRowHeader_t c2 = {
+                    .job_id = sk_cfg.job_id, .row_id = 2U, .y_um = 123500, .x0_um = 160100,
+                    .pw_um = 100UL, .npix = 520U, .dir = 1U, .fmt = RASTER_FMT_BINARY_1BIT
+                };
+                assert(RasterEngine_SubmitRow(&c1, col_hex, &row_done, &rx_px) == PRINT_RESULT_OK && row_done == 1U);
+                assert(RasterEngine_SubmitRow(&c2, col_hex, &row_done, &rx_px) == PRINT_RESULT_OK && row_done == 1U);
+                assert(RasterEngine_FinishInput(sk_cfg.job_id) == PRINT_RESULT_OK);
+                for (unsigned step = 0U; step < 600U; step++)
+                {
+                    step_10ms(1U);
+                    RasterEngine_GetPrintStatus(&st);
+                    if (st.state == PRINT_STATE_COMPLETED) break;
+                }
+                assert(st.state == PRINT_STATE_COMPLETED);
+                /* move[0]=列1扫(160.0,180.0), move[1]=列2空移(160.1,180.0), move[2]=列2扫(160.1,117.5) */
+                assert(g_move_rec_cnt == 3U);
+                uint16_t dom_rpm_c1 = g_move_rpms[0];
+                uint16_t dom_rpm_c2 = g_move_rpms[2];
+                uint8_t  acc_c1     = g_move_accs[0];
+                uint8_t  acc_c2     = g_move_accs[2];
+                /* 整幅恒定主轴转速：非限幅列与底部限幅列转速必须 100% 相同 */
+                assert(dom_rpm_c1 == dom_rpm_c2);
+
+                /* 按 CoreXYKin_MoveToAbsTargetMM 完全一致的整数取整公式仿真双电机 M1/M2 独立梯形轨迹 */
+                float abs_sk = fabsf(g_skew_xy);
+                float sweep_dists[2] = { 64.0f, 62.5f };
+                uint8_t accs[2]      = { acc_c1, acc_c2 };
+                for (unsigned ci = 0U; ci < 2U; ci++)
+                {
+                    float L  = sweep_dists[ci];
+                    float d1 = L * (1.0f + abs_sk);
+                    float d2 = L * (1.0f - abs_sk);
+                    uint32_t dp1 = (uint32_t)lroundf((d1 / COREXY_BELT_MM_PER_REV) * 3200.0f);
+                    uint32_t dp2 = (uint32_t)lroundf((d2 / COREXY_BELT_MM_PER_REV) * 3200.0f);
+                    uint16_t r1  = dom_rpm_c1;
+                    uint16_t r2  = (uint16_t)((((float)r1 * (float)dp2) / (float)dp1) + 0.5f);
+                    if (r2 == 0U) r2 = 1U;
+                    uint8_t a1   = accs[ci];
+                    int32_t a2_i = 256 - (int32_t)((((float)(256U - (uint32_t)a1) * (float)r1) / (float)r2) + 0.5f);
+                    if (a2_i < 1) a2_i = 1;
+                    if (a2_i > 255) a2_i = 255;
+                    uint8_t a2 = (uint8_t)a2_i;
+
+                    float v1 = ((float)r1 * COREXY_BELT_MM_PER_REV) / 60000.0f;
+                    float v2 = ((float)r2 * COREXY_BELT_MM_PER_REV) / 60000.0f;
+                    float ta1 = (float)(256U - (uint32_t)a1) * 0.05f * (float)r1;
+                    float ta2 = (float)(256U - (uint32_t)a2) * 0.05f * (float)r2;
+                    float T1  = (d1 / v1) + ta1;
+                    float T2  = (d2 / v2) + ta2;
+                    float v_isr  = 0.5f * (v1 + v2);
+                    float ta_isr = 0.5f * (ta1 + ta2);
+                    float T_isr  = (L / v_isr) + ta_isr;
+
+                    if (rpms[ri] == 120U)
+                    {
+                        /* 02c0c3b0 实机 120 RPM (skew=±0.0271)：必须锁定 114/108 最优对且 Δt_acc <= 0.1 ms */
+                        assert(r1 == 114U && r2 == 108U);
+                        assert(fabsf(ta2 - ta1) <= 0.1f);
+                    }
+
+                    /* 在有效曝光区 [15% .. 85%] 逐点验证双电机实际轨迹的 X 成对聚拢与 Y 双向重影 */
+                    float max_x_pair = 0.0f;
+                    float max_y_ghost = 0.0f;
+                    for (unsigned k = 15U; k <= 85U; k += 5U)
+                    {
+                        float t = ((float)k * 0.01f) * T_isr;
+                        /* 巡航段解析位置（t 严格落于 [ta, T-ta] 匀速段） */
+                        float s1 = (t <= ta1) ? (0.5f * (v1 / ta1) * t * t)
+                                              : ((t >= (T1 - ta1)) ? (d1 - 0.5f * (v1 / ta1) * (T1 - t) * (T1 - t))
+                                                                   : (0.5f * v1 * ta1 + v1 * (t - ta1)));
+                        float s2 = (t <= ta2) ? (0.5f * (v2 / ta2) * t * t)
+                                              : ((t >= (T2 - ta2)) ? (d2 - 0.5f * (v2 / ta2) * (T2 - t) * (T2 - t))
+                                                                   : (0.5f * v2 * ta2 + v2 * (t - ta2)));
+                        float y_phys = 0.5f * (s1 + s2);
+                        float x_phys = 0.5f * (s1 - s2);
+                        float y_isr  = (t <= ta_isr) ? (0.5f * (v_isr / ta_isr) * t * t)
+                                                     : ((t >= (T_isr - ta_isr)) ? (L - 0.5f * (v_isr / ta_isr) * (T_isr - t) * (T_isr - t))
+                                                                                : (0.5f * v_isr * ta_isr + v_isr * (t - ta_isr)));
+                        float x_pair  = 2.0f * fabsf(x_phys - (abs_sk * y_phys));
+                        float y_ghost = 2.0f * fabsf(y_phys - y_isr);
+                        if (x_pair > max_x_pair)   max_x_pair = x_pair;
+                        if (y_ghost > max_y_ghost) max_y_ghost = y_ghost;
+                    }
+                    if ((ci == 0U) || (rpms[ri] <= 120U))
+                    {
+                        assert(max_x_pair < 0.040f);
+                    }
+                    else
+                    {
+                        /* 极高速 135 RPM + 底部强限幅 4.4 mm 下仍严格优于 0.08 mm */
+                        assert(max_x_pair < 0.080f);
+                    }
+                    assert(max_y_ghost < 0.005f);
+                    if (rpms[ri] == 120U)
+                    {
+                        assert(max_x_pair < 0.015f);
+                        assert(max_y_ghost < 0.001f);
+                    }
+                }
+            }
+        }
+    }
+
+    puts("raster_engine: 16-row ring, X/Y-axis ZV dynamic SHZ 0xFD sweep, dual-motor skew RPM/ACC sync, 2-param RLAG+RBL, 20ms 0x3A gap guard & ACK interlock passed");
     return 0;
 }
