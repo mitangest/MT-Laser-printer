@@ -527,7 +527,7 @@ int main(void)
     RasterSessionCfg_t bad_axis_cfg = {
         .job_id = 30U, .total_rows = 2U, .rpm = 60U, .max_permille = 300U,
         .overscan_um = 4000UL, .backlash_um = 0UL,
-        .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = 2U
+        .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = 4U
     };
     assert(RasterEngine_Begin(&bad_axis_cfg) == PRINT_RESULT_BAD_ARGUMENT);
 
@@ -1095,6 +1095,102 @@ int main(void)
         }
     }
 
-    puts("raster_engine: 16-row ring, X/Y-axis ZV dynamic SHZ 0xFD sweep, dual-motor skew RPM/ACC sync, 2-param RLAG+RBL, 20ms 0x3A gap guard & ACK interlock passed");
+    /* 16. 45° / 135° 单电机 256 级硬件光栅扫描全链路验证（√2 转速匹配、正负斜切补偿、四角过冲软限位与越界拦截） */
+    {
+        const float inv_s2 = 0.70710678f;
+        /* 16a: D45 (+45° 左上->右下) 256 级真灰度双向扫描与精确 √2 主电机转速 */
+        reset_env();
+        g_cur_x_mm = 50.0f; g_cur_y_mm = 40.0f;
+        RasterSessionCfg_t d45_cfg = {
+            .job_id = 150U, .total_rows = 2U, .rpm = 60U, .max_permille = 500U,
+            .overscan_um = 4000UL, .backlash_um = 0UL,
+            .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_D45
+        };
+        assert(RasterEngine_Begin(&d45_cfg) == PRINT_RESULT_OK);
+        /* 越界 D45 行拦截：终点 Y > 180 mm 必须拒绝 */
+        RasterRowHeader_t d45_oob = {
+            .job_id = 150U, .row_id = 1U, .y_um = 178000, .x0_um = 50000,
+            .pw_um = 500UL, .npix = 10U, .dir = 0U, .fmt = RASTER_FMT_GRAY_8BIT
+        };
+        assert(RasterEngine_SubmitRow(&d45_oob, "FF80402010FF80402010", &row_done, &rx_px) == PRINT_RESULT_BAD_ARGUMENT);
+
+        /* 合法 256 级 D45 正向 + 反向两行：每行 10 px * 1.0 mm = 10 mm，8-bit 灰度梯度 */
+        RasterRowHeader_t d45_r1 = {
+            .job_id = 150U, .row_id = 1U, .y_um = 40000, .x0_um = 50000,
+            .pw_um = 1000UL, .npix = 10U, .dir = 0U, .fmt = RASTER_FMT_GRAY_8BIT
+        };
+        RasterRowHeader_t d45_r2 = {
+            .job_id = 150U, .row_id = 2U, .y_um = 41000, .x0_um = 49000,
+            .pw_um = 1000UL, .npix = 10U, .dir = 1U, .fmt = RASTER_FMT_GRAY_8BIT
+        };
+        assert(RasterEngine_SubmitRow(&d45_r1, "00104080C0FF80402000", &row_done, &rx_px) == PRINT_RESULT_OK && row_done == 1U);
+        assert(RasterEngine_SubmitRow(&d45_r2, "FF80402010004080C0FF", &row_done, &rx_px) == PRINT_RESULT_OK && row_done == 1U);
+        assert(RasterEngine_FinishInput(150U) == PRINT_RESULT_OK);
+
+        for (unsigned step = 0U; step < 500U; step++)
+        {
+            step_10ms(1U);
+            RasterEngine_GetPrintStatus(&st);
+            if (st.state == PRINT_STATE_COMPLETED) break;
+        }
+        assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 2U);
+        /* move[0]=行1空移到过冲起点 (50 - 4/√2, 40 - 4/√2), move[1]=行1扫到 (50 + 14/√2, 40 + 14/√2) */
+        assert(g_move_rec_cnt == 4U);
+        assert(fabsf(g_move_txs[0] - (50.0f - 4.0f * inv_s2)) < 0.01f);
+        assert(fabsf(g_move_tys[0] - (40.0f - 4.0f * inv_s2)) < 0.01f);
+        assert(fabsf(g_move_txs[1] - (50.0f + 14.0f * inv_s2)) < 0.01f);
+        assert(fabsf(g_move_tys[1] - (40.0f + 14.0f * inv_s2)) < 0.01f);
+        /* 主电机转速必须按 √2 放大：60 * 1.4142 ≈ 85 RPM */
+        assert(g_move_rpms[1] == 85U && g_move_rpms[3] == 85U);
+        /* 验证 256 级多档真实出光（必须出现满功率 500‰ 与中间灰度档） */
+        uint16_t max_seen_pm = 0U;
+        unsigned mid_gray_hits = 0U;
+        for (unsigned i = 0U; i < g_burn_cnt; i++)
+        {
+            if (g_burn_log[i].pm > max_seen_pm) max_seen_pm = g_burn_log[i].pm;
+            if ((g_burn_log[i].pm > 100U) && (g_burn_log[i].pm < 450U)) mid_gray_hits++;
+        }
+        assert(max_seen_pm == 500U && mid_gray_hits > 10U);
+
+        /* 16b: D135 (135° 左下->右上) + 贴近上边界 Y=0 的过冲安全钳位 + 负斜切补偿 */
+        reset_env();
+        g_skew_xy = -0.02f;
+        g_cur_x_mm = 20.0f; g_cur_y_mm = 10.0f;
+        RasterSessionCfg_t d135_cfg = {
+            .job_id = 151U, .total_rows = 1U, .rpm = 60U, .max_permille = 400U,
+            .overscan_um = 6000UL, .backlash_um = 0UL,
+            .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_D135
+        };
+        assert(RasterEngine_Begin(&d135_cfg) == PRINT_RESULT_OK);
+        /* 越界 D135 行拦截：终点 Y < 0 必须拒绝 */
+        RasterRowHeader_t d135_oob = {
+            .job_id = 151U, .row_id = 1U, .y_um = 2000, .x0_um = 20000,
+            .pw_um = 1000UL, .npix = 10U, .dir = 0U, .fmt = RASTER_FMT_GRAY_8BIT
+        };
+        assert(RasterEngine_SubmitRow(&d135_oob, "FFFFFFFFFFFFFFFFFFFF", &row_done, &rx_px) == PRINT_RESULT_BAD_ARGUMENT);
+
+        /* 合法 D135 行：起点 (20, 10)，长 10 mm -> 终点 (27.071, 2.929)，出口 6 mm 过冲会被严格钳位在 Y=0.0 */
+        RasterRowHeader_t d135_r1 = {
+            .job_id = 151U, .row_id = 1U, .y_um = 10000, .x0_um = 20000,
+            .pw_um = 1000UL, .npix = 10U, .dir = 0U, .fmt = RASTER_FMT_GRAY_8BIT
+        };
+        assert(RasterEngine_SubmitRow(&d135_r1, "4080C0FFFFC080402010", &row_done, &rx_px) == PRINT_RESULT_OK && row_done == 1U);
+        assert(RasterEngine_FinishInput(151U) == PRINT_RESULT_OK);
+        for (unsigned step = 0U; step < 300U; step++)
+        {
+            step_10ms(1U);
+            RasterEngine_GetPrintStatus(&st);
+            if (st.state == PRINT_STATE_COMPLETED) break;
+        }
+        assert(st.state == PRINT_STATE_COMPLETED);
+        assert(g_move_rec_cnt == 2U);
+        /* 过冲终点 Y 必须严格钳位 >= 0.0 mm，绝不越过硬原点 */
+        assert(g_move_tys[1] >= -0.001f && g_move_tys[1] <= 0.01f);
+        assert(g_move_txs[1] >= 29.99f && g_move_txs[1] <= 30.01f);
+        /* D135 + skew=-0.02 -> dom_scale = √2 * (1 - 0.5*(-0.02)) = √2 * 1.01 -> 60*1.4284 ≈ 86 RPM */
+        assert(g_move_rpms[1] == 86U);
+    }
+
+    puts("raster_engine: 16-row ring, X/Y/D45/D135 ZV dynamic SHZ 0xFD sweep, dual-motor skew RPM/ACC sync, 2-param RLAG+RBL, 20ms 0x3A gap guard & ACK interlock passed");
     return 0;
 }

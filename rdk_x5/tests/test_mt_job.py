@@ -216,7 +216,7 @@ class MtJobAndGeometryTests(unittest.TestCase):
     def test_raster_y_axis_pack_bounds_preview_and_concave_oob(self):
         from mt_laser_device import protocol
 
-        # 1. ENG_BEGIN 编码：X 扫保持 7 参数向下兼容，Y 扫追加第 8 参数 ,1，非法值报错
+        # 1. ENG_BEGIN 编码：X 扫保持 7 参数向下兼容，Y/45°/135° 追加第 8 参数 ,1/,2/,3，非法值报错
         self.assertEqual(
             protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=0),
             "ENG_BEGIN=5,100,90,300,6000,0,0",
@@ -225,8 +225,16 @@ class MtJobAndGeometryTests(unittest.TestCase):
             protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=1),
             "ENG_BEGIN=5,100,90,300,6000,0,0,1",
         )
+        self.assertEqual(
+            protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=2),
+            "ENG_BEGIN=5,100,90,300,6000,0,0,2",
+        )
+        self.assertEqual(
+            protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=3),
+            "ENG_BEGIN=5,100,90,300,6000,0,0,3",
+        )
         with self.assertRaises(ValueError):
-            protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=2)
+            protocol.format_eng_begin(5, 100, 90, 300, 6000, 0, 0, scan_axis=4)
 
         # 2. Y 轴纵向列打包、包围盒计算与竖向预览图渲染
         c1 = mt_job.RasterRow.from_levels(20000, 30000, 500, [15] * 60, direction=0, fmt=mt_job.RASTER_FMT_GRAY4)  # x=30, y=20..50
@@ -313,6 +321,59 @@ class MtJobAndGeometryTests(unittest.TestCase):
             png = mt_job.read_mtjob_preview(pkg)
             self.assertIsNotNone(png)
             self.assertTrue(png.startswith(b"\x89PNG"))
+
+    def test_raster_d45_d135_and_cross45_bounds_preview_and_oob(self):
+        """验证 45° / 135° / 45°+135° 双遍交叉 256 级光栅的线段投影、包围盒、预览渲染与越界校验。"""
+        # D45: 起点 (20, 30)，长 20 mm -> 终点 (34.142, 44.142)
+        r45 = mt_job.RasterRow.from_levels(30000, 20000, 500, [100 + i for i in range(40)], direction=0, fmt=mt_job.RASTER_FMT_GRAY8)
+        (sx, sy), (ex, ey) = r45.burn_segment_mm("d45")
+        self.assertAlmostEqual(sx, 20.0, places=3)
+        self.assertAlmostEqual(sy, 30.0, places=3)
+        self.assertAlmostEqual(ex, 20.0 + 20.0 * mt_job.RASTER_DIAG_INV_SQRT2, places=3)
+        self.assertAlmostEqual(ey, 30.0 + 20.0 * mt_job.RASTER_DIAG_INV_SQRT2, places=3)
+
+        # D135: 起点 (20, 44.142)，长 20 mm -> 终点 (34.142, 30.0)
+        r135 = mt_job.RasterRow.from_levels(44142, 20000, 500, [120 + i for i in range(40)], direction=1, fmt=mt_job.RASTER_FMT_GRAY8)
+        (sx2, sy2), (ex2, ey2) = r135.burn_segment_mm("d135")
+        self.assertAlmostEqual(ex2, 20.0 + 20.0 * mt_job.RASTER_DIAG_INV_SQRT2, places=3)
+        self.assertAlmostEqual(ey2, 44.142 - 20.0 * mt_job.RASTER_DIAG_INV_SQRT2, places=2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "cross45.mtjob"
+            meta = mt_job.write_mtjob(
+                pkg,
+                {"name": "cross45_demo"},
+                segments=(),
+                raster_rows=[r45, r135],
+                raster_cfg={
+                    "rpm": 60,
+                    "max_permille": 200,
+                    "full_power_permille": 400,
+                    "overscan_mm": 4.0,
+                    "scan_axis": "cross45",
+                    "pass1_rows": 1,
+                },
+            )
+            self.assertEqual(meta["raster_cfg"]["scan_axis"], "cross45")
+            self.assertEqual(meta["raster_cfg"]["pass1_rows"], 1)
+            self.assertEqual(meta["raster_cfg"]["max_permille"], 200)
+            self.assertAlmostEqual(meta["bounds_mm"]["min_x"], 20.0, places=2)
+            self.assertAlmostEqual(meta["bounds_mm"]["max_x"], 34.142, places=2)
+            self.assertAlmostEqual(meta["bounds_mm"]["min_y"], 30.0, places=2)
+            self.assertAlmostEqual(meta["bounds_mm"]["max_y"], 44.142, places=2)
+            self.assertTrue(mt_job.read_mtjob_preview(pkg).startswith(b"\x89PNG"))
+
+        # 凹 L 型围栏越界识别（135° 斜线穿过右上凹口必须拒绝）
+        l_poly = [[10.0, 10.0], [60.0, 10.0], [60.0, 60.0], [120.0, 60.0], [120.0, 120.0], [10.0, 120.0]]
+        oob_135 = mt_job.RasterRow.from_levels(80000, 50000, 1000, [200] * 50, direction=0, fmt=mt_job.RASTER_FMT_GRAY8)
+        val_bad = mt_job.validate_job_content((), [oob_135], region_polygon=l_poly, raster_cfg={"scan_axis": "d135"})
+        self.assertFalse(val_bad.ok)
+        self.assertGreater(val_bad.max_oob_mm, 5.0)
+
+        # 物理行程越界识别（D135 向上冲出 Y<0 必须报错）
+        oob_top = mt_job.RasterRow.from_levels(5000, 30000, 1000, [200] * 20, direction=0, fmt=mt_job.RASTER_FMT_GRAY8)
+        val_top = mt_job.validate_raster_rows_against_region([oob_top], scan_axis="d135")
+        self.assertFalse(val_top.ok)
 
 
 if __name__ == "__main__":

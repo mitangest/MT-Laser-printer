@@ -22,6 +22,8 @@
 
 #define RASTER_MAX_X_UM       ((int32_t)(COREXY_MAX_X_MM * 1000.0f + 0.5f))
 #define RASTER_MAX_Y_UM       ((int32_t)(COREXY_MAX_Y_MM * 1000.0f + 0.5f))
+#define RASTER_DIAG_INV_SQRT2 0.70710678f
+#define RASTER_DIAG_SQRT2     1.41421356f
 #define RASTER_PREFILL_ROWS   4U
 #define RASTER_UART_ALIGN_MS  2U /* 13B 0xFD @ 115200bps (1.13 ms) + Emm42 起转响应对齐，与矢量引擎一致 */
 
@@ -41,12 +43,13 @@ typedef struct
     uint32_t row_id;
     int32_t  raw_y_um;
     int32_t  raw_x0_um;
-    float    cross_mm; /* 跨步轴固定坐标（X扫=Y, Y扫=X） */
-    float    scan0_mm; /* 扫描轴烧录起点（X扫=X0, Y扫=Y0） */
-    float    scan1_mm; /* 扫描轴烧录终点 */
+    float    anchor_x_mm; /* 本条扫描线像素 0 的物理起始 X (mm) */
+    float    anchor_y_mm; /* 本条扫描线像素 0 的物理起始 Y (mm) */
+    float    scan0_mm;    /* 沿扫描轴局部弧长烧录起点（恒为 0.0 mm） */
+    float    scan1_mm;    /* 沿扫描轴局部弧长烧录终点（npix * pw_mm） */
     float    pw_mm;
     uint16_t npix;
-    uint8_t  dir; /* 0=+轴向(L->R / T->B), 1=-轴向(R->L / B->T) */
+    uint8_t  dir; /* 0=+轴向(L->R / T->B / 45°正向), 1=-轴向(反向) */
     uint8_t  pix[RASTER_ROW_PIXEL_BYTES];
 } RasterRowSlot_t;
 
@@ -413,19 +416,134 @@ static uint8_t IsYAxisScan(void)
     return (s_r.cfg.scan_axis == (uint8_t)RASTER_AXIS_Y) ? 1U : 0U;
 }
 
-/* 将 (扫描轴坐标, 跨步轴坐标) 转换为物理工作台 (X, Y) 毫米坐标 */
-static void ScanCrossToXY(float scan_mm, float cross_mm, float *out_x_mm, float *out_y_mm)
+static uint8_t IsDiagAxisScan(void)
 {
-    if (IsYAxisScan() != 0U)
+    return ((s_r.cfg.scan_axis == (uint8_t)RASTER_AXIS_D45) ||
+            (s_r.cfg.scan_axis == (uint8_t)RASTER_AXIS_D135)) ? 1U : 0U;
+}
+
+static void GetScanAxisUnitVec(float *out_ux, float *out_uy)
+{
+    switch ((RasterScanAxis_t)s_r.cfg.scan_axis)
     {
-        *out_x_mm = cross_mm;
-        *out_y_mm = scan_mm;
+    case RASTER_AXIS_Y:
+        *out_ux = 0.0f;
+        *out_uy = 1.0f;
+        break;
+    case RASTER_AXIS_D45:
+        *out_ux = RASTER_DIAG_INV_SQRT2;
+        *out_uy = RASTER_DIAG_INV_SQRT2;
+        break;
+    case RASTER_AXIS_D135:
+        *out_ux =  RASTER_DIAG_INV_SQRT2;
+        *out_uy = -RASTER_DIAG_INV_SQRT2;
+        break;
+    case RASTER_AXIS_X:
+    default:
+        *out_ux = 1.0f;
+        *out_uy = 0.0f;
+        break;
+    }
+}
+
+/* 将本条扫描线上的局部弧长 s_mm (mm，可为负表示入口过冲) 映射到物理工作台 (X, Y) 坐标 */
+static void RowScanToXY(const RasterRowSlot_t *row, float s_mm, float *out_x_mm, float *out_y_mm)
+{
+    float ux = 1.0f;
+    float uy = 0.0f;
+    GetScanAxisUnitVec(&ux, &uy);
+    *out_x_mm = row->anchor_x_mm + (s_mm * ux);
+    *out_y_mm = row->anchor_y_mm + (s_mm * uy);
+}
+
+/* 将当前物理坐标 (x_mm, y_mm) 投影到本条扫描线的局部弧长 s_mm */
+static float ProjectPosToRowScanS(const RasterRowSlot_t *row, float x_mm, float y_mm)
+{
+    float ux = 1.0f;
+    float uy = 0.0f;
+    GetScanAxisUnitVec(&ux, &uy);
+    return ((x_mm - row->anchor_x_mm) * ux) + ((y_mm - row->anchor_y_mm) * uy);
+}
+
+/* 计算本条扫描线在不越过 [0..MAX_X] x [0..MAX_Y] 硬行程约束下的局部弧长合法区间 [min_s, max_s] */
+static void CalcRowScanBounds(const RasterRowSlot_t *row, float *out_min_s, float *out_max_s)
+{
+    float ax = row->anchor_x_mm;
+    float ay = row->anchor_y_mm;
+    float min_s = 0.0f;
+    float max_s = 0.0f;
+
+    switch ((RasterScanAxis_t)s_r.cfg.scan_axis)
+    {
+    case RASTER_AXIS_Y:
+        min_s = -ay;
+        max_s = COREXY_MAX_Y_MM - ay;
+        break;
+    case RASTER_AXIS_D45:
+    {
+        /* x = ax + s/sqrt(2) in [0, MAX_X], y = ay + s/sqrt(2) in [0, MAX_Y] */
+        float lo_x = -ax * RASTER_DIAG_SQRT2;
+        float lo_y = -ay * RASTER_DIAG_SQRT2;
+        float hi_x = (COREXY_MAX_X_MM - ax) * RASTER_DIAG_SQRT2;
+        float hi_y = (COREXY_MAX_Y_MM - ay) * RASTER_DIAG_SQRT2;
+        min_s = (lo_x > lo_y) ? lo_x : lo_y;
+        max_s = (hi_x < hi_y) ? hi_x : hi_y;
+        break;
+    }
+    case RASTER_AXIS_D135:
+    {
+        /* x = ax + s/sqrt(2) in [0, MAX_X], y = ay - s/sqrt(2) in [0, MAX_Y] */
+        float lo_x = -ax * RASTER_DIAG_SQRT2;
+        float lo_y = -(COREXY_MAX_Y_MM - ay) * RASTER_DIAG_SQRT2;
+        float hi_x = (COREXY_MAX_X_MM - ax) * RASTER_DIAG_SQRT2;
+        float hi_y = ay * RASTER_DIAG_SQRT2;
+        min_s = (lo_x > lo_y) ? lo_x : lo_y;
+        max_s = (hi_x < hi_y) ? hi_x : hi_y;
+        break;
+    }
+    case RASTER_AXIS_X:
+    default:
+        min_s = -ax;
+        max_s = COREXY_MAX_X_MM - ax;
+        break;
+    }
+
+    if (min_s > max_s)
+    {
+        float mid = 0.5f * (min_s + max_s);
+        min_s = mid;
+        max_s = mid;
+    }
+    *out_min_s = min_s;
+    *out_max_s = max_s;
+}
+
+/* 计算 ±45° 单电机扫描时主电机皮带行程与激光头斜线行程的精确倍率（严格涵盖带符号 skew_xy） */
+static float CalcDiagDomMotorScale(void)
+{
+    float sk = HookGetSkewXY();
+    float m1 = 0.0f;
+    float m2 = 0.0f;
+    if (s_r.cfg.scan_axis == (uint8_t)RASTER_AXIS_D45)
+    {
+        /* D45: rel_x = +s/sqrt(2), rel_y = +s/sqrt(2)
+         * comp_x = (1 + sk)*s/sqrt(2) -> |eff_x - eff_y| = sqrt(2)*|1 + 0.5*sk|*s (M1 主轴)
+         *                                 |eff_x + eff_y| = (|sk|/sqrt(2))*s      (M2 极微从轴)
+         */
+        m1 = RASTER_DIAG_SQRT2 * fabsf(1.0f + (0.5f * sk));
+        m2 = fabsf(sk) * RASTER_DIAG_INV_SQRT2;
     }
     else
     {
-        *out_x_mm = scan_mm;
-        *out_y_mm = cross_mm;
+        /* D135: rel_x = +s/sqrt(2), rel_y = -s/sqrt(2)
+         * comp_x = (1 - sk)*s/sqrt(2) -> |eff_x - eff_y| = (|sk|/sqrt(2))*s      (M1 极微从轴)
+         *                                 |eff_x + eff_y| = sqrt(2)*|1 - 0.5*sk|*s (M2 主轴)
+         */
+        m1 = fabsf(sk) * RASTER_DIAG_INV_SQRT2;
+        m2 = RASTER_DIAG_SQRT2 * fabsf(1.0f - (0.5f * sk));
     }
+    float dom = (m1 >= m2) ? m1 : m2;
+    return (dom > 0.1f) ? dom : RASTER_DIAG_SQRT2;
 }
 
 /* 原子解除 ISR 武装并立即灭光（在急停/暂停/故障/段尾必须先关 ISR 再关 CCR4） */
@@ -802,17 +920,25 @@ static uint8_t SelectRapidCurveAcc(uint16_t dom_rpm, uint8_t has_y)
 
 static void PrepareActiveRowGeometry(void)
 {
-    float s0       = s_r.active.scan0_mm;
-    float s1       = s_r.active.scan1_mm;
-    float ov       = s_r.overscan_mm;
-    float bl       = s_r.backlash_mm;
-    float scan_max = (IsYAxisScan() != 0U) ? COREXY_MAX_Y_MM : COREXY_MAX_X_MM;
+    float s0    = s_r.active.scan0_mm;
+    float s1    = s_r.active.scan1_mm;
+    float ov    = s_r.overscan_mm;
+    float bl    = s_r.backlash_mm;
+    float min_s = 0.0f;
+    float max_s = 0.0f;
+    CalcRowScanBounds(&s_r.active, &min_s, &max_s);
 
-    /* 反向扫描 (R->L 或 B->T) 时物理激光头滞后 motor_s + backlash，故低端额外预留 backlash 确保末像素不截断 */
+    /* 反向扫描 (dir=1) 时物理激光头滞后 motor_s + backlash，故低端额外预留 backlash 确保末像素不截断 */
     float low_s  = s0 - ov - ((s_r.active.dir != 0U) ? bl : 0.0f);
     float high_s = s1 + ov;
-    if (low_s < 0.0f) low_s = 0.0f;
-    if (high_s > scan_max) high_s = scan_max;
+    if (low_s < min_s)  low_s  = min_s;
+    if (high_s > max_s) high_s = max_s;
+    if (low_s > high_s)
+    {
+        float mid = 0.5f * (low_s + high_s);
+        low_s  = mid;
+        high_s = mid;
+    }
 
     if (s_r.active.dir == 0U)
     {
@@ -826,12 +952,43 @@ static void PrepareActiveRowGeometry(void)
     }
     s_r.sweep_dist_mm = fabsf(s_r.sweep_end_s - s_r.sweep_start_s);
 
-    /* Y 轴扫描若开启 CoreXY 斜切补偿 (skew_xy != 0)：
-     *   1. 主/从电机采用会话级 Diophantine 最优整数 RPM 配对，彻底消除长列 0.4%~1.0% 巡航速度漂移导致的
-     *      X 成对聚拢白缝与 Y 双向重影；
-     *   2. 以双电机真实均值速度 (v1+v2)/2 与真实均值斜坡时长 (t_acc1+t_acc2)/2 驱动 1 kHz ISR 正演，
-     *      彻底消除旧版单看主电机 dom_rpm/(1+|skew|) 的系统速度偏差。
-     */
+    float margin_in  = (s_r.active.dir == 0U) ? (s0 - low_s) : (high_s - s1);
+    float margin_out = (s_r.active.dir == 0U) ? (high_s - s1) : (s0 - low_s);
+    if (margin_in < 0.0f)  margin_in  = 0.0f;
+    if (margin_out < 0.0f) margin_out = 0.0f;
+    float min_margin = (margin_in < margin_out) ? margin_in : margin_out;
+
+    if (IsDiagAxisScan() != 0U)
+    {
+        /* ±45° 单电机扫描：主电机皮带行程倍率 dom_scale ≈ √2*(1 ± 0.5*skew_xy)，
+         * 激光头沿斜线真实速度严格等于 v_dom_belt / dom_scale，加减速时间由主电机单轴曲线决定。
+         */
+        float dom_scale  = CalcDiagDomMotorScale();
+        float dom_rpm_f  = (float)s_r.cfg.rpm * dom_scale;
+        int32_t dom_i    = (int32_t)(dom_rpm_f + 0.5f);
+        if (dom_i < (int32_t)RASTER_MIN_RPM) dom_i = (int32_t)RASTER_MIN_RPM;
+        if (dom_i > (int32_t)RASTER_MAX_RPM) dom_i = (int32_t)RASTER_MAX_RPM;
+        uint16_t dom_rpm = (uint16_t)dom_i;
+
+        float v1_mm_ms = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+        float v_phys   = v1_mm_ms / dom_scale;
+
+        s_r.sweep_dom_rpm       = dom_rpm;
+        s_r.sweep_sub_rpm       = dom_rpm;
+        s_r.sweep_motor_dist_mm = s_r.sweep_dist_mm * dom_scale;
+        s_r.sweep_v_mm_ms       = v_phys;
+
+        uint8_t sub_acc   = RASTER_SWEEP_CURVE_ACC;
+        s_r.sweep_acc     = SelectSweepCurveAccDual(min_margin, dom_rpm, dom_rpm, v_phys, &sub_acc);
+        s_r.sweep_sub_acc = sub_acc;
+
+        s_r.sweep_t_acc_ms = (float)(256U - (uint32_t)s_r.sweep_acc) * 0.05f * (float)dom_rpm;
+        s_r.sweep_total_ms = CalcCurveMoveMsFloat(s_r.sweep_dist_mm, s_r.sweep_v_mm_ms, s_r.sweep_t_acc_ms);
+        if (s_r.sweep_total_ms < 1.0f) s_r.sweep_total_ms = 1.0f;
+        return;
+    }
+
+    /* X / Y 正交扫描：Y 扫开启斜切补偿时采用会话级 Diophantine 最优整数 RPM 配对与双电机均值正演 */
     float abs_skew   = (IsYAxisScan() != 0U) ? fabsf(HookGetSkewXY()) : 0.0f;
     float skew_scale = 1.0f + abs_skew;
     uint16_t dom_rpm = s_r.cfg.rpm;
@@ -847,10 +1004,7 @@ static void PrepareActiveRowGeometry(void)
     s_r.sweep_motor_dist_mm = s_r.sweep_dist_mm * skew_scale;
     s_r.sweep_v_mm_ms       = v_phys;
 
-    float margin_in  = (s_r.active.dir == 0U) ? (s0 - low_s) : (high_s - s1);
-    float margin_out = (s_r.active.dir == 0U) ? (high_s - s1) : (s0 - low_s);
-    float min_margin = (margin_in < margin_out) ? margin_in : margin_out;
-    uint8_t sub_acc  = RASTER_SWEEP_CURVE_ACC;
+    uint8_t sub_acc   = RASTER_SWEEP_CURVE_ACC;
     s_r.sweep_acc     = SelectSweepCurveAccDual(min_margin, dom_rpm, sub_rpm, v_phys, &sub_acc);
     s_r.sweep_sub_acc = sub_acc;
 
@@ -869,7 +1023,7 @@ static uint8_t StartRowRapid(uint32_t now_ms)
 
     float target_x = 0.0f;
     float target_y = 0.0f;
-    ScanCrossToXY(s_r.sweep_start_s, s_r.active.cross_mm, &target_x, &target_y);
+    RowScanToXY(&s_r.active, s_r.sweep_start_s, &target_x, &target_y);
 
     float dx   = target_x - s_r.cur_x_mm;
     float dy   = target_y - s_r.cur_y_mm;
@@ -946,7 +1100,7 @@ static uint8_t EnterRowSweep(uint32_t now_ms)
     HookSetFan(1U);
     s_r.phase_start_ms = now_ms;
     s_r.inpos_polled   = 0U;
-    ScanCrossToXY(s_r.sweep_start_s, s_r.active.cross_mm, &s_r.cur_x_mm, &s_r.cur_y_mm);
+    RowScanToXY(&s_r.active, s_r.sweep_start_s, &s_r.cur_x_mm, &s_r.cur_y_mm);
     HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
 
     float dir_sign = (s_r.active.dir == 0U) ? 1.0f : -1.0f;
@@ -955,17 +1109,19 @@ static uint8_t EnterRowSweep(uint32_t now_ms)
 
     if (s_r.cfg.sweep_mode == (uint8_t)RASTER_SWEEP_SINGLE_SHOT)
     {
-        float abs_skew = (IsYAxisScan() != 0U) ? fabsf(HookGetSkewXY()) : 0.0f;
         float v1_mm_ms = ((float)s_r.sweep_dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
         float ta1_ms   = (float)(256U - (uint32_t)s_r.sweep_acc) * 0.05f * (float)s_r.sweep_dom_rpm;
-        float t1_ms    = CalcCurveMoveMsFloat(s_r.sweep_dist_mm * (1.0f + abs_skew), v1_mm_ms, ta1_ms);
-        float est_ms_f = t1_ms;
-        if (abs_skew > 1e-4f)
+        float est_ms_f = CalcCurveMoveMsFloat(s_r.sweep_motor_dist_mm, v1_mm_ms, ta1_ms);
+        if (IsDiagAxisScan() == 0U)
         {
-            float v2_mm_ms = ((float)s_r.sweep_sub_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
-            float ta2_ms   = (float)(256U - (uint32_t)s_r.sweep_sub_acc) * 0.05f * (float)s_r.sweep_sub_rpm;
-            float t2_ms    = CalcCurveMoveMsFloat(s_r.sweep_dist_mm * (1.0f - abs_skew), v2_mm_ms, ta2_ms);
-            if (t2_ms > est_ms_f) est_ms_f = t2_ms;
+            float abs_skew = (IsYAxisScan() != 0U) ? fabsf(HookGetSkewXY()) : 0.0f;
+            if (abs_skew > 1e-4f)
+            {
+                float v2_mm_ms = ((float)s_r.sweep_sub_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
+                float ta2_ms   = (float)(256U - (uint32_t)s_r.sweep_sub_acc) * 0.05f * (float)s_r.sweep_sub_rpm;
+                float t2_ms    = CalcCurveMoveMsFloat(s_r.sweep_dist_mm * (1.0f - abs_skew), v2_mm_ms, ta2_ms);
+                if (t2_ms > est_ms_f) est_ms_f = t2_ms;
+            }
         }
         uint32_t total_ms = (uint32_t)(est_ms_f + 0.999f);
         if (total_ms < 1U) total_ms = 1U;
@@ -974,7 +1130,7 @@ static uint8_t EnterRowSweep(uint32_t now_ms)
 
         float end_x = 0.0f;
         float end_y = 0.0f;
-        ScanCrossToXY(s_r.sweep_end_s, s_r.active.cross_mm, &end_x, &end_y);
+        RowScanToXY(&s_r.active, s_r.sweep_end_s, &end_x, &end_y);
         HookSnapshotXYPosAck(&s_r.ack_base_m1, &s_r.ack_base_m2);
         if (HookMoveXYCurve(end_x, end_y, s_r.sweep_dom_rpm, s_r.sweep_acc, 1U) == 0U)
         {
@@ -1182,7 +1338,7 @@ PrintResult_t RasterEngine_Begin(const RasterSessionCfg_t *cfg)
         (cfg->overscan_um < RASTER_MIN_OVERSCAN_UM) || (cfg->overscan_um > RASTER_MAX_OVERSCAN_UM) ||
         (cfg->backlash_um > RASTER_MAX_BACKLASH_UM) ||
         (cfg->sweep_mode > (uint8_t)RASTER_SWEEP_LINEAR_10MS) ||
-        (cfg->scan_axis > (uint8_t)RASTER_AXIS_Y))
+        (cfg->scan_axis > (uint8_t)RASTER_AXIS_D135))
     {
         return PRINT_RESULT_BAD_ARGUMENT;
     }
@@ -1324,9 +1480,27 @@ PrintResult_t RasterEngine_SubmitRow(const RasterRowHeader_t *hdr, const char *h
         return PRINT_RESULT_BAD_ARGUMENT;
     }
     int64_t span_um = (int64_t)hdr->npix * (int64_t)hdr->pw_um;
-    if (IsYAxisScan() != 0U)
+    if (s_r.cfg.scan_axis == (uint8_t)RASTER_AXIS_Y)
     {
         if (((int64_t)hdr->y_um + span_um) > (int64_t)RASTER_MAX_Y_UM)
+        {
+            return PRINT_RESULT_BAD_ARGUMENT;
+        }
+    }
+    else if (s_r.cfg.scan_axis == (uint8_t)RASTER_AXIS_D45)
+    {
+        float end_x = ((float)hdr->x0_um * 0.001f) + ((float)span_um * 0.001f * RASTER_DIAG_INV_SQRT2);
+        float end_y = ((float)hdr->y_um  * 0.001f) + ((float)span_um * 0.001f * RASTER_DIAG_INV_SQRT2);
+        if ((end_x > (COREXY_MAX_X_MM + 0.005f)) || (end_y > (COREXY_MAX_Y_MM + 0.005f)))
+        {
+            return PRINT_RESULT_BAD_ARGUMENT;
+        }
+    }
+    else if (s_r.cfg.scan_axis == (uint8_t)RASTER_AXIS_D135)
+    {
+        float end_x = ((float)hdr->x0_um * 0.001f) + ((float)span_um * 0.001f * RASTER_DIAG_INV_SQRT2);
+        float end_y = ((float)hdr->y_um  * 0.001f) - ((float)span_um * 0.001f * RASTER_DIAG_INV_SQRT2);
+        if ((end_x > (COREXY_MAX_X_MM + 0.005f)) || (end_y < -0.005f))
         {
             return PRINT_RESULT_BAD_ARGUMENT;
         }
@@ -1345,23 +1519,16 @@ PrintResult_t RasterEngine_SubmitRow(const RasterRowHeader_t *hdr, const char *h
     }
 
     memset(&s_r.staging, 0, sizeof(s_r.staging));
-    s_r.staging.row_id    = hdr->row_id;
-    s_r.staging.raw_y_um  = hdr->y_um;
-    s_r.staging.raw_x0_um = hdr->x0_um;
-    s_r.staging.pw_mm     = (float)hdr->pw_um * 0.001f;
-    if (IsYAxisScan() != 0U)
-    {
-        s_r.staging.cross_mm = (float)hdr->x0_um * 0.001f;
-        s_r.staging.scan0_mm = (float)hdr->y_um * 0.001f;
-    }
-    else
-    {
-        s_r.staging.cross_mm = (float)hdr->y_um * 0.001f;
-        s_r.staging.scan0_mm = (float)hdr->x0_um * 0.001f;
-    }
-    s_r.staging.scan1_mm  = s_r.staging.scan0_mm + ((float)hdr->npix * s_r.staging.pw_mm);
-    s_r.staging.npix      = hdr->npix;
-    s_r.staging.dir       = hdr->dir;
+    s_r.staging.row_id      = hdr->row_id;
+    s_r.staging.raw_y_um    = hdr->y_um;
+    s_r.staging.raw_x0_um   = hdr->x0_um;
+    s_r.staging.anchor_x_mm = (float)hdr->x0_um * 0.001f;
+    s_r.staging.anchor_y_mm = (float)hdr->y_um  * 0.001f;
+    s_r.staging.pw_mm       = (float)hdr->pw_um * 0.001f;
+    s_r.staging.scan0_mm    = 0.0f;
+    s_r.staging.scan1_mm    = (float)hdr->npix * s_r.staging.pw_mm;
+    s_r.staging.npix        = hdr->npix;
+    s_r.staging.dir         = hdr->dir;
 
     int32_t added = DecodeHexChunk(&s_r.staging, hdr->fmt, 0U, hex_data);
     if (added <= 0)
@@ -1483,7 +1650,7 @@ PrintResult_t RasterEngine_Pause(uint32_t job_id)
     DisarmIsrAndLaserOff();
     if (s_r.phase == RASTER_PH_ROW_SWEEP)
     {
-        float cur_s = (IsYAxisScan() != 0U) ? s_r.cur_y_mm : s_r.cur_x_mm;
+        float cur_s = ProjectPosToRowScanS(&s_r.active, s_r.cur_x_mm, s_r.cur_y_mm);
         float eff_s = cur_s + ((s_r.active.dir != 0U) ? s_r.backlash_mm : 0.0f);
         if ((eff_s >= s_r.active.scan0_mm) && (eff_s < s_r.active.scan1_mm))
         {
@@ -1796,7 +1963,7 @@ void RasterEngine_Tick(uint32_t now_ms)
             uint8_t timed_out = (elapsed >= (s_r.phase_est_ms + RASTER_INPOS_WAIT_MAX_MS)) ? 1U : 0U;
             if ((arrived != 0U) || (timed_out != 0U))
             {
-                ScanCrossToXY(s_r.sweep_start_s, s_r.active.cross_mm, &s_r.cur_x_mm, &s_r.cur_y_mm);
+                RowScanToXY(&s_r.active, s_r.sweep_start_s, &s_r.cur_x_mm, &s_r.cur_y_mm);
                 HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
                 HookUpdateRtRpm(0U);
                 s_r.phase          = RASTER_PH_ROW_SETTLE;
@@ -1863,7 +2030,7 @@ void RasterEngine_Tick(uint32_t now_ms)
                                        s_r.sweep_v_mm_ms, s_r.sweep_t_acc_ms);
             float dir_s = (s_r.active.dir == 0U) ? 1.0f : -1.0f;
             float cur_s = s_r.sweep_start_s + (dir_s * dist);
-            ScanCrossToXY(cur_s, s_r.active.cross_mm, &s_r.cur_x_mm, &s_r.cur_y_mm);
+            RowScanToXY(&s_r.active, cur_s, &s_r.cur_x_mm, &s_r.cur_y_mm);
             HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
 
             uint32_t lag_ceil_ms = (uint32_t)ceilf(s_r.sweep_lag_ms);
@@ -1880,7 +2047,7 @@ void RasterEngine_Tick(uint32_t now_ms)
                     {
                         return;
                     }
-                    ScanCrossToXY(s_r.sweep_end_s, s_r.active.cross_mm, &s_r.cur_x_mm, &s_r.cur_y_mm);
+                    RowScanToXY(&s_r.active, s_r.sweep_end_s, &s_r.cur_x_mm, &s_r.cur_y_mm);
                     HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
                     s_r.completed_row_id = s_r.active.row_id;
                     s_r.has_active       = 0U;
@@ -1917,7 +2084,7 @@ void RasterEngine_Tick(uint32_t now_ms)
             /* 10 ms 线性流回退模式：零前瞻绝对脉冲推进 */
             float dir_s  = (s_r.active.dir == 0U) ? 1.0f : -1.0f;
             float step   = s_r.sweep_v_mm_ms * (float)dt_ms;
-            float prev_s = (IsYAxisScan() != 0U) ? s_r.cur_y_mm : s_r.cur_x_mm;
+            float prev_s = ProjectPosToRowScanS(&s_r.active, s_r.cur_x_mm, s_r.cur_y_mm);
             float next_s = prev_s + (dir_s * step);
             uint8_t done = 0U;
             if (((dir_s > 0.0f) && (next_s >= s_r.sweep_end_s)) ||
@@ -1926,7 +2093,7 @@ void RasterEngine_Tick(uint32_t now_ms)
                 next_s = s_r.sweep_end_s;
                 done   = 1U;
             }
-            ScanCrossToXY(next_s, s_r.active.cross_mm, &s_r.cur_x_mm, &s_r.cur_y_mm);
+            RowScanToXY(&s_r.active, next_s, &s_r.cur_x_mm, &s_r.cur_y_mm);
             HookSyncPos(s_r.cur_x_mm, s_r.cur_y_mm);
 
             uint16_t stream_rpm = (uint16_t)((float)s_r.sweep_dom_rpm * 1.04f + 1.5f);

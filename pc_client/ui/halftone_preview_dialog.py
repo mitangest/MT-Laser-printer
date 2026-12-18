@@ -454,6 +454,7 @@ class HalftonePreviewDialog(QDialog):
         mode = p["dither_mode"]
         step_mm = max(0.05, min(1.0, p["line_interval_mm"]))
         is_y = self._scan_axis == "y"
+        is_diag = self._scan_axis in ("d45", "d135", "cross45")
         w_mm, h_mm = self._width_mm, self._height_mm
         src_w, src_h = self._src_img.size
 
@@ -464,7 +465,22 @@ class HalftonePreviewDialog(QDialog):
         max_serial = 450
         is_serial_ed = mode in ("floyd_steinberg", "atkinson", "jarvis", "stucki", "ostromoukhov")
 
-        if is_y:
+        if is_diag:
+            max_diag_mm = min(w_mm, h_mm) * 1.41421356
+            hw_min_pw = max(50, min(1000, int((max_diag_mm * 1000.0 + 2239.0) // 2240)))
+            src_diag_mm = ((w_mm / max(1, src_w)) ** 2 * 0.5 + (h_mm / max(1, src_h)) ** 2 * 0.5) ** 0.5
+            if use_fm_iso:
+                pw_um = max(hw_min_pw, min(1000, int(round(step_mm * 1000.0))))
+            elif use_am_hires:
+                pw_um = hw_min_pw
+            elif p["preserve_native_res"]:
+                pw_um = max(hw_min_pw, min(1000, int(round(min(step_mm, src_diag_mm) * 1000.0))))
+            else:
+                pw_um = max(hw_min_pw, min(1000, int(round(step_mm * 1000.0))))
+            grid_step = max(0.05, min(step_mm, pw_um * 0.001))
+            cols = max(2, min(2240, int(round(w_mm / grid_step))))
+            rows_n = max(2, min(2240, int(round(h_mm / grid_step))))
+        elif is_y:
             cols = max(2, int(round(w_mm / step_mm)))
             base_rows = max(2, min(2240, int(round(h_mm / step_mm))))
             hw_max = max(2, min(2240, int((h_mm * 1000.0) // 50)))

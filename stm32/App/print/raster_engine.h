@@ -58,8 +58,10 @@ typedef enum
 
 typedef enum
 {
-    RASTER_AXIS_X = 0U, /* 默认：沿 X 轴横向逐行扫描，Y 轴微步换行 */
-    RASTER_AXIS_Y = 1U  /* 沿 Y 轴纵向逐列扫描，X 轴微步换列（抑制 X 轴微振） */
+    RASTER_AXIS_X    = 0U, /* 默认：沿 X 轴横向逐行扫描，Y 轴微步换行 */
+    RASTER_AXIS_Y    = 1U, /* 沿 Y 轴纵向逐列扫描，X 轴微步换列（抑制 X 轴微振） */
+    RASTER_AXIS_D45  = 2U, /* 沿 +45° 斜向单电机扫描（左上->右下，主用 M1 电机，无双电机波浪） */
+    RASTER_AXIS_D135 = 3U  /* 沿 135° 斜向单电机扫描（左下->右上，主用 M2 电机，无双电机波浪） */
 } RasterScanAxis_t;
 
 typedef struct
@@ -71,18 +73,18 @@ typedef struct
     uint32_t overscan_um;
     uint32_t backlash_um;
     uint8_t  sweep_mode; /* RasterSweepMode_t */
-    uint8_t  scan_axis;  /* RasterScanAxis_t: 0=X横向, 1=Y纵向 */
+    uint8_t  scan_axis;  /* RasterScanAxis_t: 0=X横向, 1=Y纵向, 2=45°斜扫, 3=135°斜扫 */
 } RasterSessionCfg_t;
 
 typedef struct
 {
     uint32_t job_id;
     uint32_t row_id;   /* 1..total_rows */
-    int32_t  y_um;     /* 物理 Y 坐标 (µm，[0..180000]；X 扫时为本行固定 Y，Y 扫时为本列起始 Y0) */
-    int32_t  x0_um;    /* 物理 X 坐标 (µm，[0..280000]；X 扫时为本行起始 X0，Y 扫时为本列固定 X) */
+    int32_t  y_um;     /* 物理首像素 Y 坐标 (µm，[0..180000]；45°/135° 为本条斜线第 0 像素物理 Y) */
+    int32_t  x0_um;    /* 物理首像素 X 坐标 (µm，[0..280000]；45°/135° 为本条斜线第 0 像素物理 X) */
     uint32_t pw_um;
     uint16_t npix;
-    uint8_t  dir;      /* 0=+轴向(L->R 或 T->B), 1=-轴向(R->L 或 B->T) */
+    uint8_t  dir;      /* 0=+轴向(L->R / T->B / 45°正向), 1=-轴向(反向) */
     uint8_t  fmt;      /* RasterPixelFmt_t */
 } RasterRowHeader_t;
 

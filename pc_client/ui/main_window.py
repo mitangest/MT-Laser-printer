@@ -926,6 +926,9 @@ class PcMainWindow(QMainWindow):
         self.raster_scan_axis_combo.setMinimumContentsLength(10)
         self.raster_scan_axis_combo.addItem("沿 X 轴横向扫描 (默认)", "x")
         self.raster_scan_axis_combo.addItem("沿 Y 轴纵向扫描 (抑制 X 轴微振)", "y")
+        self.raster_scan_axis_combo.addItem("沿 45° 单电机斜扫 (256级·无波浪)", "d45")
+        self.raster_scan_axis_combo.addItem("沿 135° 单电机斜扫 (256级·无波浪)", "d135")
+        self.raster_scan_axis_combo.addItem("45°+135° 双遍交叉 (每遍半功率·256级)", "cross45")
         self.raster_scan_axis_combo.currentIndexChanged.connect(self._on_scan_axis_changed)
         rform.addRow("扫描轴向:", self.raster_scan_axis_combo)
 
@@ -1121,6 +1124,8 @@ class PcMainWindow(QMainWindow):
         self.preset_axis_combo = QComboBox()
         self.preset_axis_combo.addItem("沿 X 轴横向校准", "x")
         self.preset_axis_combo.addItem("沿 Y 轴纵向校准", "y")
+        self.preset_axis_combo.addItem("沿 45° 单电机斜扫校准", "d45")
+        self.preset_axis_combo.addItem("沿 135° 单电机斜扫校准", "d135")
         self.preset_pwr_spin.valueChanged.connect(self._on_preset_param_changed)
         self.preset_spd_spin.valueChanged.connect(self._on_preset_param_changed)
         self.preset_overscan_spin.valueChanged.connect(self._on_preset_param_changed)
@@ -1973,9 +1978,28 @@ class PcMainWindow(QMainWindow):
         rp = sel.raster_params
         src_w, src_h = sel.src_resolution_px()
         ew, eh = sel.effective_size_mm()
-        axis = rp.scan_axis or "x"
+        axis = str(rp.scan_axis or "x").strip().lower()
         mode = str(rp.dither_mode or "grayscale_256").lower()
         step_mm = rp.line_interval_mm
+        if axis in ("d45", "d135", "cross45"):
+            max_diag_mm = min(ew, eh) * 1.41421356
+            hw_min_pw = max(50, min(1000, int((max_diag_mm * 1000.0 + 2239.0) // 2240)))
+            src_diag_mm = ((ew / max(1, src_w)) ** 2 * 0.5 + (eh / max(1, src_h)) ** 2 * 0.5) ** 0.5
+            if is_fm_mode(mode) and rp.fm_isotropic:
+                pw_um = max(hw_min_pw, min(1000, int(round(step_mm * 1000.0))))
+            elif is_am_mode(mode) and rp.preserve_native_res:
+                pw_um = hw_min_pw
+            elif rp.preserve_native_res:
+                pw_um = max(hw_min_pw, min(1000, int(round(min(step_mm, src_diag_mm) * 1000.0))))
+            else:
+                pw_um = max(hw_min_pw, min(1000, int(round(step_mm * 1000.0))))
+            eff_px = max(2, min(2240, int((max_diag_mm * 1000.0) // max(50, pw_um))))
+            dpi = int(round(25400.0 / pw_um))
+            extra = " · 双遍交叉(每遍自动半功率)" if axis == "cross45" else " · 单电机斜扫"
+            self.res_info_lbl.setText(
+                f"裁剪后原图 {src_w}×{src_h}px -> 斜线最长 {eff_px}px（步距 {pw_um} µm ≈ {dpi} DPI{extra}）"
+            )
+            return
         scan_mm = eh if axis == "y" else ew
         src_scan = src_h if axis == "y" else src_w
         hw_max = max(2, min(2240, int((scan_mm * 1000.0) // 50)))
@@ -2692,7 +2716,13 @@ class PcMainWindow(QMainWindow):
             r_cnt = int(meta.get("total_raster_rows", 0))
             v_cnt = int(meta.get("total_segments", 0))
             rc = meta.get("raster_cfg") or {}
-            axis_tag = "列·Y扫" if rc.get("scan_axis") == "y" else "行·X扫"
+            ax_name = str(rc.get("scan_axis", "x"))
+            axis_tag = {
+                "y": "列·Y扫",
+                "d45": "行·45°斜扫",
+                "d135": "行·135°斜扫",
+                "cross45": "行·45°+135°双遍",
+            }.get(ax_name, "行·X扫")
             bits_tag = f"{rc.get('gray_bits', 8)}bit" if r_cnt else ""
             self._set_status_msg(
                 f"已导出 {Path(out).name}（光栅 {r_cnt} {axis_tag} {bits_tag} / 矢量 {v_cnt} 段，预估 {meta['est_seconds']} s）"

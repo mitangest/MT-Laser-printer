@@ -50,20 +50,24 @@ RASTER_ROW_HDR = struct.Struct("<iiIHBBH")
 RASTER_FMT_BINARY = 0  # 1-bit MSB-first 打包（1 hex = 4 px）
 RASTER_FMT_GRAY4 = 1   # 4-bit 灰度打包（高半字节=偶像素，低半字节=奇像素，0..15）
 RASTER_FMT_GRAY8 = 2   # 8-bit 256 级真灰度打包（1 B/px，2 hex = 1 px，0..255）
-RASTER_AXIS_X = 0      # 默认：沿 X 轴横向逐行扫描
-RASTER_AXIS_Y = 1      # 沿 Y 轴纵向逐列扫描（抑制 X 轴微振）
+RASTER_AXIS_X = 0        # 默认：沿 X 轴横向逐行扫描
+RASTER_AXIS_Y = 1        # 沿 Y 轴纵向逐列扫描（抑制 X 轴微振）
+RASTER_AXIS_D45 = 2      # 沿 +45° 单电机斜扫（左上->右下，无双电机波浪）
+RASTER_AXIS_D135 = 3     # 沿 135° 单电机斜扫（左下->右上，无双电机波浪）
+RASTER_AXIS_CROSS45 = 4  # 45°+135° 双遍交叉（每遍半功率叠加）
+RASTER_DIAG_INV_SQRT2 = math.sqrt(0.5)
 RASTER_MAX_ROW_PX = 2240
 RASTER_MIN_PW_UM = 50
 RASTER_MAX_PW_UM = 1000
 
 
 def normalize_raster_scan_axis(value) -> int:
-    """将扫描轴向配置规范化为 RASTER_AXIS_X(0) 或 RASTER_AXIS_Y(1)。"""
+    """将扫描轴向配置规范化为 RASTER_AXIS_X(0)/Y(1)/D45(2)/D135(3)/CROSS45(4)。"""
     if isinstance(value, bool):
         return RASTER_AXIS_Y if value else RASTER_AXIS_X
     if isinstance(value, (int, float)):
         iv = int(value)
-        if iv in (RASTER_AXIS_X, RASTER_AXIS_Y):
+        if iv in (RASTER_AXIS_X, RASTER_AXIS_Y, RASTER_AXIS_D45, RASTER_AXIS_D135, RASTER_AXIS_CROSS45):
             return iv
         raise MtJobError(f"不支持的光栅扫描轴向：{value}")
     s = str(value or "x").strip().lower()
@@ -71,12 +75,66 @@ def normalize_raster_scan_axis(value) -> int:
         return RASTER_AXIS_X
     if s in ("y", "1", "vertical", "col", "column"):
         return RASTER_AXIS_Y
+    if s in ("d45", "2", "45", "45deg", "diag45", "+45"):
+        return RASTER_AXIS_D45
+    if s in ("d135", "3", "135", "135deg", "diag135", "-45"):
+        return RASTER_AXIS_D135
+    if s in ("cross45", "4", "cross", "45+135", "x45", "dual45"):
+        return RASTER_AXIS_CROSS45
     raise MtJobError(f"不支持的光栅扫描轴向：{value}")
 
 
 def raster_scan_axis_name(value) -> str:
-    """返回规范的扫描轴名称（'x' 或 'y'）。"""
-    return "y" if normalize_raster_scan_axis(value) == RASTER_AXIS_Y else "x"
+    """返回规范的扫描轴名称（'x' / 'y' / 'd45' / 'd135' / 'cross45'）。"""
+    ax = normalize_raster_scan_axis(value)
+    if ax == RASTER_AXIS_Y:
+        return "y"
+    if ax == RASTER_AXIS_D45:
+        return "d45"
+    if ax == RASTER_AXIS_D135:
+        return "d135"
+    if ax == RASTER_AXIS_CROSS45:
+        return "cross45"
+    return "x"
+
+
+def raster_axis_unit_vec(scan_axis) -> tuple[float, float]:
+    """返回单遍物理扫描轴的单位方向向量 (ux, uy)。"""
+    ax = normalize_raster_scan_axis(scan_axis)
+    if ax == RASTER_AXIS_Y:
+        return (0.0, 1.0)
+    if ax == RASTER_AXIS_D45:
+        return (RASTER_DIAG_INV_SQRT2, RASTER_DIAG_INV_SQRT2)
+    if ax == RASTER_AXIS_D135:
+        return (RASTER_DIAG_INV_SQRT2, -RASTER_DIAG_INV_SQRT2)
+    return (1.0, 0.0)
+
+
+def raster_row_axis_for_index(row_index_0based: int, scan_axis, pass1_rows: int = 0) -> int:
+    """解析第 row_index_0based 条光栅行实际所属的物理扫描轴（自动拆分 cross45 两遍）。"""
+    ax = normalize_raster_scan_axis(scan_axis)
+    if ax == RASTER_AXIS_CROSS45:
+        return RASTER_AXIS_D45 if int(row_index_0based) < int(pass1_rows) else RASTER_AXIS_D135
+    return ax
+
+
+def raster_axis_label(value) -> str:
+    """返回中文扫描轴描述，用于状态提示与日志。"""
+    ax = normalize_raster_scan_axis(value)
+    if ax == RASTER_AXIS_Y:
+        return "Y轴纵向"
+    if ax == RASTER_AXIS_D45:
+        return "45°单电机斜扫"
+    if ax == RASTER_AXIS_D135:
+        return "135°单电机斜扫"
+    if ax == RASTER_AXIS_CROSS45:
+        return "45°+135°双遍交叉"
+    return "X轴横向"
+
+
+def raster_axis_unit_name(value) -> str:
+    """返回扫描单元量词（Y 轴为'列'，其余为'行'）。"""
+    return "列" if normalize_raster_scan_axis(value) == RASTER_AXIS_Y else "行"
 
 
 class MtJobError(ValueError):
@@ -293,9 +351,16 @@ class RasterRow:
         return self.pw_um * 0.001
 
     def burn_segment_mm(self, scan_axis=RASTER_AXIS_X) -> tuple[tuple[float, float], tuple[float, float]]:
-        """返回本行/列物理烧录线段端点 ((sx, sy), (ex, ey))。"""
-        if normalize_raster_scan_axis(scan_axis) == RASTER_AXIS_Y:
+        """返回本行/列/斜线的物理烧录线段端点 ((sx, sy), (ex, ey))。"""
+        ax = normalize_raster_scan_axis(scan_axis)
+        if ax == RASTER_AXIS_Y:
             return (self.x0_mm, self.y_mm), (self.x0_mm, self.y1_mm)
+        if ax == RASTER_AXIS_D45:
+            d = self.span_mm * RASTER_DIAG_INV_SQRT2
+            return (self.x0_mm, self.y_mm), (self.x0_mm + d, self.y_mm + d)
+        if ax == RASTER_AXIS_D135:
+            d = self.span_mm * RASTER_DIAG_INV_SQRT2
+            return (self.x0_mm, self.y_mm), (self.x0_mm + d, self.y_mm - d)
         return (self.x0_mm, self.y_mm), (self.x1_mm, self.y_mm)
 
 
@@ -861,11 +926,11 @@ def validate_raster_rows_against_region(
     raster_rows: Iterable[RasterRow],
     region_polygon: Sequence[Sequence[float]] | None = None,
     scan_axis: int | str = RASTER_AXIS_X,
+    pass1_rows: int = 0,
 ) -> ValidationResult:
-    """对硬件光栅行/列执行工作台硬行程校验与多边形围栏严格校验（含 X/Y 扫描轴与凹多边形弦越界识别）。"""
+    """对硬件光栅行/列/斜线执行工作台硬行程校验与多边形围栏严格校验（含 X/Y/45°/135°/双遍交叉与凹多边形弦越界识别）。"""
     axis = normalize_raster_scan_axis(scan_axis)
-    is_y_axis = axis == RASTER_AXIS_Y
-    unit_name = "列" if is_y_axis else "行"
+    unit_name = raster_axis_unit_name(axis)
     machine_errors: list[str] = []
     violations: list[OobViolation] = []
     max_oob = 0.0
@@ -902,11 +967,13 @@ def validate_raster_rows_against_region(
 
     max_x_um = int(round(WORK_X_MAX_MM * 1000.0))
     max_y_um = int(round(WORK_Y_MAX_MM * 1000.0))
+    p1_rows = int(pass1_rows or 0)
     count = 0
     for idx, row in enumerate(raster_rows, start=1):
         count += 1
         if (count & 0x3FF) == 0:
             time.sleep(0)
+        row_axis = raster_row_axis_for_index(idx - 1, axis, p1_rows)
         span_um = int(row.npix) * int(row.pw_um)
         if row.npix <= 0 or row.npix > RASTER_MAX_ROW_PX:
             machine_errors.append(f"光栅{unit_name} #{idx} 像素数 {row.npix} 超出 1..{RASTER_MAX_ROW_PX}")
@@ -914,16 +981,29 @@ def validate_raster_rows_against_region(
             machine_errors.append(f"光栅{unit_name} #{idx} 像素步距 {row.pw_um} µm 超出范围")
         if row.direction not in (0, 1) or row.fmt not in (RASTER_FMT_BINARY, RASTER_FMT_GRAY4, RASTER_FMT_GRAY8):
             machine_errors.append(f"光栅{unit_name} #{idx} 方向或像素格式非法")
-        if is_y_axis:
+
+        (sx, sy), (ex, ey) = row.burn_segment_mm(row_axis)
+        if row_axis == RASTER_AXIS_Y:
             y1_um = int(row.y_um) + span_um
             if row.x0_um < 0 or row.x0_um > max_x_um or row.y_um < 0 or y1_um > max_y_um:
                 machine_errors.append(f"光栅{unit_name} #{idx} 烧录范围超出工作台 [0..280]×[0..180] mm")
+        elif row_axis in (RASTER_AXIS_D45, RASTER_AXIS_D135):
+            if (
+                row.x0_um < 0
+                or row.x0_um > max_x_um
+                or row.y_um < 0
+                or row.y_um > max_y_um
+                or ex < WORK_X_MIN_MM - 0.005
+                or ex > WORK_X_MAX_MM + 0.005
+                or ey < WORK_Y_MIN_MM - 0.005
+                or ey > WORK_Y_MAX_MM + 0.005
+            ):
+                machine_errors.append(f"光栅{unit_name} #{idx} 斜向烧录范围超出工作台 [0..280]×[0..180] mm")
         else:
             x1_um = int(row.x0_um) + span_um
             if row.y_um < 0 or row.y_um > max_y_um or row.x0_um < 0 or x1_um > max_x_um:
                 machine_errors.append(f"光栅{unit_name} #{idx} 烧录范围超出工作台 [0..280]×[0..180] mm")
 
-        (sx, sy), (ex, ey) = row.burn_segment_mm(axis)
         if rect_bounds is not None and (
             rect_bounds[0] <= sx <= rect_bounds[1]
             and rect_bounds[0] <= ex <= rect_bounds[1]
@@ -946,6 +1026,9 @@ def validate_raster_rows_against_region(
                     direction=direction,
                 )
             )
+
+    if axis == RASTER_AXIS_CROSS45 and count > 0 and (p1_rows < 0 or p1_rows > count):
+        machine_errors.append(f"45°+135° 双遍交叉 pass1_rows={p1_rows} 超出总行数 0..{count}")
 
     ok = (len(machine_errors) == 0) and (len(violations) == 0)
     if ok:
@@ -985,12 +1068,14 @@ def validate_job_content(
     all_errors: list[str] = []
     all_violations: list[OobViolation] = []
     max_oob = 0.0
-    scan_axis = normalize_raster_scan_axis((raster_cfg or {}).get("scan_axis", RASTER_AXIS_X))
-    unit_name = "列" if scan_axis == RASTER_AXIS_Y else "行"
+    rcfg = raster_cfg or {}
+    scan_axis = normalize_raster_scan_axis(rcfg.get("scan_axis", RASTER_AXIS_X))
+    pass1_rows = int(rcfg.get("pass1_rows", 0) or 0)
+    unit_name = raster_axis_unit_name(scan_axis)
 
     if raster_rows:
         r_res = validate_raster_rows_against_region(
-            raster_rows, region_polygon=region_polygon, scan_axis=scan_axis
+            raster_rows, region_polygon=region_polygon, scan_axis=scan_axis, pass1_rows=pass1_rows
         )
         all_errors.extend(r_res.machine_errors)
         all_violations.extend(r_res.violations)
@@ -1063,12 +1148,16 @@ def render_preview_png(
         for i in range(len(poly_px)):
             draw.line([poly_px[i], poly_px[(i + 1) % len(poly_px)]], fill=(46, 204, 113), width=2)
 
-    # 原生光栅行/列渲染（16级灰度暖橙色阶，按 X/Y 扫描轴正确投影并抽稀保证快速生成）
+    # 原生光栅行/列/斜线渲染（按 X/Y/45°/135°/双遍交叉扫描轴正确投影并抽稀保证快速生成）
     if raster_rows:
-        is_y_axis = normalize_raster_scan_axis((raster_cfg or {}).get("scan_axis", RASTER_AXIS_X)) == RASTER_AXIS_Y
+        rcfg_p = raster_cfg or {}
+        scan_axis = normalize_raster_scan_axis(rcfg_p.get("scan_axis", RASTER_AXIS_X))
+        pass1_rows = int(rcfg_p.get("pass1_rows", 0) or 0)
         row_step = max(1, len(raster_rows) // 260)
         for r_idx in range(0, len(raster_rows), row_step):
             row = raster_rows[r_idx]
+            row_axis = raster_row_axis_for_index(r_idx, scan_axis, pass1_rows)
+            ux, uy = raster_axis_unit_vec(row_axis)
             px_step = max(1, row.npix // 240)
             i = 0
             while i < row.npix:
@@ -1079,18 +1168,13 @@ def render_preview_png(
                         j += px_step
                     t = lv / 255.0
                     col = (int(80 + 175 * t), int(50 + 115 * t), int(24 + 26 * t))
-                    if is_y_axis:
-                        y_a = row.y_mm + i * row.pw_mm
-                        y_b = row.y_mm + min(row.npix, j) * row.pw_mm
-                        p0 = to_px(row.x0_mm, y_a)
-                        p1 = to_px(row.x0_mm, y_b)
-                        draw.line([(p0[0], p0[1]), (p0[0], max(p0[1] + 1.0, p1[1]))], fill=col, width=1)
-                    else:
-                        x_a = row.x0_mm + i * row.pw_mm
-                        x_b = row.x0_mm + min(row.npix, j) * row.pw_mm
-                        p0 = to_px(x_a, row.y_mm)
-                        p1 = to_px(x_b, row.y_mm)
-                        draw.line([(p0[0], p0[1]), (max(p0[0] + 1.0, p1[0]), p0[1])], fill=col, width=1)
+                    s_a = i * row.pw_mm
+                    s_b = min(row.npix, j) * row.pw_mm
+                    p0 = to_px(row.x0_mm + s_a * ux, row.y_mm + s_a * uy)
+                    p1 = to_px(row.x0_mm + s_b * ux, row.y_mm + s_b * uy)
+                    if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1.0:
+                        p1 = (p0[0] + ux, p0[1] + uy)
+                    draw.line([p0, p1], fill=col, width=1)
                     i = j
                 else:
                     i += px_step
@@ -1164,26 +1248,25 @@ def compute_raster_stats(
     raster_rows: Sequence[RasterRow],
     raster_cfg: dict | None = None,
 ) -> tuple[dict, float]:
-    """计算光栅行/列加工包围盒与预估扫描耗时（秒）。"""
+    """计算光栅行/列/斜线加工包围盒与预估扫描耗时（秒）。"""
     if not raster_rows:
         return {"min_x": 0.0, "max_x": 0.0, "min_y": 0.0, "max_y": 0.0}, 0.0
     cfg = raster_cfg or {}
-    is_y_axis = normalize_raster_scan_axis(cfg.get("scan_axis", RASTER_AXIS_X)) == RASTER_AXIS_Y
+    scan_axis = normalize_raster_scan_axis(cfg.get("scan_axis", RASTER_AXIS_X))
+    pass1_rows = int(cfg.get("pass1_rows", 0) or 0)
     rpm = max(15.0, float(cfg.get("rpm", 90)))
     v_mms = (rpm * 40.0) / 60.0
     ov = max(1.0, float(cfg.get("overscan_mm", 4.0)))
-    if is_y_axis:
-        min_x = min(r.x0_mm for r in raster_rows)
-        max_x = max(r.x0_mm for r in raster_rows)
-        min_y = min(r.y_mm for r in raster_rows)
-        max_y = max(r.y1_mm for r in raster_rows)
-    else:
-        min_x = min(r.x0_mm for r in raster_rows)
-        max_x = max(r.x1_mm for r in raster_rows)
-        min_y = min(r.y_mm for r in raster_rows)
-        max_y = max(r.y_mm for r in raster_rows)
+    min_x, max_x = math.inf, -math.inf
+    min_y, max_y = math.inf, -math.inf
     est_s = 0.0
-    for r in raster_rows:
+    for idx, r in enumerate(raster_rows):
+        row_axis = raster_row_axis_for_index(idx, scan_axis, pass1_rows)
+        (sx, sy), (ex, ey) = r.burn_segment_mm(row_axis)
+        min_x = min(min_x, sx, ex)
+        max_x = max(max_x, sx, ex)
+        min_y = min(min_y, sy, ey)
+        max_y = max(max_y, sy, ey)
         span = r.span_mm + 2.0 * ov
         est_s += (span / v_mms) + 0.08  # 含加减速与行/列稳态窗
     return {
@@ -1280,15 +1363,21 @@ def write_mtjob(
     full_meta["segments_sha256"] = sha256
     if row_list:
         rcfg = dict(raster_cfg or {})
+        norm_axis = raster_scan_axis_name(rcfg.get("scan_axis", RASTER_AXIS_X))
         full_meta["raster_sha256"] = raster_sha
-        full_meta["raster_cfg"] = {
+        meta_rcfg = {
             "rpm": int(rcfg.get("rpm", 90)),
             "max_permille": int(rcfg.get("max_permille", 300)),
             "overscan_mm": round(float(rcfg.get("overscan_mm", 4.0)), 2),
             "backlash_mm": round(float(rcfg.get("backlash_mm", 0.0)), 3),
             "sweep_mode": int(rcfg.get("sweep_mode", 0)),
-            "scan_axis": raster_scan_axis_name(rcfg.get("scan_axis", RASTER_AXIS_X)),
+            "scan_axis": norm_axis,
         }
+        if norm_axis == "cross45" or int(rcfg.get("pass1_rows", 0) or 0) > 0:
+            meta_rcfg["pass1_rows"] = max(0, min(len(row_list), int(rcfg.get("pass1_rows", 0) or 0)))
+        if "full_power_permille" in rcfg:
+            meta_rcfg["full_power_permille"] = int(rcfg["full_power_permille"])
+        full_meta["raster_cfg"] = meta_rcfg
 
     if preview_png is None:
         preview_png = render_preview_png(

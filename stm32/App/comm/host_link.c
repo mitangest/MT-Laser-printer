@@ -279,7 +279,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     FormatFixed(s_my,    sizeof(s_my),    COREXY_MAX_Y_MM,   1U);
     char extra[300];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    s_pitch,
@@ -2017,7 +2017,8 @@ static void Cmd_EngBegin(uint32_t seq, const char *arg, uint32_t now)
         if (*p == ',')
         {
             p++;
-            if ((ParseU32Field(&p, &scan_axis, 0U) == 0U) || (*p != '\0') || (scan_axis > 1UL))
+            if ((ParseU32Field(&p, &scan_axis, 0U) == 0U) || (*p != '\0') ||
+                (scan_axis > (uint32_t)RASTER_AXIS_D135))
             {
                 HostLink_SendNak(seq, "ENG_BEGIN", HOST_ERR_BAD_ARG, "BAD_ENG_AXIS");
                 return;

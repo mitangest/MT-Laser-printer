@@ -1678,10 +1678,12 @@ class WorkspaceCanvas(QGraphicsView):
             return
 
         scan_axis = self.mt_job.normalize_raster_scan_axis((raster_cfg or {}).get("scan_axis", "x"))
+        pass1_rows = int((raster_cfg or {}).get("pass1_rows", 0) or 0)
         xs: list[float] = []
         ys: list[float] = []
-        for r in rows:
-            (sx, sy), (ex, ey) = r.burn_segment_mm(scan_axis)
+        for r_idx, r in enumerate(rows):
+            row_ax = self.mt_job.raster_row_axis_for_index(r_idx, scan_axis, pass1_rows)
+            (sx, sy), (ex, ey) = r.burn_segment_mm(row_ax)
             xs.extend((sx, ex))
             ys.extend((sy, ey))
         for vp in labels:
@@ -1714,7 +1716,9 @@ class WorkspaceCanvas(QGraphicsView):
         ox, oy = self._default_place_xy(w_mm, h_mm, stagger_idx=0)
         preset_rp = self._make_default_raster_params()
         if raster_cfg:
-            if "max_permille" in raster_cfg:
+            if "full_power_permille" in raster_cfg:
+                preset_rp.power_permille = max(60, min(1000, int(raster_cfg["full_power_permille"])))
+            elif "max_permille" in raster_cfg:
                 preset_rp.power_permille = max(60, min(1000, int(raster_cfg["max_permille"])))
             if "rpm" in raster_cfg:
                 preset_rp.speed_mm_s = round(max(10.0, min(100.0, float(raster_cfg["rpm"]) * 40.0 / 60.0)), 1)
@@ -2618,10 +2622,12 @@ class WorkspaceCanvas(QGraphicsView):
                 shifted_preset_rows.extend(rows)
                 preset_cfg = obj.preset_cfg
                 p_axis = self.mt_job.normalize_raster_scan_axis(obj.preset_cfg.get("scan_axis", "x"))
+                p1_rows = int(obj.preset_cfg.get("pass1_rows", 0) or 0)
                 fwd_qp = QPainterPath()
                 rev_qp = QPainterPath()
-                for r in rows:
-                    (sx, sy), (ex, ey) = r.burn_segment_mm(p_axis)
+                for r_idx, r in enumerate(rows):
+                    row_ax = self.mt_job.raster_row_axis_for_index(r_idx, p_axis, p1_rows)
+                    (sx, sy), (ex, ey) = r.burn_segment_mm(row_ax)
                     target_qp = rev_qp if r.direction != 0 else fwd_qp
                     target_qp.moveTo(sx * SCENE_SCALE, sy * SCENE_SCALE)
                     target_qp.lineTo(ex * SCENE_SCALE, ey * SCENE_SCALE)

@@ -1,6 +1,7 @@
 """位图灰度化、FM/AM 半色调加网（蓝噪声 / Ostromoukhov / Jarvis / Stucki / FS / Atkinson / 45° AM）、双向 Zigzag RLE 与 6 mm Overscan 切片器。"""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -164,6 +165,250 @@ def crop_pil_image(img: Image.Image, crop_box: tuple[float, float, float, float]
     return img.crop((x0, y0, x1, y1))
 
 
+def _bilinear_sample_field(field: np.ndarray, fx: np.ndarray, fy: np.ndarray) -> np.ndarray:
+    """对二维连续浮点图按向量化浮点坐标 (fx, fy) 执行精确双线性插值。"""
+    h, w = field.shape
+    fx_c = np.clip(fx, 0.0, float(w - 1))
+    fy_c = np.clip(fy, 0.0, float(h - 1))
+    x0 = np.floor(fx_c).astype(np.int32)
+    y0 = np.floor(fy_c).astype(np.int32)
+    x1 = np.minimum(x0 + 1, w - 1)
+    y1 = np.minimum(y0 + 1, h - 1)
+    tx = fx_c - x0
+    ty = fy_c - y0
+    v00 = field[y0, x0]
+    v10 = field[y0, x1]
+    v01 = field[y1, x0]
+    v11 = field[y1, x1]
+    return ((1.0 - tx) * (1.0 - ty) * v00) + (tx * (1.0 - ty) * v10) + ((1.0 - tx) * ty * v01) + (tx * ty * v11)
+
+
+def _clip_line_to_rect_params(
+    p0x: float,
+    p0y: float,
+    ux: float,
+    uy: float,
+    rx0: float,
+    ry0: float,
+    rx1: float,
+    ry1: float,
+) -> tuple[float, float] | None:
+    """求参数直线 P(s) = P0 + s*u 与轴对齐矩形 [rx0, rx1] × [ry0, ry1] 的交区间 [s_lo, s_hi]。"""
+    s_lo = -1e18
+    s_hi = 1e18
+    for p0, u, lo, hi in ((p0x, ux, rx0, rx1), (p0y, uy, ry0, ry1)):
+        if abs(u) < 1e-12:
+            if p0 < lo or p0 > hi:
+                return None
+        else:
+            t1 = (lo - p0) / u
+            t2 = (hi - p0) / u
+            if t1 > t2:
+                t1, t2 = t2, t1
+            if t1 > s_lo:
+                s_lo = t1
+            if t2 < s_hi:
+                s_hi = t2
+            if s_lo > s_hi:
+                return None
+    return (s_lo, s_hi)
+
+
+def _slice_diagonal_pass(
+    img: Image.Image,
+    *,
+    origin_x_mm: float,
+    origin_y_mm: float,
+    w_mm: float,
+    h_mm: float,
+    step_mm: float,
+    axis: int,
+    mode: str,
+    threshold: int,
+    invert: bool,
+    bidirectional: bool,
+    preserve_native_res: bool,
+    preprocess_cfg: HalftonePreprocessConfig | None,
+    am_lpi: float,
+    am_angle_deg: float,
+    fm_isotropic: bool,
+    mt_job,
+) -> tuple[list, int, int]:
+    """沿 45° (RASTER_AXIS_D45) 或 135° (RASTER_AXIS_D135) 物理直线直接采样生成原生光栅行。
+
+    采用无整图旋转的双线性物理空间直接采样，支持 256 级真灰度、16 级灰度及 FM/AM/阈值加网，
+    并严格内向夹紧起终点确保 100% 位于图稿物理包围盒与工作台行程内。
+    """
+    c = math.sqrt(0.5)
+    if axis == mt_job.RASTER_AXIS_D45:
+        ux, uy = c, c
+        nx, ny = -c, c
+    else:
+        ux, uy = c, -c
+        nx, ny = c, c
+
+    src_w, src_h = img.size
+    use_fm_iso = is_fm_mode(mode) and bool(fm_isotropic)
+    use_am_hires = is_am_mode(mode) and bool(preserve_native_res)
+
+    # 矩形内任意 ±45° 截线最大长度恒等于 min(w, h) * √2，据此自动保证全幅面绝不超 2240 px
+    max_diag_mm = min(w_mm, h_mm) * math.sqrt(2.0)
+    hw_min_pw_um = max(
+        mt_job.RASTER_MIN_PW_UM,
+        int(math.ceil((max_diag_mm * 1000.0) / float(mt_job.RASTER_MAX_ROW_PX))),
+    )
+    hw_min_pw_um = min(mt_job.RASTER_MAX_PW_UM, hw_min_pw_um)
+
+    src_dx = w_mm / max(1, src_w)
+    src_dy = h_mm / max(1, src_h)
+    src_diag_mm = math.hypot(src_dx * c, src_dy * c)
+    if use_fm_iso:
+        pw_um = max(hw_min_pw_um, min(mt_job.RASTER_MAX_PW_UM, int(round(step_mm * 1000.0))))
+    elif use_am_hires:
+        pw_um = hw_min_pw_um
+    elif preserve_native_res:
+        pw_um = max(hw_min_pw_um, min(mt_job.RASTER_MAX_PW_UM, int(round(min(step_mm, src_diag_mm) * 1000.0))))
+    else:
+        pw_um = max(hw_min_pw_um, min(mt_job.RASTER_MAX_PW_UM, int(round(step_mm * 1000.0))))
+    pw_mm = pw_um * 0.001
+
+    is_cont_gray = mode in ("grayscale_256", "grayscale_16")
+    if is_cont_gray:
+        # 超高像素图先做一次 LANCZOS 抗锯齿降采样到 ~1.6x 采样率以消除斜向双线性摩尔纹；小图保持原分辨率
+        cap_w = max(2, min(4096, int(round(w_mm / max(0.025, pw_mm * 0.6)))))
+        cap_h = max(2, min(4096, int(round(h_mm / max(0.025, pw_mm * 0.6)))))
+        if src_w > cap_w or src_h > cap_h:
+            work_img = img.resize((min(src_w, cap_w), min(src_h, cap_h)), Image.Resampling.LANCZOS)
+        else:
+            work_img = img
+        gray_u8 = np.asarray(work_img, dtype=np.uint8)
+        if invert:
+            gray_u8 = 255 - gray_u8
+        if preprocess_cfg is not None:
+            field_f = preprocess_grayscale(gray_u8, preprocess_cfg).astype(np.float32)
+            has_pre = True
+        else:
+            field_f = gray_u8.astype(np.float32)
+            has_pre = False
+        fmt = mt_job.RASTER_FMT_GRAY8 if mode == "grayscale_256" else mt_job.RASTER_FMT_GRAY4
+        mask_2d = None
+        fw, fh = field_f.shape[1], field_f.shape[0]
+    else:
+        grid_step = max(0.05, min(step_mm, pw_mm))
+        g_cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(w_mm / grid_step))))
+        g_rows = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(h_mm / grid_step))))
+        resized = img.resize((g_cols, g_rows), Image.Resampling.LANCZOS) if (g_cols, g_rows) != (src_w, src_h) else img
+        gray_u8 = np.asarray(resized, dtype=np.uint8)
+        if invert:
+            gray_u8 = 255 - gray_u8
+        eff_pre = preprocess_cfg if (preprocess_cfg is not None or mode == "threshold") else HalftonePreprocessConfig()
+        mask_2d = apply_halftone(
+            gray_u8,
+            mode=mode,
+            width_mm=w_mm,
+            height_mm=h_mm,
+            preprocess_cfg=eff_pre,
+            threshold=int(threshold),
+            am_lpi=am_lpi,
+            am_angle_deg=am_angle_deg,
+        ).astype(np.uint8)
+        fmt = mt_job.RASTER_FMT_BINARY
+        field_f = None
+        has_pre = False
+        fw, fh = mask_2d.shape[1], mask_2d.shape[0]
+
+    rx0 = float(origin_x_mm)
+    ry0 = float(origin_y_mm)
+    rx1 = rx0 + w_mm
+    ry1 = ry0 + h_mm
+
+    d_vals = [x * nx + y * ny for x in (rx0, rx1) for y in (ry0, ry1)]
+    d_min = min(d_vals)
+    d_max = max(d_vals)
+    n_lines = max(1, int(math.floor((d_max - d_min) / step_mm)) + 1)
+
+    rx0_um = max(0, int(math.ceil(rx0 * 1000.0)))
+    rx1_um = min(int(round(mt_job.WORK_X_MAX_MM * 1000.0)), int(math.floor(rx1 * 1000.0)))
+    ry0_um = max(0, int(math.ceil(ry0 * 1000.0)))
+    ry1_um = min(int(round(mt_job.WORK_Y_MAX_MM * 1000.0)), int(math.floor(ry1 * 1000.0)))
+
+    out_rows: list = []
+    scan_idx = 0
+    for k in range(n_lines):
+        dk = d_min + (k + 0.5) * step_mm
+        if dk > d_max:
+            break
+        p0x = dk * nx
+        p0y = dk * ny
+        clipped = _clip_line_to_rect_params(p0x, p0y, ux, uy, rx0, ry0, rx1, ry1)
+        if clipped is None:
+            continue
+        s_lo, s_hi = clipped
+        seg_len = s_hi - s_lo
+        if seg_len < pw_mm:
+            continue
+        n_px = min(mt_job.RASTER_MAX_ROW_PX, int(math.floor(seg_len / pw_mm)))
+        if n_px <= 0:
+            continue
+
+        # 居中对齐截线，消除半像素系统偏置，并保证起终点严格位于 [s_lo, s_hi] 内
+        s_start = s_lo + 0.5 * (seg_len - n_px * pw_mm)
+        s_centers = s_start + (np.arange(n_px, dtype=np.float64) + 0.5) * pw_mm
+        xs = p0x + s_centers * ux
+        ys = p0y + s_centers * uy
+
+        fx = ((xs - rx0) / w_mm) * float(max(1, fw - 1))
+        fy = ((ys - ry0) / h_mm) * float(max(1, fh - 1))
+
+        if is_cont_gray and field_f is not None:
+            g_line = _bilinear_sample_field(field_f, fx, fy)
+            if mode == "grayscale_256":
+                lv = np.clip(np.rint(255.0 - g_line), 0.0, 255.0).astype(np.uint8)
+                lv[g_line >= (254.5 if has_pre else 247.0)] = 0
+            else:
+                dark = np.clip(255.0 - g_line, 0.0, 255.0)
+                lv = np.clip(np.rint(dark * (15.0 / 255.0)), 0.0, 15.0).astype(np.uint8)
+                lv[g_line >= (254.5 if has_pre else 246.0)] = 0
+        else:
+            ix = np.clip(np.rint(fx).astype(np.int32), 0, fw - 1)
+            iy = np.clip(np.rint(fy).astype(np.int32), 0, fh - 1)
+            lv = (mask_2d[iy, ix] * 15).astype(np.uint8)
+
+        nz = np.nonzero(lv)[0]
+        if nz.size == 0:
+            continue
+        i0 = int(nz[0])
+        i1 = int(nz[-1]) + 1
+        sub_npix = i1 - i0
+
+        x0_mm = p0x + (s_start + i0 * pw_mm) * ux
+        y0_mm = p0y + (s_start + i0 * pw_mm) * uy
+        x0_um = int(round(x0_mm * 1000.0))
+        y_um = int(round(y0_mm * 1000.0))
+
+        # 微米级内向夹紧：确保取整后的起终点严格落在 [rx0, rx1] × [ry0, ry1] 内，绝不因 1 µm 舍入越过围栏
+        span_d_um = int(math.ceil(sub_npix * pw_um * c))
+        x0_um = max(rx0_um, min(rx1_um - span_d_um, x0_um)) if (rx1_um - span_d_um >= rx0_um) else max(rx0_um, min(rx1_um, x0_um))
+        if axis == mt_job.RASTER_AXIS_D45:
+            y_um = max(ry0_um, min(ry1_um - span_d_um, y_um)) if (ry1_um - span_d_um >= ry0_um) else max(ry0_um, min(ry1_um, y_um))
+        else:
+            y_um = max(ry0_um + span_d_um, min(ry1_um, y_um)) if (ry0_um + span_d_um <= ry1_um) else max(ry0_um, min(ry1_um, y_um))
+
+        out_rows.append(
+            mt_job.RasterRow.from_levels(
+                y_um=y_um,
+                x0_um=x0_um,
+                pw_um=pw_um,
+                levels=lv[i0:i1].tolist(),
+                direction=((scan_idx & 1) if bidirectional else 0),
+                fmt=fmt,
+            )
+        )
+        scan_idx += 1
+
+    return out_rows, pw_um, fmt
+
+
 def slice_raster_rows(
     image_source: str | Path | Image.Image,
     origin_x_mm: float,
@@ -202,11 +447,12 @@ def slice_raster_rows(
       - `preprocess_cfg`：Gamma / Dot-Gain 网点扩大补偿 / USM 锐化 / 亮度对比度 / 纯白锁定
       - `preserve_native_res=True`：沿扫描轴尽可能保持原图固有分辨率（最高 50 µm/px = 508 DPI，单行 <= 2240 px）
       - `crop_box`：归一化无损裁剪框 `(left, top, right, bottom)`
-      - `scan_axis="x"`（横向逐行扫描）与 `scan_axis="y"`（纵向逐列扫描，抑制 X 轴微振）
+      - `scan_axis`：`"x"`（横扫）、`"y"`（纵扫）、`"d45"`（45° 单电机斜扫）、`"d135"`（135° 单电机斜扫）、`"cross45"`（45°+135° 双遍半功率交叉）
     """
     mt_job = ensure_shared_mt_job()
     axis = mt_job.normalize_raster_scan_axis(scan_axis)
     is_y_axis = axis == mt_job.RASTER_AXIS_Y
+    is_diag_axis = axis in (mt_job.RASTER_AXIS_D45, mt_job.RASTER_AXIS_D135, mt_job.RASTER_AXIS_CROSS45)
     img = image_source.convert("L") if isinstance(image_source, Image.Image) else Image.open(image_source).convert("L")
     img = crop_pil_image(img, crop_box)
     if abs(float(rotation_deg)) > 1e-3:
@@ -221,6 +467,93 @@ def slice_raster_rows(
     step_mm = max(0.05, min(1.0, float(line_interval_mm)))
 
     mode = str(dither_mode or "grayscale_256").strip().lower()
+
+    if is_diag_axis:
+        full_pwr = max(1, min(1000, int(power_permille)))
+        if axis == mt_job.RASTER_AXIS_CROSS45:
+            rows_p1, pw1, fmt = _slice_diagonal_pass(
+                img,
+                origin_x_mm=origin_x_mm,
+                origin_y_mm=origin_y_mm,
+                w_mm=w_mm,
+                h_mm=h_mm,
+                step_mm=step_mm,
+                axis=mt_job.RASTER_AXIS_D45,
+                mode=mode,
+                threshold=threshold,
+                invert=invert,
+                bidirectional=bidirectional,
+                preserve_native_res=preserve_native_res,
+                preprocess_cfg=preprocess_cfg,
+                am_lpi=am_lpi,
+                am_angle_deg=am_angle_deg,
+                fm_isotropic=fm_isotropic,
+                mt_job=mt_job,
+            )
+            rows_p2, pw2, fmt = _slice_diagonal_pass(
+                img,
+                origin_x_mm=origin_x_mm,
+                origin_y_mm=origin_y_mm,
+                w_mm=w_mm,
+                h_mm=h_mm,
+                step_mm=step_mm,
+                axis=mt_job.RASTER_AXIS_D135,
+                mode=mode,
+                threshold=threshold,
+                invert=invert,
+                bidirectional=bidirectional,
+                preserve_native_res=preserve_native_res,
+                preprocess_cfg=preprocess_cfg,
+                am_lpi=am_lpi,
+                am_angle_deg=am_angle_deg,
+                fm_isotropic=fm_isotropic,
+                mt_job=mt_job,
+            )
+            out_rows = rows_p1 + rows_p2
+            pw_um = min(pw1, pw2)
+            pass1_rows = len(rows_p1)
+            eff_max_pm = max(1, min(1000, int(round(full_pwr * 0.5))))
+        else:
+            out_rows, pw_um, fmt = _slice_diagonal_pass(
+                img,
+                origin_x_mm=origin_x_mm,
+                origin_y_mm=origin_y_mm,
+                w_mm=w_mm,
+                h_mm=h_mm,
+                step_mm=step_mm,
+                axis=axis,
+                mode=mode,
+                threshold=threshold,
+                invert=invert,
+                bidirectional=bidirectional,
+                preserve_native_res=preserve_native_res,
+                preprocess_cfg=preprocess_cfg,
+                am_lpi=am_lpi,
+                am_angle_deg=am_angle_deg,
+                fm_isotropic=fm_isotropic,
+                mt_job=mt_job,
+            )
+            pass1_rows = 0
+            eff_max_pm = full_pwr
+
+        rpm = max(15, min(220, int(round(float(speed_mm_s) * 60.0 / 40.0))))
+        raster_cfg = {
+            "rpm": rpm,
+            "max_permille": eff_max_pm,
+            "overscan_mm": round(max(1.0, min(15.0, float(overscan_mm))), 2),
+            "backlash_mm": round(max(0.0, min(3.0, float(backlash_mm))), 3),
+            "sweep_mode": 1 if int(sweep_mode) == 1 else 0,
+            "scan_axis": mt_job.raster_scan_axis_name(axis),
+            "pw_um": int(pw_um),
+            "gray_bits": 8 if fmt == mt_job.RASTER_FMT_GRAY8 else (4 if fmt == mt_job.RASTER_FMT_GRAY4 else 1),
+            "dither_mode": mode,
+            "island_mode": False,
+            "island_count": 0,
+        }
+        if axis == mt_job.RASTER_AXIS_CROSS45:
+            raster_cfg["pass1_rows"] = pass1_rows
+            raster_cfg["full_power_permille"] = full_pwr
+        return out_rows, raster_cfg
     use_fm_iso = is_fm_mode(mode) and bool(fm_isotropic)
     use_am_hires = is_am_mode(mode) and bool(preserve_native_res)
 
@@ -444,6 +777,7 @@ def slice_composite_raster_items(
     mt_job = ensure_shared_mt_job()
     axis = mt_job.normalize_raster_scan_axis(scan_axis)
     is_y_axis = axis == mt_job.RASTER_AXIS_Y
+    is_diag_axis = axis in (mt_job.RASTER_AXIS_D45, mt_job.RASTER_AXIS_D135, mt_job.RASTER_AXIS_CROSS45)
     step_mm = max(0.05, min(1.0, float(line_interval_mm)))
 
     # 1. 计算各图有效外接盒与联合包围盒
@@ -463,7 +797,9 @@ def slice_composite_raster_items(
         eff_w = max(1.0, float(it["width_mm"]))
         eff_h = max(1.0, float(it["height_mm"]))
         if preserve_native_res:
-            if is_y_axis:
+            if is_diag_axis:
+                max_scan_dpmm = max(max_scan_dpmm, src_img.width / eff_w, src_img.height / eff_h)
+            elif is_y_axis:
                 max_scan_dpmm = max(max_scan_dpmm, src_img.height / eff_h)
             else:
                 max_scan_dpmm = max(max_scan_dpmm, src_img.width / eff_w)
@@ -473,7 +809,11 @@ def slice_composite_raster_items(
     use_fm_iso = is_fm_mode(mode) and bool(fm_isotropic)
     use_am_hires = is_am_mode(mode) and bool(preserve_native_res)
 
-    if is_y_axis:
+    if is_diag_axis:
+        target_dpmm = min(20.0, max_scan_dpmm if preserve_native_res else (1.0 / step_mm))
+        comp_cols = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(comp_w * target_dpmm))))
+        comp_rows = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(comp_h * target_dpmm))))
+    elif is_y_axis:
         comp_cols = max(2, int(round(comp_w / step_mm)))
         hw_max = max(2, min(mt_job.RASTER_MAX_ROW_PX, int((comp_h * 1000.0) // mt_job.RASTER_MIN_PW_UM)))
         base_n = max(2, min(mt_job.RASTER_MAX_ROW_PX, int(round(comp_h / step_mm))))
@@ -765,6 +1105,9 @@ def slice_multi_param_raster_items(
     eff_sweep = p_list[0]["sweep_mode"]
 
     merged_rows: list = []
+    merged_p1: list = []
+    merged_p2: list = []
+    is_cross45 = eff_axis == mt_job.RASTER_AXIS_CROSS45
     min_pw_um = mt_job.RASTER_MAX_PW_UM
     total_islands = 0
     any_island = False
@@ -804,13 +1147,21 @@ def slice_multi_param_raster_items(
         ratio = max(0.01, min(1.0, ratio))
         if ratio < 0.999:
             sub_rows = [_scale_raster_row_to_gray8(mt_job, r, ratio) for r in sub_rows]
-        merged_rows.extend(sub_rows)
+        if is_cross45:
+            sp1 = int(sub_cfg.get("pass1_rows", 0) or 0)
+            merged_p1.extend(sub_rows[:sp1])
+            merged_p2.extend(sub_rows[sp1:])
+        else:
+            merged_rows.extend(sub_rows)
         min_pw_um = min(min_pw_um, int(sub_cfg.get("pw_um", min_pw_um)))
         if sub_cfg.get("island_mode"):
             any_island = True
             total_islands += int(sub_cfg.get("island_count", 0))
         if p["dither_mode"] not in modes_used:
             modes_used.append(p["dither_mode"])
+
+    if is_cross45:
+        merged_rows = merged_p1 + merged_p2
 
     if not merged_rows:
         return [], {}
@@ -824,9 +1175,10 @@ def slice_multi_param_raster_items(
             max_bits = max(max_bits, 4)
 
     rpm = max(15, min(220, int(round(float(eff_speed) * 60.0 / 40.0))))
+    full_max_pm = max(1, min(1000, int(eff_max_pwr)))
     merged_cfg = {
         "rpm": rpm,
-        "max_permille": max(1, min(1000, int(eff_max_pwr))),
+        "max_permille": max(1, min(1000, int(round(full_max_pm * 0.5)))) if is_cross45 else full_max_pm,
         "overscan_mm": round(max(1.0, min(15.0, float(eff_overscan))), 2),
         "backlash_mm": round(max(0.0, min(3.0, float(eff_backlash))), 3),
         "sweep_mode": eff_sweep,
@@ -838,6 +1190,9 @@ def slice_multi_param_raster_items(
         "island_count": total_islands,
         "multi_param": True,
     }
+    if is_cross45:
+        merged_cfg["pass1_rows"] = len(merged_p1)
+        merged_cfg["full_power_permille"] = full_max_pm
     return merged_rows, merged_cfg
 
 
@@ -916,7 +1271,10 @@ def generate_bidir_calibration_pattern(
     """
     mt_job = ensure_shared_mt_job()
     axis = mt_job.normalize_raster_scan_axis(scan_axis)
+    if axis == mt_job.RASTER_AXIS_CROSS45:
+        axis = mt_job.RASTER_AXIS_D45
     is_y_axis = axis == mt_job.RASTER_AXIS_Y
+    is_diag_axis = axis in (mt_job.RASTER_AXIS_D45, mt_job.RASTER_AXIS_D135)
 
     offs = tuple(round(max(0.0, float(v)), 3) for v in offsets_mm) or (0.0,)
     max_off = max(offs)
@@ -939,7 +1297,48 @@ def generate_bidir_calibration_pattern(
     rows: list = []
     label_paths: list[VectorPath] = []
 
-    if is_y_axis:
+    if is_diag_axis:
+        # 45° / 135° 斜向游标校准标尺：9 档沿 X 排开，每档 12 条 10 mm 斜线（法向间距 0.28 mm）
+        c = math.sqrt(0.5)
+        diag_lines = 12
+        diag_pitch = 0.28
+        diag_step_x = 12.5
+        ux, uy = (c, c) if axis == mt_job.RASTER_AXIS_D45 else (c, -c)
+        nx, ny = (-c, c) if axis == mt_job.RASTER_AXIS_D45 else (c, c)
+        block_x_span = (line_len_mm + (diag_lines - 1) * diag_pitch) * c
+        base_y = oy + 4.5 + (max_off * c) + ((line_len_mm * c) if axis == mt_job.RASTER_AXIS_D135 else 0.0)
+        for idx, off in enumerate(offs):
+            bx = ox + idx * diag_step_x + (max_off * c) + ((diag_lines - 1) * diag_pitch * c if axis == mt_job.RASTER_AXIS_D45 else 0.0)
+            label = f"{off:.1f}"
+            label_x = ox + idx * diag_step_x + max(0.0, (block_x_span - 3.485) * 0.5)
+            label_paths.extend(
+                _build_vector_text_paths(
+                    label,
+                    x_mm=label_x,
+                    y_mm=oy,
+                    char_w_mm=1.1,
+                    char_h_mm=2.0,
+                    gap_mm=0.45,
+                    power_permille=eff_pwr,
+                    speed_mm_s=label_spd,
+                )
+            )
+            for j in range(diag_lines):
+                direction = j & 1
+                shift_s = -off if direction != 0 else 0.0
+                sx = bx + j * diag_pitch * nx + shift_s * ux
+                sy = base_y + j * diag_pitch * ny + shift_s * uy
+                rows.append(
+                    mt_job.RasterRow.from_levels(
+                        y_um=int(round(sy * 1000.0)),
+                        x0_um=int(round(sx * 1000.0)),
+                        pw_um=pw_um,
+                        levels=solid_levels,
+                        direction=direction,
+                        fmt=mt_job.RASTER_FMT_GRAY4,
+                    )
+                )
+    elif is_y_axis:
         # Y 轴纵向扫描：9 档沿 X 从左向右排列，数字标签位于每块上方
         base_y = oy + 4.0 + max_off
         for idx, off in enumerate(offs):

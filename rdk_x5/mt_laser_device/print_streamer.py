@@ -20,6 +20,9 @@ from typing import Callable
 from .mt_job import (
     JobSegment,
     MtJobError,
+    RASTER_AXIS_CROSS45,
+    RASTER_AXIS_D45,
+    RASTER_AXIS_D135,
     RASTER_AXIS_Y,
     RASTER_FMT_GRAY8,
     SEG_FLAG_Z_ONLY,
@@ -27,6 +30,8 @@ from .mt_job import (
     iter_mtjob_raster_rows,
     iter_mtjob_segments,
     normalize_raster_scan_axis,
+    raster_axis_label,
+    raster_axis_unit_name,
     read_mtjob_meta,
     validate_job_content,
 )
@@ -160,6 +165,12 @@ class PrintStreamer:
         scan_axis = normalize_raster_scan_axis(raster_cfg.get("scan_axis", 0)) if total_raster_rows > 0 else 0
         if total_raster_rows > 0 and scan_axis == RASTER_AXIS_Y and info.get("RY") != "1":
             raise RuntimeError("当前 STM32 固件不支持 Y 轴纵向光栅扫描（RY=1），请先升级至最新固件")
+        if (
+            total_raster_rows > 0
+            and scan_axis in (RASTER_AXIS_D45, RASTER_AXIS_D135, RASTER_AXIS_CROSS45)
+            and info.get("R45") != "1"
+        ):
+            raise RuntimeError("当前 STM32 固件不支持 45°/135° 单电机斜向光栅扫描（R45=1），请先升级至最新固件")
 
         # 2. 二次硬校验：所有光栅行/列与矢量段必须 100% 满足物理行程与当前有效多边形围栏
         if not skip_revalidation:
@@ -263,6 +274,14 @@ class PrintStreamer:
     def _on_device_event(self, code: str, detail: str, kv: dict) -> None:
         with self._events_lock:
             if code == "PRINT_DONE":
+                ev_job = kv.get("JOB")
+                cur_job = self.state.get("stm_job_id")
+                if ev_job is not None and cur_job:
+                    try:
+                        if int(ev_job) != int(cur_job):
+                            return
+                    except (TypeError, ValueError):
+                        pass
                 self._done_evt.set()
             elif code == "PRINT_UNDERRUN":
                 self._underrun_seen = True
@@ -463,8 +482,19 @@ class PrintStreamer:
                     raise
                 self.sleep_fn(0.05)
 
-    def _sync_progress_from_tel(self, progress_offset: int = 0) -> tuple[str, int, int]:
-        tel = self.controller.snapshot().get("telemetry") or {}
+    def _sync_progress_from_tel(
+        self,
+        progress_offset: int = 0,
+        expected_job_id: int | None = None,
+    ) -> tuple[str, int, int]:
+        snap = self.controller.snapshot()
+        tel = snap.get("telemetry") or {}
+        if expected_job_id is not None and "PJ" in tel:
+            try:
+                if int(tel["PJ"]) != int(expected_job_id):
+                    return "STALE", max(0, self.state["completed_segments"] - progress_offset), self.state["queue_free"]
+            except (TypeError, ValueError):
+                pass
         pr = str(tel.get("PR", "IDLE"))
         try:
             pc = int(tel.get("PC", 0))
@@ -488,29 +518,25 @@ class PrintStreamer:
         except Exception:
             pass
 
-    def _run_raster_phase(
+    def _stream_single_raster_pass(
         self,
-        path: Path,
-        meta: dict,
+        rows: list,
         stm_job_id: int,
+        rpm: int,
+        max_pm: int,
+        overscan_um: int,
+        backlash_um: int,
+        sweep_mode: int,
+        scan_axis: int,
+        axis_tag: str,
+        unit_name: str,
         tl_started: bool,
         progress_offset: int,
     ) -> int:
-        """执行硬件光栅扫描阶段（ENG_BEGIN -> 16 行滑动窗口 ENG_ROW/ENG_CONT -> ENG_FIN -> PRINT_DONE）。"""
-        rows = [row for _, row in iter_mtjob_raster_rows(path)]
+        """执行单遍 STM32 硬件光栅会话（ENG_BEGIN -> 16 行滑动窗口 -> ENG_FIN -> PRINT_DONE）。"""
         total_rows = len(rows)
         if total_rows == 0:
             return 0
-
-        rcfg = dict(meta.get("raster_cfg") or {})
-        rpm = max(15, min(220, int(rcfg.get("rpm", 90))))
-        max_pm = max(1, min(1000, int(rcfg.get("max_permille", 300))))
-        overscan_um = max(1000, min(15000, int(round(float(rcfg.get("overscan_mm", 4.0)) * 1000.0))))
-        backlash_um = max(0, min(3000, int(round(float(rcfg.get("backlash_mm", 0.0)) * 1000.0))))
-        sweep_mode = 1 if int(rcfg.get("sweep_mode", 0)) == 1 else 0
-        scan_axis = normalize_raster_scan_axis(rcfg.get("scan_axis", 0))
-        axis_tag = "Y轴纵向" if scan_axis == RASTER_AXIS_Y else "X轴横向"
-        unit_name = "列" if scan_axis == RASTER_AXIS_Y else "行"
 
         self._done_evt.clear()
         self._set_state(
@@ -587,7 +613,9 @@ class PrintStreamer:
                 self.controller.eng_fin(stm_job_id)
                 fin_sent = True
 
-            pr, _, tel_free = self._sync_progress_from_tel(progress_offset=progress_offset)
+            pr, _, tel_free = self._sync_progress_from_tel(
+                progress_offset=progress_offset, expected_job_id=stm_job_id
+            )
             if tel_free > queue_free:
                 queue_free = tel_free
 
@@ -604,20 +632,26 @@ class PrintStreamer:
                 last_stat_check = self.clock()
                 stat = self.controller.print_stat()
                 st_name = stat.get("ST", "")
-                if "DONE" in stat:
+                stat_job_ok = True
+                if "JOB" in stat:
+                    try:
+                        stat_job_ok = int(stat["JOB"]) == int(stm_job_id)
+                    except (TypeError, ValueError):
+                        stat_job_ok = True
+                if stat_job_ok and "DONE" in stat:
                     try:
                         self._set_state(
                             completed_segments=max(self.state["completed_segments"], progress_offset + int(stat["DONE"]))
                         )
                     except ValueError:
                         pass
-                if "FREE" in stat:
+                if stat_job_ok and "FREE" in stat:
                     try:
                         queue_free = int(stat["FREE"])
                         self._set_state(queue_free=queue_free)
                     except ValueError:
                         pass
-                if st_name == "DONE":
+                if stat_job_ok and st_name == "DONE":
                     break
                 if st_name == "FAULT":
                     raise RuntimeError(f"STM32 报告故障 FLT={stat.get('FLT', '?')}")
@@ -632,6 +666,76 @@ class PrintStreamer:
 
         self._set_state(completed_segments=progress_offset + total_rows)
         return total_rows
+
+    def _run_raster_phase(
+        self,
+        path: Path,
+        meta: dict,
+        stm_job_id: int,
+        tl_started: bool,
+        progress_offset: int,
+    ) -> int:
+        """执行硬件光栅扫描阶段（支持单遍 X/Y/45°/135° 及 45°+135° 双遍交叉自动连续推流）。"""
+        rows = [row for _, row in iter_mtjob_raster_rows(path)]
+        total_rows = len(rows)
+        if total_rows == 0:
+            return 0
+
+        rcfg = dict(meta.get("raster_cfg") or {})
+        rpm = max(15, min(220, int(rcfg.get("rpm", 90))))
+        max_pm = max(1, min(1000, int(rcfg.get("max_permille", 300))))
+        overscan_um = max(1000, min(15000, int(round(float(rcfg.get("overscan_mm", 4.0)) * 1000.0))))
+        backlash_um = max(0, min(3000, int(round(float(rcfg.get("backlash_mm", 0.0)) * 1000.0))))
+        sweep_mode = 1 if int(rcfg.get("sweep_mode", 0)) == 1 else 0
+        scan_axis = normalize_raster_scan_axis(rcfg.get("scan_axis", 0))
+
+        if scan_axis == RASTER_AXIS_CROSS45:
+            p1 = max(0, min(total_rows, int(rcfg.get("pass1_rows", 0) or 0)))
+            passes = [
+                (RASTER_AXIS_D45, rows[:p1], "45°斜扫(1/2)"),
+                (RASTER_AXIS_D135, rows[p1:], "135°斜扫(2/2)"),
+            ]
+            done_total = 0
+            cur_job_id = stm_job_id
+            started_any = False
+            for p_axis, p_rows, p_tag in passes:
+                if not p_rows:
+                    continue
+                if started_any:
+                    cur_job_id = self._next_stm_job_id()
+                started_any = True
+                done_total += self._stream_single_raster_pass(
+                    rows=p_rows,
+                    stm_job_id=cur_job_id,
+                    rpm=rpm,
+                    max_pm=max_pm,
+                    overscan_um=overscan_um,
+                    backlash_um=backlash_um,
+                    sweep_mode=sweep_mode,
+                    scan_axis=p_axis,
+                    axis_tag=p_tag,
+                    unit_name="行",
+                    tl_started=tl_started,
+                    progress_offset=progress_offset + done_total,
+                )
+            return done_total
+
+        axis_tag = raster_axis_label(scan_axis)
+        unit_name = raster_axis_unit_name(scan_axis)
+        return self._stream_single_raster_pass(
+            rows=rows,
+            stm_job_id=stm_job_id,
+            rpm=rpm,
+            max_pm=max_pm,
+            overscan_um=overscan_um,
+            backlash_um=backlash_um,
+            sweep_mode=sweep_mode,
+            scan_axis=scan_axis,
+            axis_tag=axis_tag,
+            unit_name=unit_name,
+            tl_started=tl_started,
+            progress_offset=progress_offset,
+        )
 
     def _run_vector_phase(
         self,

@@ -59,7 +59,9 @@ class FakePrintController:
         self.zm_mm = -20.0
         self.support_ry = True
         self.support_g8 = True
+        self.support_r45 = True
         self.last_eng_scan_axis = None
+        self.eng_sessions = []
         self._stop_sim = threading.Event()
         self._sim_thread = threading.Thread(target=self._sim_loop, daemon=True)
         self._sim_thread.start()
@@ -98,6 +100,7 @@ class FakePrintController:
                     "Z_CUR": "1", "RASTER": "1", "RQUEUE": "16",
                     **({"RY": "1"} if self.support_ry else {}),
                     **({"G8": "1"} if self.support_g8 else {}),
+                    **({"R45": "1"} if self.support_r45 else {}),
                 },
                 "telemetry": {
                     "X": "10.0", "Y": "10.0", "ZT": f"{self.zm_mm / 12.0:.3f}", "ZM": f"{self.zm_mm:.2f}",
@@ -237,6 +240,13 @@ class FakePrintController:
             self.input_closed = False
             self.pr_state = "RUN"
             self.last_eng_scan_axis = int(scan_axis)
+            self.eng_sessions.append({
+                "job_id": int(job_id),
+                "total_rows": int(total_rows),
+                "rpm": int(rpm),
+                "max_permille": int(max_permille),
+                "scan_axis": int(scan_axis),
+            })
             self.eng_packets = []
             return {"JOB": str(job_id), "CAP": "16", "FREE": "16", "ST": "BUF"}
 
@@ -701,6 +711,62 @@ class PrintStreamerTests(unittest.TestCase):
                 snap4 = strm.snapshot()
                 self.assertEqual(snap4["status"], "failed")
                 self.assertIn("Z 轴未能到达目标焦面", snap4["error"])
+        finally:
+            ctrl.close()
+
+    def test_d45_d135_and_cross45_dual_pass_streaming_and_r45_guard(self):
+        """验证 45°/135° 单遍与 45°+135° 双遍交叉自动两段连续推流，以及旧固件缺少 R45=1 时的硬拦截。"""
+        ctrl = FakePrintController(queue_cap=64)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.commit_region(points=[[5, 5], [150, 120]], kind="rect", inset_mm=0.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal, sleep_fn=lambda _: None)
+
+                p1_rows = [
+                    mt_job.RasterRow.from_levels(20000 + i * 500, 20000, 500, [50 + j * 5 for j in range(20)], direction=i & 1, fmt=mt_job.RASTER_FMT_GRAY8)
+                    for i in range(3)
+                ]
+                p2_rows = [
+                    mt_job.RasterRow.from_levels(40000 + i * 500, 20000, 500, [60 + j * 5 for j in range(20)], direction=i & 1, fmt=mt_job.RASTER_FMT_GRAY8)
+                    for i in range(2)
+                ]
+                cross_pkg = Path(tmp) / "cross45.mtjob"
+                mt_job.write_mtjob(
+                    cross_pkg,
+                    {"name": "cross45_job", "fan_cooldown_s": 0},
+                    segments=(),
+                    raster_rows=p1_rows + p2_rows,
+                    raster_cfg={
+                        "rpm": 60,
+                        "max_permille": 180,
+                        "full_power_permille": 360,
+                        "overscan_mm": 4.0,
+                        "scan_axis": "cross45",
+                        "pass1_rows": len(p1_rows),
+                    },
+                )
+
+                # 1. 新固件宣告 R45=1：必须顺序发起两段 STM32 光栅会话（先 D45=2 共 3 行，再 D135=3 共 2 行）
+                strm.start(cross_pkg, skip_cooldown_for_test=True)
+                strm.join(timeout=8.0)
+                snap = strm.snapshot()
+                self.assertEqual(snap["status"], "completed", snap.get("error"))
+                self.assertEqual(snap["completed_segments"], 5)
+                self.assertEqual(len(ctrl.eng_sessions), 2)
+                self.assertEqual(ctrl.eng_sessions[0]["scan_axis"], mt_job.RASTER_AXIS_D45)
+                self.assertEqual(ctrl.eng_sessions[0]["total_rows"], 3)
+                self.assertEqual(ctrl.eng_sessions[0]["max_permille"], 180)
+                self.assertEqual(ctrl.eng_sessions[1]["scan_axis"], mt_job.RASTER_AXIS_D135)
+                self.assertEqual(ctrl.eng_sessions[1]["total_rows"], 2)
+                self.assertEqual(ctrl.eng_sessions[1]["max_permille"], 180)
+                self.assertNotEqual(ctrl.eng_sessions[0]["job_id"], ctrl.eng_sessions[1]["job_id"])
+
+                # 2. 旧固件未宣告 R45=1 时必须拒绝启动
+                ctrl.support_r45 = False
+                with self.assertRaises(RuntimeError) as ctx:
+                    strm.start(cross_pkg, skip_cooldown_for_test=True)
+                self.assertIn("R45=1", str(ctx.exception))
         finally:
             ctrl.close()
 

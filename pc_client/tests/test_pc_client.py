@@ -406,6 +406,118 @@ class PcClientEndToEndTests(unittest.TestCase):
             win.close()
             self._app.processEvents()
 
+    def test_diagonal_45_135_and_cross45_256_gray_slicer_and_ui_options(self):
+        """验证 45° / 135° / 45°+135° 双遍交叉 256 级真灰度切片、半功率叠加、零越界与默认轴向不变。"""
+        from PIL import Image
+        from pc_client.slicer.raster_slicer import (
+            generate_bidir_calibration_pattern,
+            slice_multi_param_raster_items,
+            slice_raster_rows,
+        )
+
+        # 构造带连续 0..255 灰度渐变的测试图（左上深黑、右下浅灰）
+        w_px, h_px = 128, 96
+        img = Image.new("L", (w_px, h_px), 255)
+        for y in range(h_px):
+            for x in range(w_px):
+                v = int(round((x / (w_px - 1) * 0.6 + y / (h_px - 1) * 0.4) * 235))
+                img.putpixel((x, y), v)
+
+        ox, oy, w_mm, h_mm = 20.0, 25.0, 40.0, 30.0
+        tight_rect = [[ox, oy], [ox + w_mm, oy], [ox + w_mm, oy + h_mm], [ox, oy + h_mm]]
+
+        for ax in ("d45", "d135"):
+            rows, cfg = slice_raster_rows(
+                img,
+                origin_x_mm=ox,
+                origin_y_mm=oy,
+                width_mm=w_mm,
+                height_mm=h_mm,
+                line_interval_mm=0.25,
+                dither_mode="grayscale_256",
+                power_permille=420,
+                speed_mm_s=45.0,
+                scan_axis=ax,
+                bidirectional=True,
+                preserve_native_res=True,
+            )
+            self.assertEqual(cfg["scan_axis"], ax)
+            self.assertEqual(cfg["gray_bits"], 8)
+            self.assertEqual(cfg["max_permille"], 420)
+            self.assertGreater(len(rows), 80)
+            self.assertTrue(all(r.fmt == mt_job.RASTER_FMT_GRAY8 for r in rows))
+            # 验证真实产生丰富多档 256 级灰度（非二值、非 16 级）
+            unique_lv = {r.pixel_level(i) for r in rows[::4] for i in range(r.npix)}
+            self.assertGreater(len(unique_lv), 40)
+            # 严格校验每条斜线起终点 100% 位于原图精确包围盒内，零越界
+            val = mt_job.validate_job_content((), rows, region_polygon=tight_rect, raster_cfg=cfg)
+            self.assertTrue(val.ok, val.summary)
+
+        # 验证 45°+135° 双遍交叉：自动拆为 D45 + D135 两遍且单遍功率折半
+        rows_x, cfg_x = slice_raster_rows(
+            img,
+            origin_x_mm=ox,
+            origin_y_mm=oy,
+            width_mm=w_mm,
+            height_mm=h_mm,
+            line_interval_mm=0.30,
+            dither_mode="grayscale_256",
+            power_permille=460,
+            speed_mm_s=45.0,
+            scan_axis="cross45",
+            bidirectional=True,
+        )
+        self.assertEqual(cfg_x["scan_axis"], "cross45")
+        self.assertEqual(cfg_x["max_permille"], 230)
+        self.assertEqual(cfg_x["full_power_permille"], 460)
+        self.assertGreater(cfg_x["pass1_rows"], 50)
+        self.assertLess(cfg_x["pass1_rows"], len(rows_x))
+        val_x = mt_job.validate_job_content((), rows_x, region_polygon=tight_rect, raster_cfg=cfg_x)
+        self.assertTrue(val_x.ok, val_x.summary)
+
+        # 完整打包为 .mtjob 并验证往返与预览 PNG
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "cross45_256.mtjob"
+            meta = mt_job.write_mtjob(pkg, {"name": "cross45_256"}, (), raster_rows=rows_x, raster_cfg=cfg_x, region_polygon=tight_rect)
+            self.assertEqual(meta["raster_cfg"]["scan_axis"], "cross45")
+            self.assertEqual(meta["raster_cfg"]["pass1_rows"], cfg_x["pass1_rows"])
+            self.assertTrue(mt_job.read_mtjob_preview(pkg).startswith(b"\x89PNG"))
+
+        # 验证多图差异化参数下的 cross45 合并（pass1 统一在前、pass2 统一在后且功率不重复折半）
+        mp_rows, mp_cfg = slice_multi_param_raster_items(
+            [
+                {"image": img, "x_mm": 15.0, "y_mm": 15.0, "width_mm": 25.0, "height_mm": 20.0,
+                 "params": {"power_permille": 400, "speed_mm_s": 40.0, "scan_axis": "cross45", "line_interval_mm": 0.4}},
+                {"image": img, "x_mm": 50.0, "y_mm": 15.0, "width_mm": 25.0, "height_mm": 20.0,
+                 "params": {"power_permille": 200, "speed_mm_s": 40.0, "scan_axis": "cross45", "line_interval_mm": 0.4}},
+            ]
+        )
+        self.assertEqual(mp_cfg["scan_axis"], "cross45")
+        self.assertEqual(mp_cfg["max_permille"], 200)
+        self.assertEqual(mp_cfg["full_power_permille"], 400)
+        self.assertGreater(mp_cfg["pass1_rows"], 0)
+        self.assertLess(mp_cfg["pass1_rows"], len(mp_rows))
+
+        # 验证 45° / 135° 双向游标标尺可正常生成且完全合法
+        for ax in ("d45", "d135"):
+            c_rows, c_cfg, c_labels = generate_bidir_calibration_pattern(scan_axis=ax, speed_mm_s=40.0, power_permille=250)
+            self.assertEqual(c_cfg["scan_axis"], ax)
+            self.assertGreater(len(c_rows), 50)
+            self.assertGreater(len(c_labels), 5)
+            val_c = mt_job.validate_job_content((), c_rows, raster_cfg=c_cfg)
+            self.assertTrue(val_c.ok, val_c.summary)
+
+        # 验证 UI 下拉框保持默认 "x" 且包含全部 5 种扫描轴向选项
+        client = LanClient(host="127.0.0.1", port=self.port, config_path=self.cfg_path)
+        win = PcMainWindow(host="127.0.0.1", port=self.port, client=client)
+        try:
+            self.assertEqual(win.raster_scan_axis_combo.currentData(), "x")
+            opts = [win.raster_scan_axis_combo.itemData(i) for i in range(win.raster_scan_axis_combo.count())]
+            self.assertEqual(opts, ["x", "y", "d45", "d135", "cross45"])
+        finally:
+            win.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
