@@ -314,6 +314,37 @@ int main(void)
     AppRgb_GetSnapshot(&rs);
     assert(rs.override_state == APP_RGB_OVR_NONE && rs.eff_r == 10U && rs.eff_g == 200U && rs.eff_b == 50U);
 
-    puts("ws2812 + app_rgb: 64-LED PB4 TIM3_CH1+DMA1_Stream4, GRB MSB-first, 300us reset, ESTOP red & laser orange overrides passed");
+    /* 10. 整打印任务作业锁定：激光通断/空移/换遍期间始终保持 APP_RGB_OVR_JOB 稳定暖橙，绝不随激光闪烁；急停仍最高优先 */
+    AppRgb_SetJobActive(1U);
+    AppRgb_Tick(500U, 1U, 1U, 0U); /* 激光关（空移/回零阶段） */
+    BspWs2812_DmaIrqHandler();
+    AppRgb_GetSnapshot(&rs);
+    assert(rs.override_state == APP_RGB_OVR_JOB && rs.eff_r == 255U && rs.eff_g == 110U && rs.eff_b == 16U);
+    assert(AppRgb_OverrideName(rs.override_state)[0] == 'J');
+
+    AppRgb_Tick(525U, 1U, 1U, 650U); /* 激光开 65%：颜色与覆盖态必须完全不变 */
+    BspWs2812_DmaIrqHandler();
+    AppRgb_GetSnapshot(&rs);
+    assert(rs.override_state == APP_RGB_OVR_JOB && rs.eff_r == 255U && rs.eff_g == 110U && rs.eff_b == 16U);
+
+    AppRgb_Tick(550U, 1U, 1U, 0U); /* 激光关：仍锁定 JOB，绝不跳回手动绿 */
+    BspWs2812_DmaIrqHandler();
+    AppRgb_GetSnapshot(&rs);
+    assert(rs.override_state == APP_RGB_OVR_JOB && rs.eff_r == 255U && rs.eff_g == 110U && rs.eff_b == 16U);
+
+    AppRgb_SetEstopActive(1U); /* 作业期间急停必须立即全红覆盖 */
+    AppRgb_Tick(575U, 1U, 0U, 0U);
+    BspWs2812_DmaIrqHandler();
+    AppRgb_GetSnapshot(&rs);
+    assert(rs.override_state == APP_RGB_OVR_ESTOP && rs.eff_r == 255U && rs.eff_g == 0U && rs.eff_b == 0U);
+
+    AppRgb_ClearEstop();
+    AppRgb_SetJobActive(0U);
+    AppRgb_Tick(600U, 1U, 0U, 0U); /* 任务结束退出作业态 -> 恢复手动绿色 */
+    BspWs2812_DmaIrqHandler();
+    AppRgb_GetSnapshot(&rs);
+    assert(rs.override_state == APP_RGB_OVR_NONE && rs.eff_r == 10U && rs.eff_g == 200U && rs.eff_b == 50U);
+
+    puts("ws2812 + app_rgb: 64-LED PB4 TIM3_CH1+DMA1_Stream4, GRB MSB-first, 300us reset, ESTOP red, stable JOB & laser orange overrides passed");
     return 0;
 }

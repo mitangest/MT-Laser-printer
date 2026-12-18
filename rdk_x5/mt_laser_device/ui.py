@@ -36,6 +36,15 @@ QMainWindow, #shell { background: #edf2f3; }
                       border-radius: 10px; text-align: left; padding-left: 18px; min-height: 55px; }
 #sidebar QPushButton:checked { color: white; background: #28535a; font-weight: 700; }
 #sidebar QPushButton:hover { background: #21434c; }
+#sidebar QPushButton#estop {
+    background: #c53030; color: #ffffff;
+    border: 2px solid #f56565; border-radius: 12px;
+    font-size: 20px; font-weight: 800;
+    text-align: center; padding: 0px;
+    min-height: 70px; max-height: 76px;
+}
+#sidebar QPushButton#estop:hover { background: #dc2626; }
+#sidebar QPushButton#estop:pressed { background: #991b1b; }
 #header { background: #ffffff; border-bottom: 1px solid #dce5e7; }
 #title { font-size: 23px; font-weight: 700; }
 #subtitle, #muted { color: #75868c; font-size: 13px; }
@@ -137,6 +146,21 @@ QPushButton#numPadBtn {
 }
 #zCardTitle { font-weight: 600; font-size: 14px; color: #1b4c53; }
 #zHintBox { background: #f4f8f9; border: 1px solid #dce5e7; border-radius: 8px; padding: 6px 8px; font-size: 12px; color: #526870; }
+QPushButton#pidPresetBtn {
+    min-height: 34px; max-height: 36px; padding: 2px 8px;
+    font-size: 13px; font-weight: 600; border-radius: 8px;
+}
+QPushButton#pidActionBtn {
+    min-height: 34px; max-height: 38px; padding: 3px 12px;
+    font-size: 14px; font-weight: 600; border-radius: 8px;
+}
+QPushButton#pidActionBtnPrimary {
+    background: #247c69; color: white; border: none;
+    min-height: 34px; max-height: 38px; padding: 3px 12px;
+    font-size: 14px; font-weight: 600; border-radius: 8px;
+}
+QPushButton#pidActionBtnPrimary:hover { background: #1e6b5a; }
+QPushButton#pidActionBtnPrimary:disabled { background: #baccc6; color: #f0f5f3; }
 """
 
 PAGE_TITLES = ("打印", "控制", "设备", "设置")
@@ -575,7 +599,7 @@ class PhaseLagCalibDialog(QDialog):
     def __init__(self, current_rlag=2.0, current_rbl=0.0, parent=None):
         super().__init__(parent)
         self.setWindowTitle("双速相位延迟与机械回差标定")
-        self.setFixedSize(530, 420)
+        self.setFixedSize(680, 430)
         self.base_rlag = float(current_rlag)
         self.base_rbl = float(current_rbl)
         self.result_rlag = None
@@ -583,8 +607,8 @@ class PhaseLagCalibDialog(QDialog):
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(7)
-        lay.addWidget(label("输入两组不同速度下的双向标尺齐平档，自动分离 RLAG(ms) 与 RBL(mm)", "cardTitle"))
+        lay.setSpacing(8)
+        lay.addWidget(label("输入两组不同速度下的双向标尺齐平档，自动分离 RLAG(ms) 与 RBL(mm)", "cardTitle", True))
         lay.addWidget(label(
             f"当前参数：RLAG = {self.base_rlag:.1f} ms，RBL = {self.base_rbl:.2f} mm（也可直接修改下方结果值）",
             "muted", True,
@@ -617,7 +641,7 @@ class PhaseLagCalibDialog(QDialog):
         grid.addWidget(self.d2_edit, 1, 3)
         grid.addWidget(self.mode_chk, 2, 0, 1, 4)
 
-        solve_btn = button("双速自动求解 RLAG + RBL", self._recalc)
+        solve_btn = button("双速自动求解 RLAG + RBL", self._recalc, "pidActionBtn")
         solve_btn.setFixedHeight(34)
         grid.addWidget(solve_btn, 3, 0, 1, 4)
 
@@ -628,8 +652,9 @@ class PhaseLagCalibDialog(QDialog):
         lay.addLayout(grid)
 
         self.result_lbl = label("", "zLiveVal", True)
-        self.result_lbl.setMinimumHeight(46)
+        self.result_lbl.setMinimumHeight(48)
         lay.addWidget(self.result_lbl)
+        lay.addSpacing(4)
 
         btns = QHBoxLayout()
         btns.setSpacing(8)
@@ -731,24 +756,29 @@ class MotorPidDialog(QDialog):
         super().__init__(parent)
         self.controller = controller
         self.setWindowTitle("XY 电机阻尼与驱动诊断 (Emm42 V5.0)")
-        self.setFixedSize(700, 430)
+        self.setFixedSize(720, 440)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(6)
 
         # 顶部双电机对称性告警条（任何 PID/细分/插补/模式失配均红色高亮）
         self.mismatch_lbl = label("正在读取 M1/M2 参数对称性…", "muted", True)
-        self.mismatch_lbl.setMinimumHeight(34)
+        self.mismatch_lbl.setMinimumHeight(32)
         lay.addWidget(self.mismatch_lbl)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
+        # 局部收紧弹窗内页签栏高度，确保 720x440 窗口内按钮与输入框留白充裕、绝不挤压重叠
+        self.tabs.setStyleSheet(
+            "QTabBar::tab { min-width: 120px; min-height: 30px; max-height: 34px; "
+            "padding: 3px 14px; font-size: 14px; }"
+        )
 
         # ---------------- Tab 1: 位置环 PID 阻尼 ----------------
         tab_pid = QWidget()
         p_lay = QVBoxLayout(tab_pid)
-        p_lay.setContentsMargins(8, 8, 8, 6)
+        p_lay.setContentsMargins(10, 8, 10, 8)
         p_lay.setSpacing(6)
 
         self.live_lbl = label("正在读取 M1/M2 当前细分与 PID…", "zHintBox", True)
@@ -756,12 +786,12 @@ class MotorPidDialog(QDialog):
         p_lay.addWidget(self.live_lbl)
 
         preset_grid = QGridLayout()
-        preset_grid.setHorizontalSpacing(6)
-        preset_grid.setVerticalSpacing(5)
+        preset_grid.setHorizontalSpacing(8)
+        preset_grid.setVerticalSpacing(6)
         self.preset_buttons = []
         for idx, (title, kp_v, ki_v, kd_v) in enumerate(self.PID_PRESETS):
-            btn = button(title, lambda checked=False, a=kp_v, b=ki_v, c=kd_v: self._fill_pid(a, b, c))
-            btn.setFixedHeight(32)
+            btn = button(title, lambda checked=False, a=kp_v, b=ki_v, c=kd_v: self._fill_pid(a, b, c), "pidPresetBtn")
+            btn.setFixedHeight(35)
             preset_grid.addWidget(btn, idx // 2, idx % 2)
             self.preset_buttons.append(btn)
         p_lay.addLayout(preset_grid)
@@ -773,7 +803,7 @@ class MotorPidDialog(QDialog):
         self.kd_edit = TouchInput("18000", title="位置环 Kd")
         for ed in (self.kp_edit, self.ki_edit, self.kd_edit):
             ed.setObjectName("compactInput")
-            ed.setFixedHeight(34)
+            ed.setFixedHeight(35)
         edit_grid.addWidget(label("Kp:", "muted"))
         edit_grid.addWidget(self.kp_edit, 1)
         edit_grid.addWidget(label("Ki:", "muted"))
@@ -783,13 +813,14 @@ class MotorPidDialog(QDialog):
         p_lay.addLayout(edit_grid)
 
         self.save_chk = QCheckBox("PID 写入电机内部 Flash（掉电保留；建议先不勾选测试效果）")
+        self.save_chk.setStyleSheet("font-size: 13px;")
         self.save_chk.setChecked(False)
         p_lay.addWidget(self.save_chk)
 
         p_btns = QHBoxLayout()
         p_btns.setSpacing(8)
-        self.read_pid_btn = button("重新读取 PID", self._read_pid_now)
-        self.apply_pid_btn = button("下发 PID 到 XY 双电机", self._apply_pid_now, "primary")
+        self.read_pid_btn = button("重新读取 PID", self._read_pid_now, "pidActionBtn")
+        self.apply_pid_btn = button("下发 PID 到 XY 双电机", self._apply_pid_now, "pidActionBtnPrimary")
         for b in (self.read_pid_btn, self.apply_pid_btn):
             b.setFixedHeight(36)
         p_btns.addWidget(self.read_pid_btn)
@@ -801,11 +832,11 @@ class MotorPidDialog(QDialog):
         # ---------------- Tab 2: 驱动诊断 / 细分 / 开闭环 ----------------
         tab_drv = QWidget()
         d_lay = QVBoxLayout(tab_drv)
-        d_lay.setContentsMargins(8, 8, 8, 6)
-        d_lay.setSpacing(6)
+        d_lay.setContentsMargins(10, 8, 10, 8)
+        d_lay.setSpacing(8)
 
         self.drv_info_lbl = label("正在读取 M1/M2 驱动配置 (0x42) 与版本 (0x1F)…", "zHintBox", True)
-        self.drv_info_lbl.setMinimumHeight(74)
+        self.drv_info_lbl.setMinimumHeight(68)
         d_lay.addWidget(self.drv_info_lbl)
 
         ms_row = QHBoxLayout()
@@ -813,11 +844,12 @@ class MotorPidDialog(QDialog):
         ms_row.addWidget(label("XY 细分同步:", "muted"))
         self.ms_buttons = {}
         for ms_val in (16, 32, 64):
-            b = button(f"{ms_val} 细分", lambda checked=False, v=ms_val: self._apply_microstep(v))
-            b.setFixedHeight(34)
+            b = button(f"{ms_val} 细分", lambda checked=False, v=ms_val: self._apply_microstep(v), "pidActionBtn")
+            b.setFixedHeight(35)
             ms_row.addWidget(b, 1)
             self.ms_buttons[ms_val] = b
         self.ms_save_chk = QCheckBox("写入 Flash")
+        self.ms_save_chk.setStyleSheet("font-size: 13px;")
         self.ms_save_chk.setChecked(False)
         ms_row.addWidget(self.ms_save_chk)
         d_lay.addLayout(ms_row)
@@ -826,9 +858,9 @@ class MotorPidDialog(QDialog):
 
         loop_row = QHBoxLayout()
         loop_row.setSpacing(8)
-        self.open_loop_btn = button("临时切开环测试 (SAVE=0, 1000 mA)", self._switch_open_loop)
-        self.closed_loop_btn = button("恢复闭环 FOC", self._switch_closed_loop, "primary")
-        self.read_drv_btn = button("读取驱动诊断", self._read_drv_now)
+        self.open_loop_btn = button("临时切开环测试 (SAVE=0, 1000 mA)", self._switch_open_loop, "pidActionBtn")
+        self.closed_loop_btn = button("恢复闭环 FOC", self._switch_closed_loop, "pidActionBtnPrimary")
+        self.read_drv_btn = button("读取驱动诊断", self._read_drv_now, "pidActionBtn")
         for b in (self.open_loop_btn, self.closed_loop_btn, self.read_drv_btn):
             b.setFixedHeight(36)
         loop_row.addWidget(self.open_loop_btn, 2)
@@ -837,6 +869,7 @@ class MotorPidDialog(QDialog):
         d_lay.addLayout(loop_row)
 
         d_lay.addWidget(label("开环测试强制 SAVE=0（仅 RAM，断电自动恢复闭环），用于定性隔离闭环振荡 vs 机械波浪。", "muted", True))
+        d_lay.addStretch(1)
         self.tabs.addTab(tab_drv, "驱动诊断 / 细分 / 开闭环")
 
         lay.addWidget(self.tabs, 1)
@@ -844,9 +877,9 @@ class MotorPidDialog(QDialog):
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
         self.msg_lbl = label("Kp:1000–200000 · Ki:0–10000 · Kd:0–200000（默认不写 Flash，断电复原）", "muted", True)
-        close_btn = button("关闭", self.accept)
-        close_btn.setFixedHeight(34)
-        close_btn.setFixedWidth(90)
+        close_btn = button("关闭", self.accept, "pidActionBtn")
+        close_btn.setFixedHeight(35)
+        close_btn.setFixedWidth(92)
         bottom.addWidget(self.msg_lbl, 1)
         bottom.addWidget(close_btn)
         lay.addLayout(bottom)
@@ -1173,7 +1206,7 @@ class RgbControlDialog(QDialog):
         for idx, (dot_hex, title, desc) in enumerate((
             ("#1E9E6E", "空闲就绪", "翠绿常亮"),
             ("#2563EB", "三轴运动", "科技蓝指示"),
-            ("#FF4800", "激光出光", "警示橙强制覆盖"),
+            ("#FF6E10", "打印作业", "作业暖橙稳定常驻"),
             ("#FF0000", "急停 / 失联", "64 颗全红覆盖"),
         )):
             item = QFrame()
@@ -1219,7 +1252,7 @@ class RgbControlDialog(QDialog):
         bri_row.addWidget(self.bri_label)
         right.addLayout(bri_row)
 
-        right.addWidget(label("高亮请确认 5V 供电裕量 · 急停全红与出光橙色始终优先", "muted", True))
+        right.addWidget(label("高亮请确认 5V 供电裕量 · 急停全红与作业灯效始终优先", "muted", True))
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -1328,6 +1361,10 @@ class RgbControlDialog(QDialog):
             disp_r, disp_g, disp_b, disp_bri = 255, 0, 0, max(self.brightness, 65)
             status_text = "急停全红强制覆盖"
             status_css = "color: #b33d42; font-weight: 700;"
+        elif self.override_state == "JOB":
+            disp_r, disp_g, disp_b, disp_bri = 255, 110, 16, max(self.brightness, 50)
+            status_text = "打印作业 · 稳定作业状态"
+            status_css = "color: #c75b1a; font-weight: 700;"
         elif self.override_state == "LASER":
             disp_r, disp_g, disp_b, disp_bri = 255, 72, 0, max(self.brightness, 55)
             status_text = "激光出光警示橙覆盖"
@@ -1405,13 +1442,20 @@ class HoldButton(QPushButton):
 class MainWindow(QMainWindow):
     def __init__(self, controller, wifi=None, preview=False, windowed=False,
                  camera=None, sleep_minutes=5, rgb_sleep_off=True, saved_thresholds=None,
-                 hub=None, lan_server=None):
+                 hub=None, lan_server=None, hide_cursor=False):
         super().__init__()
         self.controller = controller
         self.wifi = wifi or NetworkManager()
         self.preview = preview
+        self.hide_cursor = bool(hide_cursor)
         self.camera = camera
         self.lan_server = lan_server
+        # 顶部三颗状态胶囊防闪变缓存
+        self._temp_disp_val = None
+        self._temp_disp_at = -math.inf
+        self._temp_pill_key = None
+        self._rgb_pill_key = None
+        self._badge_pill_key = None
         if hub is not None:
             self.hub = hub
             self.timelapse = hub.timelapse or (TimelapseController(camera) if camera is not None else None)
@@ -1477,6 +1521,8 @@ class MainWindow(QMainWindow):
         self.resize(1024, 600)
         self.setMinimumSize(1024, 600)
         self.setStyleSheet(STYLE)
+        if self.hide_cursor:
+            self.setCursor(Qt.BlankCursor)
         shell = QWidget()
         shell.setObjectName("shell")
         self.setCentralWidget(shell)
@@ -1486,12 +1532,13 @@ class MainWindow(QMainWindow):
         side = QFrame()
         side.setObjectName("sidebar")
         side.setFixedWidth(148)
+        self.sidebar = side
         nav = QVBoxLayout(side)
-        nav.setContentsMargins(14, 20, 14, 14)
-        nav.setSpacing(10)
+        nav.setContentsMargins(14, 18, 14, 14)
+        nav.setSpacing(9)
         nav.addWidget(label("MT LASER", "brand"))
         nav.addWidget(label("设备控制终端", "brandSub"))
-        nav.addSpacing(18)
+        nav.addSpacing(12)
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         for i, title in enumerate(PAGE_TITLES):
@@ -1502,7 +1549,10 @@ class MainWindow(QMainWindow):
             nav.addWidget(b)
         self.nav_group.button(0).setChecked(True)
         nav.addStretch()
-        nav.addWidget(label("RDK X5\nUSB DIRECT", "brandSub"))
+        # 急停按钮固定放置于左侧深色导航栏底部，任意页面随时触达
+        self.estop_button = button("急停", self.emergency, "estop")
+        self.estop_button.setFixedHeight(72)
+        nav.addWidget(self.estop_button)
         outer.addWidget(side)
         content = QVBoxLayout()
         content.setSpacing(0)
@@ -1522,16 +1572,19 @@ class MainWindow(QMainWindow):
         h.addStretch()
         self.temp_badge = label("--.-°C", "tempBadge")
         self.temp_badge.setFixedHeight(34)
+        self.temp_badge.setMinimumWidth(82)
         self.temp_badge.setAlignment(Qt.AlignCenter)
         h.addWidget(self.temp_badge, 0, Qt.AlignVCenter)
         h.addSpacing(8)
         self.rgb_pill = button("灯光 · 未连接", self.open_rgb_dialog, "rgbPill")
         self.rgb_pill.setIcon(color_dot_icon("#B7C4C7", 14))
         self.rgb_pill.setFixedHeight(34)
+        self.rgb_pill.setMinimumWidth(140)
         h.addWidget(self.rgb_pill, 0, Qt.AlignVCenter)
         h.addSpacing(8)
-        self.badge = label("等待连接", "badge")
+        self.badge = label("设备未连接", "badge")
         self.badge.setFixedHeight(34)
+        self.badge.setMinimumWidth(126)
         self.badge.setAlignment(Qt.AlignCenter)
         h.addWidget(self.badge, 0, Qt.AlignVCenter)
         content.addWidget(header)
@@ -1546,7 +1599,7 @@ class MainWindow(QMainWindow):
             self.camera_tier = self.camera.snapshot().get("tier", "T1")
         footer = QFrame()
         footer.setObjectName("footer")
-        footer.setFixedHeight(77)
+        footer.setFixedHeight(72)
         f = QHBoxLayout(footer)
         f.setContentsMargins(20, 10, 20, 10)
         self.message = label("等待 STM32 USB 设备", "muted", True)
@@ -1555,12 +1608,8 @@ class MainWindow(QMainWindow):
         self.unlock = button("允许操作", self.unlock_controls)
         f.addWidget(self.unlock)
         self.stop_button = button("停止运动", self.stop_all, "stop")
-        self.stop_button.setFixedWidth(120)
+        self.stop_button.setFixedWidth(126)
         f.addWidget(self.stop_button)
-        estop = button("急停", self.emergency, "estop")
-        estop.setFixedWidth(135)
-        estop.setMinimumHeight(43)
-        f.addWidget(estop)
         content.addWidget(footer)
 
         self.overlay = QWidget(self)
@@ -1581,7 +1630,7 @@ class MainWindow(QMainWindow):
         self.set_sleep_minutes(self.sleep_minutes, persist=False)
         self.refresh()
         if not windowed:
-            self.showFullScreen()
+            self.setWindowState(self.windowState() | Qt.WindowFullScreen)
 
     def page(self):
         w = QWidget()
@@ -2569,7 +2618,7 @@ class MainWindow(QMainWindow):
         self.scan_button.setEnabled(self.wifi_future is None)
         self.connect_button.setEnabled(self.wifi_future is None and network is not None and not network.active)
         self.disconnect_button.setEnabled(self.wifi_future is None and network is not None and network.active)
-        visible = self.pages.currentIndex() == 2 and self.tabs.currentIndex() == 0
+        visible = self.pages.currentIndex() == 3 and self.tabs.currentIndex() == 0
         if visible and time.monotonic() >= self.next_wifi_refresh:
             self.next_wifi_refresh = time.monotonic() + 15
             self.wifi_scan()
@@ -2587,24 +2636,6 @@ class MainWindow(QMainWindow):
         tel = state["telemetry"]
         ready = state["connection"] == "ready" and state["fresh"]
         allowed = ready and not state["inhibited"] and not state["busy"]
-        connection = {"disconnected": "未连接", "connecting": "正在连接", "ready": "USB 已连接",
-                      "bootloader": "引导模式", "upgrading": "正在升级"}[state["connection"]]
-        if tel.get("PR") in ("RUN", "BUF", "PAUSING"):
-            motion = "打印中"
-        elif tel.get("PR") == "PAUSED":
-            motion = "打印暂停"
-        elif tel.get("AIM") == "1":
-            motion = "5% 瞄准"
-        elif tel.get("STATE") == "HOMING" and tel.get("ZS") == "HOME":
-            motion = "一键回零(Z)"
-        elif tel.get("STATE") == "HOMING":
-            motion = "回零中"
-        elif tel.get("ZS") == "HOME":
-            motion = "Z 回零中"
-        elif tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE":
-            motion = "空闲"
-        else:
-            motion = "运动中"
         try:
             laser_permille = max(0, min(1000, int(tel.get("LASER", "0"))))
         except ValueError:
@@ -2613,79 +2644,131 @@ class MainWindow(QMainWindow):
         has_laser = state["info"].get("LASER") == "1"
         has_fan = state["info"].get("FAN") == "1"
         has_rgb = state["info"].get("RGB") == "1"
+
+        # 读取本机打印流状态，使任务跨阶段（回零→光栅→矢量→冷却）时胶囊稳定不闪回空闲
+        streamer_st = ""
+        if self.hub is not None and getattr(self.hub, "job_queue", None) is not None:
+            strm = getattr(self.hub.job_queue, "streamer", None)
+            if strm is not None:
+                streamer_st = str((strm.snapshot() or {}).get("status", ""))
+        job_paused = (streamer_st in ("pausing", "paused")) or (tel.get("PR") == "PAUSED")
+        job_running = (streamer_st in ("preparing", "prefilling", "running", "cooldown")) or (
+            tel.get("PR") in ("RUN", "BUF", "PAUSING")
+        )
+
+        # 1) 顶部温度胶囊（带温和防抖与变更判定，杜绝 10 Hz 末位跳字闪烁）
         raw_temp = tel.get("TEMP", "")
         temp_val = None
         if ready and raw_temp and raw_temp != "NA":
             try:
                 parsed = float(raw_temp)
                 if parsed == parsed and -100.0 <= parsed <= 200.0:
-                    temp_val = parsed
+                    temp_val = round(parsed, 1)
             except ValueError:
                 temp_val = None
-        if temp_val is not None:
-            self.temp_badge.setText(f"{temp_val:.1f}°C")
-            if temp_val >= 65.0:
-                self.temp_badge.setStyleSheet(
-                    "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
-                )
-            elif temp_val >= 50.0:
-                self.temp_badge.setStyleSheet(
-                    "background: #fff1db; color: #86521e; border: 1px solid #edd0a0; font-weight: 700;"
-                )
-            else:
-                self.temp_badge.setStyleSheet("")
+        now_mono = time.monotonic()
+        if temp_val is None:
+            self._temp_disp_val = None
+            self._temp_disp_at = now_mono
+            temp_text = "--.-°C"
+            temp_css = "background: #f2f4f4; color: #8c9ca1; border: 1px solid #e3e9ea;"
+            temp_zone = "na"
         else:
-            self.temp_badge.setText("--.-°C")
-            self.temp_badge.setStyleSheet(
-                "background: #f2f4f4; color: #8c9ca1; border: 1px solid #e3e9ea;"
+            zone_of = lambda v: "high" if v >= 65.0 else ("warn" if v >= 50.0 else "ok")
+            need_update = (
+                self._temp_disp_val is None
+                or abs(temp_val - self._temp_disp_val) >= 0.3
+                or zone_of(temp_val) != zone_of(self._temp_disp_val)
+                or (now_mono - self._temp_disp_at) >= 2.0
             )
+            if need_update:
+                self._temp_disp_val = temp_val
+                self._temp_disp_at = now_mono
+            disp_t = self._temp_disp_val
+            temp_text = f"{disp_t:.1f}°C"
+            temp_zone = zone_of(disp_t)
+            if temp_zone == "high":
+                temp_css = "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
+            elif temp_zone == "warn":
+                temp_css = "background: #fff1db; color: #86521e; border: 1px solid #edd0a0; font-weight: 700;"
+            else:
+                temp_css = ""
+        temp_key = (temp_text, temp_zone)
+        if temp_key != self._temp_pill_key:
+            self._temp_pill_key = temp_key
+            self.temp_badge.setText(temp_text)
+            self.temp_badge.setStyleSheet(temp_css)
+
+        # 2) 顶部灯光胶囊（打印作业期全程稳定显示「作业状态」，绝不随瞬时激光开关闪烁）
         rgb_state = parse_rgb_telemetry(tel.get("RGB", ""))
         if ready and has_rgb:
             ovr = rgb_state["override"]
             if ovr == "ESTOP":
-                self.rgb_pill.setIcon(color_dot_icon("#FF0000", 14))
-                self.rgb_pill.setText("灯光 · 急停全红")
-                self.rgb_pill.setStyleSheet(
-                    "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
-                )
+                rgb_icon, rgb_text = "#FF0000", "灯光 · 急停全红"
+                rgb_css = "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
+            elif ovr == "JOB" or job_running or job_paused:
+                rgb_icon = "#F59E0B" if job_paused else "#FF6E10"
+                rgb_text = "灯光 · 作业暂停" if job_paused else "灯光 · 作业状态"
+                rgb_css = "background: #fff4e8; color: #9a4412; border: 1px solid #f0cba8; font-weight: 700;"
             elif ovr == "LASER":
-                self.rgb_pill.setIcon(color_dot_icon("#FF4800", 14))
-                self.rgb_pill.setText("灯光 · 出光警示")
-                self.rgb_pill.setStyleSheet(
-                    "background: #fff1db; color: #b54708; border: 1px solid #edd0a0; font-weight: 700;"
-                )
+                rgb_icon, rgb_text = "#FF4800", "灯光 · 出光警示"
+                rgb_css = "background: #fff1db; color: #b54708; border: 1px solid #edd0a0; font-weight: 700;"
             elif rgb_state["mode"] == "OFF":
-                self.rgb_pill.setIcon(color_dot_icon("#9AAEB4", 14))
-                self.rgb_pill.setText("灯光 · 已关")
-                self.rgb_pill.setStyleSheet("")
+                rgb_icon, rgb_text, rgb_css = "#9AAEB4", "灯光 · 已关", ""
             elif rgb_state["mode"] == "AUTO":
-                self.rgb_pill.setIcon(color_dot_icon("#" + rgb_state["hex"], 14))
-                self.rgb_pill.setText("灯光 · 状态联动")
-                self.rgb_pill.setStyleSheet("")
+                rgb_icon, rgb_text, rgb_css = "#" + rgb_state["hex"], "灯光 · 状态联动", ""
             else:
                 pct = int(round(rgb_state["bri"] * 100 / 255))
                 tag = "呼吸" if rgb_state["mode"] == "BREATH" else "常亮"
-                self.rgb_pill.setIcon(color_dot_icon("#" + rgb_state["hex"], 14))
-                self.rgb_pill.setText(f"灯光 · {tag} {pct}%")
-                self.rgb_pill.setStyleSheet("")
-            self.rgb_pill.setEnabled(not state["busy"])
+                rgb_icon, rgb_text, rgb_css = "#" + rgb_state["hex"], f"灯光 · {tag} {pct}%", ""
+            rgb_enabled = not state["busy"]
         elif ready:
-            self.rgb_pill.setIcon(color_dot_icon("#B7C4C7", 14))
-            self.rgb_pill.setText("灯光 · 请升级")
-            self.rgb_pill.setStyleSheet("")
-            self.rgb_pill.setEnabled(False)
+            rgb_icon, rgb_text, rgb_css, rgb_enabled = "#B7C4C7", "灯光 · 请升级", "", False
         else:
-            self.rgb_pill.setIcon(color_dot_icon("#B7C4C7", 14))
-            self.rgb_pill.setText("灯光 · 未连接")
-            self.rgb_pill.setStyleSheet("")
-            self.rgb_pill.setEnabled(False)
-        laser_tag = f" · 激光 {laser_permille / 10:.1f}%" if ready and laser_permille > 0 else ""
-        self.badge.setText(("预览 · " if self.preview else "") + connection + (" · " + motion if ready else "") + laser_tag)
-        if ready and laser_permille > 0:
-            self.badge.setStyleSheet("color: white; background: #c75b1a; font-weight: 700;")
+            rgb_icon, rgb_text, rgb_css, rgb_enabled = "#B7C4C7", "灯光 · 未连接", "", False
+        rgb_key = (rgb_icon, rgb_text, rgb_css, rgb_enabled)
+        if rgb_key != self._rgb_pill_key:
+            self._rgb_pill_key = rgb_key
+            self.rgb_pill.setIcon(color_dot_icon(rgb_icon, 14))
+            self.rgb_pill.setText(rgb_text)
+            self.rgb_pill.setStyleSheet(rgb_css)
+            self.rgb_pill.setEnabled(rgb_enabled)
+
+        # 3) 顶部设备状态胶囊（由「USB 状态」升级为稳定「设备状态」，不跳变显示激光功率）
+        conn_st = state["connection"]
+        if not ready:
+            dev_map = {
+                "disconnected": ("设备未连接", "color: #86521e; background: #fff1db;"),
+                "connecting": ("正在连接", "color: #86521e; background: #fff1db;"),
+                "ready": ("状态同步中", "color: #86521e; background: #fff1db;"),
+                "bootloader": ("引导模式", "color: #86521e; background: #fff1db;"),
+                "upgrading": ("正在升级", "color: #155e75; background: #dff2f5; font-weight: 700;"),
+            }
+            dev_text, dev_css = dev_map.get(conn_st, ("设备未连接", "color: #86521e; background: #fff1db;"))
+        elif rgb_state["override"] == "ESTOP":
+            dev_text, dev_css = "设备急停", "color: #b33d42; background: #fde8e8; font-weight: 700;"
+        elif job_running:
+            dev_text, dev_css = "设备作业中", "color: #155e75; background: #dff2f5; font-weight: 700;"
+        elif job_paused:
+            dev_text, dev_css = "作业已暂停", "color: #86521e; background: #fff1db; font-weight: 700;"
+        elif tel.get("STATE") == "HOMING" and tel.get("ZS") == "HOME":
+            dev_text, dev_css = "一键回零中", "color: #0369a1; background: #e0f2fe; font-weight: 700;"
+        elif tel.get("STATE") == "HOMING":
+            dev_text, dev_css = "设备回零中", "color: #0369a1; background: #e0f2fe; font-weight: 700;"
+        elif tel.get("ZS") == "HOME":
+            dev_text, dev_css = "Z 回零中", "color: #0369a1; background: #e0f2fe; font-weight: 700;"
+        elif tel.get("AIM") == "1":
+            dev_text, dev_css = "弱光瞄准", "color: #86521e; background: #fff1db; font-weight: 600;"
+        elif tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE":
+            dev_text, dev_css = "设备空闲", "color: #28755f; background: #e2f3eb;"
         else:
-            self.badge.setStyleSheet("color: #28755f; background: #e2f3eb;" if ready else
-                                    "color: #86521e; background: #fff1db;")
+            dev_text, dev_css = "设备运动中", "color: #0369a1; background: #e0f2fe;"
+        badge_text = ("预览 · " if self.preview else "") + dev_text
+        badge_key = (badge_text, dev_css)
+        if badge_key != self._badge_pill_key:
+            self._badge_pill_key = badge_key
+            self.badge.setText(badge_text)
+            self.badge.setStyleSheet(dev_css)
         for axis, widget in self.coords.items():
             try:
                 if axis == "ZM":

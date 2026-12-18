@@ -1016,7 +1016,7 @@ class PrintPageWidget(QWidget):
     def _refresh_run_view(self, active_job: dict | None, s_snap: dict) -> None:
         self.run_job_name.setText(s_snap.get("job_name") or (active_job["name"] if active_job else "打印任务"))
         st_map = {
-            "preparing": "准备中（料高/排烟）",
+            "preparing": "准备中（回零/料高）",
             "prefilling": "预填充队列…",
             "running": "激光打印中",
             "pausing": "正在暂停…",

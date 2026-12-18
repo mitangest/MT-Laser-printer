@@ -84,11 +84,71 @@ class UiTests(unittest.TestCase):
         self.window.apply_laser()
         self.window.refresh()
         self.assertIn("35.0%", self.window.laser_fan_status.text())
-        self.assertIn("激光 35.0%", self.window.badge.text())
+        # 顶部设备状态胶囊不得跳变显示激光功率，也不再出现「USB」字样
+        self.assertNotIn("激光", self.window.badge.text())
+        self.assertNotIn("USB", self.window.badge.text())
+        self.assertIn("设备空闲", self.window.badge.text())
         self.window.turn_off_laser()
         self.window.refresh()
         self.assertIn("激光 0.0%", self.window.laser_fan_status.text())
         self.assertNotIn("激光", self.window.badge.text())
+
+    def test_sidebar_estop_stable_job_pills_and_cursor_hiding(self):
+        # 1. 急停按钮固定在左侧深色导航栏底部，位于全部导航按钮下方且高度充足
+        estop = self.window.estop_button
+        self.assertIs(estop.parentWidget(), self.window.sidebar)
+        self.assertEqual(estop.text(), "急停")
+        self.assertGreaterEqual(estop.height(), 68)
+        last_nav = self.window.nav_group.button(3)
+        self.assertGreater(estop.geometry().top(), last_nav.geometry().bottom())
+        self.assertTrue(self.window.sidebar.rect().contains(estop.geometry()))
+
+        # 2. 打印作业中即使激光瞬时开关跳变，灯光胶囊与设备状态胶囊始终保持稳定「作业状态 / 设备作业中」
+        self.controller.job_session_start()
+        self.controller.state["telemetry"]["PR"] = "RUN"
+        self.controller.state["telemetry"]["LASER"] = "0"
+        self.controller._sync_preview_rgb()
+        self.window.refresh()
+        self.assertIn("作业状态", self.window.rgb_pill.text())
+        self.assertIn("设备作业中", self.window.badge.text())
+        self.assertNotIn("激光", self.window.badge.text())
+        self.assertNotIn("USB", self.window.badge.text())
+
+        self.controller.state["telemetry"]["LASER"] = "750"
+        self.controller._sync_preview_rgb()
+        self.window.refresh()
+        self.assertIn("作业状态", self.window.rgb_pill.text())
+        self.assertIn("设备作业中", self.window.badge.text())
+        self.assertNotIn("激光", self.window.badge.text())
+
+        # 3. 点击侧栏急停 -> 全红最高优先级立即生效，设备状态变为设备急停
+        estop.click()
+        self.window.refresh()
+        self.assertIn("急停全红", self.window.rgb_pill.text())
+        self.assertIn("设备急停", self.window.badge.text())
+        self.controller.state["telemetry"]["PR"] = "IDLE"
+        self.controller.unlock_controls()
+        self.window.refresh()
+
+        # 4. 温度胶囊 0.1°C 细微抖动防闪变，显著变化立即响应
+        self.controller.state["telemetry"]["TEMP"] = "24.6"
+        self.window.refresh()
+        self.assertEqual(self.window.temp_badge.text(), "24.6°C")
+        self.controller.state["telemetry"]["TEMP"] = "24.7"
+        self.window.refresh()
+        self.assertEqual(self.window.temp_badge.text(), "24.6°C")
+        self.controller.state["telemetry"]["TEMP"] = "25.0"
+        self.window.refresh()
+        self.assertEqual(self.window.temp_badge.text(), "25.0°C")
+
+        # 5. hide_cursor=True 时窗口光标隐藏为 BlankCursor
+        hidden_win = MainWindow(PreviewController(), PreviewNetworkManager(), True, True,
+                                camera=PreviewCamera(), sleep_minutes=5, hide_cursor=True)
+        try:
+            self.assertEqual(hidden_win.cursor().shape(), Qt.BlankCursor)
+        finally:
+            hidden_win.close()
+            hidden_win.deleteLater()
 
     def test_header_rgb_pill_dialog_and_estop_red_override(self):
         from mt_laser_device.ui import RgbControlDialog
@@ -525,10 +585,25 @@ class UiTests(unittest.TestCase):
         })
         dlg = MotorPidDialog(self.controller, self.window)
         try:
+            dlg.show()
+            self.app.processEvents()
             # 1. 严格适配 800×480 触屏（<= 720×440）且默认填 42 系真实出厂值 18000/10/18000
             self.assertLessEqual(dlg.width(), 720)
             self.assertLessEqual(dlg.height(), 440)
             self.assertEqual(dlg.tabs.count(), 2)
+            # 1.5 像素级防重叠几何校验：4 颗 PID 预设按钮严格不重叠、不压扁、不与 live_lbl/输入框相交
+            tab0 = dlg.tabs.widget(0)
+            tab0_rect = tab0.rect()
+            self.assertEqual(len(dlg.preset_buttons), 4)
+            for i, btn in enumerate(dlg.preset_buttons):
+                g = btn.geometry()
+                self.assertGreaterEqual(g.height(), 32, f"PID 预设按钮被压扁: {g}")
+                self.assertTrue(tab0_rect.contains(g), f"PID 预设按钮越界: {g} vs {tab0_rect}")
+                self.assertFalse(g.intersects(dlg.live_lbl.geometry()), "PID 预设按钮与实况栏重叠")
+                self.assertFalse(g.intersects(dlg.kp_edit.geometry()), "PID 预设按钮与输入框重叠")
+                for j in range(i + 1, len(dlg.preset_buttons)):
+                    self.assertFalse(g.intersects(dlg.preset_buttons[j].geometry()),
+                                     f"PID 预设按钮 {i} 与 {j} 发生重叠: {g} vs {dlg.preset_buttons[j].geometry()}")
             self.assertEqual(dlg.kp_edit.text(), "18000")
             self.assertEqual(dlg.ki_edit.text(), "10")
             self.assertEqual(dlg.kd_edit.text(), "18000")

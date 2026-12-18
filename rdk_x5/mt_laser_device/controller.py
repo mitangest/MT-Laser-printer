@@ -245,7 +245,7 @@ def parse_rgb_telemetry(raw):
         bri = max(0, min(255, int(bri_str)))
     except ValueError:
         return default
-    if ovr not in ("NONE", "LASER", "ESTOP"):
+    if ovr not in ("NONE", "LASER", "ESTOP", "JOB"):
         ovr = "NONE"
     return {"mode": mode, "hex": hex_str.upper(), "r": r, "g": g, "b": b, "bri": bri, "override": ovr}
 
@@ -258,7 +258,8 @@ class DeviceController:
     TELEMETRY_LEASE = 0.8
 
     def __init__(self, serial_number=None, port=None, finder=discover, opener=open_device,
-                 clock=time.monotonic):
+                 clock=time.monotonic, auto_home_on_first_connect=False,
+                 boot_home_marker_path=None):
         self.serial_number, self.port_name = serial_number, port
         self.finder, self.opener, self.clock = finder, opener, clock
         self.lock = threading.RLock()
@@ -279,6 +280,13 @@ class DeviceController:
         self.next_connect = 0.0
         self.upgrade = None
         self._event_listeners = []
+        self._auto_home_on_first_connect = bool(auto_home_on_first_connect)
+        self._boot_home_marker_path = Path(boot_home_marker_path) if boot_home_marker_path else None
+        # 若本次系统上电周期（tmpfs XDG_RUNTIME_DIR）已完成过首连校准，仅重启 UI 服务时不再重复触发
+        self._boot_auto_home_done = bool(
+            self._boot_home_marker_path is not None and self._boot_home_marker_path.exists()
+        )
+        self._boot_auto_home_due_at = None
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
                           z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=0,
@@ -578,7 +586,38 @@ class DeviceController:
             if self.state["info"].get("LIM") != "1" or self.state["info"].get("Z_CUR") != "1":
                 self._message("当前 STM32 固件不支持 XYZ 一键回零校准，请先升级固件")
                 return False
+            self._boot_auto_home_done = True
         return self._submit("HOME=XYZ")
+
+    def home_all_sync(self) -> dict:
+        """经唯一 USB 工作线程同步触发 XYZ 一键回零校准（供打印任务前置校准使用）。"""
+        with self.lock:
+            if self.state["info"].get("LIM") != "1" or self.state["info"].get("Z_CUR") != "1":
+                raise Rejected("当前 STM32 固件不支持 XYZ 一键回零校准，请先升级固件")
+            self._boot_auto_home_done = True
+        return self.execute_sync("HOME=XYZ")
+
+    def job_session_start(self) -> dict:
+        """通知 STM32 开启整打印任务会话（响唯一 1 声开始音 + 灯光全程锁定作业态）。"""
+        with self.lock:
+            if self.state["info"].get("JOB") != "1":
+                return {}
+            self._boot_auto_home_done = True
+        return self.execute_sync("JOB=START")
+
+    def job_session_end(self) -> dict:
+        """通知 STM32 结束整打印任务会话（响唯一 1 声完成音 + 灯光退出作业态）。"""
+        with self.lock:
+            if self.state["info"].get("JOB") != "1":
+                return {}
+        return self.execute_sync("JOB=END", allow_inhibited=True)
+
+    def job_session_abort(self) -> dict:
+        """通知 STM32 异常中止整打印任务会话（静音并立即退出作业态灯光）。"""
+        with self.lock:
+            if self.state["info"].get("JOB") != "1":
+                return {}
+        return self.execute_sync("JOB=ABORT", allow_inhibited=True)
 
     def home_z(self):
         with self.lock:
@@ -1052,6 +1091,7 @@ class DeviceController:
             self.urgent = "ESTOP" if emergency or self.urgent == "ESTOP" else "STOP"
             if emergency:
                 self.state["inhibited"] = True
+                self._boot_auto_home_done = True
         self.wake_evt.set()
 
     def _ui_lease_limit(self):
@@ -1279,6 +1319,15 @@ class DeviceController:
             self.port_name = None  # Reconnect by identity even if ttyACM/COM changes.
         self._message("USB 已连接，基础控制就绪")
 
+    def _mark_boot_auto_home_done(self):
+        self._boot_auto_home_done = True
+        if self._boot_home_marker_path is not None:
+            try:
+                self._boot_home_marker_path.parent.mkdir(parents=True, exist_ok=True)
+                self._boot_home_marker_path.write_text(f"{time.time():.0f}\n", encoding="utf-8")
+            except OSError:
+                pass
+
     def _cycle(self):
         now = self.clock()
         ui_expired = False
@@ -1343,6 +1392,26 @@ class DeviceController:
             done_evt.set()
             return
         with self.lock:
+            if (self._auto_home_on_first_connect and not self._boot_auto_home_done
+                    and self.state["connection"] == "ready"
+                    and self.state["telemetry"]
+                    and not self.state["inhibited"] and not self.state["busy"] and not self.state["sleeping"]
+                    and self.pending is None and self.hold is None and self.urgent is None and self.sync_req is None):
+                info = self.state.get("info") or {}
+                tel = self.state.get("telemetry") or {}
+                if info.get("LIM") != "1" or info.get("Z_CUR") != "1":
+                    self._mark_boot_auto_home_done()
+                elif tel.get("XH") == "1" and tel.get("YH") == "1" and tel.get("ZH") == "1":
+                    # 设备本轮已校准完成，无需重复自动回零
+                    self._mark_boot_auto_home_done()
+                elif (tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE"
+                      and tel.get("PR", "IDLE") in ("IDLE", "DONE", "ABORT", "")):
+                    if self._boot_auto_home_due_at is None:
+                        self._boot_auto_home_due_at = now + 0.8
+                    elif now >= self._boot_auto_home_due_at:
+                        self._mark_boot_auto_home_done()
+                        self.pending = ("HOME=XYZ", now)
+                        self._message("首次上电连接就绪，正在自动执行一键回零校准 (XYZ)…")
             pending = self.pending
             self.pending = None
             hold = self.hold

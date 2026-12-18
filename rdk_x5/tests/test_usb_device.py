@@ -747,6 +747,99 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.controller.set_motor_microstep(32))
         self.assertFalse(self.controller.set_motor_loop_mode(True))
 
+    def test_first_connect_auto_home_once_and_job_session_rgb_parse(self):
+        from mt_laser_device.controller import parse_rgb_telemetry
+        # 1. JOB 覆盖态遥测解析
+        rgb = parse_rgb_telemetry("AUTO-FF6E10-120-JOB")
+        self.assertEqual(rgb["override"], "JOB")
+        self.assertEqual((rgb["r"], rgb["g"], rgb["b"]), (255, 110, 16))
+
+        # 2. 首次上电正常连接且未回零时：约 0.8s 稳定后仅自动下发 1 次 HOME=XYZ，并写入 tmpfs 开机标记防止服务重启重复触发
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = Path(tmpdir) / "mt-laser-boot-homed.flag"
+            clock = Clock()
+            port = Port(clock)
+            port.fragment = 1024
+            ctrl = DeviceController(clock=clock, auto_home_on_first_connect=True, boot_home_marker_path=marker)
+            ctrl.link = UsbLink(port, ctrl._frame, clock)
+            ctrl.connected_at = clock()
+            ctrl._update(
+                connection="ready",
+                info={"LIM": "1", "Z_CUR": "1", "JOB": "1"},
+                telemetry={"X": "0.0", "Y": "0.0", "ZT": "0.0", "ZM": "0.0",
+                           "ORG": "0", "XH": "0", "YH": "0", "ZH": "0",
+                           "STATE": "IDLE", "ZS": "IDLE", "PR": "IDLE"},
+                telemetry_at=clock(),
+            )
+            ctrl.pulse()
+            ctrl._cycle()  # 首次看到未校准，排定 0.8s 后执行
+            cmds_before = [",".join(p.decode_text(w)[2:]) for w in port.writes]
+            self.assertNotIn("HOME=XYZ", cmds_before)
+            self.assertFalse(marker.exists())
+
+            clock.now += 0.85
+            ctrl.pulse()
+            ctrl.state["telemetry_at"] = clock()
+            ctrl._cycle()  # 满 0.8s 自动触发一次 HOME=XYZ 并写开机标记
+            cmds_after = [",".join(p.decode_text(w)[2:]) for w in port.writes]
+            self.assertEqual(cmds_after.count("HOME=XYZ"), 1)
+            self.assertTrue(marker.exists())
+
+            # 后续轮询绝不重复触发第二次自动回零
+            clock.now += 1.0
+            ctrl.pulse()
+            ctrl.state["telemetry_at"] = clock()
+            ctrl._cycle()
+            cmds_later = [",".join(p.decode_text(w)[2:]) for w in port.writes]
+            self.assertEqual(cmds_later.count("HOME=XYZ"), 1)
+
+            # 同一次通电周期内重开面板进程（标记仍存在）不重复自动回零
+            clock_re = Clock()
+            port_re = Port(clock_re)
+            port_re.fragment = 1024
+            ctrl_re = DeviceController(clock=clock_re, auto_home_on_first_connect=True, boot_home_marker_path=marker)
+            ctrl_re.link = UsbLink(port_re, ctrl_re._frame, clock_re)
+            ctrl_re.connected_at = clock_re()
+            ctrl_re._update(
+                connection="ready",
+                info={"LIM": "1", "Z_CUR": "1"},
+                telemetry={"X": "0.0", "Y": "0.0", "ZT": "0.0", "ZM": "0.0",
+                           "ORG": "0", "XH": "0", "YH": "0", "ZH": "0",
+                           "STATE": "IDLE", "ZS": "IDLE", "PR": "IDLE"},
+                telemetry_at=clock_re(),
+            )
+            ctrl_re.pulse()
+            ctrl_re._cycle()
+            clock_re.now += 1.0
+            ctrl_re.pulse()
+            ctrl_re.state["telemetry_at"] = clock_re()
+            ctrl_re._cycle()
+            self.assertFalse(any("HOME=XYZ" in ",".join(p.decode_text(w)[2:]) for w in port_re.writes))
+
+        # 3. 已经三轴校准过（XH=YH=ZH=1）时不触发重复自动回零
+        clock2 = Clock()
+        port2 = Port(clock2)
+        port2.fragment = 1024
+        ctrl2 = DeviceController(clock=clock2, auto_home_on_first_connect=True)
+        ctrl2.link = UsbLink(port2, ctrl2._frame, clock2)
+        ctrl2.connected_at = clock2()
+        ctrl2._update(
+            connection="ready",
+            info={"LIM": "1", "Z_CUR": "1"},
+            telemetry={"X": "0.0", "Y": "0.0", "ZT": "0.0", "ZM": "0.0",
+                       "ORG": "1", "XH": "1", "YH": "1", "ZH": "1",
+                       "STATE": "IDLE", "ZS": "IDLE", "PR": "IDLE"},
+            telemetry_at=clock2(),
+        )
+        ctrl2.pulse()
+        ctrl2._cycle()
+        clock2.now += 1.0
+        ctrl2.pulse()
+        ctrl2.state["telemetry_at"] = clock2()
+        ctrl2._cycle()
+        self.assertFalse(any("HOME=XYZ" in ",".join(p.decode_text(w)[2:]) for w in port2.writes))
+
 
 if __name__ == "__main__":
     unittest.main()

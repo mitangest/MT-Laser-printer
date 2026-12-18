@@ -770,6 +770,136 @@ class PrintStreamerTests(unittest.TestCase):
         finally:
             ctrl.close()
 
+    def test_job_session_single_start_end_and_pre_job_auto_homing(self):
+        """验证整任务会话（JOB=START/END 各 1 次）与每任务开始前自动回零校准（含失败拦截）。"""
+
+        class JobLifecycleController(FakePrintController):
+            def __init__(self, fail_home: bool = False):
+                super().__init__(queue_cap=64)
+                self.fail_home = fail_home
+                self.homed = False
+                self.homing = False
+                self.tel_at = 1.0
+                self.timeline: list[str] = []
+
+            def snapshot(self):
+                s = super().snapshot()
+                with self.lock:
+                    s["info"].update({"LIM": "1", "Z_CUR": "1", "JOB": "1"})
+                    s["telemetry"]["XH"] = "1" if self.homed else "0"
+                    s["telemetry"]["YH"] = "1" if self.homed else "0"
+                    s["telemetry"]["ZH"] = "1" if self.homed else "0"
+                    if self.homing:
+                        s["telemetry"]["STATE"] = "HOMING"
+                        s["telemetry"]["ZS"] = "HOME"
+                    s["telemetry_at"] = self.tel_at
+                return s
+
+            def job_session_start(self):
+                self.timeline.append("JOB_START")
+                return {"ST": "START"}
+
+            def job_session_end(self):
+                self.timeline.append("JOB_END")
+                return {"ST": "END"}
+
+            def job_session_abort(self):
+                self.timeline.append("JOB_ABORT")
+                return {"ST": "ABORT"}
+
+            def home_all_sync(self):
+                self.timeline.append("HOME_XYZ")
+                with self.lock:
+                    self.homing = True
+                    self.tel_at += 0.05
+
+                def _finish():
+                    time.sleep(0.03)
+                    with self.lock:
+                        self.homing = False
+                        if not self.fail_home:
+                            self.homed = True
+                        self.tel_at += 0.05
+                    if self.fail_home:
+                        self._emit("HOME_FAIL", "X_NOT_FOUND")
+                    else:
+                        self._emit("HOME_DONE", "XYZ")
+
+                threading.Thread(target=_finish, daemon=True).start()
+                return {"AXES": "XYZ"}
+
+            def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = True):
+                self.timeline.append(f"Z_GOTO:{z_mm:.1f}")
+                res = super().z_goto(z_mm, rpm=rpm, sync=sync)
+
+                def _tick_tel():
+                    time.sleep(0.02)
+                    with self.lock:
+                        self.tel_at += 0.05
+
+                threading.Thread(target=_tick_tel, daemon=True).start()
+                return res
+
+            def eng_begin(self, *args, **kwargs):
+                self.timeline.append("ENG_BEGIN")
+                return super().eng_begin(*args, **kwargs)
+
+            def print_start(self, job_id: int):
+                self.timeline.append("PRINT_START")
+                return super().print_start(job_id)
+
+        # 1. 混合多对象任务（双遍 cross45 光栅 + 矢量外框）：尚未回零也允许启动并先自动回零，全程 JOB_START/END 各 1 次
+        ctrl = JobLifecycleController(fail_home=False)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.set_manual_direct(-40.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal, sleep_fn=lambda _: time.sleep(0.005))
+                p1 = [mt_job.RasterRow.from_levels(20000 + i * 500, 20000, 500, [80] * 10, direction=0, fmt=mt_job.RASTER_FMT_GRAY8) for i in range(2)]
+                p2 = [mt_job.RasterRow.from_levels(30000 + i * 500, 20000, 500, [80] * 10, direction=0, fmt=mt_job.RASTER_FMT_GRAY8) for i in range(2)]
+                segs = [
+                    mt_job.JobSegment(20000, 20000, 0, 40000, 0, 0, 1, 0),
+                    mt_job.JobSegment(40000, 20000, 0, 20000, 500, 80, 1, 0),
+                ]
+                pkg = Path(tmp) / "mixed.mtjob"
+                mt_job.write_mtjob(
+                    pkg,
+                    {"name": "mixed_job", "fan_cooldown_s": 0},
+                    segments=segs,
+                    raster_rows=p1 + p2,
+                    raster_cfg={"rpm": 60, "max_permille": 200, "overscan_mm": 4.0, "scan_axis": "cross45", "pass1_rows": 2},
+                )
+                strm.start(pkg, skip_cooldown_for_test=True)
+                strm.join(timeout=8.0)
+                self.assertEqual(strm.snapshot()["status"], "completed", strm.snapshot().get("error"))
+                self.assertEqual(ctrl.timeline.count("JOB_START"), 1)
+                self.assertEqual(ctrl.timeline.count("HOME_XYZ"), 1)
+                self.assertEqual(ctrl.timeline.count("ENG_BEGIN"), 2)
+                self.assertEqual(ctrl.timeline.count("PRINT_START"), 1)
+                self.assertEqual(ctrl.timeline.count("JOB_END"), 1)
+                self.assertEqual(ctrl.timeline[0], "JOB_START")
+                self.assertEqual(ctrl.timeline[1], "HOME_XYZ")
+                self.assertEqual(ctrl.timeline[-1], "JOB_END")
+        finally:
+            ctrl.close()
+
+        # 2. 任务前自动回零失败：立即中止、发 JOB_ABORT 且绝不发起任何出光打印
+        ctrl_fail = JobLifecycleController(fail_home=True)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                strm = print_streamer.PrintStreamer(ctrl_fail, sleep_fn=lambda _: time.sleep(0.005))
+                pkg = make_job_file(Path(tmp) / "fail_home.mtjob", count=4)
+                strm.start(pkg, skip_cooldown_for_test=True)
+                strm.join(timeout=8.0)
+                snap = strm.snapshot()
+                self.assertEqual(snap["status"], "failed")
+                self.assertIn("HOME_FAIL", snap["error"])
+                self.assertIn("JOB_ABORT", ctrl_fail.timeline)
+                self.assertNotIn("PRINT_START", ctrl_fail.timeline)
+                self.assertNotIn("ENG_BEGIN", ctrl_fail.timeline)
+        finally:
+            ctrl_fail.close()
+
 
 if __name__ == "__main__":
     unittest.main()

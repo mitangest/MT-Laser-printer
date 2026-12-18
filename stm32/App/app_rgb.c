@@ -23,6 +23,7 @@ static volatile uint8_t          s_user_g        = 158U;
 static volatile uint8_t          s_user_b        = 110U;
 static volatile uint8_t          s_brightness    = APP_RGB_DEFAULT_BRIGHTNESS;
 static volatile uint8_t          s_estop_latched = 0U;
+static volatile uint8_t          s_job_active    = 0U;
 static volatile AppRgbHint_t     s_sys_hint      = APP_RGB_HINT_NONE;
 
 static volatile AppRgbOverride_t s_cur_override  = APP_RGB_OVR_NONE;
@@ -57,12 +58,33 @@ static uint8_t ScaleByte(uint8_t base, uint8_t scale)
 
 static void RefreshEffectivePreview(uint8_t usb_connected, uint8_t motion_active, uint16_t laser_permille)
 {
+    uint8_t in_job = ((s_job_active != 0U) ||
+                      (s_sys_hint == APP_RGB_HINT_PRINT_ACTIVE) ||
+                      (s_sys_hint == APP_RGB_HINT_PRINT_PAUSED)) ? 1U : 0U;
+
     if (s_estop_latched != 0U)
     {
         s_cur_override = APP_RGB_OVR_ESTOP;
         s_eff_r = 255U;
         s_eff_g = 0U;
         s_eff_b = 0U;
+    }
+    else if (in_job != 0U)
+    {
+        /* 打印作业期间全程保持稳定作业状态光效，不随激光瞬时通断来回闪变 */
+        s_cur_override = APP_RGB_OVR_JOB;
+        if (s_sys_hint == APP_RGB_HINT_PRINT_PAUSED)
+        {
+            s_eff_r = 245U;
+            s_eff_g = 158U;
+            s_eff_b = 11U;
+        }
+        else
+        {
+            s_eff_r = 255U;
+            s_eff_g = 110U;
+            s_eff_b = 16U;
+        }
     }
     else if (laser_permille > 0U)
     {
@@ -141,6 +163,7 @@ void AppRgb_Init(void)
     s_user_b        = 110U;
     s_brightness    = APP_RGB_DEFAULT_BRIGHTNESS;
     s_estop_latched = 0U;
+    s_job_active    = 0U;
     s_sys_hint      = APP_RGB_HINT_NONE;
     s_cur_override  = APP_RGB_OVR_NONE;
     s_eff_r         = 20U;
@@ -248,6 +271,25 @@ void AppRgb_SetSystemHint(AppRgbHint_t hint)
     }
 }
 
+void AppRgb_SetJobActive(uint8_t active)
+{
+    uint8_t next = (active != 0U) ? 1U : 0U;
+    if (s_job_active != next)
+    {
+        s_job_active = next;
+        if (s_estop_latched == 0U)
+        {
+            RefreshEffectivePreview(1U, next, 0U);
+        }
+        s_dirty = 1U;
+    }
+}
+
+uint8_t AppRgb_IsJobActive(void)
+{
+    return s_job_active;
+}
+
 void AppRgb_Tick(uint32_t now_ms, uint8_t usb_connected, uint8_t motion_active, uint16_t laser_permille)
 {
     if (BspWs2812_IsReady() == 0U)
@@ -267,6 +309,14 @@ void AppRgb_Tick(uint32_t now_ms, uint8_t usb_connected, uint8_t motion_active, 
         /* 急停最高优先级：64 颗灯珠全红急促呼吸警示，保底亮度确保任何设置下醒目可见 */
         uint8_t peak = (s_brightness > APP_RGB_ESTOP_MIN_BRIGHTNESS) ? s_brightness : APP_RGB_ESTOP_MIN_BRIGHTNESS;
         out_bri = ScaleByte(peak, EvalBreathScale(now_ms, 900U, 45U));
+    }
+    else if (s_cur_override == APP_RGB_OVR_JOB)
+    {
+        /* 打印作业稳定光效：全程维持统一作业暖橙/暂停琥珀缓呼吸，不随激光像素调制跳色闪烁 */
+        uint8_t  peak   = (s_brightness > APP_RGB_JOB_MIN_BRIGHTNESS) ? s_brightness : APP_RGB_JOB_MIN_BRIGHTNESS;
+        uint32_t period = (s_sys_hint == APP_RGB_HINT_PRINT_PAUSED) ? 2200U : 2400U;
+        uint8_t  floor  = (s_sys_hint == APP_RGB_HINT_PRINT_PAUSED) ? 35U : 45U;
+        out_bri = ScaleByte(peak, EvalBreathScale(now_ms, period, floor));
     }
     else if (s_cur_override == APP_RGB_OVR_LASER)
     {
@@ -357,6 +407,7 @@ const char *AppRgb_OverrideName(AppRgbOverride_t ovr)
     switch (ovr)
     {
         case APP_RGB_OVR_ESTOP: return "ESTOP";
+        case APP_RGB_OVR_JOB:   return "JOB";
         case APP_RGB_OVR_LASER: return "LASER";
         case APP_RGB_OVR_NONE:
         default:                return "NONE";

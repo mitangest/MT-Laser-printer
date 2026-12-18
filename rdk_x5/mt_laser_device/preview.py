@@ -70,13 +70,14 @@ class PreviewController(DeviceController):
         self._rgb_user = (30, 158, 110)
         self._rgb_bri = 90
         self._rgb_estop = False
+        self._rgb_job = False
         self._update(connection="ready", port="/dev/ttyACM0", serial="MT24001236",
                      info={"HW": "STM32F407VE", "FW": "3.0.0", "PROTO": "3",
                            "LIM": "1", "LASER": "1", "FAN": "1", "RGB": "1", "TEMP": "1",
                            "Z_CUR": "1", "XY_OC": "1", "NVM": "1", "Z_PITCH": "12.0",
                            "PRINT": "1", "PQUEUE": "64", "PVER": "2", "AIM": "1",
                            "RASTER": "1", "RQUEUE": "16", "SKEW": "1", "MPID": "1",
-                           "MDRV": "1", "SHZ": "1", "RY": "1", "RLAG": "1", "G8": "1"},
+                           "MDRV": "1", "SHZ": "1", "RY": "1", "RLAG": "1", "G8": "1", "JOB": "1"},
                      telemetry={"X": "125.0", "Y": "80.0", "ZT": "0.0", "ZM": "0.0", "ORG": "1",
                                 "XH": "1", "YH": "1", "XL": "0", "YL": "0",
                                 "EN": "1", "STATE": "IDLE", "ZS": "IDLE",
@@ -92,8 +93,12 @@ class PreviewController(DeviceController):
 
     def _sync_preview_rgb(self):
         laser_on = int(self.state["telemetry"].get("LASER", "0") or 0) > 0
+        pr_st = self.state["telemetry"].get("PR", "IDLE")
+        in_job = self._rgb_job or pr_st in ("BUF", "RUN", "PAUSING", "PAUSED")
         if self._rgb_estop:
             eff, ovr = (255, 0, 0), "ESTOP"
+        elif in_job:
+            eff, ovr = ((245, 158, 11) if pr_st in ("PAUSED", "PAUSING") else (255, 110, 16)), "JOB"
         elif laser_on:
             eff, ovr = (255, 72, 0), "LASER"
         elif self._rgb_mode == "OFF":
@@ -143,6 +148,30 @@ class PreviewController(DeviceController):
             self._sync_preview_rgb()
         self._message("预览操作：一键回零校准完成，XYZ 工作原点与防越界保护已激活")
         return True
+
+    def home_all_sync(self):
+        self.home_all()
+        self._emit_event("HOME_DONE", "XYZ", {})
+        return {"AXES": "XYZ"}
+
+    def job_session_start(self):
+        with self.lock:
+            self._rgb_estop = False
+            self._rgb_job = True
+            self._sync_preview_rgb()
+        return {"ST": "START"}
+
+    def job_session_end(self):
+        with self.lock:
+            self._rgb_job = False
+            self._sync_preview_rgb()
+        return {"ST": "END"}
+
+    def job_session_abort(self):
+        with self.lock:
+            self._rgb_job = False
+            self._sync_preview_rgb()
+        return {"ST": "ABORT"}
 
     def home_xy(self, axes="XY"):
         axes_up = str(axes).upper()
@@ -338,6 +367,7 @@ class PreviewController(DeviceController):
             self.state["telemetry"]["LASER"] = "0"
             if emergency:
                 self._rgb_estop = True
+                self._rgb_job = False
             self._sync_preview_rgb()
         self._update(inhibited=emergency)
         self._message("预览模式：已停止并关光" if not emergency else "预览模式：急停已关光，全红警示已激活")
@@ -409,6 +439,8 @@ class PreviewController(DeviceController):
         with self.lock:
             self.state["telemetry"]["PR"] = "ABORT"
             self.state["telemetry"]["LASER"] = "0"
+            self._rgb_job = False
+            self._sync_preview_rgb()
         return {"ST": "ABORTED"}
 
     def print_stat(self):

@@ -72,6 +72,8 @@ class PrintStreamer:
         self._stm_job_seq = 0
         self._events_lock = threading.Lock()
         self._done_evt = threading.Event()
+        self._home_done_evt = threading.Event()
+        self._home_fail_reason = ""
         self._fault_reason = ""
         self._underrun_seen = False
         self._paused_evt_seen = False
@@ -155,7 +157,8 @@ class PrintStreamer:
             raise RuntimeError("STM32 USB 未连接就绪，无法启动打印")
         if c_snap.get("inhibited"):
             raise RuntimeError("设备处于操作锁状态，请先解除操作锁")
-        if tel.get("XH") != "1" or tel.get("YH") != "1" or tel.get("ZH") != "1":
+        can_auto_home = info.get("LIM") == "1" and info.get("Z_CUR") == "1"
+        if not can_auto_home and (tel.get("XH") != "1" or tel.get("YH") != "1" or tel.get("ZH") != "1"):
             raise RuntimeError("设备尚未完成 XYZ 一键回零校准，严禁出光打印")
         if tel.get("STATE") not in ("IDLE", None) or tel.get("ZS") not in ("IDLE", None):
             raise RuntimeError("设备当前正在运动，请等待空闲后再打印")
@@ -198,6 +201,8 @@ class PrintStreamer:
             self._resume_req = False
             self._abort_req = False
             self._done_evt.clear()
+            self._home_done_evt.clear()
+            self._home_fail_reason = ""
             self._fault_reason = ""
             self._underrun_seen = False
             self._paused_evt_seen = False
@@ -290,9 +295,78 @@ class PrintStreamer:
                 self._paused_evt_seen = True
             elif code == "Z_GOTO_FAIL":
                 self._z_goto_fail_reason = detail or "Z_GOTO_FAIL"
+            elif code == "HOME_DONE":
+                self._home_done_evt.set()
+            elif code in ("HOME_FAIL", "HOME_ABORT", "Z_HOME_FAIL", "Z_HOME_ABORT"):
+                self._home_fail_reason = f"{code}:{detail}" if detail else code
+                self._home_done_evt.set()
             elif code in ("PRINT_FAULT", "OVER_TEMP", "HARD_LIMIT", "OVERCURRENT", "ESTOP", "LINK_TIMEOUT"):
                 self._fault_reason = f"{code}:{detail}" if detail else code
                 self._done_evt.set()
+                self._home_done_evt.set()
+
+    def _home_all_before_job(self) -> None:
+        """每个打印任务开始前自动执行一次 XYZ 一键回零校准，确保工作原点与防撞限位精准有效。"""
+        snap0 = self.controller.snapshot()
+        info = snap0.get("info") or {}
+        if info.get("LIM") != "1" or info.get("Z_CUR") != "1":
+            return
+        if not (hasattr(self.controller, "home_all_sync") or hasattr(self.controller, "home_all")):
+            return
+        if self._abort_req:
+            raise Interrupted("打印在自动回零阶段被中止")
+
+        with self._events_lock:
+            self._home_done_evt.clear()
+            self._home_fail_reason = ""
+        self._set_state(status="preparing", message="正在执行打印前自动回零校准 (XYZ)…")
+        before_ts = snap0.get("telemetry_at")
+
+        if hasattr(self.controller, "home_all_sync"):
+            self.controller.home_all_sync()
+        else:
+            if not self.controller.home_all():
+                raise RuntimeError("无法发起打印前自动回零校准")
+
+        deadline = self.clock() + 90.0
+        saw_motion = False
+        while self.clock() < deadline:
+            if self._abort_req:
+                raise Interrupted("打印在自动回零阶段被中止")
+            with self._events_lock:
+                if self._fault_reason:
+                    raise RuntimeError(self._fault_reason)
+                if self._home_fail_reason:
+                    raise RuntimeError(f"打印前自动回零失败：{self._home_fail_reason}")
+                evt_done = self._home_done_evt.is_set()
+            c_snap = self.controller.snapshot()
+            if c_snap.get("connection") != "ready":
+                raise RuntimeError("打印前自动回零期间设备断开连接")
+            tel = c_snap.get("telemetry") or {}
+            st = tel.get("STATE", "IDLE")
+            zs = tel.get("ZS", "IDLE")
+            if st != "IDLE" or zs != "IDLE":
+                saw_motion = True
+            tel_at = c_snap.get("telemetry_at")
+            fresh_after = (
+                before_ts is None
+                or not isinstance(tel_at, (int, float))
+                or tel_at > before_ts
+            )
+            homed_ok = tel.get("XH") == "1" and tel.get("YH") == "1" and tel.get("ZH") == "1"
+            if evt_done and st == "IDLE" and zs == "IDLE":
+                if not homed_ok:
+                    raise RuntimeError("打印前自动回零完成但原点标志未置位，已禁止出光")
+                return
+            if saw_motion and fresh_after and st == "IDLE" and zs == "IDLE":
+                if not homed_ok:
+                    raise RuntimeError("打印前自动回零异常退出（未建立 XYZ 原点），已禁止出光")
+                return
+            # 兼容同步立即完成但不发异步事件的测试桩
+            if (not isinstance(tel_at, (int, float))) and st == "IDLE" and zs == "IDLE" and homed_ok:
+                return
+            self.sleep_fn(0.03)
+        raise RuntimeError("打印前自动回零校准超时（90 s），已中止打印")
 
     def _move_z_and_verify(self, z_cmd: float) -> None:
         """下发 Z_GOTO 并通过新鲜遥测 ZM 闭环核验到达目标焦面，若首帧未到位则自动重试一次。"""
@@ -934,6 +1008,7 @@ class PrintStreamer:
     ) -> None:
         tl_started = False
         fan_on = False
+        job_session_started = False
         job_uuid = self.state["job_uuid"]
         total_raster_rows = int(meta.get("total_raster_rows", 0) or 0)
         total_vector_segs = int(meta.get("total_segments", 0) or 0)
@@ -941,16 +1016,26 @@ class PrintStreamer:
 
         self.controller.add_event_listener(self._on_device_event)
         try:
-            # 1. 料高就位并获取精确焦面 Z (µm)
+            # 0. 开启整任务打印会话：响唯一 1 声 0.5 s 开始提示音，且 WS2812 灯光全程锁定为作业状态
+            if hasattr(self.controller, "job_session_start"):
+                self.controller.job_session_start()
+                job_session_started = True
+
+            # 1. 每个打印任务开始前自动执行一次 XYZ 一键回零校准
+            self._home_all_before_job()
+            if self._abort_req:
+                raise Interrupted("打印在自动回零阶段被中止")
+
+            # 2. 料高就位并获取精确焦面 Z (µm)
             base_z_um = self._prepare_z_height(z_policy)
             if self._abort_req:
                 raise Interrupted("打印在准备阶段被中止")
 
-            # 2. 开启排烟风扇（40W 打印强制排烟）
+            # 3. 开启排烟风扇（40W 打印强制排烟）
             self.controller.set_fan_sync(True)
             fan_on = True
 
-            # 3. 按次可选延时摄影（严格默认关闭；摄像头不可用时告警但不阻断打印）
+            # 4. 按次可选延时摄影（严格默认关闭；摄像头不可用时告警但不阻断打印）
             if use_tl:
                 cam_ready = (self.camera is not None and self.camera.latest_full() is not None)
                 if self.timelapse is not None and cam_ready:
@@ -961,13 +1046,13 @@ class PrintStreamer:
                     self._set_state(timelapse_warning="摄像头未就绪，已跳过本次延时摄影并继续打印")
 
             done_units = 0
-            # 4. 阶段 A：若包含硬件光栅行，先执行原生光栅扫描引擎 (ENG_*)
+            # 5. 阶段 A：若包含硬件光栅行，先执行原生光栅扫描引擎 (ENG_*)
             if total_raster_rows > 0:
                 done_units += self._run_raster_phase(
                     path, meta, stm_job_id, tl_started=tl_started, progress_offset=0
                 )
 
-            # 5. 阶段 B：若包含矢量段，继续执行精准闭环矢量引擎 (PRINT_*)
+            # 6. 阶段 B：若包含矢量段，继续执行精准闭环矢量引擎 (PRINT_*)
             if total_vector_segs > 0:
                 vec_job_id = self._next_stm_job_id() if total_raster_rows > 0 else stm_job_id
                 done_units += self._run_vector_phase(
@@ -982,7 +1067,7 @@ class PrintStreamer:
             if done_units == 0:
                 raise RuntimeError("作业不包含任何有效可执行光栅行或矢量段")
 
-            # 6. 打印完成：结束延时摄影 + 延时排烟冷却
+            # 7. 打印完成：结束延时摄影 + 延时排烟冷却 + 关闭风扇
             self._set_state(total_segments=done_units, completed_segments=done_units, progress_pct=100.0)
             self._stop_timelapse_safe(tl_started)
             tl_started = False
@@ -1005,6 +1090,14 @@ class PrintStreamer:
                     pass
                 fan_on = False
 
+            # 8. 结束整任务会话：发出唯一 1 声 0.5 s 完成提示音，并退出作业状态灯效
+            if job_session_started and hasattr(self.controller, "job_session_end"):
+                try:
+                    self.controller.job_session_end()
+                except Exception:
+                    pass
+                job_session_started = False
+
             self._set_state(
                 status="completed",
                 fan_cooldown_remaining_s=0,
@@ -1018,6 +1111,12 @@ class PrintStreamer:
                 self.controller.print_abort()
             except Exception:
                 pass
+            if job_session_started and hasattr(self.controller, "job_session_abort"):
+                try:
+                    self.controller.job_session_abort()
+                except Exception:
+                    pass
+                job_session_started = False
             if fan_on:
                 try:
                     self.controller.set_fan_sync(False)
@@ -1030,6 +1129,12 @@ class PrintStreamer:
                 self.controller.print_abort()
             except Exception:
                 pass
+            if job_session_started and hasattr(self.controller, "job_session_abort"):
+                try:
+                    self.controller.job_session_abort()
+                except Exception:
+                    pass
+                job_session_started = False
             if fan_on and "OVER_TEMP" not in str(exc):
                 try:
                     self.controller.set_fan_sync(False)

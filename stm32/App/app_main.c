@@ -52,19 +52,28 @@ static void App_OnMotionEvent(const char *event_code, const char *detail)
 
     if (strcmp(event_code, "PRINT_DONE") == 0)
     {
-        /* 打印任务完成：0.5 s 短鸣 */
-        AppBuzzer_NotifyPrintDone();
+        /* 仅当未开启整任务 JOB=START 会话时，单阶段完成直接短鸣；多阶段任务由 JOB=END 统一鸣叫一次 */
+        if (HostLink_IsJobSessionActive() == 0U)
+        {
+            AppBuzzer_NotifyPrintDone();
+        }
     }
     else if (strcmp(event_code, "HOME_DONE") == 0)
     {
-        /* 校准完成（XYZ/XY/X/Y）：0.5 s 短鸣 */
-        AppBuzzer_NotifyCalibDone();
+        /* 手动/开机校准完成短鸣 0.5 s；打印任务前自动回零期间不重复鸣叫 */
+        if (HostLink_IsJobSessionActive() == 0U)
+        {
+            AppBuzzer_NotifyCalibDone();
+        }
     }
     else if ((strcmp(event_code, "Z_HOME_DONE") == 0) &&
              (Motion_GetMode() != MOTION_MODE_HOMING))
     {
-        /* 单独 Z 轴校准完成时短鸣 0.5 s；一键 XYZ 校准的 Z 阶段结束后仍处于 HOMING，待 HOME_DONE 统一提示 */
-        AppBuzzer_NotifyCalibDone();
+        /* 单独 Z 轴校准完成时短鸣 0.5 s；一键 XYZ 校准或任务会话内不重复提示 */
+        if (HostLink_IsJobSessionActive() == 0U)
+        {
+            AppBuzzer_NotifyCalibDone();
+        }
     }
     else if ((strcmp(event_code, "HOME_FAIL") == 0) ||
              (strcmp(event_code, "HOME_ABORT") == 0) ||
@@ -72,6 +81,10 @@ static void App_OnMotionEvent(const char *event_code, const char *detail)
              (strcmp(event_code, "Z_HOME_ABORT") == 0) ||
              (strcmp(event_code, "PRINT_FAULT") == 0))
     {
+        if (strcmp(event_code, "PRINT_FAULT") == 0)
+        {
+            HostLink_ClearJobSession();
+        }
         AppBuzzer_NotifyStop();
     }
 }
@@ -257,16 +270,22 @@ void App_TaskLed(void)
             AppRgb_SetEstopActive(1U);
         }
         AppRgbHint_t hint = APP_RGB_HINT_NONE;
-        if (snap.aim_active != 0U)
-        {
-            hint = APP_RGB_HINT_AIM;
-        }
-        else if ((snap.print_state == (uint8_t)PRINT_STATE_PAUSED) ||
-                 (snap.print_state == (uint8_t)PRINT_STATE_PAUSING))
+        if ((snap.print_state == (uint8_t)PRINT_STATE_PAUSED) ||
+            (snap.print_state == (uint8_t)PRINT_STATE_PAUSING))
         {
             hint = APP_RGB_HINT_PRINT_PAUSED;
         }
-        else if (snap.print_state == (uint8_t)PRINT_STATE_COMPLETED)
+        else if ((snap.print_state == (uint8_t)PRINT_STATE_BUFFERING) ||
+                 (snap.print_state == (uint8_t)PRINT_STATE_RUNNING))
+        {
+            hint = APP_RGB_HINT_PRINT_ACTIVE;
+        }
+        else if (snap.aim_active != 0U)
+        {
+            hint = APP_RGB_HINT_AIM;
+        }
+        else if ((snap.print_state == (uint8_t)PRINT_STATE_COMPLETED) &&
+                 (HostLink_IsJobSessionActive() == 0U))
         {
             hint = APP_RGB_HINT_PRINT_DONE;
         }

@@ -44,6 +44,7 @@ static HostRx_t s_rx;
 static HostSequence_t s_sequence;
 static uint8_t s_handling;
 static uint8_t s_session_ready;
+static volatile uint8_t s_job_session_active;
 static uint32_t s_last_command_ms;
 
 /* 轻量纯整数定点格式化（兼容 newlib-nano 无 _printf_float 链接环境，支持 1/2/4 位小数） */
@@ -279,7 +280,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     FormatFixed(s_my,    sizeof(s_my),    COREXY_MAX_Y_MM,   1U);
     char extra[300];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    s_pitch,
@@ -320,6 +321,7 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
     (void)arg;
     /* 1. 最高安全优先级：中止打印、强制关光、急停三台电机并冲刷串口确保停稳 */
     (void)BspReservedIO_SetLaserDuty(0U);
+    HostLink_ClearJobSession();
     Motion_PrintAbort();
     MotionCmd_t estop_cmd = { .type = MOTION_CMD_ESTOP, .from_remote = 1U };
     (void)Motion_DispatchCmd(&estop_cmd, now);
@@ -351,8 +353,9 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
 static void Cmd_Estop(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
-    /* 急停最高安全优先级：先强制关光、停止蜂鸣器、锁存 WS2812B 全红警示，再停三轴电机 */
+    /* 急停最高安全优先级：先强制关光、停止蜂鸣器、清除任务会话、锁存 WS2812B 全红警示，再停三轴电机 */
     (void)BspReservedIO_SetLaserDuty(0U);
+    HostLink_ClearJobSession();
     AppBuzzer_NotifyStop();
     AppRgb_SetEstopActive(1U);
     MotionCmd_t cmd = { .type = MOTION_CMD_ESTOP };
@@ -1873,7 +1876,7 @@ static void Cmd_PrintStart(uint32_t seq, const char *arg, uint32_t now)
         ReplyPrintResultError(seq, "PRINT_START", res);
         return;
     }
-    if (prev_pst.state == PRINT_STATE_BUFFERING)
+    if ((prev_pst.state == PRINT_STATE_BUFFERING) && (s_job_session_active == 0U))
     {
         AppBuzzer_NotifyPrintStart();
     }
@@ -1961,6 +1964,7 @@ static void Cmd_PrintAbort(uint32_t seq, const char *arg, uint32_t now)
     (void)arg;
     (void)now;
     (void)BspReservedIO_SetLaserDuty(0U);
+    HostLink_ClearJobSession();
     AppBuzzer_NotifyStop();
     Motion_PrintAbort();
     Telemetry_RequestUrgent();
@@ -2056,7 +2060,7 @@ static void Cmd_EngBegin(uint32_t seq, const char *arg, uint32_t now)
         ReplyPrintResultError(seq, "ENG_BEGIN", res);
         return;
     }
-    if (is_idempotent == 0U)
+    if ((is_idempotent == 0U) && (s_job_session_active == 0U))
     {
         AppBuzzer_NotifyPrintStart();
     }
@@ -2209,6 +2213,51 @@ static void Cmd_EngFin(uint32_t seq, const char *arg, uint32_t now)
     HostLink_SendAck(seq, "ENG_FIN", extra);
 }
 
+/* ======================== 打印任务级会话控制 (JOB=START/END/ABORT) ======================== */
+
+static void Cmd_Job(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    if (strcmp(arg, "START") == 0)
+    {
+        uint8_t was_active = s_job_session_active;
+        s_job_session_active = 1U;
+        AppRgb_ClearEstop();
+        AppRgb_SetJobActive(1U);
+        if (was_active == 0U)
+        {
+            /* 整打印任务仅在启动时发出唯一一次 0.5 s 开始提示音 */
+            AppBuzzer_NotifyPrintStart();
+        }
+        Telemetry_RequestUrgent();
+        HostLink_SendAck(seq, "JOB", "ST=START");
+    }
+    else if (strcmp(arg, "END") == 0)
+    {
+        uint8_t was_active = s_job_session_active;
+        s_job_session_active = 0U;
+        AppRgb_SetJobActive(0U);
+        if (was_active != 0U)
+        {
+            /* 整打印任务全部阶段完成后发出唯一一次 0.5 s 完成提示音 */
+            AppBuzzer_NotifyPrintDone();
+        }
+        Telemetry_RequestUrgent();
+        HostLink_SendAck(seq, "JOB", "ST=END");
+    }
+    else if (strcmp(arg, "ABORT") == 0)
+    {
+        HostLink_ClearJobSession();
+        AppBuzzer_NotifyStop();
+        Telemetry_RequestUrgent();
+        HostLink_SendAck(seq, "JOB", "ST=ABORT");
+    }
+    else
+    {
+        HostLink_SendNak(seq, "JOB", HOST_ERR_BAD_ARG, "EXPECT_START_END_ABORT");
+    }
+}
+
 /* ======================== 命令路由表 ======================== */
 
 static const HostCmdRoute_t s_cmd_routes[] = {
@@ -2245,6 +2294,7 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "MDRV=",       0U, Cmd_MDrv          },
 
     /* 实时打印队列与流控命令 */
+    { "JOB=",          0U, Cmd_Job         },
     { "PRINT_BEGIN=",  0U, Cmd_PrintBegin  },
     { "PRINT_SEG=",    0U, Cmd_PrintSeg    },
     { "PRINT_START=",  0U, Cmd_PrintStart  },
@@ -2279,6 +2329,7 @@ static const HostCmdRoute_t s_cmd_routes[] = {
 static void StopHostMotion(void)
 {
     (void)BspReservedIO_SetLaserDuty(0U);
+    HostLink_ClearJobSession();
     AppRgb_SetEstopActive(1U);
     Motion_ClearAim();
     if (Motion_PrintIsActive() != 0U)
@@ -2294,6 +2345,17 @@ uint8_t HostLink_IsSessionReady(void)
     return s_session_ready;
 }
 
+uint8_t HostLink_IsJobSessionActive(void)
+{
+    return s_job_session_active;
+}
+
+void HostLink_ClearJobSession(void)
+{
+    s_job_session_active = 0U;
+    AppRgb_SetJobActive(0U);
+}
+
 static void ResetSession(void)
 {
     AppOs_LockHostTx();
@@ -2303,6 +2365,7 @@ static void ResetSession(void)
     s_session_ready = 0U;
     s_handling = 0U;
     AppOs_UnlockHostTx();
+    HostLink_ClearJobSession();
     Telemetry_SetEnabled(0U);
 }
 

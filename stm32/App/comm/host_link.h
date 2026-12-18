@@ -28,6 +28,10 @@ void HostLink_ProcessRx(uint32_t now);
 /* 查询当前 USB 主机会话是否已握手就绪（供状态灯自动联动使用）。 */
 uint8_t HostLink_IsSessionReady(void);
 
+/* 查询或清理当前上位机打印任务级会话（用于整任务单次开始/结束蜂鸣与全程作业灯效）。 */
+uint8_t HostLink_IsJobSessionActive(void);
+void    HostLink_ClearJobSession(void);
+
 /* 添加协议版本与 CRC16，整帧非阻塞入队 USB IN。 */
 uint8_t HostLink_SendFrame(const char *payload);
 

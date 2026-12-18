@@ -2,6 +2,8 @@
 """Start the native USB device panel (no HTTP server or BLE)."""
 import argparse
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,6 +13,8 @@ def main(argv=None):
     parser.add_argument("--port", help="explicit STM32 App USB port")
     parser.add_argument("--serial-number", help="bind to this MCU USB serial number")
     parser.add_argument("--windowed", action="store_true", help="1024x600 development window")
+    parser.add_argument("--show-cursor", action="store_true", help="keep mouse cursor visible on touchscreen")
+    parser.add_argument("--no-auto-home", action="store_true", help="disable automatic XYZ homing on first USB connect")
     parser.add_argument("--preview", action="store_true", help="offline UI fixture; no hardware operations")
     parser.add_argument("--screenshots", type=Path, help="with --preview: export all pages, then exit")
     parser.add_argument("--camera", help="camera device node, e.g. /dev/video0")
@@ -38,6 +42,21 @@ def main(argv=None):
             app.setFont(QFont(family, 10))
             break
     app.setApplicationName("MT Laser Device")
+    is_windowed = args.windowed or bool(args.screenshots)
+    hide_cursor = (not is_windowed) and (not args.preview) and (not args.show_cursor)
+    unclutter_proc = None
+    if hide_cursor:
+        # 实机触摸屏全应用级隐藏鼠标指针（覆盖主窗口、按钮、弹窗与软键盘），X11 同步启用 unclutter 双保险
+        app.setOverrideCursor(Qt.BlankCursor)
+        if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and shutil.which("unclutter"):
+            try:
+                unclutter_proc = subprocess.Popen(
+                    ["unclutter", "-idle", "0", "-root"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                unclutter_proc = None
     values = device_settings.load()
     if args.sleep_minutes is not None:
         values["sleep_minutes"] = args.sleep_minutes
@@ -58,7 +77,17 @@ def main(argv=None):
     if not args.preview:
         lock = InstanceLock()
         lock.__enter__()
-    controller = PreviewController() if args.preview else DeviceController(args.serial_number, args.port)
+    boot_marker = None
+    if not args.preview and not args.no_auto_home:
+        rt_dir = os.environ.get("XDG_RUNTIME_DIR")
+        if rt_dir:
+            boot_marker = Path(rt_dir) / "mt-laser-boot-homed.flag"
+    controller = PreviewController() if args.preview else DeviceController(
+        args.serial_number,
+        args.port,
+        auto_home_on_first_connect=not args.no_auto_home,
+        boot_home_marker_path=boot_marker,
+    )
     lan_server = None
     hub = None
     if not args.preview and args.lan_port > 0:
@@ -81,12 +110,16 @@ def main(argv=None):
             print(f"局域网服务启动告警（不影响本地触控面板）：{exc}", file=sys.stderr)
             lan_server = None
     window = MainWindow(controller, PreviewNetworkManager() if args.preview else None,
-                        preview=args.preview, windowed=args.windowed or bool(args.screenshots),
+                        preview=args.preview, windowed=is_windowed,
                         camera=camera, sleep_minutes=values["sleep_minutes"],
                         rgb_sleep_off=values.get("rgb_sleep_off", True),
                         saved_thresholds=values.get("thresholds"),
-                        hub=hub, lan_server=lan_server)
-    window.show()
+                        hub=hub, lan_server=lan_server, hide_cursor=hide_cursor)
+    if is_windowed:
+        window.show()
+    else:
+        # 仅调用一次 showFullScreen，避免后续 show() 在 XFCE/xfwm4 下退出全屏导致顶栏与底栏遮挡
+        window.showFullScreen()
     shutdown = SignalShutdown(app, window)
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
@@ -111,6 +144,12 @@ def main(argv=None):
         controller.close()
         if camera is not None:
             camera.close()
+        if unclutter_proc is not None:
+            try:
+                unclutter_proc.terminate()
+                unclutter_proc.wait(timeout=1.5)
+            except Exception:
+                pass
         if lock:
             lock.__exit__()
 

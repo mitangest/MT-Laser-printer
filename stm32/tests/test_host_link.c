@@ -328,7 +328,7 @@ int main(void) {
     /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
     PrintControl_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1") && strlen(output) < HOST_FRAME_CAPACITY);
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1") && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -575,6 +575,51 @@ int main(void) {
     clear_output(); send_command(76,"PRINT_ABORT");
     assert(strstr(output,"ACK,76,PRINT_ABORT,ST=ABORTED") && !RasterEngine_IsActive());
 
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*(X+Y+D45+D135+G8)/MDRV/SHZ/RLAG/RBL & OTA abort passed");
+    /* 打印任务级会话 JOB=START/END/ABORT：整任务仅开始/结束各响 1 声，中途多对象 ENG_BEGIN/PRINT_START 不重复鸣叫且灯效锁定 JOB */
+    PrintControl_Init();
+    RasterEngine_Init();
+    AppBuzzer_Init();
+    AppRgb_Init();
+    clear_output(); send_command(77,"JOB=BAD");
+    assert(strstr(output,"NAK,77,JOB,3,EXPECT_START_END_ABORT"));
+    clear_output(); send_command(78,"JOB=START");
+    assert(strstr(output,"ACK,78,JOB,ST=START") && HostLink_IsJobSessionActive() == 1U && AppRgb_IsJobActive() == 1U);
+    AppBuzzer_Tick(5000U); assert(AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(5500U); assert(AppBuzzer_IsSounding() == 0U);
+    /* 任务内依次执行光栅 + 矢量两个对象：均不得重复触发蜂鸣器 */
+    clear_output(); send_command(79,"ENG_BEGIN=18,1,60,300,4000,0,0,0");
+    assert(strstr(output,"ACK,79,ENG_BEGIN,JOB=18"));
+    AppBuzzer_Tick(5600U); assert(AppBuzzer_IsSounding() == 0U);
+    RasterEngine_Init();
+    clear_output(); send_command(80,"PRINT_BEGIN=19,1,100");
+    assert(strstr(output,"ACK,80,PRINT_BEGIN,JOB=19"));
+    clear_output(); send_command(81,"PRINT_SEG=19,1,10000,0,0,40000,500,1");
+    assert(strstr(output,"ACK,81,PRINT_SEG,JOB=19"));
+    clear_output(); send_command(82,"PRINT_START=19");
+    assert(strstr(output,"ACK,82,PRINT_START,JOB=19,ST=RUN"));
+    AppBuzzer_Tick(5700U); assert(AppBuzzer_IsSounding() == 0U);
+    {
+        AppRgbSnapshot_t rs;
+        AppRgb_GetSnapshot(&rs);
+        assert(rs.override_state == APP_RGB_OVR_JOB);
+    }
+    PrintControl_Init();
+    /* 整任务结束：JOB=END 触发唯一一次 0.5 s 完成短鸣，并退出 JOB 灯光锁定 */
+    clear_output(); send_command(83,"JOB=END");
+    assert(strstr(output,"ACK,83,JOB,ST=END") && HostLink_IsJobSessionActive() == 0U && AppRgb_IsJobActive() == 0U);
+    AppBuzzer_Tick(6000U); assert(AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(6500U); assert(AppBuzzer_IsSounding() == 0U);
+    /* 重复 JOB=END 不二次鸣叫 */
+    clear_output(); send_command(84,"JOB=END");
+    assert(strstr(output,"ACK,84,JOB,ST=END"));
+    AppBuzzer_Tick(6600U); assert(AppBuzzer_IsSounding() == 0U);
+    /* JOB=ABORT 立即静音并退出作业态 */
+    clear_output(); send_command(85,"JOB=START");
+    AppBuzzer_Tick(7000U); assert(AppBuzzer_IsSounding() == 1U);
+    clear_output(); send_command(86,"JOB=ABORT");
+    assert(strstr(output,"ACK,86,JOB,ST=ABORT") && HostLink_IsJobSessionActive() == 0U && AppRgb_IsJobActive() == 0U);
+    AppBuzzer_Tick(7025U); assert(AppBuzzer_IsSounding() == 0U);
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*/JOB/MDRV/SHZ/RLAG/RBL & OTA abort passed");
     return 0;
 }

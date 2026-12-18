@@ -141,6 +141,10 @@ def build_start_command(root, python, display_env, runtime, options):
     command += [str(python), str(root / "run.py")]
     if options.windowed:
         command.append("--windowed")
+    if getattr(options, "show_cursor", False):
+        command.append("--show-cursor")
+    if getattr(options, "no_auto_home", False):
+        command.append("--no-auto-home")
     if options.preview:
         command.append("--preview")
     if options.serial_number:
@@ -172,6 +176,8 @@ def main(argv=None):
     parser.add_argument("--serial-number")
     parser.add_argument("--port")
     parser.add_argument("--windowed", action="store_true")
+    parser.add_argument("--show-cursor", action="store_true", help="调试时显示鼠标指针")
+    parser.add_argument("--no-auto-home", action="store_true", help="禁用首次上电连接后的自动回零校准")
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--follow", action="store_true", help="logs时持续跟踪")
     args = parser.parse_args(argv)
