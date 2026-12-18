@@ -952,6 +952,55 @@ int main(void)
     assert(g_poll_flags_calls >= 10U);
     assert(tmo_launch_ms > 0U && tmo_done_seg_ms >= tmo_launch_ms + 760U && tmo_done_seg_ms <= tmo_launch_ms + 820U);
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. closed-loop slow-cut shutoff, 1-RPM slow cut, micro-seg corner no-livelock, 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 16. 高速 45° 排线边缘防过烧回归：40 mm/s · 450‰ · 14.14 mm (10,10)，即使双电机到位标志延迟 10 次 0x3A (~200 ms)
+     *     才返回，到达理论终点 (+3 ms) 后激光也必须立即硬灭光（绝不带光空等烧穿边缘），且起止点保底功率严格封顶 <= 90‰ */
+    reset_env();
+    g_xy_delay_inpos_ticks = 10U;
+    PrintJob_t job_hatch45 = { .job_id = 79U, .total_segments = 1U };
+    assert(PrintControl_Begin(&job_hatch45) == PRINT_RESULT_OK);
+    PrintSegment_t h45 = make_seg(79U, 1U, 10000, 10000, 0, 40000U, 450U, 1U);
+    assert(PrintControl_Submit(&h45) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(79U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(79U) == PRINT_RESULT_OK);
+
+    now = 70000U;
+    uint32_t h45_launch_ms = 0U, h45_last_on_ms = 0U, h45_seg_done_ms = 0U;
+    uint16_t h45_start_edge_max_pm = 0U;
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+            if (h45_launch_ms > 0U)
+            {
+                uint32_t el = now - h45_launch_ms;
+                if ((el >= 3U) && (el <= 8U) && (g_laser_permille > h45_start_edge_max_pm))
+                {
+                    h45_start_edge_max_pm = g_laser_permille;
+                }
+                if (g_laser_permille > 0U)
+                {
+                    h45_last_on_ms = now;
+                }
+            }
+        }
+        unsigned prev_calls = g_move_curve_calls;
+        PrintControl_Tick(now);
+        if ((prev_calls == 0U) && (g_move_curve_calls == 1U)) h45_launch_ms = now;
+        PrintControl_GetStatus(&st);
+        if ((st.completed_segment_id == 1U) && (h45_seg_done_ms == 0U)) h45_seg_done_ms = now;
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_laser_permille == 0U);
+    assert(g_poll_flags_calls >= 10U); /* 仍完成闭环到位等待 */
+    /* 起笔静止/低速边缘保底功率严格封顶在 90‰（而非 450‰*45%=203‰） */
+    assert(h45_start_edge_max_pm >= 85U && h45_start_edge_max_pm <= PRINT_ENGRAVE_HOLD_MAX_PERMILLE);
+    /* 到达理论终点后立即关光：激光最后灭光时刻必须早于到位等待结束至少 150 ms（关光等到位，零边缘空烧！） */
+    assert(h45_launch_ms > 0U && h45_last_on_ms > h45_launch_ms + 300U);
+    assert(h45_seg_done_ms >= h45_last_on_ms + 150U);
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. closed-loop slow-cut shutoff, fast 45-deg no-edge-burn, 1-RPM slow cut, micro-seg corner no-livelock, 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }

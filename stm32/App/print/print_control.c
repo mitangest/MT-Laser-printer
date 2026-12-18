@@ -761,16 +761,28 @@ static uint16_t CalcDynamicLaserPwm(uint16_t cmd_permille, float v_cur, float v_
 }
 
 /* 拐角与起止点起辉/收口温和功率：
- * - 高速雕刻 (>15 mm/s)：采用 45% 巡航功率（下限 45‰ 或显式 min_floor），闭合 90° 拐角且防细线过烧发黑；
- * - 慢速切割 (<=15 mm/s)：加减速距离 < 0.15 mm，提高至 75% 巡航功率，确保瓦楞纸板/椴木板拐角完全切透不断连。 */
+ * - 慢速切割 (<=15 mm/s)：加减速距离 < 0.15 mm，采用 75% 巡航功率，确保瓦楞纸板/椴木板拐角完全切透不断连；
+ * - 高速雕刻 (>15 mm/s)：默认 M4 模式 (min_floor==0) 下取 min(45% 巡航功率, 90‰)，
+ *   既保留 200‰ 小字模 90‰ 清晰拐角，又防止 450‰~800‰ 高密 45° 排线在 100 ms ZV 起停斜坡边缘积热烧穿。 */
 static uint16_t CalcCornerHoldPwm(uint16_t cmd_permille, uint16_t min_floor, float cruise_v_mms)
 {
     if (cmd_permille == 0U)
     {
         return 0U;
     }
-    float factor = (cruise_v_mms <= PRINT_SLOW_CUT_V_MMS) ? 0.75f : 0.45f;
-    float hold_f = (float)cmd_permille * factor;
+    float hold_f;
+    if (cruise_v_mms <= PRINT_SLOW_CUT_V_MMS)
+    {
+        hold_f = (float)cmd_permille * 0.75f;
+    }
+    else
+    {
+        hold_f = (float)cmd_permille * 0.45f;
+        if ((min_floor == 0U) && (hold_f > (float)PRINT_ENGRAVE_HOLD_MAX_PERMILLE))
+        {
+            hold_f = (float)PRINT_ENGRAVE_HOLD_MAX_PERMILLE;
+        }
+    }
     if (hold_f < (float)PRINT_DIODE_THRESH_PERMILLE)
     {
         hold_f = (float)PRINT_DIODE_THRESH_PERMILLE;
@@ -1052,7 +1064,9 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
         s_p.isr_elapsed_ms       = 0UL;
         s_p.isr_inpos_elapsed_ms = 0UL;
         s_p.isr_total_ms         = (float)total_ms;
-        s_p.isr_hard_off_ms      = (float)(total_ms + inpos_timeout_ms + hold_ms + 20U);
+        s_p.isr_hard_off_ms      = (actual_v_mms <= PRINT_SLOW_CUT_V_MMS)
+                                       ? (float)(total_ms + inpos_timeout_ms + hold_ms + 20U)
+                                       : (float)(total_ms + hold_ms);
         s_p.isr_total_dist_mm    = rem_mm;
         s_p.isr_cruise_v_mms     = actual_v_mms;
         s_p.isr_t_acc_ms         = t_acc_ms;
@@ -1630,9 +1644,25 @@ void PrintControl_Isr1kHz(void)
     uint8_t  is_slow_cut = (s_p.isr_cruise_v_mms <= PRINT_SLOW_CUT_V_MMS) ? 1U : 0U;
     uint16_t hold_pm     = CalcCornerHoldPwm(s_p.isr_cmd_permille, s_p.isr_min_power, s_p.isr_cruise_v_mms);
 
-    /* 已达理论终点后，严格以双电机真实闭环到位标志 (in_position_flag) 作为关光门控，彻底根治切割提前关光缺口 */
+    /* 已达理论终点后：
+     *   - 高速雕刻 (>15 mm/s)：仅做极短温和收口 (PRINT_LASER_OFF_HOLD_MS = 3 ms) 后立即硬关光，
+     *     绝不因等待 0x3A / PosWindow 闭环到位标志而在 45° 排线边缘静止空烧打孔；
+     *   - 慢速切割 (<=15 mm/s)：严格以双电机真实闭环到位标志 (in_position_flag) 作为关光门控，
+     *     未到位期间维持全额切割功率追尾至角点，彻底根治切割拐角缺口。 */
     if (t >= s_p.isr_total_ms)
     {
+        if (is_slow_cut == 0U)
+        {
+            if ((t - s_p.isr_total_ms) >= (float)PRINT_LASER_OFF_HOLD_MS)
+            {
+                s_p.isr_armed = 0U;
+                HookSetLaserIsr(0U);
+                return;
+            }
+            HookSetLaserIsr(hold_pm);
+            return;
+        }
+
         if ((s_p.isr_inpos_arrived == 0U) && (HookIsXYInPosition() != 0U))
         {
             s_p.isr_inpos_arrived    = 1U;
@@ -1641,38 +1671,20 @@ void PrintControl_Isr1kHz(void)
 
         if (s_p.isr_inpos_arrived != 0U)
         {
-            uint32_t hold_ms = (is_slow_cut != 0U)
-                                   ? (uint32_t)PRINT_SLOW_CUT_OFF_HOLD_MS
-                                   : (uint32_t)PRINT_LASER_OFF_HOLD_MS;
-            if (is_slow_cut != 0U)
+            /* 慢速切割 (<=15 mm/s)：物理确认到位后再以 75% 功率温和收口 10 ms 闭合拐角，随后精确灭光 */
+            uint32_t since_arr = (uint32_t)(s_p.isr_elapsed_ms - s_p.isr_inpos_elapsed_ms);
+            if (since_arr >= (uint32_t)PRINT_SLOW_CUT_OFF_HOLD_MS)
             {
-                /* 慢速切割 (<=15 mm/s)：物理确认到位后再以 75% 功率温和收口 10 ms 闭合拐角，随后精确灭光 */
-                uint32_t since_arr = (uint32_t)(s_p.isr_elapsed_ms - s_p.isr_inpos_elapsed_ms);
-                if (since_arr >= hold_ms)
-                {
-                    s_p.isr_armed = 0U;
-                    HookSetLaserIsr(0U);
-                    return;
-                }
-                HookSetLaserIsr(hold_pm);
+                s_p.isr_armed = 0U;
+                HookSetLaserIsr(0U);
                 return;
             }
-            else
-            {
-                /* 高速雕刻 (>15 mm/s)：若等待 0x3A 期间已在终点以 hold_pm 保持 >= 6 ms，到位即刻灭光防拐角黑点 */
-                if ((t - s_p.isr_total_ms) >= (float)hold_ms)
-                {
-                    s_p.isr_armed = 0U;
-                    HookSetLaserIsr(0U);
-                    return;
-                }
-                HookSetLaserIsr(hold_pm);
-                return;
-            }
+            HookSetLaserIsr(hold_pm);
+            return;
         }
 
-        /* 双电机尚未真正到位：绝不提前关光！慢速切割保持 100% 全额切割功率追尾至角点，高速雕刻维持 hold_pm */
-        HookSetLaserIsr((is_slow_cut != 0U) ? s_p.isr_cmd_permille : hold_pm);
+        /* 慢速切割双电机尚未真正到位：绝不提前关光，保持 100% 全额切割功率追尾至角点 */
+        HookSetLaserIsr(s_p.isr_cmd_permille);
         return;
     }
 
@@ -1911,12 +1923,54 @@ void PrintControl_Tick(uint32_t now_ms)
                                           : (uint32_t)PRINT_LASER_OFF_HOLD_MS);
         uint32_t est_end_ms  = s_p.ss_total_ms + lag_ceil_ms;
 
-        /* 尚未到达理论终点：若宿主机单测未驱动 1 kHz ISR，在 10 ms Tick 同步执行曲线动态 PWM + 起辉托底 */
+        /* 高速雕刻 (>15 mm/s) 或空移段：到达理论终点 (+3 ms 温和收口) 后必须先硬关光，
+         * 再在完全关光状态下周期性轮询 0x3A 等待双电机到位，绝不在 45° 排线边缘带光停留烧穿 */
+        if ((is_slow_cut == 0U) || (is_laser_on == 0U))
+        {
+            uint32_t end_wait_ms = est_end_ms + hold_ms;
+            if (s_p.isr_seen == 0U)
+            {
+                if ((is_laser_on != 0U) && (t_eval > 0.0f) && (elapsed < end_wait_ms))
+                {
+                    uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_actual_v_mms);
+                    HookSetLaser((pm < hold_pm) ? hold_pm : pm);
+                }
+                else
+                {
+                    HookSetLaser(0U);
+                }
+            }
+            if (elapsed >= end_wait_ms)
+            {
+                DisarmIsrAndLaserOff();
+                uint8_t arrived   = HookIsXYInPosition();
+                uint8_t timed_out = (elapsed >= (end_wait_ms + s_p.ss_inpos_timeout_ms)) ? 1U : 0U;
+                if ((arrived != 0U) || (timed_out != 0U))
+                {
+                    s_p.active.done_mm = s_p.active.length_mm;
+                    s_p.cur_x_mm       = s_p.active.end_x_mm;
+                    s_p.cur_y_mm       = s_p.active.end_y_mm;
+                    s_p.cur_v_mms      = 0.0f;
+                    HookSyncPos(s_p.cur_x_mm, s_p.cur_y_mm);
+                    CompleteActiveXYSegment(now_ms, 0U);
+                }
+                else if ((s_p.ss_inpos_polled == 0U) ||
+                         ((uint32_t)(now_ms - s_p.ss_last_poll_ms) >= PRINT_INPOS_POLL_INTERVAL_MS))
+                {
+                    s_p.ss_inpos_polled = 1U;
+                    s_p.ss_last_poll_ms = now_ms;
+                    HookPollXYFlags();
+                }
+            }
+            return;
+        }
+
+        /* 慢速切割 (<=15 mm/s) 尚未到达理论终点：无 ISR 时同步执行动态 PWM */
         if (elapsed < est_end_ms)
         {
             if (s_p.isr_seen == 0U)
             {
-                if ((is_laser_on != 0U) && (t_eval > 0.0f))
+                if (t_eval > 0.0f)
                 {
                     uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_actual_v_mms);
                     HookSetLaser((pm < hold_pm) ? hold_pm : pm);
@@ -1929,17 +1983,17 @@ void PrintControl_Tick(uint32_t now_ms)
             return;
         }
 
-        /* 已达理论终点：严格以双电机闭环到位标志 (in_position_flag) 作为关光与段完成门控 */
+        /* 慢速切割已达理论终点：严格以双电机闭环到位标志 (in_position_flag) 作为关光与段完成门控 */
         if (s_p.ss_arrived_latched == 0U)
         {
             uint8_t arrived   = HookIsXYInPosition();
             uint8_t timed_out = (elapsed >= (est_end_ms + s_p.ss_inpos_timeout_ms)) ? 1U : 0U;
             if ((arrived == 0U) && (timed_out == 0U))
             {
-                /* 双电机仍在向角点运动：绝不提前灭光！每 20 ms 周期性轮询 0x3A，无 ISR 时同步保持尾段功率 */
-                if ((s_p.isr_seen == 0U) && (is_laser_on != 0U))
+                /* 双电机仍在向角点运动：绝不提前灭光！每 20 ms 周期性轮询 0x3A，无 ISR 时同步保持全额切割功率 */
+                if (s_p.isr_seen == 0U)
                 {
-                    HookSetLaser((is_slow_cut != 0U) ? s_p.active.seg.laser_permille : hold_pm);
+                    HookSetLaser(s_p.active.seg.laser_permille);
                 }
                 if ((s_p.ss_inpos_polled == 0U) ||
                     ((uint32_t)(now_ms - s_p.ss_last_poll_ms) >= PRINT_INPOS_POLL_INTERVAL_MS))
@@ -1955,7 +2009,7 @@ void PrintControl_Tick(uint32_t now_ms)
             s_p.ss_arrived_ms      = now_ms;
             s_p.ss_arrived_timeout = timed_out;
 
-            if ((timed_out != 0U) || (is_laser_on == 0U))
+            if (timed_out != 0U)
             {
                 DisarmIsrAndLaserOff();
             }
@@ -1972,9 +2026,9 @@ void PrintControl_Tick(uint32_t now_ms)
             }
         }
 
-        /* 等待拐角/终点温和收口完成（超时、空移、或 1 kHz ISR 已精准灭光时立即结束本段） */
+        /* 等待慢速切割拐角温和收口完成（超时或 1 kHz ISR 已精准灭光时立即结束本段） */
         uint8_t hold_finished = 0U;
-        if ((s_p.ss_arrived_timeout != 0U) || (is_laser_on == 0U) || (hold_ms == 0U))
+        if ((s_p.ss_arrived_timeout != 0U) || (hold_ms == 0U))
         {
             hold_finished = 1U;
         }
@@ -1988,11 +2042,7 @@ void PrintControl_Tick(uint32_t now_ms)
         else
         {
             uint32_t since_arr = (uint32_t)(now_ms - s_p.ss_arrived_ms);
-            if ((is_slow_cut == 0U) && (elapsed >= (est_end_ms + hold_ms)))
-            {
-                hold_finished = 1U;
-            }
-            else if (since_arr >= hold_ms)
+            if (since_arr >= hold_ms)
             {
                 hold_finished = 1U;
             }

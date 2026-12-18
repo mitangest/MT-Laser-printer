@@ -364,8 +364,13 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
     {
         if (abs_dp1 > abs_dp2)
         {
-            rpm2 = (uint16_t)((((float)rpm * (float)abs_dp2) / (float)abs_dp1) + 0.5f);
+            float rpm2_f = ((float)rpm * (float)abs_dp2) / (float)abs_dp1;
+            /* 极低从轴转速 (<6 RPM，常见于 45°/135° 斜线叠加微小 skew_xy 补偿时约 1.1~1.5 RPM)：
+             * 向下四舍五入为 1 RPM 会使从轴耗时暴涨近 50%、在主轴已停稳于图案边缘后仍独自蠕动拖延关光；
+             * 改为 ceilf 向上取整确保从轴不晚于主轴完成，彻底消除 45° 边缘停顿烧穿。 */
+            rpm2 = (rpm2_f < 6.0f) ? (uint16_t)ceilf(rpm2_f) : (uint16_t)(rpm2_f + 0.5f);
             if (rpm2 == 0U) rpm2 = 1U;
+            if (rpm2 > rpm) rpm2 = rpm;
             if (acc > 0U)
             {
                 /* 同步从电机加速斜率使 (256-acc2)*rpm2 == (256-acc1)*rpm1，保证任意斜角直线在加减速段不弯弧 */
@@ -378,8 +383,10 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
         }
         else if (abs_dp2 > abs_dp1)
         {
-            rpm1 = (uint16_t)((((float)rpm * (float)abs_dp1) / (float)abs_dp2) + 0.5f);
+            float rpm1_f = ((float)rpm * (float)abs_dp1) / (float)abs_dp2;
+            rpm1 = (rpm1_f < 6.0f) ? (uint16_t)ceilf(rpm1_f) : (uint16_t)(rpm1_f + 0.5f);
             if (rpm1 == 0U) rpm1 = 1U;
+            if (rpm1 > rpm) rpm1 = rpm;
             if (acc > 0U)
             {
                 float delta1 = ((float)(256U - (uint32_t)acc) * (float)rpm2) / (float)rpm1;

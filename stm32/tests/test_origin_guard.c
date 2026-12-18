@@ -963,6 +963,18 @@ int main(void)
         assert(fabsf(RasterEngine_GetShaperFreqHz() - 14.0f) < 0.01f);
         assert(fabsf(PrintControl_GetPhaseLagMs() - 8.5f) < 0.01f);
         assert(fabsf(RasterEngine_GetPhaseLagMs() - 8.5f) < 0.01f);
+
+        /* 14e. 45° 斜线叠加 skew_xy=0.034 时，从轴极低转速 (<6 RPM) 向上取整绝不退化为 1 RPM 拖尾拉长总耗时 */
+        CoreXYKin_SetSkewXY(0.034f);
+        CoreXYKin_SetSkewBypass(0U);
+        CoreXYKin_SyncZeroAnchorHere();
+        CoreXYKinState_t *ks = CoreXYKin_GetStateMut();
+        float x0 = ks->cur_x_mm, y0 = ks->cur_y_mm;
+        assert(CoreXYKin_MoveToAbsTargetMM(x0 + 10.0f, y0 + 10.0f, 85U, 232U, 1U) == HAL_OK);
+        uint32_t diag_ms = CoreXYKin_GetLastCurveMoveMs();
+        /* 主轴 20.34 mm @ 85 RPM, acc=232 耗时约 461 ms；旧 round->1 RPM 会暴涨至 ~525 ms，新 ceil->2 RPM 严格 < 480 ms */
+        assert(diag_ms >= 440U && diag_ms <= 480U);
+        CoreXYKin_SetSkewXY(0.0f);
     }
 
     puts("origin_guard: XYZ homing, skew compensation, Emm42 PID/MDRV/SHZ, smooth 0xFD, AIM/Z_GOTO/PRINT/OVER_TEMP guards passed");

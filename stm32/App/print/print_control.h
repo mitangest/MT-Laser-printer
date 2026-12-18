@@ -30,7 +30,8 @@ extern "C" {
 #define PRINT_DIODE_THRESH_PERMILLE 45U       /* 40W 蓝光二极管起辉死区线性化偏置 (4.5%，借鉴 FluidNC speed_map) */
 #define PRINT_UART_ALIGN_MS         2U        /* 默认 0xFD 串口发射+Emm42 起转响应对齐延时 (ms，可通过 RLAG 实时覆盖) */
 #define PRINT_LASER_ON_DWELL_MS       4U        /* 矢量起笔/出角激光起辉预热等待 (ms，防止电光延迟导致起笔虚断) */
-#define PRINT_LASER_OFF_HOLD_MS       6U        /* 高速雕刻 (>15 mm/s) 终点/拐角收口保持等待 (ms，闭合 90° 拐角且不烧黑点) */
+#define PRINT_LASER_OFF_HOLD_MS       3U        /* 高速雕刻 (>15 mm/s) 终点极短温和收口等待 (ms，闭合细字拐角且绝不烧穿排线边缘) */
+#define PRINT_ENGRAVE_HOLD_MAX_PERMILLE 90U     /* 高速雕刻默认 M4 模式下起止点托底功率上限 (90‰，防高功率密排线边缘积热烧穿) */
 #define PRINT_SLOW_CUT_OFF_HOLD_MS    10U       /* 慢速切割 (<=15 mm/s) 确认到位后拐角收口保持等待 (ms，确保拐角完全切透) */
 #define PRINT_SLOW_CUT_V_MMS          15.0f     /* 慢速切割判定速度阈值 (mm/s) */
 #define PRINT_INPOS_WAIT_MAX_MS       250U      /* 闭环到位标志 in_position_flag 基础等待上限 (ms) */
