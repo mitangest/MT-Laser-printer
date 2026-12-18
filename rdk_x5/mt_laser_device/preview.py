@@ -495,12 +495,15 @@ def create_preview_hub(controller, camera=None):
 
 class PreviewNetworkManager:
     def scan(self, rescan=False):
-        return [Network("wlan0", "AA:BB:CC:DD:EE:01", "Workshop", 92, "WPA2", True),
-                Network("wlan0", "AA:BB:CC:DD:EE:02", "MT-Lab", 76, "WPA2", False),
+        return [Network("wlan0", "AA:BB:CC:DD:EE:01", "Workshop", 92, "WPA2", True, saved=True, saved_profile="Workshop"),
+                Network("wlan0", "AA:BB:CC:DD:EE:02", "MT-Lab", 76, "WPA2", False, saved=True, saved_profile="MT-Lab"),
                 Network("wlan0", "AA:BB:CC:DD:EE:03", "Guest Network", 48, "--", False)], [
                     {"interface": "wlan0", "state": "100 (connected)", "connection": "Workshop", "ip": "192.168.1.108/24"}]
 
-    def connect(self, network, password=""):
+    def connect(self, network, password="", save_password=True):
+        raise RuntimeError("预览模式不修改网络")
+
+    def forget(self, network):
         raise RuntimeError("预览模式不修改网络")
 
     def disconnect(self, interface):

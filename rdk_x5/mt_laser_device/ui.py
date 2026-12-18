@@ -38,10 +38,10 @@ QMainWindow, #shell { background: #edf2f3; }
 #sidebar QPushButton:hover { background: #21434c; }
 #sidebar QPushButton#estop {
     background: #c53030; color: #ffffff;
-    border: 2px solid #f56565; border-radius: 12px;
-    font-size: 20px; font-weight: 800;
+    border: 3px solid #f87171; border-radius: 16px;
+    font-size: 28px; font-weight: 800;
     text-align: center; padding: 0px;
-    min-height: 70px; max-height: 76px;
+    min-height: 120px; max-height: 128px;
 }
 #sidebar QPushButton#estop:hover { background: #dc2626; }
 #sidebar QPushButton#estop:pressed { background: #991b1b; }
@@ -1534,24 +1534,24 @@ class MainWindow(QMainWindow):
         side.setFixedWidth(148)
         self.sidebar = side
         nav = QVBoxLayout(side)
-        nav.setContentsMargins(14, 18, 14, 14)
-        nav.setSpacing(9)
+        nav.setContentsMargins(10, 16, 10, 12)
+        nav.setSpacing(8)
         nav.addWidget(label("MT LASER", "brand"))
         nav.addWidget(label("设备控制终端", "brandSub"))
-        nav.addSpacing(12)
+        nav.addSpacing(8)
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         for i, title in enumerate(PAGE_TITLES):
             b = button(title, lambda checked=False, page=i: self.change_page(page))
-            b.setMinimumHeight(55)
+            b.setMinimumHeight(54)
             b.setCheckable(True)
             self.nav_group.addButton(b, i)
             nav.addWidget(b)
         self.nav_group.button(0).setChecked(True)
         nav.addStretch()
-        # 急停按钮固定放置于左侧深色导航栏底部，任意页面随时触达
+        # 大尺寸急停拍键固定放置于左侧深色导航栏底部，任意页面一拍即停
         self.estop_button = button("急停", self.emergency, "estop")
-        self.estop_button.setFixedHeight(72)
+        self.estop_button.setFixedHeight(124)
         nav.addWidget(self.estop_button)
         outer.addWidget(side)
         content = QVBoxLayout()
@@ -1972,11 +1972,23 @@ class MainWindow(QMainWindow):
         items.addWidget(self.network_name)
         items.addWidget(self.network_detail)
         items.addStretch()
+        self.wifi_save_chk = QCheckBox("保存密码并下次自动连接")
+        self.wifi_save_chk.setChecked(True)
+        self.wifi_save_chk.setStyleSheet(
+            "QCheckBox { font-size: 14px; font-weight: 600; spacing: 8px; } "
+            "QCheckBox::indicator { width: 20px; height: 20px; }"
+        )
+        items.addWidget(self.wifi_save_chk)
         self.connect_button = button("连接网络", self.connect_wifi, "primary")
         self.disconnect_button = button("断开此网络", self.disconnect_wifi)
+        self.forget_button = button("忘记此网络", self.forget_wifi)
         items.addWidget(self.connect_button)
-        items.addWidget(self.disconnect_button)
-        items.addWidget(label("新连接仅本次生效，不保存密码。\n不会更改设备的 USB 控制连接。", "muted", True))
+        sub_ops = QHBoxLayout()
+        sub_ops.setSpacing(8)
+        sub_ops.addWidget(self.disconnect_button, 1)
+        sub_ops.addWidget(self.forget_button, 1)
+        items.addLayout(sub_ops)
+        items.addWidget(label("勾选保存密码后，设备下次开机将自动重连。\n不会更改设备的 USB 控制连接。", "muted", True))
         body.addWidget(details, 2)
         outer.addLayout(body, 1)
         self.wifi_message = label("支持开放网络与 WPA 个人网络", "muted", True)
@@ -2544,10 +2556,14 @@ class MainWindow(QMainWindow):
         if 0 <= index < len(self.networks):
             network = self.networks[index]
             self.network_name.setText(network.ssid)
-            self.network_detail.setText(f"{'已连接' if network.active else '可连接'} · 信号 {network.signal}%\n{network.security or '开放网络'} · {network.interface}")
+            saved_tag = "已保存（自动连接）" if network.saved else "未保存"
+            self.network_detail.setText(
+                f"{'已连接' if network.active else '可连接'} · 信号 {network.signal}% · {saved_tag}\n"
+                f"{network.security or '开放网络'} · {network.interface}"
+            )
         else:
             self.network_name.setText("选择 Wi-Fi 网络")
-            self.network_detail.setText("选择后可连接或断开该网络。")
+            self.network_detail.setText("选择后可连接、断开或忘记该网络。")
 
     def connect_wifi(self):
         row = self.network_list.currentRow()
@@ -2555,7 +2571,13 @@ class MainWindow(QMainWindow):
             return
         self.release_hold()
         network = self.networks[row]
+        save_pwd = bool(self.wifi_save_chk.isChecked())
         password = ""
+        if network.saved:
+            self.wifi_action = "connect"
+            self.wifi_future = self.worker.submit(self.wifi.connect, network, "", save_pwd)
+            self.wifi_message.setText("正在使用已保存密码连接，请稍候…")
+            return
         if network.security not in ("", "--"):
             keyboard = Keyboard("", False, True, self)
             if keyboard.exec() != QDialog.Accepted:
@@ -2568,9 +2590,19 @@ class MainWindow(QMainWindow):
         elif not self.confirm("连接开放网络", f"连接 {network.ssid}？此网络没有 Wi-Fi 密码保护。"):
             return
         self.wifi_action = "connect"
-        self.wifi_future = self.worker.submit(self.wifi.connect, network, password)
+        self.wifi_future = self.worker.submit(self.wifi.connect, network, password, save_pwd)
         password = ""
-        self.wifi_message.setText("正在连接，请稍候…")
+        self.wifi_message.setText("正在连接并保存密码，请稍候…" if save_pwd else "正在临时连接，请稍候…")
+
+    def forget_wifi(self):
+        row = self.network_list.currentRow()
+        if self.wifi_future or not 0 <= row < len(self.networks):
+            return
+        network = self.networks[row]
+        if network.saved and self.confirm("忘记 Wi-Fi", f"删除已保存的 {network.ssid} 密码并取消下次自动连接？"):
+            self.wifi_action = "forget"
+            self.wifi_future = self.worker.submit(self.wifi.forget, network)
+            self.wifi_message.setText("正在删除已保存网络配置…")
 
     def disconnect_wifi(self):
         row = self.network_list.currentRow()
@@ -2593,14 +2625,17 @@ class MainWindow(QMainWindow):
                     self.networks, self.network_status = result
                     self.network_list.clear()
                     for network in self.networks:
-                        item = QListWidgetItem(f"{network.ssid}    {'已连接' if network.active else str(network.signal) + '%'}    {network.security or '开放'}")
+                        st_txt = "已连接" if network.active else f"{network.signal}%"
+                        if network.saved:
+                            st_txt += " · 已保存"
+                        item = QListWidgetItem(f"{network.ssid}    {st_txt}    {network.security or '开放'}")
                         item.setData(Qt.UserRole, network.bssid)
                         self.network_list.addItem(item)
                         if network.bssid == identity:
                             self.network_list.setCurrentItem(item)
                     summary = "  /  ".join(f"{s['interface']}  {s['connection']}  ·  {s['ip']}" for s in self.network_status)
                     self.wifi_summary.setText(summary or "尚未连接")
-                    self.wifi_message.setText(f"发现 {len(self.networks)} 个接入点 · 新连接不保存密码")
+                    self.wifi_message.setText(f"发现 {len(self.networks)} 个接入点 · 支持保存密码与开机自动连接")
                     if self.networks and self.network_list.currentRow() < 0:
                         self.network_list.setCurrentRow(0)
                 else:
@@ -2618,6 +2653,8 @@ class MainWindow(QMainWindow):
         self.scan_button.setEnabled(self.wifi_future is None)
         self.connect_button.setEnabled(self.wifi_future is None and network is not None and not network.active)
         self.disconnect_button.setEnabled(self.wifi_future is None and network is not None and network.active)
+        if hasattr(self, "forget_button"):
+            self.forget_button.setEnabled(self.wifi_future is None and network is not None and network.saved)
         visible = self.pages.currentIndex() == 3 and self.tabs.currentIndex() == 0
         if visible and time.monotonic() >= self.next_wifi_refresh:
             self.next_wifi_refresh = time.monotonic() + 15

@@ -94,14 +94,18 @@ class UiTests(unittest.TestCase):
         self.assertNotIn("激光", self.window.badge.text())
 
     def test_sidebar_estop_stable_job_pills_and_cursor_hiding(self):
-        # 1. 急停按钮固定在左侧深色导航栏底部，位于全部导航按钮下方且高度充足
+        # 1. 大号急停按钮固定在左侧深色导航栏底部，位于全部导航按钮下方且高度 >= 120 px
         estop = self.window.estop_button
         self.assertIs(estop.parentWidget(), self.window.sidebar)
         self.assertEqual(estop.text(), "急停")
-        self.assertGreaterEqual(estop.height(), 68)
+        self.assertGreaterEqual(estop.height(), 120)
+        self.assertGreaterEqual(estop.width(), 120)
         last_nav = self.window.nav_group.button(3)
         self.assertGreater(estop.geometry().top(), last_nav.geometry().bottom())
         self.assertTrue(self.window.sidebar.rect().contains(estop.geometry()))
+        # Wi-Fi 面板默认勾选保存密码并自动连接，含忘记网络按钮
+        self.assertTrue(self.window.wifi_save_chk.isChecked())
+        self.assertTrue(hasattr(self.window, "forget_button"))
 
         # 2. 打印作业中即使激光瞬时开关跳变，灯光胶囊与设备状态胶囊始终保持稳定「作业状态 / 设备作业中」
         self.controller.job_session_start()
