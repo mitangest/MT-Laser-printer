@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import math
 import os
@@ -364,6 +365,92 @@ class CloudWebServer:
         self._ws_clients: set[tuple[web.WebSocketResponse, dict[str, Any]]] = set()
         self._http_client: ClientSession | None = None
 
+        # RDK X5 主动反向接入桥接状态（出站 WSS 遥测 + 双向 RPC + 按需 MJPEG 帧推送）
+        self._bridge_ws: web.WebSocketResponse | None = None
+        self._bridge_meta: dict[str, Any] = {}
+        self._bridge_status: dict[str, Any] | None = None
+        self._bridge_last_seen: float = 0.0
+        self._bridge_rpcs: dict[str, asyncio.Future] = {}
+        self._camera_viewers: dict[str, str] = {}
+        self._camera_frames: dict[str, tuple[bytes, int, float]] = {}
+        self._camera_seq: int = 0
+        self._camera_event: asyncio.Event | None = None
+        self._camera_idle_task: asyncio.Task | None = None
+        self._ensure_bridge_token()
+
+    def _ensure_bridge_token(self) -> str:
+        tok = self.db.get_kv("bridge_token")
+        if not isinstance(tok, str) or len(tok) < 16:
+            tok = secrets.token_urlsafe(32)
+            self.db.set_kv("bridge_token", tok)
+        return tok
+
+    def _get_bridge_token(self) -> str:
+        return self._ensure_bridge_token()
+
+    def _bridge_is_online(self) -> bool:
+        return (
+            self._bridge_ws is not None
+            and not self._bridge_ws.closed
+            and (time.monotonic() - self._bridge_last_seen) < 15.0
+        )
+
+    def _bridge_summary(self) -> dict[str, Any]:
+        online = self._bridge_is_online()
+        ago = round(max(0.0, time.monotonic() - self._bridge_last_seen), 1) if self._bridge_last_seen else None
+        return {
+            "online": online,
+            "device_id": self._bridge_meta.get("device_id", ""),
+            "lan_ip": self._bridge_meta.get("lan_ip", ""),
+            "lan_port": self._bridge_meta.get("lan_port", 8090),
+            "connected_at": self._bridge_meta.get("connected_at"),
+            "last_seen_ago_s": ago,
+            "camera_viewers": len(self._camera_viewers),
+        }
+
+    async def _send_camera_demand(self) -> None:
+        ws = self._bridge_ws
+        if ws is None or ws.closed:
+            return
+        active = len(self._camera_viewers) > 0
+        mode = "hd" if any(m == "hd" for m in self._camera_viewers.values()) else "live"
+        try:
+            await ws.send_json({"type": "camera_demand", "active": active, "mode": mode})
+        except Exception:
+            pass
+
+    async def _schedule_camera_demand_update(self) -> None:
+        if self._camera_idle_task is not None and not self._camera_idle_task.done():
+            self._camera_idle_task.cancel()
+            self._camera_idle_task = None
+        if len(self._camera_viewers) > 0:
+            await self._send_camera_demand()
+        else:
+            async def _delayed_off():
+                await asyncio.sleep(3.0)
+                if len(self._camera_viewers) == 0:
+                    await self._send_camera_demand()
+            self._camera_idle_task = asyncio.create_task(_delayed_off())
+
+    async def _bridge_rpc(self, method: str, payload: dict[str, Any], timeout_s: float = 15.0) -> dict[str, Any] | None:
+        ws = self._bridge_ws
+        if not self._bridge_is_online() or ws is None:
+            return None
+        req_id = secrets.token_hex(8)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._bridge_rpcs[req_id] = fut
+        try:
+            await ws.send_json({"type": "rpc", "id": req_id, "method": method, "payload": payload})
+            res = await asyncio.wait_for(fut, timeout=timeout_s)
+            return res if isinstance(res, dict) else {"ok": True, "data": res}
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": f"RDK 桥接指令超时 ({method})", "_status": 504}
+        except Exception as exc:
+            return {"ok": False, "error": f"RDK 桥接通信异常：{exc}", "_status": 502}
+        finally:
+            self._bridge_rpcs.pop(req_id, None)
+
     def _get_upstream_cfg(self) -> dict[str, str]:
         saved = self.db.get_kv("upstream_rdk") or {}
         return {
@@ -428,9 +515,11 @@ class CloudWebServer:
     def _sanitize_status_for_user(self, st: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
         out = json.loads(json.dumps(st))
         up = self._get_upstream_cfg()
+        bridge_on = self._bridge_is_online()
         out["pending_orders"] = self.db.count_pending_orders() if user["role"] == "admin" else 0
         out["role"] = user["role"]
-        out["camera_configured"] = bool(up["camera_url"] or up["base_url"])
+        out["bridge_online"] = bridge_on
+        out["camera_configured"] = bridge_on or bool(up["camera_url"] or up["base_url"])
         return out
 
     # ==================== 页面路由（带服务端角色门禁） ====================
@@ -530,6 +619,12 @@ class CloudWebServer:
     # ==================== 设备状态与摄像头（所有登录用户只读可见） ====================
 
     async def _fetch_live_status(self) -> dict[str, Any]:
+        if self._bridge_is_online() and isinstance(self._bridge_status, dict):
+            snap = json.loads(json.dumps(self._bridge_status))
+            snap["source"] = "rdk_bridge"
+            if self._bridge_meta.get("device_id"):
+                snap.setdefault("device_id", self._bridge_meta["device_id"])
+            return snap
         up = await self._upstream_json("GET", "/api/v1/device/status", timeout_s=2.5)
         if isinstance(up, dict) and "device" in up:
             up["source"] = "rdk_upstream"
@@ -559,12 +654,61 @@ class CloudWebServer:
 
     async def handle_camera_stream(self, request: web.Request) -> web.StreamResponse:
         self._require_user(request)
+        mode = request.query.get("mode", "live").lower()
+        if mode not in ("live", "hd"):
+            mode = "live"
+
+        # 优先使用 RDK 主动桥接实时推送的按需视频流
+        if self._bridge_is_online():
+            viewer_id = secrets.token_hex(6)
+            self._camera_viewers[viewer_id] = mode
+            await self._schedule_camera_demand_update()
+            resp = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "multipart/x-mixed-replace; boundary=frame",
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+            await resp.prepare(request)
+            last_seq = -1
+            try:
+                while self._bridge_is_online():
+                    frame_info = self._camera_frames.get(mode) or self._camera_frames.get("live")
+                    if frame_info is not None:
+                        jpeg, seq, _ts = frame_info
+                        if seq != last_seq and jpeg:
+                            last_seq = seq
+                            chunk = (
+                                b"--frame\r\n"
+                                b"Content-Type: image/jpeg\r\n"
+                                + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                                + jpeg
+                                + b"\r\n"
+                            )
+                            await resp.write(chunk)
+                    ev = self._camera_event
+                    if ev is not None:
+                        ev.clear()
+                        try:
+                            await asyncio.wait_for(ev.wait(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(0.15)
+            except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
+                pass
+            finally:
+                self._camera_viewers.pop(viewer_id, None)
+                await self._schedule_camera_demand_update()
+            return resp
+
         up = self._get_upstream_cfg()
         target = up["camera_url"] or (f"{up['base_url']}/api/v1/camera/stream" if up["base_url"] else "")
         if not target or self._http_client is None:
             return web.json_response({"ok": False, "error": "上游实机摄像头未接入"}, status=503)
 
-        mode = request.query.get("mode", "live")
         sep = "&" if "?" in target else "?"
         url = f"{target}{sep}mode={mode}"
         headers = {"Authorization": f"Bearer {up['token']}"} if up["token"] else {}
@@ -589,6 +733,22 @@ class CloudWebServer:
 
     async def handle_camera_snapshot(self, request: web.Request) -> web.StreamResponse:
         self._require_user(request)
+        if self._bridge_is_online():
+            now = time.monotonic()
+            for key in ("hd", "live"):
+                fi = self._camera_frames.get(key)
+                if fi is not None and (now - fi[2]) < 2.0 and fi[0]:
+                    return web.Response(body=fi[0], content_type="image/jpeg")
+            res = await self._bridge_rpc("camera_snapshot", {}, timeout_s=6.0)
+            payload = (res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else res) or {}
+            if isinstance(res, dict) and res.get("ok") and payload.get("jpeg_b64"):
+                try:
+                    raw = base64.b64decode(payload["jpeg_b64"])
+                    return web.Response(body=raw, content_type="image/jpeg")
+                except Exception:
+                    pass
+            return web.json_response({"ok": False, "error": (res or {}).get("error") or "实机摄像头画面未就绪"}, status=503)
+
         up = self._get_upstream_cfg()
         if not up["base_url"] or self._http_client is None:
             return web.json_response({"ok": False, "error": "上游实机摄像头未接入"}, status=503)
@@ -605,6 +765,92 @@ class CloudWebServer:
                 return web.Response(body=raw, content_type="image/jpeg")
         except Exception:
             return web.json_response({"ok": False, "error": "抓拍超时"}, status=503)
+
+    # ==================== RDK X5 主动反向桥接 WSS 通道 ====================
+
+    async def handle_bridge_ws(self, request: web.Request) -> web.StreamResponse:
+        tok = None
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            tok = auth[7:].strip()
+        if not tok:
+            tok = request.query.get("token", "").strip()
+        expected = self._get_bridge_token()
+        if not tok or not secrets.compare_digest(tok, expected):
+            return web.json_response({"ok": False, "error": "设备桥接令牌无效"}, status=401)
+
+        ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=MAX_UPLOAD_BYTES)
+        await ws.prepare(request)
+
+        # 若已有旧连接，先平滑关闭再接管
+        old_ws = self._bridge_ws
+        self._bridge_ws = ws
+        self._bridge_last_seen = time.monotonic()
+        self._bridge_meta = {
+            "device_id": request.query.get("device_id", "rdk-x5"),
+            "lan_ip": request.headers.get("CF-Connecting-IP") or request.remote or "",
+            "lan_port": 8090,
+            "connected_at": time.time(),
+        }
+        if old_ws is not None and not old_ws.closed and old_ws is not ws:
+            try:
+                await old_ws.close()
+            except Exception:
+                pass
+        self.db.append_log("INFO", "rdk-bridge", f"RDK 实机已主动接入云端 ({self._bridge_meta['device_id']})")
+        await self._send_camera_demand()
+
+        try:
+            async for msg in ws:
+                self._bridge_last_seen = time.monotonic()
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        pkt = json.loads(msg.data)
+                    except ValueError:
+                        continue
+                    ptype = pkt.get("type")
+                    if ptype == "hello":
+                        self._bridge_meta.update(
+                            {
+                                "device_id": str(pkt.get("device_id") or self._bridge_meta.get("device_id") or "rdk-x5"),
+                                "lan_ip": str(pkt.get("lan_ip") or self._bridge_meta.get("lan_ip") or ""),
+                                "lan_port": int(pkt.get("lan_port") or 8090),
+                            }
+                        )
+                        await ws.send_json(
+                            {
+                                "type": "welcome",
+                                "ok": True,
+                                "camera_demand": len(self._camera_viewers) > 0,
+                                "camera_mode": "hd" if any(m == "hd" for m in self._camera_viewers.values()) else "live",
+                            }
+                        )
+                    elif ptype == "status" and isinstance(pkt.get("data"), dict):
+                        self._bridge_status = pkt["data"]
+                    elif ptype == "rpc_resp":
+                        rid = str(pkt.get("id") or "")
+                        fut = self._bridge_rpcs.get(rid)
+                        if fut is not None and not fut.done():
+                            fut.set_result(pkt)
+                    elif ptype == "ping":
+                        await ws.send_json({"type": "pong", "ts": time.time()})
+                elif msg.type == WSMsgType.BINARY and len(msg.data) > 1:
+                    mode_byte = msg.data[0]
+                    mode = "hd" if mode_byte == 1 else "live"
+                    jpeg = bytes(msg.data[1:])
+                    self._camera_seq += 1
+                    self._camera_frames[mode] = (jpeg, self._camera_seq, time.monotonic())
+                    if self._camera_event is not None:
+                        self._camera_event.set()
+        finally:
+            if self._bridge_ws is ws:
+                self._bridge_ws = None
+                self._bridge_status = None
+                for rid, fut in list(self._bridge_rpcs.items()):
+                    if not fut.done():
+                        fut.set_result({"ok": False, "error": "RDK 桥接连接已断开", "_status": 503})
+                self.db.append_log("WARN", "rdk-bridge", "RDK 实机桥接连接已断开")
+        return ws
 
     # ==================== 打印订单与管理员审核 ====================
 
@@ -700,22 +946,43 @@ class CloudWebServer:
         proj = order.get("project") or {}
         summary = proj.get("summary") or {}
         job_name = f"[{order['username']}] {order['title']}"
-        up_res = await self._upstream_json(
-            "POST",
-            "/api/v1/jobs",
-            {**proj, "name": job_name, "auto_start": auto_start},
-            timeout_s=5.0,
-        )
-        if up_res is not None and up_res.get("ok"):
-            job_res = up_res
-        else:
-            job_res = self.vdev.enqueue_job(
-                name=job_name,
-                raster_rows=int(summary.get("rasterCount", 0) or 0),
-                vector_segs=int(summary.get("vectorCount", 0) or 0),
-                auto_start=auto_start,
-                order_id=oid,
+        if self._bridge_is_online():
+            rpc_res = await self._bridge_rpc(
+                "job_submit_project",
+                {
+                    "name": job_name,
+                    "project": proj,
+                    "material": order["material"],
+                    "thickness_mm": order["thickness_mm"],
+                    "z_mode": order["z_mode"],
+                    "auto_start": auto_start,
+                },
+                timeout_s=25.0,
             )
+            if not rpc_res or not rpc_res.get("ok"):
+                return web.json_response(
+                    {"ok": False, "error": (rpc_res or {}).get("error") or "RDK 实机入队失败"},
+                    status=int((rpc_res or {}).get("_status", 422)),
+                )
+            job_res = rpc_res.get("data") or {"ok": True, "job_id": "", "auto_started": auto_start}
+            job_res.setdefault("auto_started", auto_start)
+        else:
+            up_res = await self._upstream_json(
+                "POST",
+                "/api/v1/jobs",
+                {**proj, "name": job_name, "auto_start": auto_start},
+                timeout_s=5.0,
+            )
+            if up_res is not None and up_res.get("ok"):
+                job_res = up_res
+            else:
+                job_res = self.vdev.enqueue_job(
+                    name=job_name,
+                    raster_rows=int(summary.get("rasterCount", 0) or 0),
+                    vector_segs=int(summary.get("vectorCount", 0) or 0),
+                    auto_start=auto_start,
+                    order_id=oid,
+                )
         new_status = "printing" if job_res.get("auto_started") else "approved"
         updated = self.db.update_order_status(
             oid,
@@ -764,27 +1031,38 @@ class CloudWebServer:
 
     # ==================== 管理员专属设备控制与配置接口（普通用户一律 403） ====================
 
+    async def _dispatch_admin_rpc(self, method: str, payload: dict[str, Any], up_method: str, up_path: str, fallback_fn):
+        if self._bridge_is_online():
+            rpc_res = await self._bridge_rpc(method, payload)
+            if rpc_res is None:
+                return web.json_response({"ok": False, "error": "RDK 桥接已断开"}, status=503)
+            if not rpc_res.get("ok"):
+                return web.json_response({"ok": False, "error": rpc_res.get("error", "RDK 执行失败")}, status=int(rpc_res.get("_status", 400)))
+            return web.json_response(rpc_res.get("data") or {"ok": True})
+        up = await self._upstream_json(up_method, up_path, payload)
+        res = up if up is not None else fallback_fn()
+        return web.json_response(res)
+
     async def handle_jog(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
         action = str(body.get("action") or "")
-        up = await self._upstream_json("POST", "/api/v1/control/jog", body)
-        res = up if up is not None else self.vdev.jog(action, body)
         lv = "ERROR" if action == "estop" else "INFO"
         self.db.append_log(lv, admin["username"], f"设备控制：{action}")
-        return web.json_response(res)
+        return await self._dispatch_admin_rpc("jog", body, "POST", "/api/v1/control/jog", lambda: self.vdev.jog(action, body))
 
     async def handle_cal_height(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
         action = str(body.get("action") or "")
-        up = await self._upstream_json("POST", "/api/v1/calibration/height", body)
-        res = up if up is not None else self.vdev.cal_height(action, body)
         self.db.append_log("INFO", admin["username"], f"定料高标定：{action}")
-        return web.json_response(res)
+        return await self._dispatch_admin_rpc("cal_height", body, "POST", "/api/v1/calibration/height", lambda: self.vdev.cal_height(action, body))
 
     async def handle_cal_region_get(self, request: web.Request) -> web.Response:
         self._require_user(request)
+        if self._bridge_is_online() and isinstance(self._bridge_status, dict):
+            cal = self._bridge_status.get("calibration") or {}
+            return web.json_response({"ok": True, "region": cal.get("region") or {"enabled": False, "polygon": None}})
         up = await self._upstream_json("GET", "/api/v1/calibration/region")
         if up is not None:
             return web.json_response(up)
@@ -795,45 +1073,80 @@ class CloudWebServer:
     async def handle_cal_region_put(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
-        up = await self._upstream_json("PUT", "/api/v1/calibration/region", body)
-        res = up if up is not None else self.vdev.set_region(body.get("points"))
         self.db.append_log("INFO", admin["username"], "更新打印板安全围栏范围")
-        return web.json_response(res)
+        return await self._dispatch_admin_rpc(
+            "cal_region_put", body, "PUT", "/api/v1/calibration/region", lambda: self.vdev.set_region(body.get("points"))
+        )
 
     async def handle_cal_region_post(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
         action = str(body.get("action") or "")
-        up = await self._upstream_json("POST", "/api/v1/calibration/region", body)
-        if up is not None:
-            res = up
-        elif action == "clear_region":
-            res = self.vdev.set_region(None)
-        else:
-            res = {"ok": True}
         self.db.append_log("INFO", admin["username"], f"围栏操作：{action}")
-        return web.json_response(res)
+        return await self._dispatch_admin_rpc(
+            "cal_region_post",
+            body,
+            "POST",
+            "/api/v1/calibration/region",
+            lambda: self.vdev.set_region(None) if action == "clear_region" else {"ok": True},
+        )
 
     async def handle_jobs_post(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         auto_start = request.query.get("auto_start", "false").lower() == "true"
+        tl_en = request.query.get("timelapse_enabled", "false").lower() == "true"
+        tl_iv = int(request.query.get("timelapse_interval_s", "5") or 5)
         ctype = request.content_type or ""
         if "json" in ctype:
             body = await request.json()
             auto_start = bool(body.get("auto_start", auto_start))
-            summary = body.get("summary") or {}
-            res = self.vdev.enqueue_job(
-                name=str(body.get("name") or "admin_job.mtjob"),
-                raster_rows=int(summary.get("rasterCount", 0) or 0),
-                vector_segs=int(summary.get("vectorCount", 0) or 0),
-                auto_start=auto_start,
-            )
+            if self._bridge_is_online():
+                rpc_res = await self._bridge_rpc(
+                    "job_submit_project",
+                    {
+                        "name": str(body.get("name") or "admin_job.mtjob"),
+                        "project": body,
+                        "material": str(body.get("material") or "3mm 椴木板"),
+                        "thickness_mm": float((body.get("z_policy") or {}).get("thickness_mm", 3.0)),
+                        "z_mode": str((body.get("z_policy") or {}).get("mode", "manual_thickness")),
+                        "auto_start": auto_start,
+                        "timelapse_enabled": bool(body.get("timelapse_enabled", tl_en)),
+                        "timelapse_interval_s": int(body.get("timelapse_interval_s", tl_iv)),
+                    },
+                    timeout_s=25.0,
+                )
+                if not rpc_res or not rpc_res.get("ok"):
+                    return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "RDK 提交任务失败"}, status=int((rpc_res or {}).get("_status", 422)))
+                res = rpc_res.get("data") or {"ok": True}
+            else:
+                summary = body.get("summary") or {}
+                res = self.vdev.enqueue_job(
+                    name=str(body.get("name") or "admin_job.mtjob"),
+                    raster_rows=int(summary.get("rasterCount", 0) or 0),
+                    vector_segs=int(summary.get("vectorCount", 0) or 0),
+                    auto_start=auto_start,
+                )
         else:
             raw = await request.read()
-            fname = f"upload_{int(time.time())}.mtjob"
-            (self.uploads_dir / fname).write_bytes(raw)
-            res = self.vdev.enqueue_job(name=fname, raster_rows=120, vector_segs=48, auto_start=auto_start)
-        self.db.append_log("INFO", admin["username"], f"管理员直接提交任务：{res['name']} (auto_start={auto_start})")
+            if self._bridge_is_online():
+                rpc_res = await self._bridge_rpc(
+                    "job_upload_b64",
+                    {
+                        "data_b64": base64.b64encode(raw).decode("ascii"),
+                        "auto_start": auto_start,
+                        "timelapse_enabled": tl_en,
+                        "timelapse_interval_s": tl_iv,
+                    },
+                    timeout_s=25.0,
+                )
+                if not rpc_res or not rpc_res.get("ok"):
+                    return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "RDK 接收 .mtjob 失败"}, status=int((rpc_res or {}).get("_status", 422)))
+                res = rpc_res.get("data") or {"ok": True}
+            else:
+                fname = f"upload_{int(time.time())}.mtjob"
+                (self.uploads_dir / fname).write_bytes(raw)
+                res = self.vdev.enqueue_job(name=fname, raster_rows=120, vector_segs=48, auto_start=auto_start)
+        self.db.append_log("INFO", admin["username"], f"管理员直接提交任务：{res.get('name', 'job')} (auto_start={auto_start})")
         return web.json_response(res)
 
     async def handle_job_action(self, request: web.Request) -> web.Response:
@@ -841,15 +1154,25 @@ class CloudWebServer:
         jid = request.match_info["job_id"]
         body = await request.json()
         action = str(body.get("action") or "")
-        up = await self._upstream_json("POST", f"/api/v1/jobs/{jid}/action", body)
-        res = up if up is not None else self.vdev.job_action(jid, action)
         self.db.append_log("INFO", admin["username"], f"任务控制 {jid}：{action}")
-        return web.json_response(res)
+        return await self._dispatch_admin_rpc(
+            "job_action",
+            {"job_id": jid, **body},
+            "POST",
+            f"/api/v1/jobs/{jid}/action",
+            lambda: self.vdev.job_action(jid, action),
+        )
 
     async def handle_raw_command(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
         cmd = str(body.get("command") or "").strip().upper()
+        self.db.append_log("INFO", admin["username"], f"透传指令：{cmd}")
+        if self._bridge_is_online():
+            rpc_res = await self._bridge_rpc("raw_cmd", {"command": cmd})
+            if not rpc_res or not rpc_res.get("ok"):
+                return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "指令发送失败"}, status=int((rpc_res or {}).get("_status", 400)))
+            return web.json_response(rpc_res.get("data") or {"ok": True, "command": cmd})
         if cmd == "ESTOP":
             res = self.vdev.jog("estop", {})
         elif cmd == "STOP":
@@ -861,7 +1184,6 @@ class CloudWebServer:
             res = self.vdev.jog("goto", {"x": float(parts[0]), "y": float(parts[1])}) if len(parts) >= 2 else {"ok": False}
         else:
             res = {"ok": True, "command": cmd}
-        self.db.append_log("INFO", admin["username"], f"透传指令：{cmd}")
         return web.json_response(res)
 
     async def handle_logs_get(self, request: web.Request) -> web.Response:
@@ -899,15 +1221,40 @@ class CloudWebServer:
         self.db.append_log("INFO", admin["username"], f"更新上游 RDK 桥接地址：{next_cfg['base_url'] or '本地云端仿真'}")
         return web.json_response({"ok": True})
 
+    async def handle_admin_bridge_get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        info = self._bridge_summary()
+        info["bridge_token"] = self._get_bridge_token()
+        return web.json_response({"ok": True, "bridge": info})
+
+    async def handle_admin_bridge_rotate(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        new_tok = secrets.token_urlsafe(32)
+        self.db.set_kv("bridge_token", new_tok)
+        if self._bridge_ws is not None and not self._bridge_ws.closed:
+            try:
+                await self._bridge_ws.close()
+            except Exception:
+                pass
+        self.db.append_log("WARN", admin["username"], "已重置 RDK 主动桥接令牌")
+        info = self._bridge_summary()
+        info["bridge_token"] = new_tok
+        return web.json_response({"ok": True, "bridge": info})
+
     # ==================== 应用生命周期与路由装配 ====================
 
     async def _on_startup(self, _app: web.Application) -> None:
+        self._camera_event = asyncio.Event()
         self._http_client = ClientSession()
         self._broadcast_task = asyncio.create_task(self._ws_broadcast_loop())
 
     async def _on_cleanup(self, _app: web.Application) -> None:
         if hasattr(self, "_broadcast_task"):
             self._broadcast_task.cancel()
+        if self._camera_idle_task is not None:
+            self._camera_idle_task.cancel()
+        if self._bridge_ws is not None and not self._bridge_ws.closed:
+            await self._bridge_ws.close()
         for ws, _u in list(self._ws_clients):
             await ws.close()
         if self._http_client is not None:
@@ -915,7 +1262,7 @@ class CloudWebServer:
 
     async def _ws_broadcast_loop(self) -> None:
         while True:
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.5 if self._bridge_is_online() else 1.0)
             if not self._ws_clients:
                 continue
             try:
@@ -964,6 +1311,9 @@ class CloudWebServer:
         app.router.add_post("/api/v1/orders/{order_id}/reject", self.handle_order_reject)
         app.router.add_delete("/api/v1/orders/{order_id}", self.handle_order_delete)
 
+        # RDK X5 主动反向接入桥接 WSS
+        app.router.add_get("/api/v1/bridge/ws", self.handle_bridge_ws)
+
         # 管理员专属设备控制与后台管理接口
         app.router.add_post("/api/v1/control/jog", self.handle_jog)
         app.router.add_post("/api/v1/calibration/height", self.handle_cal_height)
@@ -976,6 +1326,8 @@ class CloudWebServer:
         app.router.add_get("/api/v1/admin/users", self.handle_admin_users)
         app.router.add_get("/api/v1/admin/upstream", self.handle_admin_upstream_get)
         app.router.add_put("/api/v1/admin/upstream", self.handle_admin_upstream_put)
+        app.router.add_get("/api/v1/admin/bridge", self.handle_admin_bridge_get)
+        app.router.add_post("/api/v1/admin/bridge/rotate", self.handle_admin_bridge_rotate)
 
         # 静态资源（仅放行 css 与 js，绝不暴露 server/ 或 tests/）
         app.router.add_static("/css", self.web_root / "css", show_index=False)

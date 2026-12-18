@@ -167,9 +167,13 @@ class DeviceHubService:
         self.gallery = gallery
         self.pairing = pairing or PairingStore()
         self._lan_port = DEFAULT_LAN_PORT
+        self.cloud_relay = None
 
     def set_lan_port(self, port: int) -> None:
         self._lan_port = int(port)
+
+    def set_cloud_relay(self, relay) -> None:
+        self.cloud_relay = relay
 
     def status_payload(self) -> dict:
         dev = self.controller.snapshot() if self.controller is not None else {}
@@ -193,6 +197,7 @@ class DeviceHubService:
                 "paired_clients": self.pairing.summary()["paired_clients"],
                 "local_maintenance_lock": bool(dev.get("local_maintenance_lock", False)),
             },
+            "cloud": self.cloud_relay.snapshot() if self.cloud_relay is not None else {"enabled": False, "connected": False},
         }
 
     def _require_remote_allowed(self, allow_when_locked: bool = False) -> None:

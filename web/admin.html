@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
-  <link rel="stylesheet" href="css/style.css?v=20261218b" />
+  <link rel="stylesheet" href="css/style.css?v=20261218c" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -789,7 +789,24 @@
         <button class="modal-close" data-close-modal="apiConfigModal" aria-label="关闭">×</button>
       </div>
       <div class="modal-body">
-        <div class="upstream-divider">一、云端服务端桥接实机 RDK X5（保存后全站生效，普通用户仅可只读观看，不可见令牌）</div>
+        <div class="upstream-divider">一、RDK X5 主动上报云端桥接（推荐 · 无需公网 IP 或端口映射）</div>
+        <div class="kv-grid-2">
+          <div class="kv-cell"><span>实机桥接状态</span><strong id="bridgeStatusBadge">检测中…</strong></div>
+          <div class="kv-cell"><span>已接入设备</span><strong id="bridgeMetaSummary">等待 RDK 主动连接</strong></div>
+        </div>
+        <div class="form-grid">
+          <label class="form-field full">
+            <span>RDK 主动桥接令牌（配置于 RDK 的 ~/.config/mt-laser-device/cloud_relay.json）</span>
+            <div class="pair-inline">
+              <input type="password" id="cfgBridgeToken" readonly placeholder="加载中…" />
+              <button class="btn-ghost-sm" id="btnToggleBridgeTok" type="button">显示</button>
+              <button class="btn-secondary-sm" id="btnCopyBridgeTok" type="button">复制</button>
+              <button class="btn-danger-sm" id="btnRotateBridgeTok" type="button">重置</button>
+            </div>
+          </label>
+        </div>
+
+        <div class="upstream-divider">二、可选：云端反向拉取上游 RDK 地址（仅在 RDK 有公网直连地址时使用）</div>
         <div class="form-grid">
           <label class="form-field full">
             <span>上游 RDK X5 服务地址（如通过隧道/公网映射的 http://x.x.x.x:8090，留空则使用云端仿真状态机）</span>
@@ -808,7 +825,7 @@
           <button class="btn-primary-sm" id="btnSaveUpstreamCfg" type="button">保存云端桥接配置</button>
         </div>
 
-        <div class="upstream-divider">二、浏览器本地高级通信参数（一般保持同源默认即可）</div>
+        <div class="upstream-divider">三、浏览器本地高级通信参数（一般保持同源默认即可）</div>
         <div class="form-grid">
           <label class="form-field">
             <span>数据通信模式</span>
@@ -919,7 +936,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261218b"></script>
-  <script type="module" src="js/app.js?v=20261218b"></script>
+  <script src="js/config.js?v=20261218d"></script>
+  <script type="module" src="js/app.js?v=20261218d"></script>
 </body>
 </html>

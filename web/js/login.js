@@ -1,7 +1,7 @@
 /**
  * MT Laser printer 统一登录入口脚本
  */
-import { DeviceAPI } from './api.js';
+import { DeviceAPI } from './api.js?v=20261218d';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);

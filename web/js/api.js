@@ -52,6 +52,7 @@ function normalizeStatusPayload(raw, machineCfg) {
       source: String(raw.source || 'rdk'),
       role: String(raw.role || ''),
       pendingOrders: Number(raw.pending_orders ?? 0),
+      bridgeOnline: Boolean(raw.bridge_online),
       cameraConfigured: Boolean(raw.camera_configured),
       connection: String(dev.connection || 'ready'),
       deviceId: String(raw.device_id || dev.device_id || machineCfg.deviceId),
@@ -630,6 +631,14 @@ export class DeviceAPI {
     const body = { base_url: baseUrl ?? '', camera_url: cameraUrl ?? '' };
     if (token !== undefined) body.token = token;
     return this.request('PUT', this.baseConfig.endpoints.adminUpstream || '/api/v1/admin/upstream', body);
+  }
+
+  getAdminBridge() {
+    return this.request('GET', this.baseConfig.endpoints.adminBridge || '/api/v1/admin/bridge');
+  }
+
+  rotateAdminBridgeToken() {
+    return this.request('POST', this.baseConfig.endpoints.adminBridgeRotate || '/api/v1/admin/bridge/rotate', {});
   }
 
   async pairWithPin(pin) {

@@ -1,8 +1,8 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js';
+import { DeviceAPI } from './api.js?v=20261218d';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261218d';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -105,6 +105,24 @@ function getCurrentMaterialPreset() {
 function openModal(id) { $(id)?.classList.remove('hidden'); }
 function closeModal(id) { $(id)?.classList.add('hidden'); }
 
+function renderBridgeSummaryUI(b) {
+  if (!b) return;
+  const stEl = $('bridgeStatusBadge');
+  const metaEl = $('bridgeMetaSummary');
+  if (stEl) {
+    stEl.textContent = b.online ? '● RDK 实机主动在线' : '○ 等待 RDK 接入（当前仿真兜底）';
+    stEl.className = b.online ? 'text-green' : 'text-amber';
+  }
+  if (metaEl) {
+    metaEl.textContent = b.online
+      ? `${b.device_id || 'RDK-X5'} (${b.lan_ip || '--'}) · 观看 ${b.camera_viewers || 0} 人`
+      : '请确保 RDK 已启用 cloud_relay.json 主动连接';
+  }
+  if ($('cfgBridgeToken') && b.bridge_token) {
+    $('cfgBridgeToken').value = b.bridge_token;
+  }
+}
+
 async function openApiConfigModal() {
   const rt = api.getRuntimeConfig();
   $('cfgTransportMode').value = rt.transportMode;
@@ -114,6 +132,10 @@ async function openApiConfigModal() {
   $('cfgCameraUrl').value = rt.cameraStreamUrl;
   $('cfgAuthToken').value = rt.authToken;
   $('cfgPairPin').value = '';
+  try {
+    const br = await api.getAdminBridge();
+    if (br?.ok && br.bridge) renderBridgeSummaryUI(br.bridge);
+  } catch {}
   if ($('cfgUpstreamBaseUrl')) {
     $('cfgUpstreamToken').value = '';
     try {
@@ -388,7 +410,19 @@ function renderConnectionBadge(status) {
   const tempTxt = (temp !== null && temp !== undefined) ? ` · T=${temp.toFixed(1)}°C` : '';
   dot.className = 'status-dot';
   badge.className = 'device-tab-badge';
-  if (api.activeSource === 'ws') {
+  if (status?.source === 'rdk_bridge') {
+    dot.classList.add('online');
+    badge.classList.add('online');
+    badge.textContent = `RDK 实机在线${tempTxt}`;
+  } else if (status?.source === 'rdk_upstream') {
+    dot.classList.add('online');
+    badge.classList.add('online');
+    badge.textContent = `实机在线${tempTxt}`;
+  } else if (status?.source === 'cloud_sim') {
+    dot.classList.add('mock');
+    badge.classList.add('warn');
+    badge.textContent = `云端仿真${tempTxt}`;
+  } else if (api.activeSource === 'ws') {
     dot.classList.add('online');
     badge.classList.add('online');
     badge.textContent = `WS 实时${tempTxt}`;
@@ -504,7 +538,9 @@ function renderStatus(st) {
 
   // Tab 4 硬件诊断摘要
   $('diagConnVal').textContent = `${st.connection} (${m.state})`;
-  $('diagEndpointVal').textContent = st.source === 'rdk_upstream' ? '云端桥接 RDK 实机' : (api.getRuntimeConfig().apiBaseUrl || '云端服务 / 内置状态机');
+  $('diagEndpointVal').textContent = st.source === 'rdk_bridge'
+    ? 'RDK 主动出站桥接 (实机在线)'
+    : (st.source === 'rdk_upstream' ? '云端桥接 RDK 实机' : (api.getRuntimeConfig().apiBaseUrl || '云端服务 / 仿真兜底'));
   $('diagCoordVal').textContent = `X ${xStr} / Y ${yStr} / Z ${zStr} mm`;
   if (m.rawFrame) $('rawTelemetryLine').textContent = m.rawFrame;
 
@@ -614,10 +650,13 @@ function reloadCameraStream() {
   const ph = $('cameraPlaceholder');
   const rt = api.getRuntimeConfig();
   if (!appState.streamOn || rt.transportMode === 'mock' || (window.location.protocol === 'file:' && !rt.apiBaseUrl)) {
+    img.onload = null;
+    img.onerror = null;
+    img.removeAttribute('src');
     img.classList.add('hidden');
     ph.classList.remove('hidden');
-    $('cameraStatusText').textContent = appState.streamOn ? '仿真模式下无实机视频流' : '等待摄像头视频流接入';
-    $('cameraStatusLine').textContent = appState.streamOn ? '当前处于仿真模式，配置 RDK 地址后可接入真实 MJPEG 流' : '摄像头流未启动 · 已保留 /api/v1/camera/stream 接入位';
+    $('cameraStatusText').textContent = appState.streamOn ? '仿真模式下无实机视频流' : '摄像头实况流已暂停';
+    $('cameraStatusLine').textContent = appState.streamOn ? '当前处于仿真模式，配置 RDK 地址后可接入真实 MJPEG 流' : '摄像头流未启动 · 点击「开启实况流」观看实时画面';
     return;
   }
   const baseUrl = rt.cameraStreamUrl.startsWith('http') ? rt.cameraStreamUrl : api.resolveUrl(rt.cameraStreamUrl);
@@ -1267,6 +1306,34 @@ function bindEvents() {
       await refreshAdminOrders();
     } catch (err) {
       showToast(`驳回失败：${err.serverMessage || err.message}`, 'error');
+    }
+  });
+
+  $('btnToggleBridgeTok')?.addEventListener('click', () => {
+    const inp = $('cfgBridgeToken');
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    $('btnToggleBridgeTok').textContent = show ? '隐藏' : '显示';
+  });
+
+  $('btnCopyBridgeTok')?.addEventListener('click', async () => {
+    const val = $('cfgBridgeToken')?.value || '';
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast('已复制 RDK 主动桥接令牌');
+    } catch { showToast('复制失败，请手动选中复制', 'warn'); }
+  });
+
+  $('btnRotateBridgeTok')?.addEventListener('click', async () => {
+    try {
+      const res = await api.rotateAdminBridgeToken();
+      if (res?.ok && res.bridge) {
+        renderBridgeSummaryUI(res.bridge);
+        showToast('已重置桥接令牌，请同步更新 RDK 的 cloud_relay.json', 'warn');
+      }
+    } catch (err) {
+      showToast(`重置失败：${err.serverMessage || err.message}`, 'error');
     }
   });
 

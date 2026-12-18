@@ -22,6 +22,9 @@ def main(argv=None):
     parser.add_argument("--camera-tier", choices=("T1", "T2", "T3"), help="camera capture tier")
     parser.add_argument("--sleep-minutes", type=int, help="idle minutes before the panel sleeps (0 disables)")
     parser.add_argument("--lan-port", type=int, default=8090, help="LAN API port (0 disables)")
+    parser.add_argument("--cloud-url", help="cloud console URL for outbound RDK bridge (e.g. https://mitangest.work)")
+    parser.add_argument("--cloud-token", help="cloud bridge bearer token")
+    parser.add_argument("--no-cloud", action="store_true", help="disable outbound cloud bridge relay")
     args = parser.parse_args(argv)
     if args.screenshots and not args.preview:
         parser.error("--screenshots requires --preview")
@@ -89,9 +92,11 @@ def main(argv=None):
         boot_home_marker_path=boot_marker,
     )
     lan_server = None
+    cloud_relay = None
     hub = None
     if not args.preview and args.lan_port > 0:
         from mt_laser_device.calibration import CalibrationManager
+        from mt_laser_device.cloud_relay import CloudRelayAdapter, load_cloud_relay_config
         from mt_laser_device.job_queue import JobQueueManager
         from mt_laser_device.lan_api import DeviceHubService, LanApiServer
         from mt_laser_device.print_streamer import PrintStreamer
@@ -109,6 +114,29 @@ def main(argv=None):
         except Exception as exc:
             print(f"局域网服务启动告警（不影响本地触控面板）：{exc}", file=sys.stderr)
             lan_server = None
+        if not args.no_cloud:
+            try:
+                cloud_cfg = load_cloud_relay_config()
+                if args.cloud_url:
+                    cloud_cfg["server_url"] = args.cloud_url.strip().rstrip("/")
+                    cloud_cfg["enabled"] = True
+                if args.cloud_token:
+                    cloud_cfg["bridge_token"] = args.cloud_token.strip()
+                if cloud_cfg.get("enabled") and cloud_cfg.get("server_url") and cloud_cfg.get("bridge_token"):
+                    cloud_relay = CloudRelayAdapter(
+                        hub,
+                        server_url=cloud_cfg["server_url"],
+                        bridge_token=cloud_cfg["bridge_token"],
+                        status_interval_s=cloud_cfg.get("status_interval_s", 0.5),
+                        live_fps=cloud_cfg.get("live_fps", 8.0),
+                        hd_fps=cloud_cfg.get("hd_fps", 2.0),
+                        jpeg_quality=cloud_cfg.get("jpeg_quality", 68),
+                    )
+                    hub.set_cloud_relay(cloud_relay)
+                    cloud_relay.start()
+            except Exception as exc:
+                print(f"云端主动桥接启动告警（不影响本地运行）：{exc}", file=sys.stderr)
+                cloud_relay = None
     window = MainWindow(controller, PreviewNetworkManager() if args.preview else None,
                         preview=args.preview, windowed=is_windowed,
                         camera=camera, sleep_minutes=values["sleep_minutes"],
@@ -139,6 +167,8 @@ def main(argv=None):
         return app.exec()
     finally:
         shutdown.restore()
+        if cloud_relay is not None:
+            cloud_relay.stop()
         if lan_server is not None:
             lan_server.stop()
         controller.close()

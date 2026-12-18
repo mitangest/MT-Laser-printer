@@ -40,6 +40,8 @@ window.APP_CONFIG = {
     orders:          '/api/v1/orders',
     adminUsers:      '/api/v1/admin/users',
     adminUpstream:   '/api/v1/admin/upstream',
+    adminBridge:     '/api/v1/admin/bridge',
+    adminBridgeRotate: '/api/v1/admin/bridge/rotate',
     pair:            '/api/v1/pair',
     deviceInfo:      '/api/v1/device/info',
     deviceStatus:    '/api/v1/device/status',

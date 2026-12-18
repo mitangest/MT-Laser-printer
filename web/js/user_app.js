@@ -2,8 +2,8 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js';
+import { DeviceAPI } from './api.js?v=20261218d';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261218d';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -305,10 +305,22 @@ function renderConnectionBadge(status) {
   const tempTxt = (temp !== null && temp !== undefined) ? ` · T=${temp.toFixed(1)}°C` : '';
   dot.className = 'status-dot';
   badge.className = 'device-tab-badge';
-  if (api.activeSource === 'ws' || api.activeSource === 'rest') {
+  if (status?.source === 'rdk_bridge') {
     dot.classList.add('online');
     badge.classList.add('online');
-    badge.textContent = `${status?.source === 'rdk_upstream' ? '实机在线' : '云端在线'}${tempTxt}`;
+    badge.textContent = `RDK 实机在线${tempTxt}`;
+  } else if (status?.source === 'rdk_upstream') {
+    dot.classList.add('online');
+    badge.classList.add('online');
+    badge.textContent = `实机在线${tempTxt}`;
+  } else if (status?.source === 'cloud_sim') {
+    dot.classList.add('mock');
+    badge.classList.add('warn');
+    badge.textContent = `云端仿真${tempTxt}`;
+  } else if (api.activeSource === 'ws' || api.activeSource === 'rest') {
+    dot.classList.add('online');
+    badge.classList.add('online');
+    badge.textContent = `云端在线${tempTxt}`;
   } else {
     dot.classList.add('offline');
     badge.classList.add('error');
@@ -415,10 +427,13 @@ function reloadCameraStream() {
   const ph = $('cameraPlaceholder');
   const line = $('cameraStatusLine');
   if (!userState.streamOn) {
-    img.src = '';
+    img.onload = null;
+    img.onerror = null;
+    img.removeAttribute('src');
     img.classList.add('hidden');
     ph.classList.remove('hidden');
     $('cameraStatusText').textContent = '摄像头实况流已暂停';
+    $('cameraSubText').textContent = '点击左上「开启实况流」实时查看加工台面画面（普通用户仅支持只读观看）';
     line.textContent = '摄像头流未启动 · 只读实时监控通道';
     return;
   }
