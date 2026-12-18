@@ -1,0 +1,588 @@
+"""RDK X5 边缘端标准 MQTT 物联客户端（MqttRelayAdapter）。
+
+实现端-边-云标准物模型通信，与按需 WSS 视频流通道解耦：
+  - `mtlaser/v1/{device_id}/thing/property/post`  (QoS 0, 2 Hz 属性上报)
+  - `mtlaser/v1/{device_id}/thing/event/post`     (QoS 1, 急停/告警/业务事件即时上报)
+  - `mtlaser/v1/{device_id}/shadow/reported`      (QoS 1, Retain=True, 上报当前影子)
+  - `mtlaser/v1/{device_id}/shadow/desired`       (QoS 1, 订阅云端期望影子并安全落盘)
+  - `mtlaser/v1/{device_id}/service/invoke`       (QoS 1, 订阅云端服务调用)
+  - `mtlaser/v1/{device_id}/service/reply`        (QoS 1, 回复云端服务调用结果)
+  - `mtlaser/v1/{device_id}/status/lwt`           (QoS 1, Retain=True, 遗嘱离线秒级感知)
+
+安全红线：
+  - 接收 `shadow/desired` 仅安全合并与持久化设备策略/配置，严禁自动驱动电机或点亮激光。
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import secrets
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+try:
+    import paho.mqtt.client as mqtt
+except ImportError:  # pragma: no cover - 仅在未安装 paho-mqtt 时平滑降级
+    mqtt = None  # type: ignore
+
+from .cloud_relay import execute_hub_rpc_envelope
+from .lan_api import DeviceHubService, TransportAdapter, get_local_ipv4
+
+TOPIC_PREFIX = "mtlaser/v1"
+DEFAULT_SHADOW_PATH = Path.home() / ".config" / "mt-laser-device" / "shadow_desired.json"
+
+
+def topic_property_post(device_id: str) -> str:
+    return f"{TOPIC_PREFIX}/{device_id}/thing/property/post"
+
+
+def topic_event_post(device_id: str) -> str:
+    return f"{TOPIC_PREFIX}/{device_id}/thing/event/post"
+
+
+def topic_shadow_reported(device_id: str) -> str:
+    return f"{TOPIC_PREFIX}/{device_id}/shadow/reported"
+
+
+def topic_shadow_desired(device_id: str) -> str:
+    return f"{TOPIC_PREFIX}/{device_id}/shadow/desired"
+
+
+def topic_service_invoke(device_id: str) -> str:
+    return f"{TOPIC_PREFIX}/{device_id}/service/invoke"
+
+
+def topic_service_reply(device_id: str) -> str:
+    return f"{TOPIC_PREFIX}/{device_id}/service/reply"
+
+
+def topic_status_lwt(device_id: str) -> str:
+    return f"{TOPIC_PREFIX}/{device_id}/status/lwt"
+
+
+def parse_mqtt_url(url: str) -> dict[str, Any]:
+    """解析 MQTT 连接地址（支持 wss://、ws://、mqtts://、mqtt://、tcp://）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        raise ValueError("MQTT 连接地址不能为空")
+    if "://" not in raw:
+        raw = "wss://" + raw
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "wss").lower()
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError(f"无效的 MQTT 主机地址：{url}")
+
+    if scheme in ("wss", "https"):
+        return {
+            "transport": "websockets",
+            "use_tls": True,
+            "host": host,
+            "port": int(parsed.port or 443),
+            "ws_path": parsed.path or "/mqtt",
+        }
+    if scheme in ("ws", "http"):
+        return {
+            "transport": "websockets",
+            "use_tls": False,
+            "host": host,
+            "port": int(parsed.port or 80),
+            "ws_path": parsed.path or "/mqtt",
+        }
+    if scheme in ("mqtts", "ssl", "tls"):
+        return {
+            "transport": "tcp",
+            "use_tls": True,
+            "host": host,
+            "port": int(parsed.port or 8883),
+            "ws_path": "",
+        }
+    if scheme in ("mqtt", "tcp"):
+        return {
+            "transport": "tcp",
+            "use_tls": False,
+            "host": host,
+            "port": int(parsed.port or 1883),
+            "ws_path": "",
+        }
+    raise ValueError(f"不支持的 MQTT 协议头：{scheme}")
+
+
+def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _extract_fw_version(status_data: dict[str, Any]) -> str:
+    dev = status_data.get("device") if isinstance(status_data, dict) else None
+    if not isinstance(dev, dict):
+        return ""
+    info = dev.get("info") if isinstance(dev.get("info"), dict) else {}
+    return str(info.get("FW") or info.get("VER") or dev.get("fw_version") or "").strip()
+
+
+class MqttRelayAdapter(TransportAdapter):
+    """RDK X5 边缘端标准 MQTT 物模型与设备影子适配器。"""
+
+    def __init__(
+        self,
+        hub: DeviceHubService,
+        *,
+        url: str,
+        username: str = "",
+        password: str = "",
+        device_id: str | None = None,
+        keepalive_s: int = 10,
+        property_interval_s: float = 0.5,
+        shadow_path: str | Path | None = None,
+        tls_insecure: bool = False,
+        client_id: str | None = None,
+    ):
+        self.hub = hub
+        self.url = str(url or "").strip()
+        self.username = str(username or "").strip()
+        self.password = str(password or "")
+        self.device_id = str(device_id or hub.pairing.device_id).strip()
+        self.keepalive_s = max(3, min(120, int(keepalive_s or 10)))
+        self.property_interval_s = max(0.2, min(10.0, float(property_interval_s or 0.5)))
+        self.shadow_path = Path(shadow_path) if shadow_path else DEFAULT_SHADOW_PATH
+        self.tls_insecure = bool(tls_insecure)
+        self.client_id = str(client_id or f"{self.device_id}-{secrets.token_hex(3)}")
+
+        self._lock = threading.RLock()
+        self._client = None
+        self._connected = False
+        self._stopping = False
+        self._last_error = ""
+        self._tx_props = 0
+        self._tx_events = 0
+        self._rx_rpcs = 0
+
+        self._shadow_version = 0
+        self._shadow_config: dict[str, Any] = {}
+        self._load_shadow()
+
+        self._wake_event = threading.Event()
+        self._prop_thread: threading.Thread | None = None
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+    def _load_shadow(self) -> None:
+        try:
+            raw = json.loads(self.shadow_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg = raw.get("desired") if isinstance(raw.get("desired"), dict) else raw
+                if isinstance(cfg, dict):
+                    self._shadow_config = dict(cfg)
+                if isinstance(raw.get("version"), int):
+                    self._shadow_version = int(raw["version"])
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_shadow(self) -> None:
+        with self._lock:
+            payload = {
+                "device_id": self.device_id,
+                "version": self._shadow_version,
+                "updated_at": round(time.time(), 3),
+                "desired": self._shadow_config,
+            }
+        try:
+            self.shadow_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.shadow_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.shadow_path)
+            if os.name != "nt":
+                os.chmod(self.shadow_path, 0o600)
+        except OSError:
+            pass
+
+    def get_shadow_config(self) -> dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self._shadow_config))
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": bool(self.url),
+                "connected": self._connected,
+                "url": self.url,
+                "device_id": self.device_id,
+                "keepalive_s": self.keepalive_s,
+                "tx_props": self._tx_props,
+                "tx_events": self._tx_events,
+                "rx_rpcs": self._rx_rpcs,
+                "shadow_version": self._shadow_version,
+                "last_error": self._last_error,
+            }
+
+    def start(self) -> None:
+        if not self.url:
+            return
+        if mqtt is None:
+            with self._lock:
+                self._last_error = "未安装 paho-mqtt 依赖"
+            return
+        with self._lock:
+            if self._client is not None:
+                return
+            self._stopping = False
+            self._wake_event.clear()
+
+        try:
+            conn_cfg = parse_mqtt_url(self.url)
+        except ValueError as exc:
+            with self._lock:
+                self._last_error = str(exc)
+            return
+
+        client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=self.client_id,
+            transport=conn_cfg["transport"],
+            protocol=mqtt.MQTTv311,
+            clean_session=True,
+        )
+        if conn_cfg["transport"] == "websockets":
+            client.ws_set_options(path=conn_cfg["ws_path"])
+        if conn_cfg["use_tls"]:
+            client.tls_set()
+            if self.tls_insecure:
+                client.tls_insecure_set(True)
+        if self.username:
+            client.username_pw_set(self.username, self.password)
+
+        # 连接前注册 LWT 离线遗嘱：设备掉电/断网时 Broker 自动向云端发布离线状态
+        lwt_payload = json.dumps(
+            {
+                "msg_id": "lwt",
+                "ts": 0,
+                "device_id": self.device_id,
+                "online": False,
+                "reason": "lwt_disconnect",
+            },
+            ensure_ascii=False,
+        )
+        client.will_set(topic_status_lwt(self.device_id), lwt_payload, qos=1, retain=True)
+        client.reconnect_delay_set(min_delay=1, max_delay=15)
+        client.on_connect = self._on_connect
+        client.on_disconnect = self._on_disconnect
+        client.on_message = self._on_message
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="mqtt-rpc")
+        with self._lock:
+            self._client = client
+            self._executor = executor
+
+        if self.hub.controller is not None:
+            try:
+                self.hub.controller.add_event_listener(self._on_device_event)
+            except Exception:
+                pass
+
+        try:
+            client.connect_async(conn_cfg["host"], conn_cfg["port"], keepalive=self.keepalive_s)
+            client.loop_start()
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+                self._client = None
+            executor.shutdown(wait=False)
+            return
+
+        self._prop_thread = threading.Thread(target=self._property_loop, daemon=True, name=f"mqtt-prop-{self.device_id}")
+        self._prop_thread.start()
+
+    def stop(self) -> None:
+        self._stopping = True
+        self._wake_event.set()
+        if self.hub.controller is not None:
+            try:
+                self.hub.controller.remove_event_listener(self._on_device_event)
+            except Exception:
+                pass
+
+        if self._prop_thread is not None:
+            self._prop_thread.join(timeout=2.5)
+            self._prop_thread = None
+
+        with self._lock:
+            client = self._client
+            self._client = None
+            was_conn = self._connected
+            self._connected = False
+            executor = self._executor
+            self._executor = None
+
+        if client is not None:
+            if was_conn:
+                try:
+                    info = client.publish(
+                        topic_status_lwt(self.device_id),
+                        json.dumps(
+                            {
+                                "msg_id": secrets.token_hex(6),
+                                "ts": round(time.time(), 3),
+                                "device_id": self.device_id,
+                                "online": False,
+                                "reason": "graceful_stop",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        qos=1,
+                        retain=True,
+                    )
+                    info.wait_for_publish(timeout=1.0)
+                except Exception:
+                    pass
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+            try:
+                client.loop_stop()
+            except Exception:
+                pass
+
+        if executor is not None:
+            executor.shutdown(wait=False)
+
+    def abort_unclean(self) -> None:
+        """模拟设备突发断电/断网：不发送 DISCONNECT 直接关闭底层 socket，触发 Broker LWT 遗嘱。"""
+        self._stopping = True
+        self._wake_event.set()
+        if self.hub.controller is not None:
+            try:
+                self.hub.controller.remove_event_listener(self._on_device_event)
+            except Exception:
+                pass
+        if self._prop_thread is not None:
+            self._prop_thread.join(timeout=2.0)
+            self._prop_thread = None
+
+        with self._lock:
+            client = self._client
+            self._client = None
+            self._connected = False
+            executor = self._executor
+            self._executor = None
+
+        if client is not None:
+            # 标记网络线程立即退出，防止自动重连，并直接强制关闭底层 TCP 套接字
+            try:
+                client._thread_terminate = True  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            try:
+                sock = client.socket()
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    sock.close()
+            except Exception:
+                pass
+            try:
+                client.loop_stop()
+            except Exception:
+                pass
+
+        if executor is not None:
+            executor.shutdown(wait=False)
+
+    # ==================== Paho 回调 ====================
+
+    def _on_connect(self, client, _userdata, _flags, reason_code, _properties=None) -> None:
+        if getattr(reason_code, "is_failure", False):
+            with self._lock:
+                self._connected = False
+                self._last_error = f"MQTT 连接被拒绝：{reason_code}"
+            return
+        with self._lock:
+            self._connected = True
+            self._last_error = ""
+
+        # 订阅云端期望影子与服务调用
+        client.subscribe(
+            [
+                (topic_shadow_desired(self.device_id), 1),
+                (topic_service_invoke(self.device_id), 1),
+            ]
+        )
+
+        # 发布上线状态（覆盖历史离线 LWT）
+        status_now = self.hub.status_payload()
+        fw = _extract_fw_version(status_now)
+        self._publish_json(
+            topic_status_lwt(self.device_id),
+            {
+                "msg_id": secrets.token_hex(6),
+                "ts": round(time.time(), 3),
+                "device_id": self.device_id,
+                "name": self.device_id,
+                "model": "MT-Laser-STM32F407",
+                "fw_version": fw,
+                "lan_ip": get_local_ipv4(),
+                "online": True,
+                "reason": "connect",
+            },
+            qos=1,
+            retain=True,
+        )
+        # 立即上报当前影子与首帧物模型属性
+        self._publish_shadow_reported(status_now)
+        self._publish_property(status_now)
+        self._wake_event.set()
+
+    def _on_disconnect(self, _client, _userdata, _disconnect_flags, reason_code, _properties=None) -> None:
+        with self._lock:
+            self._connected = False
+            if getattr(reason_code, "is_failure", False):
+                self._last_error = f"MQTT 连接断开：{reason_code}"
+
+    def _on_message(self, _client, _userdata, msg) -> None:
+        topic = str(msg.topic or "")
+        try:
+            pkt = json.loads(bytes(msg.payload or b"").decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(pkt, dict):
+            return
+
+        if topic == topic_shadow_desired(self.device_id):
+            self._handle_shadow_desired(pkt)
+        elif topic == topic_service_invoke(self.device_id):
+            self._handle_service_invoke(pkt)
+
+    # ==================== 物模型上报、影子同步与 RPC ====================
+
+    def _publish_json(self, topic: str, payload: dict[str, Any], *, qos: int = 0, retain: bool = False) -> bool:
+        with self._lock:
+            client = self._client
+            ok_conn = self._connected
+        if client is None or not ok_conn:
+            return False
+        try:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            info = client.publish(topic, raw, qos=qos, retain=retain)
+            return info.rc == mqtt.MQTT_ERR_SUCCESS
+        except Exception:
+            return False
+
+    def _publish_property(self, status_data: dict[str, Any] | None = None) -> None:
+        data = status_data if isinstance(status_data, dict) else self.hub.status_payload()
+        pkt = {
+            "msg_id": secrets.token_hex(6),
+            "ts": round(time.time(), 3),
+            "device_id": self.device_id,
+            "lan_ip": get_local_ipv4(),
+            "fw_version": _extract_fw_version(data),
+            "properties": data,
+        }
+        if self._publish_json(topic_property_post(self.device_id), pkt, qos=0, retain=False):
+            with self._lock:
+                self._tx_props += 1
+
+    def _publish_shadow_reported(self, status_data: dict[str, Any] | None = None) -> None:
+        data = status_data if isinstance(status_data, dict) else self.hub.status_payload()
+        cal = data.get("calibration") if isinstance(data.get("calibration"), dict) else {}
+        with self._lock:
+            reported = json.loads(json.dumps(self._shadow_config))
+            ver = self._shadow_version
+        reported["_meta"] = {
+            "device_id": self.device_id,
+            "fw_version": _extract_fw_version(data),
+            "lan_ip": get_local_ipv4(),
+            "region_enabled": bool((cal.get("region") or {}).get("enabled", False)),
+            "z_focus_mm": (cal.get("height") or {}).get("z_focus_mm"),
+        }
+        self._publish_json(
+            topic_shadow_reported(self.device_id),
+            {
+                "msg_id": secrets.token_hex(6),
+                "ts": round(time.time(), 3),
+                "device_id": self.device_id,
+                "version": ver,
+                "reported": reported,
+            },
+            qos=1,
+            retain=True,
+        )
+
+    def _handle_shadow_desired(self, pkt: dict[str, Any]) -> None:
+        desired = pkt.get("desired") if isinstance(pkt.get("desired"), dict) else None
+        if not isinstance(desired, dict):
+            return
+        ver = pkt.get("version")
+        with self._lock:
+            self._shadow_config = _deep_merge(self._shadow_config, desired)
+            if isinstance(ver, int) and ver >= self._shadow_version:
+                self._shadow_version = ver
+            else:
+                self._shadow_version += 1
+        self._save_shadow()
+        # 安全合并持久化后立即回写 shadow/reported，使云端 delta 归零（绝不自动触发物理运动或激光）
+        self._publish_shadow_reported()
+
+    def _handle_service_invoke(self, pkt: dict[str, Any]) -> None:
+        req_id = str(pkt.get("req_id") or pkt.get("id") or "")
+        method = str(pkt.get("method") or "")
+        payload = pkt.get("payload") if isinstance(pkt.get("payload"), dict) else {}
+        with self._lock:
+            self._rx_rpcs += 1
+            executor = self._executor
+        if executor is None:
+            return
+        executor.submit(self._run_service_invoke, req_id, method, payload)
+
+    def _run_service_invoke(self, req_id: str, method: str, payload: dict[str, Any]) -> None:
+        res = execute_hub_rpc_envelope(self.hub, method, payload)
+        reply = {
+            "req_id": req_id,
+            "msg_id": secrets.token_hex(6),
+            "ts": round(time.time(), 3),
+            "device_id": self.device_id,
+            "method": method,
+            **res,
+        }
+        self._publish_json(topic_service_reply(self.device_id), reply, qos=1, retain=False)
+        self._wake_event.set()
+
+    def _on_device_event(self, code: str, detail: str, kv: dict) -> None:
+        upper = str(code or "EVENT").upper()
+        severity = "CRITICAL" if any(k in upper for k in ("ESTOP", "FAULT", "OVERTEMP", "COLLISION")) else "INFO"
+        pkt = {
+            "msg_id": secrets.token_hex(6),
+            "ts": round(time.time(), 3),
+            "device_id": self.device_id,
+            "event_type": upper,
+            "severity": severity,
+            "detail": str(detail or ""),
+            "fields": kv if isinstance(kv, dict) else {},
+        }
+        if self._publish_json(topic_event_post(self.device_id), pkt, qos=1, retain=False):
+            with self._lock:
+                self._tx_events += 1
+        self._wake_event.set()
+
+    def _property_loop(self) -> None:
+        while not self._stopping:
+            self._wake_event.wait(timeout=self.property_interval_s)
+            self._wake_event.clear()
+            if self._stopping:
+                break
+            if self._connected:
+                try:
+                    self._publish_property()
+                except Exception:
+                    pass

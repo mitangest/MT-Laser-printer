@@ -93,12 +93,14 @@ def main(argv=None):
     )
     lan_server = None
     cloud_relay = None
+    mqtt_relay = None
     hub = None
     if not args.preview and args.lan_port > 0:
         from mt_laser_device.calibration import CalibrationManager
         from mt_laser_device.cloud_relay import CloudRelayAdapter, load_cloud_relay_config
         from mt_laser_device.job_queue import JobQueueManager
         from mt_laser_device.lan_api import DeviceHubService, LanApiServer
+        from mt_laser_device.mqtt_bridge import MqttRelayAdapter
         from mt_laser_device.print_streamer import PrintStreamer
         from mt_laser_device.timelapse import TimelapseController
 
@@ -122,6 +124,25 @@ def main(argv=None):
                     cloud_cfg["enabled"] = True
                 if args.cloud_token:
                     cloud_cfg["bridge_token"] = args.cloud_token.strip()
+
+                mqtt_cfg = cloud_cfg.get("mqtt") if isinstance(cloud_cfg.get("mqtt"), dict) else {}
+                if mqtt_cfg.get("enabled") and mqtt_cfg.get("url"):
+                    try:
+                        mqtt_relay = MqttRelayAdapter(
+                            hub,
+                            url=mqtt_cfg["url"],
+                            username=mqtt_cfg.get("username", ""),
+                            password=mqtt_cfg.get("password", ""),
+                            device_id=mqtt_cfg.get("device_id") or None,
+                            keepalive_s=mqtt_cfg.get("keepalive_s", 10),
+                            property_interval_s=mqtt_cfg.get("property_interval_s", 0.5),
+                        )
+                        hub.set_mqtt_relay(mqtt_relay)
+                        mqtt_relay.start()
+                    except Exception as exc:
+                        print(f"MQTT 物联客户端启动告警（自动回退 WSS）：{exc}", file=sys.stderr)
+                        mqtt_relay = None
+
                 if cloud_cfg.get("enabled") and cloud_cfg.get("server_url") and cloud_cfg.get("bridge_token"):
                     cloud_relay = CloudRelayAdapter(
                         hub,
@@ -131,6 +152,7 @@ def main(argv=None):
                         live_fps=cloud_cfg.get("live_fps", 8.0),
                         hd_fps=cloud_cfg.get("hd_fps", 2.0),
                         jpeg_quality=cloud_cfg.get("jpeg_quality", 68),
+                        video_only=mqtt_relay is not None,
                     )
                     hub.set_cloud_relay(cloud_relay)
                     cloud_relay.start()
@@ -167,6 +189,8 @@ def main(argv=None):
         return app.exec()
     finally:
         shutdown.restore()
+        if mqtt_relay is not None:
+            mqtt_relay.stop()
         if cloud_relay is not None:
             cloud_relay.stop()
         if lan_server is not None:

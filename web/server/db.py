@@ -99,9 +99,28 @@ class WebDatabase:
                     project_json TEXT NOT NULL DEFAULT '{}',
                     attachment_name TEXT NOT NULL DEFAULT '',
                     attachment_path TEXT NOT NULL DEFAULT '',
+                    device_id TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS devices (
+                    device_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT 'MT-Laser-STM32F407',
+                    fw_version TEXT NOT NULL DEFAULT '',
+                    lan_ip TEXT NOT NULL DEFAULT '',
+                    protocol TEXT NOT NULL DEFAULT 'mqtt',
+                    online INTEGER NOT NULL DEFAULT 0,
+                    last_seen REAL NOT NULL DEFAULT 0,
+                    shadow_desired_json TEXT NOT NULL DEFAULT '{}',
+                    shadow_reported_json TEXT NOT NULL DEFAULT '{}',
+                    desired_version INTEGER NOT NULL DEFAULT 0,
+                    reported_version INTEGER NOT NULL DEFAULT 0,
+                    total_laser_sec REAL NOT NULL DEFAULT 0,
+                    total_jobs INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS kv_config (
@@ -119,6 +138,10 @@ class WebDatabase:
                 );
                 """
             )
+            # 兼容既有数据库，平滑补齐 orders.device_id 字段
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+            if "device_id" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     # ==================== 用户与会话 ====================
@@ -234,6 +257,7 @@ class WebDatabase:
         project_json: str,
         attachment_name: str = "",
         attachment_path: str = "",
+        device_id: str = "",
     ) -> dict[str, Any]:
         oid = f"ORD-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2).upper()}"
         now = time.time()
@@ -244,8 +268,8 @@ class WebDatabase:
                     order_id, username, title, material, thickness_mm, z_mode, notes,
                     status, review_note, reviewed_by, reviewed_at, job_id,
                     object_count, summary_text, preview_data_url, project_json,
-                    attachment_name, attachment_path, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', '', NULL, '', ?, ?, ?, ?, ?, ?, ?, ?)
+                    attachment_name, attachment_path, device_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', '', NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     oid,
@@ -261,6 +285,7 @@ class WebDatabase:
                     project_json,
                     attachment_name[:120],
                     attachment_path[:260],
+                    str(device_id or "").strip()[:64],
                     now,
                     now,
                 ),
@@ -286,6 +311,7 @@ class WebDatabase:
             "summary_text": row["summary_text"],
             "preview_data_url": row["preview_data_url"],
             "attachment_name": row["attachment_name"],
+            "device_id": row["device_id"] if "device_id" in row.keys() else "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -355,6 +381,234 @@ class WebDatabase:
             cur = conn.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
             conn.commit()
             return cur.rowcount > 0
+
+    # ==================== 多设备集群注册表与设备影子 (M1) ====================
+
+    @staticmethod
+    def _deep_merge_dict(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+        out = json.loads(json.dumps(base)) if isinstance(base, dict) else {}
+        for k, v in (patch or {}).items():
+            if isinstance(v, dict) and isinstance(out.get(k), dict):
+                out[k] = WebDatabase._deep_merge_dict(out[k], v)
+            else:
+                out[k] = v
+        return out
+
+    @staticmethod
+    def _compute_shadow_delta(desired: dict[str, Any], reported: dict[str, Any]) -> dict[str, Any]:
+        delta: dict[str, Any] = {}
+        for k, dv in (desired or {}).items():
+            rv = (reported or {}).get(k)
+            if isinstance(dv, dict) and isinstance(rv, dict):
+                sub = WebDatabase._compute_shadow_delta(dv, rv)
+                if sub:
+                    delta[k] = sub
+            elif dv != rv:
+                delta[k] = dv
+        return delta
+
+    def upsert_device(
+        self,
+        device_id: str,
+        *,
+        name: str | None = None,
+        model: str | None = None,
+        fw_version: str | None = None,
+        lan_ip: str | None = None,
+        protocol: str | None = None,
+        online: bool | None = None,
+        last_seen: float | None = None,
+    ) -> dict[str, Any]:
+        did = str(device_id or "").strip()
+        if not did:
+            raise ValueError("device_id 不能为空")
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("SELECT * FROM devices WHERE device_id = ?", (did,)).fetchone()
+            if cur is None:
+                conn.execute(
+                    """
+                    INSERT INTO devices(
+                        device_id, name, model, fw_version, lan_ip, protocol, online, last_seen, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        did,
+                        (name or did)[:64],
+                        (model or "MT-Laser-STM32F407")[:64],
+                        (fw_version or "")[:48],
+                        (lan_ip or "")[:64],
+                        (protocol or "mqtt")[:24],
+                        1 if online else 0,
+                        float(last_seen if last_seen is not None else now),
+                        now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE devices
+                    SET name = ?, model = ?, fw_version = ?, lan_ip = ?, protocol = ?, online = ?, last_seen = ?
+                    WHERE device_id = ?
+                    """,
+                    (
+                        (name if name is not None else cur["name"])[:64],
+                        (model if model is not None else cur["model"])[:64],
+                        (fw_version if fw_version is not None else cur["fw_version"])[:48],
+                        (lan_ip if lan_ip is not None else cur["lan_ip"])[:64],
+                        (protocol if protocol is not None else cur["protocol"])[:24],
+                        (1 if online else 0) if online is not None else cur["online"],
+                        float(last_seen if last_seen is not None else cur["last_seen"]),
+                        did,
+                    ),
+                )
+            conn.commit()
+        return self.get_device(did) or {}
+
+    def mark_device_offline(self, device_id: str, last_seen: float | None = None) -> None:
+        did = str(device_id or "").strip()
+        if not did:
+            return
+        now = float(last_seen if last_seen is not None else time.time())
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("SELECT 1 FROM devices WHERE device_id = ?", (did,)).fetchone()
+            if cur is None:
+                conn.execute(
+                    "INSERT INTO devices(device_id, name, online, last_seen, created_at) VALUES(?, ?, 0, ?, ?)",
+                    (did, did, now, now),
+                )
+            else:
+                conn.execute("UPDATE devices SET online = 0, last_seen = ? WHERE device_id = ?", (now, did))
+            conn.commit()
+
+    def _row_to_device(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "device_id": row["device_id"],
+            "name": row["name"] or row["device_id"],
+            "model": row["model"],
+            "fw_version": row["fw_version"],
+            "lan_ip": row["lan_ip"],
+            "protocol": row["protocol"],
+            "online": bool(row["online"]),
+            "last_seen": row["last_seen"],
+            "desired_version": row["desired_version"],
+            "reported_version": row["reported_version"],
+            "total_laser_sec": row["total_laser_sec"],
+            "total_jobs": row["total_jobs"],
+            "created_at": row["created_at"],
+        }
+
+    def get_device(self, device_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+        return self._row_to_device(row) if row else None
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM devices ORDER BY online DESC, last_seen DESC, device_id ASC").fetchall()
+        return [self._row_to_device(r) for r in rows]
+
+    def get_device_shadow(self, device_id: str) -> dict[str, Any]:
+        did = str(device_id or "").strip()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT device_id, online, shadow_desired_json, shadow_reported_json, desired_version, reported_version, last_seen FROM devices WHERE device_id = ?",
+                (did,),
+            ).fetchone()
+        if not row:
+            return {
+                "device_id": did,
+                "online": False,
+                "desired": {},
+                "reported": {},
+                "delta": {},
+                "desired_version": 0,
+                "reported_version": 0,
+                "last_seen": 0.0,
+            }
+        try:
+            desired = json.loads(row["shadow_desired_json"] or "{}")
+        except ValueError:
+            desired = {}
+        try:
+            reported = json.loads(row["shadow_reported_json"] or "{}")
+        except ValueError:
+            reported = {}
+        return {
+            "device_id": row["device_id"],
+            "online": bool(row["online"]),
+            "desired": desired,
+            "reported": reported,
+            "delta": self._compute_shadow_delta(desired, reported),
+            "desired_version": int(row["desired_version"] or 0),
+            "reported_version": int(row["reported_version"] or 0),
+            "last_seen": float(row["last_seen"] or 0.0),
+        }
+
+    def set_device_shadow_desired(self, device_id: str, patch: dict[str, Any], *, merge: bool = True) -> dict[str, Any]:
+        did = str(device_id or "").strip()
+        if not did:
+            raise ValueError("device_id 不能为空")
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "SELECT shadow_desired_json, desired_version FROM devices WHERE device_id = ?",
+                (did,),
+            ).fetchone()
+            if cur is None:
+                merged = dict(patch or {})
+                next_ver = 1
+                conn.execute(
+                    """
+                    INSERT INTO devices(device_id, name, shadow_desired_json, desired_version, last_seen, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (did, did, json.dumps(merged, ensure_ascii=False), next_ver, now, now),
+                )
+            else:
+                try:
+                    existing = json.loads(cur["shadow_desired_json"] or "{}")
+                except ValueError:
+                    existing = {}
+                merged = self._deep_merge_dict(existing, patch) if merge else dict(patch or {})
+                next_ver = int(cur["desired_version"] or 0) + 1
+                conn.execute(
+                    "UPDATE devices SET shadow_desired_json = ?, desired_version = ? WHERE device_id = ?",
+                    (json.dumps(merged, ensure_ascii=False), next_ver, did),
+                )
+            conn.commit()
+        return self.get_device_shadow(did)
+
+    def set_device_shadow_reported(
+        self,
+        device_id: str,
+        reported: dict[str, Any],
+        *,
+        reported_version: int | None = None,
+    ) -> dict[str, Any]:
+        did = str(device_id or "").strip()
+        if not did:
+            raise ValueError("device_id 不能为空")
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("SELECT reported_version FROM devices WHERE device_id = ?", (did,)).fetchone()
+            if cur is None:
+                ver = reported_version if reported_version is not None else 1
+                conn.execute(
+                    """
+                    INSERT INTO devices(device_id, name, shadow_reported_json, reported_version, online, last_seen, created_at)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (did, did, json.dumps(reported, ensure_ascii=False), ver, now, now),
+                )
+            else:
+                ver = reported_version if reported_version is not None else int(cur["reported_version"] or 0) + 1
+                conn.execute(
+                    "UPDATE devices SET shadow_reported_json = ?, reported_version = ?, last_seen = ? WHERE device_id = ?",
+                    (json.dumps(reported, ensure_ascii=False), ver, now, did),
+                )
+            conn.commit()
+        return self.get_device_shadow(did)
 
     # ==================== KV 配置与审计日志 ====================
 

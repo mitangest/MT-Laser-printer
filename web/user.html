@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 用户下单与实时监控工作台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261218c" />
+  <link rel="stylesheet" href="css/style.css?v=20261219b" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（普通用户只读 + 排版下单） ======================== -->
@@ -14,7 +14,9 @@
 
       <div class="device-tab" id="deviceTab">
         <span class="status-dot idle" id="connDot"></span>
-        <span class="device-tab-name" id="topDeviceId">MT_LP_F407VG_01</span>
+        <select class="device-select" id="selDeviceId" title="切换查看与下单的目标机台" aria-label="选择机台">
+          <option value="">MT_LP_F407VG_01</option>
+        </select>
         <span class="device-tab-badge" id="topSourceBadge">连接中</span>
       </div>
 
@@ -673,7 +675,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261218f"></script>
-  <script type="module" src="js/user_app.js?v=20261218f"></script>
+  <script src="js/config.js?v=20261219b"></script>
+  <script type="module" src="js/user_app.js?v=20261219b"></script>
 </body>
 </html>

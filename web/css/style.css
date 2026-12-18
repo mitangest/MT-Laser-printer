@@ -130,6 +130,45 @@ body {
 
 .device-tab-name { font-weight: 600; color: var(--text-primary); }
 
+.device-select {
+  appearance: auto;
+  background: transparent;
+  color: var(--text-primary);
+  border: none;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-size: 12px;
+  padding: 2px 4px 2px 0;
+  min-width: 0;
+  max-width: 176px;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+.device-select:hover, .device-select:focus {
+  color: #ffffff;
+}
+.device-select option {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+}
+.device-tab {
+  min-width: 0;
+  max-width: 100%;
+}
+.device-tab-badge {
+  flex-shrink: 0;
+}
+@media (max-width: 1180px) {
+  .device-select { max-width: 140px; }
+  .quick-telemetry-strip { display: none; }
+}
+
 .device-tab-badge {
   font-family: var(--font-sans);
   font-size: 11px;

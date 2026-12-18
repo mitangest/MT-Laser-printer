@@ -168,12 +168,16 @@ class DeviceHubService:
         self.pairing = pairing or PairingStore()
         self._lan_port = DEFAULT_LAN_PORT
         self.cloud_relay = None
+        self.mqtt_relay = None
 
     def set_lan_port(self, port: int) -> None:
         self._lan_port = int(port)
 
     def set_cloud_relay(self, relay) -> None:
         self.cloud_relay = relay
+
+    def set_mqtt_relay(self, relay) -> None:
+        self.mqtt_relay = relay
 
     def status_payload(self) -> dict:
         dev = self.controller.snapshot() if self.controller is not None else {}
@@ -198,6 +202,7 @@ class DeviceHubService:
                 "local_maintenance_lock": bool(dev.get("local_maintenance_lock", False)),
             },
             "cloud": self.cloud_relay.snapshot() if self.cloud_relay is not None else {"enabled": False, "connected": False},
+            "mqtt": self.mqtt_relay.snapshot() if self.mqtt_relay is not None else {"enabled": False, "connected": False},
         }
 
     def _require_remote_allowed(self, allow_when_locked: bool = False) -> None:

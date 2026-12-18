@@ -20,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType
 
@@ -49,7 +50,7 @@ DEFAULT_CLOUD_CONFIG_PATH = Path.home() / ".config" / "mt-laser-device" / "cloud
 
 
 def load_cloud_relay_config(path: str | Path | None = None) -> dict[str, Any]:
-    """加载 RDK 主动桥接配置，不存在时返回默认关闭配置。"""
+    """加载 RDK 主动桥接与 MQTT 配置，不存在时返回默认关闭配置。"""
     target = Path(path) if path else DEFAULT_CLOUD_CONFIG_PATH
     cfg: dict[str, Any] = {
         "enabled": False,
@@ -59,6 +60,15 @@ def load_cloud_relay_config(path: str | Path | None = None) -> dict[str, Any]:
         "live_fps": 8.0,
         "hd_fps": 2.0,
         "jpeg_quality": 68,
+        "mqtt": {
+            "enabled": False,
+            "url": "",
+            "username": "",
+            "password": "",
+            "device_id": "",
+            "keepalive_s": 10,
+            "property_interval_s": 0.5,
+        },
     }
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
@@ -70,6 +80,15 @@ def load_cloud_relay_config(path: str | Path | None = None) -> dict[str, Any]:
             cfg["live_fps"] = max(1.0, min(15.0, float(raw.get("live_fps", 8.0))))
             cfg["hd_fps"] = max(0.5, min(5.0, float(raw.get("hd_fps", 2.0))))
             cfg["jpeg_quality"] = max(35, min(92, int(raw.get("jpeg_quality", 68))))
+            raw_mqtt = raw.get("mqtt")
+            if isinstance(raw_mqtt, dict):
+                cfg["mqtt"]["enabled"] = bool(raw_mqtt.get("enabled", False))
+                cfg["mqtt"]["url"] = str(raw_mqtt.get("url") or "").strip()
+                cfg["mqtt"]["username"] = str(raw_mqtt.get("username") or "").strip()
+                cfg["mqtt"]["password"] = str(raw_mqtt.get("password") or "")
+                cfg["mqtt"]["device_id"] = str(raw_mqtt.get("device_id") or "").strip()
+                cfg["mqtt"]["keepalive_s"] = max(3, min(120, int(raw_mqtt.get("keepalive_s", 10))))
+                cfg["mqtt"]["property_interval_s"] = max(0.2, min(10.0, float(raw_mqtt.get("property_interval_s", 0.5))))
     except (OSError, ValueError, TypeError):
         pass
 
@@ -80,6 +99,20 @@ def load_cloud_relay_config(path: str | Path | None = None) -> dict[str, Any]:
         cfg["enabled"] = True
     if env_tok:
         cfg["bridge_token"] = env_tok
+
+    env_mqtt_url = os.environ.get("MT_MQTT_URL", "").strip()
+    env_mqtt_user = os.environ.get("MT_MQTT_USER", "").strip()
+    env_mqtt_pass = os.environ.get("MT_MQTT_PASS", "")
+    env_mqtt_did = os.environ.get("MT_MQTT_DEVICE_ID", "").strip()
+    if env_mqtt_url:
+        cfg["mqtt"]["url"] = env_mqtt_url
+        cfg["mqtt"]["enabled"] = True
+    if env_mqtt_user:
+        cfg["mqtt"]["username"] = env_mqtt_user
+    if env_mqtt_pass:
+        cfg["mqtt"]["password"] = env_mqtt_pass
+    if env_mqtt_did:
+        cfg["mqtt"]["device_id"] = env_mqtt_did
     return cfg
 
 
@@ -321,6 +354,117 @@ def compile_web_project_to_mtjob(
         return out_path.read_bytes()
 
 
+def execute_hub_rpc(hub: DeviceHubService, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """执行标准设备 RPC 方法（供 WSS 桥接与 MQTT Service 调用共享）。"""
+    if method == "jog":
+        return hub.handle_jog(payload)
+    if method == "cal_height":
+        return hub.handle_calibration_height(payload)
+    if method == "cal_region_put":
+        hub._require_remote_allowed()
+        return hub.calibration.commit_region(
+            points=payload.get("points"),
+            kind=payload.get("kind", "polygon"),
+            inset_mm=payload.get("inset_mm", 0.0),
+            preset_name=str(payload.get("preset_name", "")),
+        )
+    if method == "cal_region_post":
+        return hub.handle_calibration_region(payload)
+    if method == "job_action":
+        jid = str(payload.get("job_id") or "")
+        action = str(payload.get("action") or "").lower()
+        if action == "start":
+            return hub.job_queue.start_job(
+                jid,
+                z_policy_override=payload.get("z_policy"),
+                timelapse_enabled=payload.get("timelapse_enabled"),
+                timelapse_interval_s=payload.get("timelapse_interval_s"),
+                remote=True,
+            )
+        if action == "pause":
+            return {"ok": hub.job_queue.pause_active()}
+        if action == "resume":
+            return {"ok": hub.job_queue.resume_active()}
+        if action in ("abort", "stop"):
+            return {"ok": hub.job_queue.abort_active(emergency=bool(payload.get("emergency", False)))}
+        if action == "requeue":
+            return hub.job_queue.requeue(jid)
+        raise ValueError(f"不支持的任务操作：{action}")
+    if method == "job_upload_b64":
+        raw = base64.b64decode(str(payload.get("data_b64") or ""))
+        if not raw:
+            raise ValueError("空的 .mtjob 文件内容")
+        entry = hub.job_queue.enqueue(
+            raw,
+            auto_start=bool(payload.get("auto_start", False)),
+            source="cloud",
+            validate_region=True,
+            timelapse_enabled=payload.get("timelapse_enabled"),
+            timelapse_interval_s=payload.get("timelapse_interval_s"),
+        )
+        return entry
+    if method == "job_submit_project":
+        reg_snap = hub.calibration.snapshot().get("region") or {}
+        reg_poly = reg_snap.get("polygon") if reg_snap.get("enabled") else None
+        mtjob_bytes = compile_web_project_to_mtjob(
+            payload.get("project") or {},
+            name=str(payload.get("name") or "web_order"),
+            material=str(payload.get("material") or "3mm 椴木板"),
+            thickness_mm=float(payload.get("thickness_mm", 3.0)),
+            z_mode=str(payload.get("z_mode") or "manual_thickness"),
+            region_polygon=reg_poly,
+            timelapse_enabled=bool(payload.get("timelapse_enabled", False)),
+            timelapse_interval_s=int(payload.get("timelapse_interval_s", 5)),
+        )
+        entry = hub.job_queue.enqueue(
+            mtjob_bytes,
+            auto_start=bool(payload.get("auto_start", False)),
+            source="cloud",
+            validate_region=True,
+            timelapse_enabled=payload.get("timelapse_enabled"),
+            timelapse_interval_s=payload.get("timelapse_interval_s"),
+        )
+        return entry
+    if method == "camera_snapshot":
+        if hub.camera is None:
+            raise ValueError("摄像头未挂载")
+        res = hub.get_hd_jpeg()
+        if res is None:
+            res = hub.encode_live_jpeg(quality=85)
+        if res is None:
+            raise ValueError("摄像头画面未就绪")
+        return {"ok": True, "jpeg_b64": base64.b64encode(res[0]).decode("ascii")}
+    if method == "raw_cmd":
+        cmd = str(payload.get("command") or "").strip().upper()
+        if cmd == "ESTOP":
+            return hub.handle_jog({"action": "estop"})
+        if cmd == "STOP":
+            return hub.handle_jog({"action": "stop"})
+        hub._require_remote_allowed()
+        if hasattr(hub.controller, "send_command"):
+            hub.controller.send_command(cmd)
+            return {"ok": True, "command": cmd}
+        raise ValueError(f"暂不支持透传指令：{cmd}")
+    raise ValueError(f"未知的云端桥接 RPC 方法：{method}")
+
+
+def execute_hub_rpc_envelope(hub: DeviceHubService, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """执行 RPC 并统一封装 HTTP 语义状态码与错误信息。"""
+    try:
+        data = execute_hub_rpc(hub, method, payload)
+        return {"ok": True, "data": data}
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc), "_status": 423}
+    except (JobValidationError, CalibrationError, MtJobError) as exc:
+        return {"ok": False, "error": str(exc), "_status": 422}
+    except (Rejected, LinkError) as exc:
+        return {"ok": False, "error": str(exc), "_status": 409}
+    except (ValueError, KeyError) as exc:
+        return {"ok": False, "error": str(exc), "_status": 400}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "_status": 500}
+
+
 class CloudRelayAdapter(TransportAdapter):
     """RDK X5 主动出站云端桥接适配器（独立后台 asyncio 线程，断线自动退避重连）。"""
 
@@ -334,6 +478,7 @@ class CloudRelayAdapter(TransportAdapter):
         live_fps: float = 8.0,
         hd_fps: float = 2.0,
         jpeg_quality: int = 68,
+        video_only: bool = False,
     ):
         self.hub = hub
         self.server_url = str(server_url or "").strip().rstrip("/")
@@ -343,6 +488,7 @@ class CloudRelayAdapter(TransportAdapter):
         self.live_fps = max(1.0, float(live_fps))
         self.hd_fps = max(0.5, float(hd_fps))
         self.jpeg_quality = max(35, min(92, int(jpeg_quality)))
+        self.video_only = bool(video_only)
 
         self._lock = threading.RLock()
         self._connected = False
@@ -352,6 +498,7 @@ class CloudRelayAdapter(TransportAdapter):
         self._rx_rpcs = 0
         self._camera_demand = False
         self._camera_mode = "live"
+        self._cam_auto_woken = False
 
         self._stopping = False
         self._thread: threading.Thread | None = None
@@ -371,6 +518,7 @@ class CloudRelayAdapter(TransportAdapter):
                 "tx_frames": self._tx_frames,
                 "rx_rpcs": self._rx_rpcs,
                 "camera_demand": self._camera_demand,
+                "video_only": self.video_only,
             }
 
     def start(self) -> None:
@@ -455,8 +603,11 @@ class CloudRelayAdapter(TransportAdapter):
 
     async def _run_session(self, session: ClientSession) -> None:
         headers = {"Authorization": f"Bearer {self.bridge_token}"}
+        did = self.hub.pairing.device_id
+        sep = "&" if "?" in self.ws_url else "?"
+        connect_url = f"{self.ws_url}{sep}device_id={quote(did)}"
         async with session.ws_connect(
-            self.ws_url,
+            connect_url,
             headers=headers,
             heartbeat=20.0,
             max_msg_size=25 * 1024 * 1024,
@@ -469,9 +620,10 @@ class CloudRelayAdapter(TransportAdapter):
             await ws.send_json(
                 {
                     "type": "hello",
-                    "device_id": self.hub.pairing.device_id,
+                    "device_id": did,
                     "lan_ip": get_local_ipv4(),
                     "lan_port": self.hub._lan_port,
+                    "video_only": self.video_only,
                 }
             )
             # 立即推送首帧设备状态
@@ -504,15 +656,50 @@ class CloudRelayAdapter(TransportAdapter):
                 for t in (status_task, camera_task, stop_watch):
                     t.cancel()
                 await asyncio.gather(status_task, camera_task, stop_watch, return_exceptions=True)
+                self._restore_camera_if_woken()
                 with self._lock:
                     self._connected = False
                     self._camera_demand = False
+
+    def _wake_camera_if_off(self, mode: str) -> None:
+        cam = self.hub.camera
+        if cam is None or not hasattr(cam, "set_tier"):
+            return
+        try:
+            snap = cam.snapshot()
+            if snap.get("tier") == "T0" or snap.get("status") == "off":
+                target_tier = "T2" if mode == "hd" else "T1"
+                if cam.set_tier(target_tier):
+                    with self._lock:
+                        self._cam_auto_woken = True
+        except Exception:
+            pass
+
+    def _restore_camera_if_woken(self) -> None:
+        with self._lock:
+            woken = self._cam_auto_woken
+            self._cam_auto_woken = False
+        if not woken:
+            return
+        cam = self.hub.camera
+        if cam is None or not hasattr(cam, "set_tier"):
+            return
+        try:
+            sleeping = bool(self.hub.controller and self.hub.controller.snapshot().get("sleeping"))
+            if sleeping:
+                cam.set_tier("T0")
+        except Exception:
+            pass
 
     def _apply_camera_demand(self, active: bool, mode: str) -> None:
         m = "hd" if str(mode).lower() == "hd" else "live"
         with self._lock:
             self._camera_demand = bool(active)
             self._camera_mode = m
+        if active:
+            self._wake_camera_if_off(m)
+        else:
+            self._restore_camera_if_woken()
         if self._cam_wake is not None:
             self._cam_wake.set()
 
@@ -528,12 +715,17 @@ class CloudRelayAdapter(TransportAdapter):
         assert self._status_wake is not None
         while not self._stopping and not ws.closed:
             self._status_wake.clear()
+            timeout = 8.0 if self.video_only else self.status_interval_s
             try:
-                await asyncio.wait_for(self._status_wake.wait(), timeout=self.status_interval_s)
+                await asyncio.wait_for(self._status_wake.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 pass
             if self._stopping or ws.closed:
                 break
+            if self.video_only:
+                # MQTT 承担高频物模型上报时，WSS 仅发送轻量保活帧以维持按需视频通道在线
+                await ws.send_json({"type": "ping", "ts": time.time()})
+                continue
             payload = self.hub.status_payload()
             await ws.send_json({"type": "status", "data": payload})
             with self._lock:
@@ -584,19 +776,8 @@ class CloudRelayAdapter(TransportAdapter):
             self._rx_rpcs += 1
 
         loop = asyncio.get_running_loop()
-        try:
-            data = await loop.run_in_executor(None, lambda: self._execute_rpc_sync(method, payload))
-            resp = {"type": "rpc_resp", "id": req_id, "ok": True, "data": data}
-        except PermissionError as exc:
-            resp = {"type": "rpc_resp", "id": req_id, "ok": False, "error": str(exc), "_status": 423}
-        except (JobValidationError, CalibrationError, MtJobError) as exc:
-            resp = {"type": "rpc_resp", "id": req_id, "ok": False, "error": str(exc), "_status": 422}
-        except (Rejected, LinkError) as exc:
-            resp = {"type": "rpc_resp", "id": req_id, "ok": False, "error": str(exc), "_status": 409}
-        except (ValueError, KeyError) as exc:
-            resp = {"type": "rpc_resp", "id": req_id, "ok": False, "error": str(exc), "_status": 400}
-        except Exception as exc:
-            resp = {"type": "rpc_resp", "id": req_id, "ok": False, "error": str(exc), "_status": 500}
+        res = await loop.run_in_executor(None, lambda: execute_hub_rpc_envelope(self.hub, method, payload))
+        resp = {"type": "rpc_resp", "id": req_id, **res}
 
         try:
             await ws.send_json(resp)
@@ -606,93 +787,4 @@ class CloudRelayAdapter(TransportAdapter):
             pass
 
     def _execute_rpc_sync(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if method == "jog":
-            return self.hub.handle_jog(payload)
-        if method == "cal_height":
-            return self.hub.handle_calibration_height(payload)
-        if method == "cal_region_put":
-            self.hub._require_remote_allowed()
-            return self.hub.calibration.commit_region(
-                points=payload.get("points"),
-                kind=payload.get("kind", "polygon"),
-                inset_mm=payload.get("inset_mm", 0.0),
-                preset_name=str(payload.get("preset_name", "")),
-            )
-        if method == "cal_region_post":
-            return self.hub.handle_calibration_region(payload)
-        if method == "job_action":
-            jid = str(payload.get("job_id") or "")
-            action = str(payload.get("action") or "").lower()
-            if action == "start":
-                return self.hub.job_queue.start_job(
-                    jid,
-                    z_policy_override=payload.get("z_policy"),
-                    timelapse_enabled=payload.get("timelapse_enabled"),
-                    timelapse_interval_s=payload.get("timelapse_interval_s"),
-                    remote=True,
-                )
-            if action == "pause":
-                return {"ok": self.hub.job_queue.pause_active()}
-            if action == "resume":
-                return {"ok": self.hub.job_queue.resume_active()}
-            if action in ("abort", "stop"):
-                return {"ok": self.hub.job_queue.abort_active(emergency=bool(payload.get("emergency", False)))}
-            if action == "requeue":
-                return self.hub.job_queue.requeue(jid)
-            raise ValueError(f"不支持的任务操作：{action}")
-        if method == "job_upload_b64":
-            raw = base64.b64decode(str(payload.get("data_b64") or ""))
-            if not raw:
-                raise ValueError("空的 .mtjob 文件内容")
-            entry = self.hub.job_queue.enqueue(
-                raw,
-                auto_start=bool(payload.get("auto_start", False)),
-                source="cloud",
-                validate_region=True,
-                timelapse_enabled=payload.get("timelapse_enabled"),
-                timelapse_interval_s=payload.get("timelapse_interval_s"),
-            )
-            return entry
-        if method == "job_submit_project":
-            reg_snap = self.hub.calibration.snapshot().get("region") or {}
-            reg_poly = reg_snap.get("polygon") if reg_snap.get("enabled") else None
-            mtjob_bytes = compile_web_project_to_mtjob(
-                payload.get("project") or {},
-                name=str(payload.get("name") or "web_order"),
-                material=str(payload.get("material") or "3mm 椴木板"),
-                thickness_mm=float(payload.get("thickness_mm", 3.0)),
-                z_mode=str(payload.get("z_mode") or "manual_thickness"),
-                region_polygon=reg_poly,
-                timelapse_enabled=bool(payload.get("timelapse_enabled", False)),
-                timelapse_interval_s=int(payload.get("timelapse_interval_s", 5)),
-            )
-            entry = self.hub.job_queue.enqueue(
-                mtjob_bytes,
-                auto_start=bool(payload.get("auto_start", False)),
-                source="cloud",
-                validate_region=True,
-                timelapse_enabled=payload.get("timelapse_enabled"),
-                timelapse_interval_s=payload.get("timelapse_interval_s"),
-            )
-            return entry
-        if method == "camera_snapshot":
-            if self.hub.camera is None:
-                raise ValueError("摄像头未挂载")
-            res = self.hub.get_hd_jpeg()
-            if res is None:
-                res = self.hub.encode_live_jpeg(quality=85)
-            if res is None:
-                raise ValueError("摄像头画面未就绪")
-            return {"ok": True, "jpeg_b64": base64.b64encode(res[0]).decode("ascii")}
-        if method == "raw_cmd":
-            cmd = str(payload.get("command") or "").strip().upper()
-            if cmd == "ESTOP":
-                return self.hub.handle_jog({"action": "estop"})
-            if cmd == "STOP":
-                return self.hub.handle_jog({"action": "stop"})
-            self.hub._require_remote_allowed()
-            if hasattr(self.hub.controller, "send_command"):
-                self.hub.controller.send_command(cmd)
-                return {"ok": True, "command": cmd}
-            raise ValueError(f"暂不支持透传指令：{cmd}")
-        raise ValueError(f"未知的云端桥接 RPC 方法：{method}")
+        return execute_hub_rpc(self.hub, method, payload)

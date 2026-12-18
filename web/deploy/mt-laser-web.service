@@ -10,6 +10,7 @@ ExecStart=/opt/mt-laser-web/venv/bin/python /opt/mt-laser-web/server/app.py --ho
 Restart=always
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/mt-laser-web/mqtt.env
 
 [Install]
 WantedBy=multi-user.target

@@ -28,6 +28,7 @@ from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import WebDatabase
+from mqtt_hub import MqttIoTHub
 import web_slicer
 
 SESSION_COOKIE_NAME = "mt_laser_session"
@@ -356,28 +357,56 @@ class CloudVirtualDevice:
 class CloudWebServer:
     """MT-Laser 云端 Web 应用：RBAC 认证、用户下单、管理员审核与设备全权管控。"""
 
-    def __init__(self, *, web_root: Path, db_path: Path, uploads_dir: Path):
+    def __init__(
+        self,
+        *,
+        web_root: Path,
+        db_path: Path,
+        uploads_dir: Path,
+        mqtt_host: str | None = None,
+        mqtt_port: int | None = None,
+        mqtt_username: str | None = None,
+        mqtt_password: str | None = None,
+        mqtt_enabled: bool | None = None,
+    ):
         self.web_root = Path(web_root)
         self.uploads_dir = Path(uploads_dir)
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self.db = WebDatabase(db_path)
         self.vdev = CloudVirtualDevice(self.db)
         self._login_attempts: dict[str, list[float]] = {}
-        self._ws_clients: set[tuple[web.WebSocketResponse, dict[str, Any]]] = set()
+        # (ws, user, device_id)
+        self._ws_clients: set[tuple[web.WebSocketResponse, dict[str, Any], str]] = set()
         self._http_client: ClientSession | None = None
 
-        # RDK X5 主动反向接入桥接状态（出站 WSS 遥测 + 双向 RPC + 按需 MJPEG 帧推送）
+        # 多设备 WSS 视频/兼容桥接注册表（device_id -> session dict）
+        self._bridge_sessions: dict[str, dict[str, Any]] = {}
+        # 单机向后兼容别名（指向最近活跃会话）
         self._bridge_ws: web.WebSocketResponse | None = None
         self._bridge_meta: dict[str, Any] = {}
         self._bridge_status: dict[str, Any] | None = None
         self._bridge_last_seen: float = 0.0
         self._bridge_rpcs: dict[str, asyncio.Future] = {}
-        self._camera_viewers: dict[str, str] = {}
-        self._camera_frames: dict[str, tuple[bytes, int, float]] = {}
-        self._camera_seq: int = 0
-        self._camera_event: asyncio.Event | None = None
-        self._camera_idle_task: asyncio.Task | None = None
         self._ensure_bridge_token()
+
+        # 标准 MQTT 物联中枢（由参数或环境变量 MT_MQTT_* 启用）
+        env_en = os.environ.get("MT_MQTT_ENABLED", "").strip().lower()
+        m_host = mqtt_host if mqtt_host is not None else os.environ.get("MT_MQTT_HOST", "").strip()
+        m_port = int(mqtt_port if mqtt_port is not None else (os.environ.get("MT_MQTT_PORT") or 1883))
+        m_user = mqtt_username if mqtt_username is not None else os.environ.get("MT_MQTT_USERNAME", "").strip()
+        m_pass = mqtt_password if mqtt_password is not None else os.environ.get("MT_MQTT_PASSWORD", "")
+        use_mqtt = mqtt_enabled if mqtt_enabled is not None else (env_en in ("1", "true", "yes") or bool(m_host))
+        self.mqtt_hub: MqttIoTHub | None = (
+            MqttIoTHub(
+                self.db,
+                host=m_host or "127.0.0.1",
+                port=m_port,
+                username=m_user,
+                password=m_pass,
+            )
+            if use_mqtt
+            else None
+        )
 
     def _ensure_bridge_token(self) -> str:
         tok = self.db.get_kv("bridge_token")
@@ -389,53 +418,138 @@ class CloudWebServer:
     def _get_bridge_token(self) -> str:
         return self._ensure_bridge_token()
 
-    def _bridge_is_online(self) -> bool:
-        return (
-            self._bridge_ws is not None
-            and not self._bridge_ws.closed
-            and (time.monotonic() - self._bridge_last_seen) < 15.0
-        )
+    def _get_wss_session(self, device_id: str | None = None) -> dict[str, Any] | None:
+        now = time.monotonic()
+        if device_id:
+            sess = self._bridge_sessions.get(device_id)
+            if sess and sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < 20.0:
+                return sess
+            return None
+        for sess in self._bridge_sessions.values():
+            if sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < 20.0:
+                return sess
+        return None
+
+    def _wss_is_online(self, device_id: str | None = None) -> bool:
+        return self._get_wss_session(device_id) is not None
+
+    def _mqtt_is_online(self, device_id: str | None = None) -> bool:
+        if self.mqtt_hub is None:
+            return False
+        if device_id:
+            return self.mqtt_hub.is_device_online(device_id)
+        return bool(self.mqtt_hub.list_online_device_ids())
+
+    def _bridge_is_online(self, device_id: str | None = None) -> bool:
+        return self._mqtt_is_online(device_id) or self._wss_is_online(device_id)
+
+    def _resolve_device_id(self, request: web.Request | None = None, explicit: str | None = None) -> str:
+        did = str(explicit or "").strip()
+        if not did and request is not None:
+            did = str(request.query.get("device_id") or "").strip()
+        if did:
+            return did
+        if self.mqtt_hub is not None:
+            m_ids = self.mqtt_hub.list_online_device_ids()
+            if m_ids:
+                return m_ids[0]
+        sess = self._get_wss_session(None)
+        if sess is not None:
+            return str(sess.get("device_id") or "")
+        return ""
+
+    def _get_live_region_polygon(self, device_id: str | None = None) -> list[list[float]] | None:
+        did = self._resolve_device_id(explicit=device_id)
+        status = None
+        if did and self.mqtt_hub is not None and self.mqtt_hub.is_device_online(did):
+            status = self.mqtt_hub.get_device_status(did)
+        if status is None:
+            sess = self._get_wss_session(did or None)
+            if sess and isinstance(sess.get("status"), dict):
+                status = sess["status"]
+        if isinstance(status, dict):
+            reg = (status.get("calibration") or {}).get("region") or {}
+            if reg.get("enabled") and isinstance(reg.get("polygon"), list) and len(reg["polygon"]) >= 3:
+                return reg["polygon"]
+        return None
+
+    def _device_protocol(self, device_id: str) -> str:
+        m_on = self._mqtt_is_online(device_id)
+        w_on = self._wss_is_online(device_id)
+        if m_on and w_on:
+            return "mqtt+wss"
+        if m_on:
+            return "mqtt"
+        if w_on:
+            return "wss"
+        return "offline"
 
     def _bridge_summary(self) -> dict[str, Any]:
-        online = self._bridge_is_online()
-        ago = round(max(0.0, time.monotonic() - self._bridge_last_seen), 1) if self._bridge_last_seen else None
+        did = self._resolve_device_id()
+        sess = self._get_wss_session(did or None)
+        online = self._bridge_is_online(did or None)
+        meta = (sess or {}).get("meta") or self._bridge_meta
+        last_seen = (sess or {}).get("last_seen") or self._bridge_last_seen
+        ago = round(max(0.0, time.monotonic() - last_seen), 1) if last_seen else None
+        viewers = sum(len(s.get("camera_viewers") or {}) for s in self._bridge_sessions.values())
+        mqtt_sum = self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False, "online_count": 0}
         return {
             "online": online,
-            "device_id": self._bridge_meta.get("device_id", ""),
-            "lan_ip": self._bridge_meta.get("lan_ip", ""),
-            "lan_port": self._bridge_meta.get("lan_port", 8090),
-            "connected_at": self._bridge_meta.get("connected_at"),
+            "device_id": did or meta.get("device_id", ""),
+            "lan_ip": meta.get("lan_ip", ""),
+            "lan_port": meta.get("lan_port", 8090),
+            "connected_at": meta.get("connected_at"),
             "last_seen_ago_s": ago,
-            "camera_viewers": len(self._camera_viewers),
+            "camera_viewers": viewers,
+            "protocol": self._device_protocol(did) if did else "offline",
+            "mqtt": mqtt_sum,
+            "wss_devices": [k for k in self._bridge_sessions if self._wss_is_online(k)],
         }
 
-    async def _send_camera_demand(self) -> None:
-        ws = self._bridge_ws
+    async def _send_camera_demand(self, sess: dict[str, Any]) -> None:
+        ws = sess.get("ws")
         if ws is None or ws.closed:
             return
-        active = len(self._camera_viewers) > 0
-        mode = "hd" if any(m == "hd" for m in self._camera_viewers.values()) else "live"
+        viewers = sess.get("camera_viewers") or {}
+        active = len(viewers) > 0
+        mode = "hd" if any(m == "hd" for m in viewers.values()) else "live"
         try:
             await ws.send_json({"type": "camera_demand", "active": active, "mode": mode})
         except Exception:
             pass
 
-    async def _schedule_camera_demand_update(self) -> None:
-        if self._camera_idle_task is not None and not self._camera_idle_task.done():
-            self._camera_idle_task.cancel()
-            self._camera_idle_task = None
-        if len(self._camera_viewers) > 0:
-            await self._send_camera_demand()
+    async def _schedule_camera_demand_update(self, sess: dict[str, Any]) -> None:
+        idle_task = sess.get("camera_idle_task")
+        if idle_task is not None and not idle_task.done():
+            idle_task.cancel()
+            sess["camera_idle_task"] = None
+        viewers = sess.get("camera_viewers") or {}
+        if len(viewers) > 0:
+            await self._send_camera_demand(sess)
         else:
             async def _delayed_off():
                 await asyncio.sleep(3.0)
-                if len(self._camera_viewers) == 0:
-                    await self._send_camera_demand()
-            self._camera_idle_task = asyncio.create_task(_delayed_off())
+                if len(sess.get("camera_viewers") or {}) == 0:
+                    await self._send_camera_demand(sess)
+            sess["camera_idle_task"] = asyncio.create_task(_delayed_off())
 
-    async def _bridge_rpc(self, method: str, payload: dict[str, Any], timeout_s: float = 15.0) -> dict[str, Any] | None:
-        ws = self._bridge_ws
-        if not self._bridge_is_online() or ws is None:
+    async def _bridge_rpc(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        timeout_s: float = 15.0,
+        *,
+        device_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        did = self._resolve_device_id(explicit=device_id)
+        # 优先走标准 MQTT Service RPC（控制面与视频面解耦）
+        if did and self.mqtt_hub is not None and self.mqtt_hub.is_device_online(did):
+            return await self.mqtt_hub.invoke_service(did, method, payload, timeout_s=timeout_s)
+
+        # 回退至 WSS 桥接通道 RPC
+        sess = self._get_wss_session(did or None)
+        ws = sess.get("ws") if sess else None
+        if ws is None or ws.closed:
             return None
         req_id = secrets.token_hex(8)
         loop = asyncio.get_running_loop()
@@ -619,32 +733,50 @@ class CloudWebServer:
 
     # ==================== 设备状态与摄像头（所有登录用户只读可见） ====================
 
-    async def _fetch_live_status(self) -> dict[str, Any]:
-        if self._bridge_is_online() and isinstance(self._bridge_status, dict):
-            snap = json.loads(json.dumps(self._bridge_status))
+    async def _fetch_live_status(self, device_id: str | None = None) -> dict[str, Any]:
+        did = self._resolve_device_id(explicit=device_id)
+        if did and self.mqtt_hub is not None and self.mqtt_hub.is_device_online(did):
+            m_snap = self.mqtt_hub.get_device_status(did)
+            if isinstance(m_snap, dict):
+                m_snap["source"] = "rdk_bridge"
+                m_snap["protocol"] = self._device_protocol(did)
+                m_snap["device_id"] = did
+                return m_snap
+        sess = self._get_wss_session(did or None)
+        if sess is not None and isinstance(sess.get("status"), dict):
+            snap = json.loads(json.dumps(sess["status"]))
             snap["source"] = "rdk_bridge"
-            if self._bridge_meta.get("device_id"):
-                snap.setdefault("device_id", self._bridge_meta["device_id"])
+            s_did = str(sess.get("device_id") or did or "rdk-x5")
+            snap["protocol"] = self._device_protocol(s_did)
+            snap["device_id"] = s_did
             return snap
-        up = await self._upstream_json("GET", "/api/v1/device/status", timeout_s=2.5)
-        if isinstance(up, dict) and "device" in up:
-            up["source"] = "rdk_upstream"
-            return up
-        return self.vdev.snapshot()
+        if not device_id:
+            up = await self._upstream_json("GET", "/api/v1/device/status", timeout_s=2.5)
+            if isinstance(up, dict) and "device" in up:
+                up["source"] = "rdk_upstream"
+                up["protocol"] = "http"
+                return up
+        sim = self.vdev.snapshot()
+        sim["protocol"] = "sim"
+        if device_id:
+            sim["device_id"] = device_id
+        return sim
 
     async def handle_device_status(self, request: web.Request) -> web.Response:
         user = self._require_user(request)
-        st = await self._fetch_live_status()
+        req_did = request.query.get("device_id", "").strip() or None
+        st = await self._fetch_live_status(req_did)
         return web.json_response(self._sanitize_status_for_user(st, user))
 
     async def handle_ws(self, request: web.Request) -> web.StreamResponse:
         user = self._require_user(request)
+        req_did = request.query.get("device_id", "").strip()
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
-        entry = (ws, user)
+        entry = (ws, user, req_did)
         self._ws_clients.add(entry)
         try:
-            st = await self._fetch_live_status()
+            st = await self._fetch_live_status(req_did or None)
             await ws.send_json({"type": "status", "data": self._sanitize_status_for_user(st, user)})
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT and msg.data == "ping":
@@ -658,12 +790,14 @@ class CloudWebServer:
         mode = request.query.get("mode", "live").lower()
         if mode not in ("live", "hd"):
             mode = "live"
+        req_did = self._resolve_device_id(request)
+        sess = self._get_wss_session(req_did or None)
 
-        # 优先使用 RDK 主动桥接实时推送的按需视频流
-        if self._bridge_is_online():
+        # 优先使用目标机台的专属 WSS 按需视频流通道（控制面 MQTT 与视频面 WSS 解耦）
+        if sess is not None:
             viewer_id = secrets.token_hex(6)
-            self._camera_viewers[viewer_id] = mode
-            await self._schedule_camera_demand_update()
+            sess["camera_viewers"][viewer_id] = mode
+            await self._schedule_camera_demand_update(sess)
             resp = web.StreamResponse(
                 status=200,
                 headers={
@@ -675,8 +809,11 @@ class CloudWebServer:
             await resp.prepare(request)
             last_seq = -1
             try:
-                while self._bridge_is_online():
-                    frame_info = self._camera_frames.get(mode) or self._camera_frames.get("live")
+                while not sess["ws"].closed and self._wss_is_online(sess["device_id"]):
+                    if request.transport is None or request.transport.is_closing():
+                        break
+                    frames = sess["camera_frames"]
+                    frame_info = frames.get(mode) or frames.get("live")
                     if frame_info is not None:
                         jpeg, seq, _ts = frame_info
                         if seq != last_seq and jpeg:
@@ -689,11 +826,11 @@ class CloudWebServer:
                                 + b"\r\n"
                             )
                             await resp.write(chunk)
-                    ev = self._camera_event
+                    ev = sess.get("camera_event")
                     if ev is not None:
                         ev.clear()
                         try:
-                            await asyncio.wait_for(ev.wait(), timeout=1.0)
+                            await asyncio.wait_for(ev.wait(), timeout=0.5)
                         except asyncio.TimeoutError:
                             pass
                     else:
@@ -701,8 +838,8 @@ class CloudWebServer:
             except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
                 pass
             finally:
-                self._camera_viewers.pop(viewer_id, None)
-                await self._schedule_camera_demand_update()
+                sess["camera_viewers"].pop(viewer_id, None)
+                await self._schedule_camera_demand_update(sess)
             return resp
 
         up = self._get_upstream_cfg()
@@ -734,13 +871,16 @@ class CloudWebServer:
 
     async def handle_camera_snapshot(self, request: web.Request) -> web.StreamResponse:
         self._require_user(request)
-        if self._bridge_is_online():
+        req_did = self._resolve_device_id(request)
+        sess = self._get_wss_session(req_did or None)
+        if sess is not None:
             now = time.monotonic()
             for key in ("hd", "live"):
-                fi = self._camera_frames.get(key)
+                fi = sess["camera_frames"].get(key)
                 if fi is not None and (now - fi[2]) < 2.0 and fi[0]:
                     return web.Response(body=fi[0], content_type="image/jpeg")
-            res = await self._bridge_rpc("camera_snapshot", {}, timeout_s=6.0)
+        if self._bridge_is_online(req_did or None):
+            res = await self._bridge_rpc("camera_snapshot", {}, timeout_s=6.0, device_id=req_did or None)
             payload = (res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else res) or {}
             if isinstance(res, dict) and res.get("ok") and payload.get("jpeg_b64"):
                 try:
@@ -767,7 +907,96 @@ class CloudWebServer:
         except Exception:
             return web.json_response({"ok": False, "error": "抓拍超时"}, status=503)
 
-    # ==================== RDK X5 主动反向桥接 WSS 通道 ====================
+    # ==================== 多设备集群与设备影子 API (M1) ====================
+
+    async def handle_devices_list(self, request: web.Request) -> web.Response:
+        self._require_user(request)
+        db_rows = {d["device_id"]: d for d in self.db.list_devices()}
+        # 合并当前在线的 MQTT 与 WSS 设备
+        live_ids = set(db_rows.keys()) | set(self._bridge_sessions.keys())
+        if self.mqtt_hub is not None:
+            live_ids |= set(self.mqtt_hub.devices.keys())
+
+        devices: list[dict[str, Any]] = []
+        for did in sorted(live_ids):
+            base = dict(db_rows.get(did) or {"device_id": did, "name": did, "model": "MT-Laser-STM32F407", "fw_version": "", "lan_ip": "", "last_seen": 0.0})
+            m_on = self._mqtt_is_online(did)
+            w_on = self._wss_is_online(did)
+            online = m_on or w_on
+            proto = self._device_protocol(did)
+            sess = self._get_wss_session(did)
+            if sess and sess.get("meta", {}).get("lan_ip"):
+                base["lan_ip"] = sess["meta"]["lan_ip"]
+            if self.mqtt_hub is not None and did in self.mqtt_hub.devices:
+                m_meta = self.mqtt_hub.devices[did].get("meta") or {}
+                if m_meta.get("lan_ip"):
+                    base["lan_ip"] = m_meta["lan_ip"]
+                if m_meta.get("fw_version"):
+                    base["fw_version"] = m_meta["fw_version"]
+                if self.mqtt_hub.devices[did].get("last_seen_wall"):
+                    base["last_seen"] = self.mqtt_hub.devices[did]["last_seen_wall"]
+            base.update(
+                {
+                    "online": online,
+                    "mqtt_online": m_on,
+                    "wss_online": w_on,
+                    "protocol": proto,
+                    "camera_ready": w_on or m_on,
+                }
+            )
+            devices.append(base)
+
+        devices.sort(key=lambda d: (not d["online"], -float(d.get("last_seen") or 0.0), d["device_id"]))
+        default_id = self._resolve_device_id() or (devices[0]["device_id"] if devices else "")
+        return web.json_response(
+            {
+                "ok": True,
+                "devices": devices,
+                "default_device_id": default_id,
+                "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
+            }
+        )
+
+    async def handle_device_shadow_get(self, request: web.Request) -> web.Response:
+        self._require_user(request)
+        did = request.match_info["device_id"].strip()
+        shadow = self.db.get_device_shadow(did)
+        shadow["online"] = self._bridge_is_online(did)
+        shadow["protocol"] = self._device_protocol(did)
+        return web.json_response({"ok": True, "shadow": shadow})
+
+    async def handle_device_shadow_desired_put(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        did = request.match_info["device_id"].strip()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "期望影子必须是合法 JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "期望影子必须是对象"}, status=400)
+        patch = body.get("desired") if isinstance(body.get("desired"), dict) else body
+        merge = bool(body.get("merge", True))
+        if self.mqtt_hub is not None:
+            shadow = self.mqtt_hub.publish_shadow_desired(did, patch, merge=merge)
+        else:
+            shadow = self.db.set_device_shadow_desired(did, patch, merge=merge)
+            shadow["mqtt_published"] = False
+        self.db.append_log("INFO", admin["username"], f"更新设备影子 desired ({did}, v{shadow['desired_version']})")
+        return web.json_response({"ok": True, "shadow": shadow})
+
+    async def handle_admin_mqtt_trace(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        limit = int(request.query.get("limit", "60") or 60)
+        trace = self.mqtt_hub.get_trace(limit=limit) if self.mqtt_hub is not None else []
+        return web.json_response(
+            {
+                "ok": True,
+                "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
+                "trace": trace,
+            }
+        )
+
+    # ==================== RDK X5 主动反向桥接 WSS 通道（按需视频流 + 兼容控制） ====================
 
     async def handle_bridge_ws(self, request: web.Request) -> web.StreamResponse:
         tok = None
@@ -783,27 +1012,48 @@ class CloudWebServer:
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=MAX_UPLOAD_BYTES)
         await ws.prepare(request)
 
-        # 若已有旧连接，先平滑关闭再接管
-        old_ws = self._bridge_ws
-        self._bridge_ws = ws
-        self._bridge_last_seen = time.monotonic()
-        self._bridge_meta = {
-            "device_id": request.query.get("device_id", "rdk-x5"),
-            "lan_ip": request.headers.get("CF-Connecting-IP") or request.remote or "",
-            "lan_port": 8090,
-            "connected_at": time.time(),
+        explicit_did = request.query.get("device_id", "").strip()
+        did = explicit_did or "rdk-x5"
+        sess: dict[str, Any] = {
+            "device_id": did,
+            "ws": ws,
+            "last_seen": time.monotonic(),
+            "meta": {
+                "device_id": did,
+                "lan_ip": request.headers.get("CF-Connecting-IP") or request.remote or "",
+                "lan_port": 8090,
+                "connected_at": time.time(),
+            },
+            "status": None,
+            "camera_viewers": {},
+            "camera_frames": {},
+            "camera_seq": 0,
+            "camera_event": asyncio.Event(),
+            "camera_idle_task": None,
         }
-        if old_ws is not None and not old_ws.closed and old_ws is not ws:
-            try:
-                await old_ws.close()
-            except Exception:
-                pass
-        self.db.append_log("INFO", "rdk-bridge", f"RDK 实机已主动接入云端 ({self._bridge_meta['device_id']})")
-        await self._send_camera_demand()
+
+        old_sess = self._bridge_sessions.get(did)
+        if old_sess is not None:
+            sess["camera_viewers"] = dict(old_sess.get("camera_viewers") or {})
+            if old_sess.get("ws") is not None and not old_sess["ws"].closed and old_sess["ws"] is not ws:
+                try:
+                    await old_sess["ws"].close()
+                except Exception:
+                    pass
+        self._bridge_sessions[did] = sess
+        self._bridge_ws = ws
+        self._bridge_meta = sess["meta"]
+        self._bridge_last_seen = sess["last_seen"]
+        if explicit_did:
+            self.db.upsert_device(did, name=did, lan_ip=sess["meta"]["lan_ip"], protocol=self._device_protocol(did), online=True)
+            self.db.append_log("INFO", "rdk-bridge", f"RDK 实机已主动接入云端 ({did})")
+        await self._send_camera_demand(sess)
 
         try:
             async for msg in ws:
-                self._bridge_last_seen = time.monotonic()
+                now_m = time.monotonic()
+                sess["last_seen"] = now_m
+                self._bridge_last_seen = now_m
                 if msg.type == WSMsgType.TEXT:
                     try:
                         pkt = json.loads(msg.data)
@@ -811,22 +1061,32 @@ class CloudWebServer:
                         continue
                     ptype = pkt.get("type")
                     if ptype == "hello":
-                        self._bridge_meta.update(
+                        new_did = str(pkt.get("device_id") or did).strip() or did
+                        if new_did != did:
+                            self._bridge_sessions.pop(did, None)
+                            did = new_did
+                            sess["device_id"] = did
+                            self._bridge_sessions[did] = sess
+                        sess["meta"].update(
                             {
-                                "device_id": str(pkt.get("device_id") or self._bridge_meta.get("device_id") or "rdk-x5"),
-                                "lan_ip": str(pkt.get("lan_ip") or self._bridge_meta.get("lan_ip") or ""),
+                                "device_id": did,
+                                "lan_ip": str(pkt.get("lan_ip") or sess["meta"].get("lan_ip") or ""),
                                 "lan_port": int(pkt.get("lan_port") or 8090),
                             }
                         )
+                        self._bridge_meta = sess["meta"]
+                        self.db.upsert_device(did, name=did, lan_ip=sess["meta"]["lan_ip"], protocol=self._device_protocol(did), online=True)
+                        viewers = sess["camera_viewers"]
                         await ws.send_json(
                             {
                                 "type": "welcome",
                                 "ok": True,
-                                "camera_demand": len(self._camera_viewers) > 0,
-                                "camera_mode": "hd" if any(m == "hd" for m in self._camera_viewers.values()) else "live",
+                                "camera_demand": len(viewers) > 0,
+                                "camera_mode": "hd" if any(m == "hd" for m in viewers.values()) else "live",
                             }
                         )
                     elif ptype == "status" and isinstance(pkt.get("data"), dict):
+                        sess["status"] = pkt["data"]
                         self._bridge_status = pkt["data"]
                     elif ptype == "rpc_resp":
                         rid = str(pkt.get("id") or "")
@@ -839,18 +1099,23 @@ class CloudWebServer:
                     mode_byte = msg.data[0]
                     mode = "hd" if mode_byte == 1 else "live"
                     jpeg = bytes(msg.data[1:])
-                    self._camera_seq += 1
-                    self._camera_frames[mode] = (jpeg, self._camera_seq, time.monotonic())
-                    if self._camera_event is not None:
-                        self._camera_event.set()
+                    sess["camera_seq"] += 1
+                    sess["camera_frames"][mode] = (jpeg, sess["camera_seq"], time.monotonic())
+                    sess["camera_event"].set()
         finally:
+            if sess.get("camera_idle_task") is not None:
+                sess["camera_idle_task"].cancel()
+            if self._bridge_sessions.get(did) is sess:
+                self._bridge_sessions.pop(did, None)
+                if not self._mqtt_is_online(did):
+                    self.db.mark_device_offline(did)
             if self._bridge_ws is ws:
                 self._bridge_ws = None
                 self._bridge_status = None
                 for rid, fut in list(self._bridge_rpcs.items()):
                     if not fut.done():
                         fut.set_result({"ok": False, "error": "RDK 桥接连接已断开", "_status": 503})
-                self.db.append_log("WARN", "rdk-bridge", "RDK 实机桥接连接已断开")
+            self.db.append_log("WARN", "rdk-bridge", f"RDK 实机 WSS 视频桥接已断开 ({did})")
         return ws
 
     # ==================== 打印订单与管理员审核 ====================
@@ -899,6 +1164,7 @@ class CloudWebServer:
         if obj_cnt <= 0 and not body.get("attachment_name"):
             return web.json_response({"ok": False, "error": "请先在画布排版或添加至少一个对象再下单"}, status=400)
 
+        target_did = str(body.get("device_id") or request.query.get("device_id") or self._resolve_device_id()).strip()
         order = self.db.create_order(
             username=user["username"],
             title=title,
@@ -911,6 +1177,7 @@ class CloudWebServer:
             preview_data_url=preview_url,
             project_json=json.dumps(project, ensure_ascii=False),
             attachment_name=str(body.get("attachment_name") or ""),
+            device_id=target_did,
         )
         self.db.append_log("INFO", user["username"], f"提交打印订单 {order['order_id']}：{order['title']}（待管理员审核）")
         return web.json_response({"ok": True, "order": order}, status=201)
@@ -947,10 +1214,10 @@ class CloudWebServer:
         proj = order.get("project") or {}
         summary = proj.get("summary") or {}
         job_name = f"[{order['username']}] {order['title']}"
-        if self._bridge_is_online():
+        target_did = self._resolve_device_id(request, explicit=str(body.get("device_id") or order.get("device_id") or ""))
+        if self._bridge_is_online(target_did or None):
             loop = asyncio.get_running_loop()
-            reg_snap = (self._bridge_status or {}).get("calibration", {}).get("region") or {}
-            reg_poly = reg_snap.get("polygon") if reg_snap.get("enabled") else None
+            reg_poly = self._get_live_region_polygon(target_did or None)
             try:
                 mtjob_bytes, full_meta = await loop.run_in_executor(
                     None,
@@ -977,6 +1244,7 @@ class CloudWebServer:
                     "timelapse_interval_s": int(proj.get("timelapse_interval_s", 5)),
                 },
                 timeout_s=30.0,
+                device_id=target_did or None,
             )
             if not rpc_res or not rpc_res.get("ok"):
                 return web.json_response(
@@ -1055,11 +1323,21 @@ class CloudWebServer:
 
     # ==================== 管理员专属设备控制与配置接口（普通用户一律 403） ====================
 
-    async def _dispatch_admin_rpc(self, method: str, payload: dict[str, Any], up_method: str, up_path: str, fallback_fn):
-        if self._bridge_is_online():
-            rpc_res = await self._bridge_rpc(method, payload)
+    async def _dispatch_admin_rpc(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        up_method: str,
+        up_path: str,
+        fallback_fn,
+        *,
+        device_id: str | None = None,
+    ):
+        did = self._resolve_device_id(explicit=device_id)
+        if self._bridge_is_online(did or None):
+            rpc_res = await self._bridge_rpc(method, payload, device_id=did or None)
             if rpc_res is None:
-                return web.json_response({"ok": False, "error": "RDK 桥接已断开"}, status=503)
+                return web.json_response({"ok": False, "error": "RDK 设备已离线"}, status=503)
             if not rpc_res.get("ok"):
                 return web.json_response({"ok": False, "error": rpc_res.get("error", "RDK 执行失败")}, status=int(rpc_res.get("_status", 400)))
             return web.json_response(rpc_res.get("data") or {"ok": True})
@@ -1071,22 +1349,25 @@ class CloudWebServer:
         admin = self._require_admin(request)
         body = await request.json()
         action = str(body.get("action") or "")
+        did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
         lv = "ERROR" if action == "estop" else "INFO"
         self.db.append_log(lv, admin["username"], f"设备控制：{action}")
-        return await self._dispatch_admin_rpc("jog", body, "POST", "/api/v1/control/jog", lambda: self.vdev.jog(action, body))
+        return await self._dispatch_admin_rpc("jog", body, "POST", "/api/v1/control/jog", lambda: self.vdev.jog(action, body), device_id=did)
 
     async def handle_cal_height(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
         action = str(body.get("action") or "")
+        did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
         self.db.append_log("INFO", admin["username"], f"定料高标定：{action}")
-        return await self._dispatch_admin_rpc("cal_height", body, "POST", "/api/v1/calibration/height", lambda: self.vdev.cal_height(action, body))
+        return await self._dispatch_admin_rpc("cal_height", body, "POST", "/api/v1/calibration/height", lambda: self.vdev.cal_height(action, body), device_id=did)
 
     async def handle_cal_region_get(self, request: web.Request) -> web.Response:
         self._require_user(request)
-        if self._bridge_is_online() and isinstance(self._bridge_status, dict):
-            cal = self._bridge_status.get("calibration") or {}
-            return web.json_response({"ok": True, "region": cal.get("region") or {"enabled": False, "polygon": None}})
+        did = self._resolve_device_id(request)
+        poly = self._get_live_region_polygon(did or None)
+        if self._bridge_is_online(did or None):
+            return web.json_response({"ok": True, "region": {"enabled": bool(poly), "polygon": poly}})
         up = await self._upstream_json("GET", "/api/v1/calibration/region")
         if up is not None:
             return web.json_response(up)
@@ -1097,15 +1378,17 @@ class CloudWebServer:
     async def handle_cal_region_put(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
+        did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
         self.db.append_log("INFO", admin["username"], "更新打印板安全围栏范围")
         return await self._dispatch_admin_rpc(
-            "cal_region_put", body, "PUT", "/api/v1/calibration/region", lambda: self.vdev.set_region(body.get("points"))
+            "cal_region_put", body, "PUT", "/api/v1/calibration/region", lambda: self.vdev.set_region(body.get("points")), device_id=did
         )
 
     async def handle_cal_region_post(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
         action = str(body.get("action") or "")
+        did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
         self.db.append_log("INFO", admin["username"], f"围栏操作：{action}")
         return await self._dispatch_admin_rpc(
             "cal_region_post",
@@ -1113,6 +1396,7 @@ class CloudWebServer:
             "POST",
             "/api/v1/calibration/region",
             lambda: self.vdev.set_region(None) if action == "clear_region" else {"ok": True},
+            device_id=did,
         )
 
     async def handle_jobs_post(self, request: web.Request) -> web.Response:
@@ -1120,14 +1404,15 @@ class CloudWebServer:
         auto_start = request.query.get("auto_start", "false").lower() == "true"
         tl_en = request.query.get("timelapse_enabled", "false").lower() == "true"
         tl_iv = int(request.query.get("timelapse_interval_s", "5") or 5)
+        req_did = request.query.get("device_id", "").strip()
         ctype = request.content_type or ""
         if "json" in ctype:
             body = await request.json()
             auto_start = bool(body.get("auto_start", auto_start))
-            if self._bridge_is_online():
+            did = self._resolve_device_id(request, explicit=str(body.get("device_id") or req_did))
+            if self._bridge_is_online(did or None):
                 loop = asyncio.get_running_loop()
-                reg_snap = (self._bridge_status or {}).get("calibration", {}).get("region") or {}
-                reg_poly = reg_snap.get("polygon") if reg_snap.get("enabled") else None
+                reg_poly = self._get_live_region_polygon(did or None)
                 z_pol = body.get("z_policy") or {}
                 try:
                     mtjob_bytes, full_meta = await loop.run_in_executor(
@@ -1155,6 +1440,7 @@ class CloudWebServer:
                         "timelapse_interval_s": int(body.get("timelapse_interval_s", tl_iv)),
                     },
                     timeout_s=30.0,
+                    device_id=did or None,
                 )
                 if not rpc_res or not rpc_res.get("ok"):
                     return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "RDK 提交任务失败"}, status=int((rpc_res or {}).get("_status", 422)))
@@ -1174,7 +1460,8 @@ class CloudWebServer:
                 )
         else:
             raw = await request.read()
-            if self._bridge_is_online():
+            did = self._resolve_device_id(request, explicit=req_did)
+            if self._bridge_is_online(did or None):
                 rpc_res = await self._bridge_rpc(
                     "job_upload_b64",
                     {
@@ -1184,6 +1471,7 @@ class CloudWebServer:
                         "timelapse_interval_s": tl_iv,
                     },
                     timeout_s=25.0,
+                    device_id=did or None,
                 )
                 if not rpc_res or not rpc_res.get("ok"):
                     return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "RDK 接收 .mtjob 失败"}, status=int((rpc_res or {}).get("_status", 422)))
@@ -1200,6 +1488,7 @@ class CloudWebServer:
         jid = request.match_info["job_id"]
         body = await request.json()
         action = str(body.get("action") or "")
+        did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
         self.db.append_log("INFO", admin["username"], f"任务控制 {jid}：{action}")
         return await self._dispatch_admin_rpc(
             "job_action",
@@ -1207,15 +1496,17 @@ class CloudWebServer:
             "POST",
             f"/api/v1/jobs/{jid}/action",
             lambda: self.vdev.job_action(jid, action),
+            device_id=did,
         )
 
     async def handle_raw_command(self, request: web.Request) -> web.Response:
         admin = self._require_admin(request)
         body = await request.json()
         cmd = str(body.get("command") or "").strip().upper()
+        did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
         self.db.append_log("INFO", admin["username"], f"透传指令：{cmd}")
-        if self._bridge_is_online():
-            rpc_res = await self._bridge_rpc("raw_cmd", {"command": cmd})
+        if self._bridge_is_online(did or None):
+            rpc_res = await self._bridge_rpc("raw_cmd", {"command": cmd}, device_id=did or None)
             if not rpc_res or not rpc_res.get("ok"):
                 return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "指令发送失败"}, status=int((rpc_res or {}).get("_status", 400)))
             return web.json_response(rpc_res.get("data") or {"ok": True, "command": cmd})
@@ -1368,11 +1659,13 @@ class CloudWebServer:
         admin = self._require_admin(request)
         new_tok = secrets.token_urlsafe(32)
         self.db.set_kv("bridge_token", new_tok)
-        if self._bridge_ws is not None and not self._bridge_ws.closed:
-            try:
-                await self._bridge_ws.close()
-            except Exception:
-                pass
+        for sess in list(self._bridge_sessions.values()):
+            ws = sess.get("ws")
+            if ws is not None and not ws.closed:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
         self.db.append_log("WARN", admin["username"], "已重置 RDK 主动桥接令牌")
         info = self._bridge_summary()
         info["bridge_token"] = new_tok
@@ -1381,18 +1674,23 @@ class CloudWebServer:
     # ==================== 应用生命周期与路由装配 ====================
 
     async def _on_startup(self, _app: web.Application) -> None:
-        self._camera_event = asyncio.Event()
         self._http_client = ClientSession()
+        if self.mqtt_hub is not None:
+            self.mqtt_hub.start(asyncio.get_running_loop())
         self._broadcast_task = asyncio.create_task(self._ws_broadcast_loop())
 
     async def _on_cleanup(self, _app: web.Application) -> None:
         if hasattr(self, "_broadcast_task"):
             self._broadcast_task.cancel()
-        if self._camera_idle_task is not None:
-            self._camera_idle_task.cancel()
-        if self._bridge_ws is not None and not self._bridge_ws.closed:
-            await self._bridge_ws.close()
-        for ws, _u in list(self._ws_clients):
+        if self.mqtt_hub is not None:
+            self.mqtt_hub.stop()
+        for sess in list(self._bridge_sessions.values()):
+            if sess.get("camera_idle_task") is not None:
+                sess["camera_idle_task"].cancel()
+            ws = sess.get("ws")
+            if ws is not None and not ws.closed:
+                await ws.close()
+        for ws, _u, _did in list(self._ws_clients):
             await ws.close()
         if self._http_client is not None:
             await self._http_client.close()
@@ -1403,15 +1701,17 @@ class CloudWebServer:
             if not self._ws_clients:
                 continue
             try:
-                st = await self._fetch_live_status()
-                for ws, user in list(self._ws_clients):
+                cache: dict[str, dict[str, Any]] = {}
+                for ws, user, req_did in list(self._ws_clients):
                     if ws.closed:
-                        self._ws_clients.discard((ws, user))
+                        self._ws_clients.discard((ws, user, req_did))
                         continue
+                    if req_did not in cache:
+                        cache[req_did] = await self._fetch_live_status(req_did or None)
                     try:
-                        await ws.send_json({"type": "status", "data": self._sanitize_status_for_user(st, user)})
+                        await ws.send_json({"type": "status", "data": self._sanitize_status_for_user(cache[req_did], user)})
                     except Exception:
-                        self._ws_clients.discard((ws, user))
+                        self._ws_clients.discard((ws, user, req_did))
             except Exception:
                 pass
 
@@ -1452,6 +1752,12 @@ class CloudWebServer:
         app.router.add_post("/api/v1/image/vectorize", self.handle_image_vectorize)
         app.router.add_post("/api/v1/image/cross_hatch", self.handle_image_cross_hatch)
         app.router.add_post("/api/v1/image/hybrid_comic", self.handle_image_hybrid_comic)
+
+        # 多设备集群与设备影子（M1）
+        app.router.add_get("/api/v1/devices", self.handle_devices_list)
+        app.router.add_get("/api/v1/devices/{device_id}/shadow", self.handle_device_shadow_get)
+        app.router.add_put("/api/v1/devices/{device_id}/shadow/desired", self.handle_device_shadow_desired_put)
+        app.router.add_get("/api/v1/admin/mqtt/trace", self.handle_admin_mqtt_trace)
 
         # RDK X5 主动反向接入桥接 WSS
         app.router.add_get("/api/v1/bridge/ws", self.handle_bridge_ws)

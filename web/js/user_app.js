@@ -2,9 +2,9 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261218e';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261218e';
-import { bindImageConvertModal } from './image_convert.js?v=20261218f';
+import { DeviceAPI } from './api.js?v=20261219b';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219b';
+import { bindImageConvertModal } from './image_convert.js?v=20261219b';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -29,6 +29,8 @@ const userState = {
   streamOn: false,
   orderFilter: 'all',
   orders: [],
+  devices: [],
+  lastDevicesFetchMs: 0,
   checkedObjectIds: new Set(),
   pollTimer: null,
   syncingInputs: false,
@@ -299,17 +301,55 @@ function syncSelectedInspector() {
 
 /* ==================== 实时只读设备状态渲染 ==================== */
 
+function formatDeviceOptionLabel(d) {
+  const dot = d.online ? '●' : '○';
+  const fw = d.fw_version ? ` · v${d.fw_version}` : '';
+  return d.online ? `${dot} ${d.device_id}${fw}` : `${dot} ${d.device_id} [离线]`;
+}
+
+function renderDeviceSelector(devices, defaultId = '') {
+  const sel = $('selDeviceId');
+  if (!sel) return;
+  if (!Array.isArray(devices) || !devices.length) {
+    const fallbackId = userState.status?.deviceId || cfg.machine.deviceId;
+    sel.innerHTML = `<option value="">${escapeHtml(fallbackId)}</option>`;
+    return;
+  }
+  let target = api.selectedDeviceId;
+  if (!target || !devices.some((d) => d.device_id === target)) {
+    target = defaultId && devices.some((d) => d.device_id === defaultId) ? defaultId : devices[0].device_id;
+    api.setSelectedDeviceId(target);
+  }
+  sel.innerHTML = devices.map((d) => (
+    `<option value="${escapeHtml(d.device_id)}">${escapeHtml(formatDeviceOptionLabel(d))}</option>`
+  )).join('');
+  sel.value = target;
+}
+
+async function refreshDevices() {
+  userState.lastDevicesFetchMs = Date.now();
+  try {
+    const res = await api.listDevices();
+    if (res?.ok) {
+      userState.devices = res.devices || [];
+      renderDeviceSelector(userState.devices, res.default_device_id || '');
+    }
+  } catch {}
+}
+
 function renderConnectionBadge(status) {
   const dot = $('connDot');
   const badge = $('topSourceBadge');
   const temp = status?.settings?.tempC;
   const tempTxt = (temp !== null && temp !== undefined) ? ` · T=${temp.toFixed(1)}°C` : '';
+  const proto = String(status?.protocol || '').toLowerCase();
   dot.className = 'status-dot';
   badge.className = 'device-tab-badge';
   if (status?.source === 'rdk_bridge') {
     dot.classList.add('online');
     badge.classList.add('online');
-    badge.textContent = `RDK 实机在线${tempTxt}`;
+    const tag = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : (proto === 'mqtt' ? 'MQTT 在线' : (proto === 'wss' ? 'WSS 在线' : 'RDK 实机在线'));
+    badge.textContent = `${tag}${tempTxt}`;
   } else if (status?.source === 'rdk_upstream') {
     dot.classList.add('online');
     badge.classList.add('online');
@@ -337,7 +377,12 @@ function renderStatus(st) {
   const j = st.job;
   const reg = st.calibration?.region || {};
 
-  $('topDeviceId').textContent = st.deviceId || cfg.machine.deviceId;
+  if (!userState.devices.length) {
+    const sel = $('selDeviceId');
+    if (sel && sel.options.length <= 1) {
+      sel.innerHTML = `<option value="">${escapeHtml(st.deviceId || cfg.machine.deviceId)}</option>`;
+    }
+  }
   renderConnectionBadge(st);
 
   const xStr = m.x.toFixed(1);
@@ -438,7 +483,7 @@ function reloadCameraStream() {
     line.textContent = '摄像头流未启动 · 只读实时监控通道';
     return;
   }
-  const url = `/api/v1/camera/stream?mode=${encodeURIComponent(userState.camMode)}&t=${Date.now()}`;
+  const url = api.buildCameraStreamUrl(userState.camMode);
   ph.classList.remove('hidden');
   img.classList.add('hidden');
   $('cameraStatusText').textContent = '正在连接机舱实时视频流…';
@@ -726,6 +771,7 @@ function openDeviceInfoModal() {
   const items = [
     ['当前账号', `${userState.me?.display_name || userState.me?.username || '--'} (${userState.me?.role === 'admin' ? '管理员' : '普通用户'})`],
     ['设备标识', st?.deviceId || cfg.machine.deviceId],
+    ['通信协议', (st?.protocol || api.activeSource || 'auto').toUpperCase()],
     ['运行状态', m.state || 'IDLE'],
     ['实时坐标', `X ${(m.x ?? 0).toFixed(1)} · Y ${(m.y ?? 0).toFixed(1)} · Z ${(m.zMm ?? -53).toFixed(1)} mm`],
     ['回零状态', `XH=${m.xHomed ? 1 : 0} · YH=${m.yHomed ? 1 : 0} · ZH=${m.zHomed ? 1 : 0}`],
@@ -753,6 +799,9 @@ async function refreshStatusOnce() {
   } catch {
     renderConnectionBadge(userState.status);
   }
+  if (Date.now() - userState.lastDevicesFetchMs >= 5000) {
+    refreshDevices();
+  }
 }
 
 function bindEvents() {
@@ -761,9 +810,17 @@ function bindEvents() {
     if (!ev.target.closest('#quickShapeWrap')) $('quickShapeDropdown').classList.add('hidden');
   });
 
+  $('selDeviceId').addEventListener('change', async () => {
+    const nextId = $('selDeviceId').value;
+    api.setSelectedDeviceId(nextId);
+    await refreshStatusOnce();
+    if (userState.streamOn) reloadCameraStream();
+    showToast(`已切换查看机台：${nextId || cfg.machine.deviceId}`);
+  });
+
   $('btnHomeRefresh').addEventListener('click', async () => {
-    await Promise.all([refreshStatusOnce(), refreshMyOrders()]);
-    showToast('已刷新设备状态与我的订单');
+    await Promise.all([refreshDevices(), refreshStatusOnce(), refreshMyOrders()]);
+    showToast('已刷新设备列表、状态与我的订单');
   });
 
   $('btnLogout').addEventListener('click', async () => {
@@ -832,7 +889,7 @@ function bindEvents() {
       showToast('已抓拍当前摄像头画面作为本地排版底图');
     };
     img.onerror = () => showToast('上游摄像头暂未在线，无法抓拍底图', 'warn');
-    img.src = `/api/v1/camera/snapshot?t=${Date.now()}`;
+    img.src = api.buildCameraSnapshotUrl();
   });
 
   // 几何变换与绘图工具条
@@ -1164,6 +1221,7 @@ async function bootstrap() {
 
   bindEvents();
   api.onTelemetryPush((norm) => renderStatus(norm));
+  await refreshDevices();
   api.connectWebSocket();
   await Promise.all([refreshStatusOnce(), refreshMyOrders()]);
 

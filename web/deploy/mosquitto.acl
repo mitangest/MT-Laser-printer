@@ -1,0 +1,7 @@
+# MT-Laser AIoT Mosquitto ACL 规则模板（部署至 /etc/mosquitto/acl）
+# 云端中枢账号读写全部设备命名空间
+user mt_cloud
+topic readwrite mtlaser/v1/#
+
+# 边缘设备账号（username = device_id）严格隔离在各自命名空间内，禁止跨设备越权发布或订阅
+pattern readwrite mtlaser/v1/%u/#

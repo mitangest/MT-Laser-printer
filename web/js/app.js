@@ -1,9 +1,9 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261218e';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261218e';
-import { bindImageConvertModal } from './image_convert.js?v=20261218f';
+import { DeviceAPI } from './api.js?v=20261219b';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219b';
+import { bindImageConvertModal } from './image_convert.js?v=20261219b';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -37,6 +37,8 @@ const appState = {
   rejectOrderId: null,
   checkedObjectIds: new Set(),
   logs: [],
+  devices: [],
+  lastDevicesFetchMs: 0,
   pollTimer: null,
   holdTimer: null,
   syncingInputs: false,
@@ -110,6 +112,8 @@ function renderBridgeSummaryUI(b) {
   if (!b) return;
   const stEl = $('bridgeStatusBadge');
   const metaEl = $('bridgeMetaSummary');
+  const mqttEl = $('mqttStatusBadge');
+  const protoEl = $('bridgeProtocolSummary');
   if (stEl) {
     stEl.textContent = b.online ? '● RDK 实机主动在线' : '○ 等待 RDK 接入（当前仿真兜底）';
     stEl.className = b.online ? 'text-green' : 'text-amber';
@@ -118,6 +122,25 @@ function renderBridgeSummaryUI(b) {
     metaEl.textContent = b.online
       ? `${b.device_id || 'RDK-X5'} (${b.lan_ip || '--'}) · 观看 ${b.camera_viewers || 0} 人`
       : '请确保 RDK 已启用 cloud_relay.json 主动连接';
+  }
+  if (mqttEl) {
+    const mq = b.mqtt || {};
+    if (mq.connected) {
+      mqttEl.textContent = `● Broker 在线（${mq.online_count || 0} 台设备）`;
+      mqttEl.className = 'text-green';
+    } else if (mq.enabled) {
+      mqttEl.textContent = `○ Broker 重连中${mq.last_error ? ` · ${mq.last_error}` : ''}`;
+      mqttEl.className = 'text-amber';
+    } else {
+      mqttEl.textContent = '○ 未启用（仅 WSS 桥接）';
+      mqttEl.className = '';
+    }
+  }
+  if (protoEl) {
+    const p = String(b.protocol || '').toLowerCase();
+    protoEl.textContent = p === 'mqtt+wss'
+      ? 'MQTT+WSS（控制/遥测走 MQTT，按需视频走 WSS）'
+      : (p === 'mqtt' ? 'MQTT（物模型 + Shadow + LWT）' : (p === 'wss' ? 'WSS 反向桥接' : '离线 / 云端仿真'));
   }
   if ($('cfgBridgeToken') && b.bridge_token) {
     $('cfgBridgeToken').value = b.bridge_token;
@@ -159,6 +182,7 @@ function openDeviceInfoModal() {
   const reg = st?.calibration?.region || {};
   const items = [
     ['设备标识', st?.deviceId || cfg.machine.deviceId],
+    ['通信协议', (st?.protocol || api.activeSource || 'auto').toUpperCase()],
     ['后端端点', rt.apiBaseUrl || '同源 / 本地仿真'],
     ['链路模式', api.activeSource.toUpperCase()],
     ['实时坐标', `X ${(m.x ?? 0).toFixed(1)} · Y ${(m.y ?? 0).toFixed(1)} · Z ${(m.zMm ?? -53).toFixed(1)} mm`],
@@ -404,17 +428,55 @@ function syncSelectedInspector() {
 
 /* ==================== 状态渲染（顶栏 / HUD / 左下任务 / 右上 2×3 / 队列 / 诊断） ==================== */
 
+function formatDeviceOptionLabel(d) {
+  const dot = d.online ? '●' : '○';
+  const fw = d.fw_version ? ` · v${d.fw_version}` : '';
+  return d.online ? `${dot} ${d.device_id}${fw}` : `${dot} ${d.device_id} [离线]`;
+}
+
+function renderDeviceSelector(devices, defaultId = '') {
+  const sel = $('selDeviceId');
+  if (!sel) return;
+  if (!Array.isArray(devices) || !devices.length) {
+    const fallbackId = appState.status?.deviceId || cfg.machine.deviceId;
+    sel.innerHTML = `<option value="">${escapeHtml(fallbackId)}</option>`;
+    return;
+  }
+  let target = api.selectedDeviceId;
+  if (!target || !devices.some((d) => d.device_id === target)) {
+    target = defaultId && devices.some((d) => d.device_id === defaultId) ? defaultId : devices[0].device_id;
+    api.setSelectedDeviceId(target);
+  }
+  sel.innerHTML = devices.map((d) => (
+    `<option value="${escapeHtml(d.device_id)}">${escapeHtml(formatDeviceOptionLabel(d))}</option>`
+  )).join('');
+  sel.value = target;
+}
+
+async function refreshDevices() {
+  appState.lastDevicesFetchMs = Date.now();
+  try {
+    const res = await api.listDevices();
+    if (res?.ok) {
+      appState.devices = res.devices || [];
+      renderDeviceSelector(appState.devices, res.default_device_id || '');
+    }
+  } catch {}
+}
+
 function renderConnectionBadge(status) {
   const dot = $('connDot');
   const badge = $('topSourceBadge');
   const temp = status?.settings?.tempC;
   const tempTxt = (temp !== null && temp !== undefined) ? ` · T=${temp.toFixed(1)}°C` : '';
+  const proto = String(status?.protocol || '').toLowerCase();
   dot.className = 'status-dot';
   badge.className = 'device-tab-badge';
   if (status?.source === 'rdk_bridge') {
     dot.classList.add('online');
     badge.classList.add('online');
-    badge.textContent = `RDK 实机在线${tempTxt}`;
+    const tag = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : (proto === 'mqtt' ? 'MQTT 在线' : (proto === 'wss' ? 'WSS 在线' : 'RDK 实机在线'));
+    badge.textContent = `${tag}${tempTxt}`;
   } else if (status?.source === 'rdk_upstream') {
     dot.classList.add('online');
     badge.classList.add('online');
@@ -450,7 +512,12 @@ function renderStatus(st) {
   const j = st.job;
   const reg = st.calibration?.region || {};
 
-  $('topDeviceId').textContent = st.deviceId || cfg.machine.deviceId;
+  if (!appState.devices.length) {
+    const sel = $('selDeviceId');
+    if (sel && sel.options.length <= 1) {
+      sel.innerHTML = `<option value="">${escapeHtml(st.deviceId || cfg.machine.deviceId)}</option>`;
+    }
+  }
   renderConnectionBadge(st);
 
   const xStr = m.x.toFixed(1);
@@ -660,12 +727,9 @@ function reloadCameraStream() {
     $('cameraStatusLine').textContent = appState.streamOn ? '当前处于仿真模式，配置 RDK 地址后可接入真实 MJPEG 流' : '摄像头流未启动 · 点击「开启实况流」观看实时画面';
     return;
   }
-  const baseUrl = rt.cameraStreamUrl.startsWith('http') ? rt.cameraStreamUrl : api.resolveUrl(rt.cameraStreamUrl);
-  const sep = baseUrl.includes('?') ? '&' : '?';
-  const tokenParam = rt.authToken ? `&token=${encodeURIComponent(rt.authToken)}` : '';
-  const fullUrl = `${baseUrl}${sep}mode=${appState.camMode}${tokenParam}&_t=${Date.now()}`;
+  const fullUrl = api.buildCameraStreamUrl(appState.camMode);
   img.onload = () => { ph.classList.add('hidden'); img.classList.remove('hidden'); $('cameraStatusLine').textContent = `实况流已连接 (${appState.camMode === 'hd' ? '高清 2fps' : '流畅 10fps'})`; };
-  img.onerror = () => { img.classList.add('hidden'); ph.classList.remove('hidden'); $('cameraStatusText').textContent = '无法连接摄像头流'; $('cameraStatusLine').textContent = `连接失败：${baseUrl}`; };
+  img.onerror = () => { img.classList.add('hidden'); ph.classList.remove('hidden'); $('cameraStatusText').textContent = '无法连接摄像头流'; $('cameraStatusLine').textContent = `连接失败：${fullUrl}`; };
   img.src = fullUrl;
 }
 
@@ -991,6 +1055,9 @@ async function refreshStatusOnce() {
   } catch {
     renderConnectionBadge(appState.status);
   }
+  if (Date.now() - appState.lastDevicesFetchMs >= 5000) {
+    refreshDevices();
+  }
 }
 
 function restartPolling() {
@@ -1006,10 +1073,19 @@ function bindEvents() {
     if (!ev.target.closest('#quickShapeWrap')) $('quickShapeDropdown').classList.add('hidden');
   });
 
-  // 顶栏按钮
+  // 顶栏按钮与多设备切换
+  $('selDeviceId').addEventListener('change', async () => {
+    const nextId = $('selDeviceId').value;
+    api.setSelectedDeviceId(nextId);
+    await refreshStatusOnce();
+    if (appState.streamOn) reloadCameraStream();
+    showToast(`已切换至机台：${nextId || cfg.machine.deviceId}`);
+    setStatusMsg(`当前控制机台已切换为 ${nextId || cfg.machine.deviceId}`);
+  });
+
   $('btnHomeRefresh').addEventListener('click', async () => {
-    await Promise.all([refreshStatusOnce(), refreshAdminOrders(), refreshServerLogs()]);
-    showToast('设备状态与待审订单已刷新');
+    await Promise.all([refreshDevices(), refreshStatusOnce(), refreshAdminOrders(), refreshServerLogs()]);
+    showToast('设备列表、状态与待审订单已刷新');
   });
 
   $('btnLogout')?.addEventListener('click', async () => {
@@ -1824,6 +1900,7 @@ async function bootstrap() {
   appendLog('INFO', 'MT-Laser 远程网页控制台已就绪，与 PC 端 UI 与 -56.0 mm 基准同步');
 
   api.onTelemetryPush((norm) => renderStatus(norm));
+  await refreshDevices();
   api.connectWebSocket();
   await Promise.all([refreshStatusOnce(), refreshAdminOrders(), refreshAdminUsers(), refreshServerLogs()]);
   restartPolling();

@@ -50,6 +50,7 @@ function normalizeStatusPayload(raw, machineCfg) {
     return {
       backendKind: 'rdk',
       source: String(raw.source || 'rdk'),
+      protocol: String(raw.protocol || ''),
       role: String(raw.role || ''),
       pendingOrders: Number(raw.pending_orders ?? 0),
       bridgeOnline: Boolean(raw.bridge_online),
@@ -463,6 +464,45 @@ export class DeviceAPI {
     this.ws = null;
     this.wsHandlers = new Set();
     this.wsReconnectTimer = null;
+    this.selectedDeviceId = '';
+  }
+
+  setSelectedDeviceId(deviceId) {
+    const next = String(deviceId || '').trim();
+    if (next === this.selectedDeviceId) return;
+    this.selectedDeviceId = next;
+    if (['rdk', 'ws', 'auto'].includes(this.runtime.transportMode) && this.ws) {
+      this.connectWebSocket();
+    }
+  }
+
+  _appendDeviceQuery(path, explicitDeviceId = null) {
+    const did = String(explicitDeviceId ?? this.selectedDeviceId ?? '').trim();
+    if (!did) return path;
+    const sep = path.includes('?') ? '&' : '?';
+    return `${path}${sep}device_id=${encodeURIComponent(did)}`;
+  }
+
+  buildCameraStreamUrl(mode = 'live') {
+    const base = this.runtime.cameraStreamUrl || this.baseConfig.cameraStreamUrl || '/api/v1/camera/stream';
+    const fullBase = base.startsWith('http') ? base : this.resolveUrl(base);
+    const sep = fullBase.includes('?') ? '&' : '?';
+    const params = [`mode=${encodeURIComponent(mode)}`];
+    if (this.selectedDeviceId) params.push(`device_id=${encodeURIComponent(this.selectedDeviceId)}`);
+    if (this.runtime.authToken) params.push(`token=${encodeURIComponent(this.runtime.authToken)}`);
+    params.push(`_t=${Date.now()}`);
+    return `${fullBase}${sep}${params.join('&')}`;
+  }
+
+  buildCameraSnapshotUrl() {
+    const base = this.baseConfig.cameraSnapshotUrl || '/api/v1/camera/snapshot';
+    const fullBase = base.startsWith('http') ? base : this.resolveUrl(base);
+    const sep = fullBase.includes('?') ? '&' : '?';
+    const params = [];
+    if (this.selectedDeviceId) params.push(`device_id=${encodeURIComponent(this.selectedDeviceId)}`);
+    if (this.runtime.authToken) params.push(`token=${encodeURIComponent(this.runtime.authToken)}`);
+    params.push(`t=${Date.now()}`);
+    return `${fullBase}${sep}${params.join('&')}`;
   }
 
   loadPersistedConfig() {
@@ -502,7 +542,10 @@ export class DeviceAPI {
     if (this.runtime.wsUrl) return this.runtime.wsUrl;
     const isV1 = ['rdk', 'auto'].includes(this.runtime.transportMode) || this.backendKind === 'rdk';
     const wsPath = isV1 ? '/api/v1/ws' : '/ws/telemetry';
-    const q = this.runtime.authToken && isV1 ? `?token=${encodeURIComponent(this.runtime.authToken)}` : '';
+    const params = [];
+    if (this.runtime.authToken && isV1) params.push(`token=${encodeURIComponent(this.runtime.authToken)}`);
+    if (this.selectedDeviceId && isV1) params.push(`device_id=${encodeURIComponent(this.selectedDeviceId)}`);
+    const q = params.length ? `?${params.join('&')}` : '';
     if (this.runtime.apiBaseUrl) {
       return this.runtime.apiBaseUrl.replace(/^http/, 'ws').replace(/\/+$/, '') + wsPath + q;
     }
@@ -591,7 +634,10 @@ export class DeviceAPI {
   }
 
   createOrder(payload) {
-    return this.request('POST', this.baseConfig.endpoints.orders || '/api/v1/orders', payload, null, { timeoutMs: 35000 });
+    const body = (this.selectedDeviceId && !payload.device_id)
+      ? { ...payload, device_id: this.selectedDeviceId }
+      : payload;
+    return this.request('POST', this.baseConfig.endpoints.orders || '/api/v1/orders', body, null, { timeoutMs: 35000 });
   }
 
   cancelOrder(orderId) {
@@ -653,6 +699,25 @@ export class DeviceAPI {
     return this.request('POST', this.baseConfig.endpoints.adminBridgeRotate || '/api/v1/admin/bridge/rotate', {});
   }
 
+  listDevices() {
+    return this.request('GET', this.baseConfig.endpoints.devices || '/api/v1/devices');
+  }
+
+  getDeviceShadow(deviceId) {
+    const did = encodeURIComponent(String(deviceId || this.selectedDeviceId || '').trim());
+    return this.request('GET', `${this.baseConfig.endpoints.devices || '/api/v1/devices'}/${did}/shadow`);
+  }
+
+  updateDeviceShadowDesired(deviceId, desired, { merge = true } = {}) {
+    const did = encodeURIComponent(String(deviceId || this.selectedDeviceId || '').trim());
+    return this.request('PUT', `${this.baseConfig.endpoints.devices || '/api/v1/devices'}/${did}/shadow/desired`, { desired, merge });
+  }
+
+  getAdminMqttTrace(limit = 60) {
+    const base = this.baseConfig.endpoints.adminMqttTrace || '/api/v1/admin/mqtt/trace';
+    return this.request('GET', `${base}?limit=${encodeURIComponent(limit)}`);
+  }
+
   async pairWithPin(pin) {
     const res = await this.request('POST', this.baseConfig.endpoints.pair, {
       pin: String(pin || '').trim(),
@@ -703,7 +768,7 @@ export class DeviceAPI {
 
   async getDeviceStatus() {
     return this.withFallback(async () => {
-      const raw = await this.request('GET', this.baseConfig.endpoints.deviceStatus);
+      const raw = await this.request('GET', this._appendDeviceQuery(this.baseConfig.endpoints.deviceStatus));
       const norm = normalizeStatusPayload(raw, this.baseConfig.machine);
       if (norm?.backendKind === 'rdk') this.backendKind = 'rdk';
       return norm;
@@ -715,22 +780,31 @@ export class DeviceAPI {
   }
 
   jog(action, params = {}) {
+    const body = this.selectedDeviceId && !params.device_id
+      ? { action, ...params, device_id: this.selectedDeviceId }
+      : { action, ...params };
     return this.withFallback(
-      () => this.request('POST', this.baseConfig.endpoints.jog, { action, ...params }),
+      () => this.request('POST', this._appendDeviceQuery(this.baseConfig.endpoints.jog), body),
       () => this.mock.jog(action, params)
     );
   }
 
   calibrationHeight(action, params = {}) {
+    const body = this.selectedDeviceId && !params.device_id
+      ? { action, ...params, device_id: this.selectedDeviceId }
+      : { action, ...params };
     return this.withFallback(
-      () => this.request('POST', this.baseConfig.endpoints.calHeight, { action, ...params }),
+      () => this.request('POST', this._appendDeviceQuery(this.baseConfig.endpoints.calHeight), body),
       () => this.mock.calHeight(action, params)
     );
   }
 
   calibrationRegion(action, params = {}) {
+    const body = this.selectedDeviceId && !params.device_id
+      ? { action, ...params, device_id: this.selectedDeviceId }
+      : { action, ...params };
     return this.withFallback(
-      () => this.request('POST', this.baseConfig.endpoints.calRegion, { action, ...params }),
+      () => this.request('POST', this._appendDeviceQuery(this.baseConfig.endpoints.calRegion), body),
       () => {
         if (action === 'clear_region') return this.mock.setRegion(null);
         return { ok: true };
@@ -739,8 +813,11 @@ export class DeviceAPI {
   }
 
   saveRegionPolygon(points, kind = 'rect', insetMm = 0) {
+    const body = this.selectedDeviceId
+      ? { points, kind, inset_mm: insetMm, device_id: this.selectedDeviceId }
+      : { points, kind, inset_mm: insetMm };
     return this.withFallback(
-      () => this.request('PUT', this.baseConfig.endpoints.calRegion, { points, kind, inset_mm: insetMm }),
+      () => this.request('PUT', this._appendDeviceQuery(this.baseConfig.endpoints.calRegion), body),
       () => this.mock.setRegion(points)
     );
   }
@@ -748,7 +825,7 @@ export class DeviceAPI {
   async readRegionFromDevice() {
     return this.withFallback(
       async () => {
-        const res = await this.request('GET', this.baseConfig.endpoints.calRegion);
+        const res = await this.request('GET', this._appendDeviceQuery(this.baseConfig.endpoints.calRegion));
         const reg = res?.region || {};
         return reg.enabled ? reg.polygon : null;
       },
@@ -757,8 +834,11 @@ export class DeviceAPI {
   }
 
   jobAction(jobId, action, extra = {}) {
+    const body = this.selectedDeviceId && !extra.device_id
+      ? { action, ...extra, device_id: this.selectedDeviceId }
+      : { action, ...extra };
     return this.withFallback(
-      () => this.request('POST', `${this.baseConfig.endpoints.jobs}/${encodeURIComponent(jobId)}/action`, { action, ...extra }),
+      () => this.request('POST', this._appendDeviceQuery(`${this.baseConfig.endpoints.jobs}/${encodeURIComponent(jobId)}/action`), body),
       () => this.mock.jobAction(jobId, action)
     );
   }
@@ -771,20 +851,27 @@ export class DeviceAPI {
         timelapse_enabled: timelapseEnabled ? 'true' : 'false',
         timelapse_interval_s: String(timelapseIntervalS),
       });
+      if (this.selectedDeviceId) q.set('device_id', this.selectedDeviceId);
       return this.request('POST', `${this.baseConfig.endpoints.jobs}?${q.toString()}`, buf, 'application/octet-stream');
     }, () => this.mock.uploadJob(file.name, { rasterCount: 120, vectorCount: 48 }, autoStart));
   }
 
   submitWorkspaceProject(projectPayload, { autoStart = false } = {}) {
+    const body = this.selectedDeviceId && !projectPayload.device_id
+      ? { ...projectPayload, auto_start: autoStart, device_id: this.selectedDeviceId }
+      : { ...projectPayload, auto_start: autoStart };
     return this.withFallback(
-      () => this.request('POST', this.baseConfig.endpoints.jobs, { ...projectPayload, auto_start: autoStart }, null, { timeoutMs: 35000 }),
+      () => this.request('POST', this._appendDeviceQuery(this.baseConfig.endpoints.jobs), body, null, { timeoutMs: 35000 }),
       () => this.mock.uploadJob(projectPayload.name, projectPayload.summary, autoStart)
     );
   }
 
   sendRawCommand(cmd) {
+    const body = this.selectedDeviceId
+      ? { command: cmd, frame: buildCommandFrame(cmd), device_id: this.selectedDeviceId }
+      : { command: cmd, frame: buildCommandFrame(cmd) };
     return this.withFallback(
-      () => this.request('POST', this.baseConfig.endpoints.command, { command: cmd, frame: buildCommandFrame(cmd) }),
+      () => this.request('POST', this._appendDeviceQuery(this.baseConfig.endpoints.command), body),
       () => this.mock.sendRaw(cmd)
     );
   }

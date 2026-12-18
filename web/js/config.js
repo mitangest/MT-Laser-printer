@@ -42,6 +42,8 @@ window.APP_CONFIG = {
     adminUpstream:   '/api/v1/admin/upstream',
     adminBridge:     '/api/v1/admin/bridge',
     adminBridgeRotate: '/api/v1/admin/bridge/rotate',
+    adminMqttTrace:  '/api/v1/admin/mqtt/trace',
+    devices:         '/api/v1/devices',
     pair:            '/api/v1/pair',
     deviceInfo:      '/api/v1/device/info',
     deviceStatus:    '/api/v1/device/status',
