@@ -29,11 +29,11 @@ root = Path(os.environ['MT_LASER_INSTALL_PATH'])
 def quote(value):
     return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%') + '"'
 desktop = '\n'.join([
-    '[Desktop Entry]', 'Type=Application', 'Name=MT Laser 设备控制',
+    '[Desktop Entry]', 'Type=Application', 'Version=1.0', 'Name=MT Laser 设备控制',
     'Comment=USB 触控设备面板',
-    'Exec=' + quote(root/'.venv/bin/python') + ' ' + quote(root/'device.py') + ' start',
+    'Exec=/bin/bash ' + quote(root/'deploy'/'start_desktop.sh') + ' --wait-desktop',
     'Icon=applications-engineering', 'Terminal=false', 'Categories=Utility;',
-    'StartupNotify=true', 'X-GNOME-Autostart-enabled=true', '',
+    'StartupNotify=false', 'X-GNOME-Autostart-enabled=true', 'Hidden=false', '',
 ])
 targets = [Path.home()/'.local/share/applications/mt-laser-device.desktop']
 if os.environ['MT_LASER_AUTOSTART'] == '1':
