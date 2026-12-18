@@ -318,7 +318,8 @@ class WorkspaceCanvas(QGraphicsView):
         self.setScene(self.scene)
         self.setRenderHint(QPainter.Antialiasing, True)
         self.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        self.setBackgroundBrush(QBrush(QColor("#0f172a")))
+        self.setBackgroundBrush(QBrush(QColor("#121316")))
+        self.setFrameShape(QGraphicsView.NoFrame)
         self.setDragMode(QGraphicsView.NoDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
@@ -679,31 +680,77 @@ class WorkspaceCanvas(QGraphicsView):
         # 预留宽裕画布四周留白，确保放大后右键全向拖动画布不被场景边界卡死
         self.scene.setSceneRect(-600, -450, w + 1200, h + 900)
 
+        # 工作台底板（与网页 js/canvas.js 炭黑控制台保持一致）
         bed = QGraphicsRectItem(0, 0, w, h)
-        bed.setBrush(QBrush(QColor("#16202c")))
-        bed.setPen(QPen(QColor("#64748b"), 1.5))
+        bed.setBrush(QBrush(QColor("#181A1F")))
+        bed.setPen(QPen(QColor("#333842"), 1.6))
         bed.setZValue(0)
         self.scene.addItem(bed)
 
-        grid_pen = QPen(QColor("#233245"), 0.8)
-        major_pen = QPen(QColor("#31455e"), 1.0)
-        for x in range(10, int(self.mt_job.WORK_X_MAX_MM), 10):
-            p = QPainterPath()
-            p.moveTo(x * SCENE_SCALE, 0)
-            p.lineTo(x * SCENE_SCALE, h)
-            item = self.scene.addPath(p, major_pen if (x % 50 == 0) else grid_pen)
-            item.setZValue(1)
-        for y in range(10, int(self.mt_job.WORK_Y_MAX_MM), 10):
-            p = QPainterPath()
-            p.moveTo(0, y * SCENE_SCALE)
-            p.lineTo(w, y * SCENE_SCALE)
-            item = self.scene.addPath(p, major_pen if (y % 50 == 0) else grid_pen)
-            item.setZValue(1)
+        # 20 mm 细网格 + 40 mm 主网格及标尺刻度
+        grid_pen = QPen(QColor(255, 255, 255, 10), 0.8)
+        major_pen = QPen(QColor(255, 255, 255, 22), 1.0)
+        tick_font = QFont("Consolas", 8)
+        tick_color = QColor("#6B7280")
+
+        max_x = int(self.mt_job.WORK_X_MAX_MM)
+        max_y = int(self.mt_job.WORK_Y_MAX_MM)
+        for x in range(0, max_x + 1, 20):
+            if 0 < x < max_x:
+                p = QPainterPath()
+                p.moveTo(x * SCENE_SCALE, 0)
+                p.lineTo(x * SCENE_SCALE, h)
+                item = self.scene.addPath(p, major_pen if (x % 40 == 0) else grid_pen)
+                item.setZValue(1)
+            if x % 40 == 0:
+                lbl = self.scene.addSimpleText(str(x), tick_font)
+                lbl.setBrush(QBrush(tick_color))
+                br = lbl.boundingRect()
+                lbl.setPos(x * SCENE_SCALE - br.width() * 0.5, -br.height() - 4)
+                lbl.setZValue(2)
+        for y in range(0, max_y + 1, 20):
+            if 0 < y < max_y:
+                p = QPainterPath()
+                p.moveTo(0, y * SCENE_SCALE)
+                p.lineTo(w, y * SCENE_SCALE)
+                item = self.scene.addPath(p, major_pen if (y % 40 == 0) else grid_pen)
+                item.setZValue(1)
+            if y % 40 == 0:
+                lbl = self.scene.addSimpleText(str(y), tick_font)
+                lbl.setBrush(QBrush(tick_color))
+                br = lbl.boundingRect()
+                lbl.setPos(-br.width() - 6, y * SCENE_SCALE - br.height() * 0.5)
+                lbl.setZValue(2)
+
+        # X 左限位 & Y 上限位翡翠绿参考高亮边（复刻 js/canvas.js 限位边条）
+        lim_pen = QPen(QColor(34, 197, 94, 145), 2.4)
+        lim_path = QPainterPath()
+        lim_path.moveTo(0, h)
+        lim_path.lineTo(0, 0)
+        lim_path.lineTo(w, 0)
+        lim_item = self.scene.addPath(lim_path, lim_pen)
+        lim_item.setZValue(2)
+
+        # 原点 (0,0) 与工作台中心十字标记
+        org_lbl = self.scene.addSimpleText("(0,0)", tick_font)
+        org_lbl.setBrush(QBrush(QColor("#9CA3AF")))
+        org_lbl.setPos(5, 4)
+        org_lbl.setZValue(2)
+
+        cx, cy = w * 0.5, h * 0.5
+        cp = QPainterPath()
+        cp.moveTo(cx - 8, cy)
+        cp.lineTo(cx + 8, cy)
+        cp.moveTo(cx, cy - 8)
+        cp.lineTo(cx, cy + 8)
+        c_item = self.scene.addPath(cp, QPen(QColor(255, 255, 255, 36), 1.0))
+        c_item.setZValue(2)
 
     def fit_bed(self) -> None:
         w = self.mt_job.WORK_X_MAX_MM * SCENE_SCALE
         h = self.mt_job.WORK_Y_MAX_MM * SCENE_SCALE
-        self.fitInView(QRectF(-24, -24, w + 48, h + 48), Qt.KeepAspectRatio)
+        # 顶部预留充足安全边距，确保 1280×760 紧凑窗口下工作台标尺也不与悬浮 HUD 芯片重叠
+        self.fitInView(QRectF(-34, -96, w + 68, h + 126), Qt.KeepAspectRatio)
 
     def zoom_by(self, factor: float) -> bool:
         """按倍率缩放画布视图（供滚轮、平板双指捏合与界面 +/- 按钮共用）。"""
@@ -1440,12 +1487,15 @@ class WorkspaceCanvas(QGraphicsView):
             self.head_marker = None
         sx, sy = x_mm * SCENE_SCALE, y_mm * SCENE_SCALE
         path = QPainterPath()
-        path.moveTo(sx - 9, sy)
-        path.lineTo(sx + 9, sy)
-        path.moveTo(sx, sy - 9)
-        path.lineTo(sx, sy + 9)
-        pen = QPen(QColor("#f97316") if laser_on else QColor("#eab308"), 2.0)
-        item = self.scene.addPath(path, pen)
+        path.moveTo(sx - 12, sy)
+        path.lineTo(sx + 12, sy)
+        path.moveTo(sx, sy - 12)
+        path.lineTo(sx, sy + 12)
+        path.addEllipse(QPointF(sx, sy), 5.0, 5.0)
+        color = QColor("#F97316") if laser_on else QColor("#22C55E")
+        pen = QPen(color, 1.8)
+        brush = QBrush(color)
+        item = self.scene.addPath(path, pen, brush)
         item.setZValue(35)
         self.head_marker = item
 

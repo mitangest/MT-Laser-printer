@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 from pc_client import ensure_shared_mt_job
 from pc_client.ui.main_window import PcMainWindow
+from pc_client.ui.theme import WEB_CONSOLE_STYLE
 
 
 def _configure_cjk_font(app: QApplication) -> None:
@@ -52,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("MT-Laser Studio")
     _configure_cjk_font(app)
+    app.setStyleSheet(WEB_CONSOLE_STYLE)
 
     win = PcMainWindow(host=args.host, port=args.port)
     if args.offscreen_smoke:

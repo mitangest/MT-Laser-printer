@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import tempfile
 import threading
 import uuid
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -66,52 +68,42 @@ from pc_client.slicer import (
     parse_svg_file,
     resolve_process,
 )
+from pc_client.ui.artistic_fill_dialog import CrossHatchDialog, HybridComicDialog
 from pc_client.ui.camera_panel import CameraMonitorPanel
 from pc_client.ui.canvas import CanvasObject, PROCESS_SHORT_TAGS, SHAPE_LABELS, WorkspaceCanvas
 from pc_client.ui.device_control_panel import DeviceControlPanel
-from pc_client.ui.artistic_fill_dialog import CrossHatchDialog, HybridComicDialog
 from pc_client.ui.halftone_preview_dialog import HalftonePreviewDialog, RASTER_MODE_CHOICES
+from pc_client.ui.theme import (
+    ACCENT_AMBER,
+    ACCENT_BLUE,
+    ACCENT_CYAN,
+    ACCENT_GREEN,
+    ACCENT_RED,
+    BG_INPUT,
+    BG_PANEL,
+    BG_SUBCARD,
+    BORDER_SUBTLE,
+    FONT_MONO,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    WEB_CONSOLE_STYLE,
+    ApiConfigDialog,
+    DeviceInfoDialog,
+    JobThumbIcon,
+    PanelCard,
+    StatusDot,
+    SubCard,
+    ToggleSwitch,
+    set_dynamic_prop,
+)
 from pc_client.ui.vectorize_dialog import VectorizeDialog
 
-DARK_STYLE = """
-QMainWindow, QWidget {
-    background: #0f172a; color: #e2e8f0; font-size: 13px;
-    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Symbol", "PingFang SC", "Noto Sans CJK SC", sans-serif;
-}
-QGroupBox { border: 1px solid #334155; border-radius: 8px; margin-top: 10px; padding-top: 10px; font-weight: 600; color: #93c5fd; }
-QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
-QPushButton { background: #1e293b; border: 1px solid #475569; border-radius: 6px; padding: 4px 8px; color: #f1f5f9; }
-QPushButton:hover { background: #334155; }
-QPushButton:checked { background: #0e7490; border-color: #38bdf8; color: #ffffff; font-weight: 700; }
-QPushButton:disabled { background: #1e293b; color: #64748b; border-color: #334155; }
-QPushButton#primary { background: #0f766e; border: none; font-weight: 700; color: #ffffff; }
-QPushButton#primary:hover { background: #0d9488; }
-QPushButton#primary:disabled { background: #334155; color: #64748b; }
-QPushButton#estop { background: #dc2626; border: none; font-weight: 700; color: #ffffff; }
-QPushButton[drawTool="true"] { min-height: 29px; padding: 3px 6px; font-size: 12px; }
-QPushButton[drawTool="true"]:checked { background: #0284c7; border-color: #7dd3fc; color: #ffffff; font-weight: 700; }
-QPushButton[procBtn="engrave"]:checked { background: #b45309; border-color: #fbbf24; color: #ffffff; font-weight: 700; }
-QPushButton[procBtn="fill"]:checked { background: #c2410c; border-color: #fb923c; color: #ffffff; font-weight: 700; }
-QPushButton[procBtn="halfcut"]:checked { background: #7e22ce; border-color: #d8b4fe; color: #ffffff; font-weight: 700; }
-QPushButton[procBtn="cut"]:checked { background: #0369a1; border-color: #38bdf8; color: #ffffff; font-weight: 700; }
-QPushButton[groupBtn="true"] { background: #312e81; border-color: #818cf8; color: #e0e7ff; font-weight: 600; }
-QPushButton[groupBtn="true"]:hover { background: #4338ca; }
-QPushButton[groupBtn="true"]:disabled { background: #1e293b; border-color: #334155; color: #64748b; }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QListWidget, QTreeWidget {
-    background: #1e293b; border: 1px solid #475569; border-radius: 5px; padding: 3px 6px; color: #f8fafc;
-}
-QTreeWidget::item { padding: 3px 4px; border-radius: 4px; }
-QTreeWidget::item:selected { background: #0e7490; color: #ffffff; }
-QTabWidget::pane { border: 1px solid #334155; border-radius: 6px; }
-QTabBar::tab { background: #1e293b; color: #94a3b8; padding: 7px 12px; border-top-left-radius: 6px; border-top-right-radius: 6px; }
-QTabBar::tab:selected { background: #0f766e; color: #ffffff; font-weight: 700; }
-QProgressBar { background: #1e293b; border: 1px solid #475569; border-radius: 5px; text-align: center; }
-QProgressBar::chunk { background: #14b8a6; }
-"""
+DARK_STYLE = WEB_CONSOLE_STYLE
 
 
 class PcMainWindow(QMainWindow):
-    """MT-Laser PC 桌面切片与远程监控主窗口。"""
+    """MT-Laser PC 桌面切片与远程监控主窗口（对齐网页端工业控制台视觉与双栏工作区）。"""
 
     wsStatusReceived = Signal(dict)
     wsEventReceived = Signal(dict)
@@ -121,8 +113,8 @@ class PcMainWindow(QMainWindow):
 
     def __init__(self, host: str = "10.42.0.101", port: int = 8090, client: LanClient | None = None):
         super().__init__()
-        self.setWindowTitle("MT-Laser Studio · 256级真灰度切片与局域网远程控制客户端")
-        self.resize(1380, 840)
+        self.setWindowTitle("MT Laser printer — 设备监控与 256 级激光切片控制中心")
+        self.resize(1380, 860)
         self.setStyleSheet(DARK_STYLE)
 
         self.client = client or LanClient(host=host, port=port)
@@ -134,6 +126,8 @@ class PcMainWindow(QMainWindow):
         self._syncing_transform = False
         self._syncing_obj_params = False
         self._group_row_widgets: list[QWidget] = []
+        self._active_api_dialog: ApiConfigDialog | None = None
+        self._diag_logs: list[tuple[str, str, str]] = []
         self._rdk_height_state: dict = {
             "mode": "manual_thickness",
             "z_bed_mm": -56.0,
@@ -145,64 +139,319 @@ class PcMainWindow(QMainWindow):
         self._thick_sync_timer.setInterval(350)
         self._thick_sync_timer.timeout.connect(self._sync_thickness_to_rdk)
 
+        # 保留原有连接控制属性供测试与接口配置弹窗双向复用
+        self.host_edit = QLineEdit(f"{self.client.host}:{self.client.port}")
+        self.host_edit.setVisible(False)
+        self.discover_btn = QPushButton("扫描设备")
+        self.discover_btn.setVisible(False)
+        self.discover_btn.clicked.connect(self._discover_devices)
+        self.pair_btn = QPushButton("PIN 配对连接")
+        self.pair_btn.setVisible(False)
+        self.pair_btn.clicked.connect(self._pair_and_connect)
+
         central = QWidget()
         self.setCentralWidget(central)
         main_lay = QVBoxLayout(central)
-        main_lay.setContentsMargins(10, 8, 10, 8)
-        main_lay.setSpacing(6)
+        main_lay.setContentsMargins(0, 0, 0, 0)
+        main_lay.setSpacing(0)
 
-        # ======================== 顶部工具栏 ========================
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        self.discover_btn = QPushButton("扫描设备")
-        self.discover_btn.clicked.connect(self._discover_devices)
-        self.host_edit = QLineEdit(f"{self.client.host}:{self.client.port}")
-        self.host_edit.setFixedWidth(155)
-        self.pair_btn = QPushButton("PIN 配对连接")
-        self.pair_btn.clicked.connect(self._pair_and_connect)
-        self.conn_badge = QLabel("未连接")
-        self.conn_badge.setStyleSheet("background:#334155; padding:4px 10px; border-radius:10px;")
+        # ======================== 1. 网页同款顶部导航栏 (.topbar) ========================
+        main_lay.addWidget(self._build_topbar())
 
-        top.addWidget(self.discover_btn)
-        top.addWidget(self.host_edit)
-        top.addWidget(self.pair_btn)
-        top.addWidget(self.conn_badge)
-        top.addSpacing(10)
+        # ======================== 2. 主体双栏工作区 (.workspace-grid) ========================
+        body_wrap = QWidget()
+        body_lay = QVBoxLayout(body_wrap)
+        body_lay.setContentsMargins(10, 10, 10, 6)
+        body_lay.setSpacing(6)
 
-        self.import_img_btn = QPushButton("+ 导入位图")
-        self.import_img_btn.setToolTip("支持一次多选或连续导入多张图片同台自由排版（256 级真灰度）")
-        self.import_img_btn.clicked.connect(self._import_raster)
-        self.import_svg_btn = QPushButton("+ 导入 SVG")
-        self.import_svg_btn.clicked.connect(self._import_svg)
-        self.import_gc_btn = QPushButton("+ 导入 G-code")
-        self.import_gc_btn.clicked.connect(self._import_gcode)
-        self.test_grid_btn = QPushButton("40W 测试网格")
-        self.test_grid_btn.clicked.connect(self.load_test_grid)
-        self.bidir_calib_btn = QPushButton("双向对齐标尺")
-        self.bidir_calib_btn.setToolTip("生成约 15 秒的 9 档（0.0~1.6 mm）双向游标对齐标尺，快速校准基准相位延迟 RLAG")
-        self.bidir_calib_btn.clicked.connect(self.load_bidir_calibration)
-        for b in (self.import_img_btn, self.import_svg_btn, self.import_gc_btn, self.test_grid_btn, self.bidir_calib_btn):
-            top.addWidget(b)
-        top.addStretch()
-
-        self.estop_btn = QPushButton("急停 E-STOP")
-        self.estop_btn.setObjectName("estop")
-        self.estop_btn.setMinimumWidth(110)
-        self.estop_btn.clicked.connect(self._send_estop)
-        top.addWidget(self.estop_btn)
-        main_lay.addLayout(top)
-
-        # ======================== 主分栏：左 2D 画布 | 右排版工艺/设备控制/监控/队列 ========================
         split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
 
-        # 左区：变换栏 + 交互工具条 + 无滑块 2D 画布 + 越界红条警告
+        # ---- 左侧列：左上大视口卡片（2D 排版画布 / 实时画面切换） + 左下当前打印卡片 ----
         left_w = QWidget()
         left_lay = QVBoxLayout(left_w)
         left_lay.setContentsMargins(0, 0, 0, 0)
-        left_lay.setSpacing(5)
+        left_lay.setSpacing(10)
 
+        left_lay.addWidget(self._build_viewport_card(), 1)
+        left_lay.addWidget(self._build_current_job_card(), 0)
+        split.addWidget(left_w)
+
+        # ---- 右侧列：右上设备设置速览卡片（2×3 深灰子卡） + 右下多标签工作区 ----
+        right_w = QWidget()
+        right_lay = QVBoxLayout(right_w)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(10)
+
+        right_lay.addWidget(self._build_quick_settings_card(), 0)
+        right_lay.addWidget(self._build_right_tabs_card(), 1)
+        right_w.setMinimumWidth(465)
+        split.addWidget(right_w)
+        split.setSizes([830, 520])
+        body_lay.addWidget(split, 1)
+        main_lay.addWidget(body_wrap, 1)
+
+        # ======================== 3. 底部细状态栏 ========================
+        self.footer_lbl = QLabel("就绪 · MT Laser printer 工业控制台 · 256 级真灰度切片 / 45°单电机斜扫 / 手绘矢量 / 局域网实时监控")
+        self.footer_lbl.setMinimumWidth(0)
+        self.footer_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.footer_lbl.setStyleSheet(
+            f"background:#141518; color:{TEXT_MUTED}; font-size:11px; border-top:1px solid {BORDER_SUBTLE}; padding:3px 12px;"
+        )
+        main_lay.addWidget(self.footer_lbl)
+
+        self.wsStatusReceived.connect(self._on_ws_status)
+        self.wsEventReceived.connect(self._on_ws_event)
+        self.asyncMessage.connect(self._set_status_msg)
+        self.discoveredEndpoint.connect(self._apply_discovered_endpoint)
+        self.uploadFinished.connect(self._on_upload_finished)
+        self._append_diag_log("INFO", "MT-Laser Studio 已就绪，支持局域网 mDNS 发现与 6 位 PIN 配对连接")
+        self._on_material_changed()
+        self._refresh_object_list()
+
+    # ======================== 顶部导航栏构建 ========================
+
+    def _build_topbar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("topbar")
+        bar.setFixedHeight(46)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(12, 0, 12, 0)
+        lay.setSpacing(8)
+
+        # 刷新/重连按钮
+        self.top_refresh_btn = QPushButton("刷新")
+        self.top_refresh_btn.setProperty("iconBtn", True)
+        self.top_refresh_btn.setToolTip("刷新设备状态或重新连接 RDK")
+        self.top_refresh_btn.clicked.connect(self._on_top_refresh_clicked)
+        lay.addWidget(self.top_refresh_btn)
+
+        # 设备状态胶囊（圆点 + 设备ID + 连接徽章）
+        dev_tab = QFrame()
+        dev_tab.setObjectName("deviceTab")
+        dev_tab.setFixedHeight(30)
+        dt_lay = QHBoxLayout(dev_tab)
+        dt_lay.setContentsMargins(9, 0, 8, 0)
+        dt_lay.setSpacing(8)
+        self.conn_dot = StatusDot("idle")
+        self.top_device_id = QLabel(self.client.device_id or "MT_LP_F407VG_01")
+        self.top_device_id.setObjectName("topDeviceId")
+        self.conn_badge = QLabel("未连接")
+        self.conn_badge.setObjectName("connBadge")
+        set_dynamic_prop(self.conn_badge, "state", "idle")
+        dt_lay.addWidget(self.conn_dot)
+        dt_lay.addWidget(self.top_device_id)
+        dt_lay.addWidget(self.conn_badge)
+        lay.addWidget(dev_tab)
+
+        # 快捷遥测条（竖线分隔：X / Y / Z / 状态）
+        vsep1 = QFrame()
+        vsep1.setFixedSize(1, 16)
+        vsep1.setStyleSheet(f"background:{BORDER_SUBTLE};")
+        lay.addWidget(vsep1)
+
+        strip = QHBoxLayout()
+        strip.setSpacing(9)
+        self.strip_x_lbl = self._make_strip_kv("X", "0.0")
+        self.strip_y_lbl = self._make_strip_kv("Y", "0.0")
+        self.strip_z_lbl = self._make_strip_kv("Z", "0.0")
+        self.strip_state_lbl = QLabel("IDLE")
+        self.strip_state_lbl.setStyleSheet(
+            f"color:{ACCENT_GREEN}; font-family:{FONT_MONO}; font-size:12px; font-weight:700;"
+        )
+        for w_kv in (self.strip_x_lbl, self.strip_y_lbl, self.strip_z_lbl):
+            strip.addWidget(w_kv)
+        st_wrap = QWidget()
+        st_l = QHBoxLayout(st_wrap)
+        st_l.setContentsMargins(0, 0, 0, 0)
+        st_l.setSpacing(4)
+        st_k = QLabel("状态")
+        st_k.setStyleSheet(f"color:{TEXT_MUTED}; font-size:11px;")
+        st_l.addWidget(st_k)
+        st_l.addWidget(self.strip_state_lbl)
+        strip.addWidget(st_wrap)
+        lay.addLayout(strip)
+
+        lay.addStretch(1)
+
+        # 快捷图稿导入按钮组（顶栏极简：+ 位图 + 矢量/预设▾，同时保留所有单测兼容属性）
+        self.import_img_btn = QPushButton("+ 位图")
+        self.import_img_btn.setProperty("btnVariant", "ghost")
+        self.import_img_btn.setToolTip("支持一次多选或连续导入多张图片同台自由排版（256 级真灰度）")
+        self.import_img_btn.clicked.connect(self._import_raster)
+
+        self.import_svg_btn = QPushButton("+ SVG")
+        self.import_svg_btn.setVisible(False)
+        self.import_svg_btn.clicked.connect(self._import_svg)
+
+        self.import_gc_btn = QPushButton("+ G-code")
+        self.import_gc_btn.setVisible(False)
+        self.import_gc_btn.clicked.connect(self._import_gcode)
+
+        self.test_grid_btn = QPushButton("40W 测试网格")
+        self.test_grid_btn.setVisible(False)
+        self.test_grid_btn.clicked.connect(self.load_test_grid)
+        self.bidir_calib_btn = QPushButton("双向对齐标尺")
+        self.bidir_calib_btn.setVisible(False)
+        self.bidir_calib_btn.clicked.connect(self.load_bidir_calibration)
+
+        self.preset_menu_btn = QPushButton("+ 矢量/预设")
+        self.preset_menu_btn.setProperty("btnVariant", "ghost")
+        self.preset_menu_btn.setToolTip("导入 SVG / G-code，或加载 40W 测试网格与双向游标对齐标尺")
+        p_menu = QMenu(self)
+        p_menu.addAction("导入 SVG 矢量图…", self._import_svg)
+        p_menu.addAction("导入 GRBL G-code…", self._import_gcode)
+        p_menu.addSeparator()
+        p_menu.addAction("40W 功率-速度测试网格", self.load_test_grid)
+        p_menu.addAction("双向游标对齐标尺 (RLAG 校准)", self.load_bidir_calibration)
+        self.preset_menu_btn.setMenu(p_menu)
+
+        lay.addWidget(self.import_img_btn)
+        lay.addWidget(self.preset_menu_btn)
+
+        vsep2 = QFrame()
+        vsep2.setFixedSize(1, 16)
+        vsep2.setStyleSheet(f"background:{BORDER_SUBTLE};")
+        lay.addWidget(vsep2)
+
+        # 急停按钮（复刻 .btn-estop）
+        self.estop_btn = QPushButton("ESTOP 急停")
+        self.estop_btn.setObjectName("estop")
+        self.estop_btn.setToolTip("立即急停所有电机并关闭激光 (ESTOP)")
+        self.estop_btn.clicked.connect(self._send_estop)
+        lay.addWidget(self.estop_btn)
+
+        # 顶栏右侧链接：接口配置 / 设备信息
+        self.api_cfg_btn = QPushButton("接口配置")
+        self.api_cfg_btn.setProperty("topbarLink", True)
+        self.api_cfg_btn.setToolTip("配置 RDK 局域网地址、自动扫描与 6 位 PIN 配对连接")
+        self.api_cfg_btn.clicked.connect(self._open_api_config_dialog)
+        lay.addWidget(self.api_cfg_btn)
+
+        self.dev_info_btn = QPushButton("设备信息")
+        self.dev_info_btn.setProperty("topbarLink", True)
+        self.dev_info_btn.setToolTip("查看硬件参数、焦面基准与实时遥测快照")
+        self.dev_info_btn.clicked.connect(self._open_device_info_dialog)
+        lay.addWidget(self.dev_info_btn)
+
+        return bar
+
+    @staticmethod
+    def _make_strip_kv(key: str, val: str) -> QWidget:
+        w = QWidget()
+        l = QHBoxLayout(w)
+        l.setContentsMargins(0, 0, 0, 0)
+        l.setSpacing(4)
+        lk = QLabel(key)
+        lk.setStyleSheet(f"color:{TEXT_MUTED}; font-size:11px;")
+        lv = QLabel(val)
+        lv.setObjectName("stripVal")
+        lv.setStyleSheet(f"color:{TEXT_PRIMARY}; font-family:{FONT_MONO}; font-size:12px; font-weight:600;")
+        l.addWidget(lk)
+        l.addWidget(lv)
+        w._val_label = lv  # type: ignore[attr-defined]
+        return w
+
+    # ======================== 左上卡片：2D 排版画布 / 实时画面切换 ========================
+
+    def _build_viewport_card(self) -> PanelCard:
+        card = PanelCard()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        # 面板头部（复刻 .panel-header）
+        head = QFrame()
+        head.setObjectName("panelHeader")
+        head.setFixedHeight(40)
+        hlay = QHBoxLayout(head)
+        hlay.setContentsMargins(12, 0, 10, 0)
+        hlay.setSpacing(8)
+
+        self.viewport_title_lbl = QLabel("2D 排版工作台")
+        self.viewport_title_lbl.setObjectName("panelTitle")
+        hlay.addWidget(self.viewport_title_lbl)
+        hlay.addStretch(1)
+
+        # 分段切换胶囊：2D 排版画布 | 实时画面
+        seg_box = QFrame()
+        seg_box.setObjectName("segContainer")
+        seg_lay = QHBoxLayout(seg_box)
+        seg_lay.setContentsMargins(2, 2, 2, 2)
+        seg_lay.setSpacing(2)
+        self.viewport_seg_group = QButtonGroup(self)
+        self.viewport_seg_group.setExclusive(True)
+        self.btn_view_canvas = QPushButton("2D 排版画布")
+        self.btn_view_camera = QPushButton("实时画面")
+        for idx, b in enumerate((self.btn_view_canvas, self.btn_view_camera)):
+            b.setCheckable(True)
+            b.setProperty("segBtn", True)
+            self.viewport_seg_group.addButton(b, idx)
+            seg_lay.addWidget(b)
+        self.btn_view_canvas.setChecked(True)
+        self.btn_view_canvas.clicked.connect(lambda: self._switch_viewport_view(0))
+        self.btn_view_camera.clicked.connect(lambda: self._switch_viewport_view(1))
+        hlay.addWidget(seg_box)
+
+        # 视口小图标按钮：HUD / 围栏 / 缩放 / 适应
+        self.hud_toggle_btn = QPushButton("HUD")
+        self.hud_toggle_btn.setCheckable(True)
+        self.hud_toggle_btn.setChecked(True)
+        self.hud_toggle_btn.setProperty("iconBtn", True)
+        self.hud_toggle_btn.setToolTip("开关画布左上角悬浮坐标 HUD 叠加")
+        self.hud_toggle_btn.toggled.connect(self._on_hud_toggled)
+
+        self.edit_fence_quick_btn = QPushButton("调节围栏")
+        self.edit_fence_quick_btn.setCheckable(True)
+        self.edit_fence_quick_btn.setProperty("iconBtn", True)
+        self.edit_fence_quick_btn.setToolTip("直接在画布拖拽绿色打印板围栏角点，并在「XYZ 与围栏」页同步保存到 RDK")
+        self.edit_fence_quick_btn.clicked.connect(self._toggle_quick_fence_edit)
+
+        self.zoom_out_btn = QPushButton("-")
+        self.zoom_out_btn.setProperty("squareIcon", True)
+        self.zoom_out_btn.setFixedSize(26, 24)
+        self.zoom_out_btn.setToolTip("缩小画布（平板也可用双指捏合）")
+        self.zoom_out_btn.clicked.connect(lambda: self.canvas.zoom_by(1.0 / 1.25))
+
+        self.zoom_in_btn = QPushButton("+")
+        self.zoom_in_btn.setProperty("squareIcon", True)
+        self.zoom_in_btn.setFixedSize(26, 24)
+        self.zoom_in_btn.setToolTip("放大画布（平板也可用双指张开）")
+        self.zoom_in_btn.clicked.connect(lambda: self.canvas.zoom_by(1.25))
+
+        self.fit_btn = QPushButton("适应台面")
+        self.fit_btn.setProperty("iconBtn", True)
+        self.fit_btn.clicked.connect(lambda: self.canvas.fit_bed())
+
+        for b in (
+            self.hud_toggle_btn,
+            self.edit_fence_quick_btn,
+            self.zoom_out_btn,
+            self.zoom_in_btn,
+            self.fit_btn,
+        ):
+            hlay.addWidget(b)
+        lay.addWidget(head)
+
+        # 视口内容栈：0 = 2D 排版画布 | 1 = 实时摄像头画面
+        self.viewport_stack = QStackedWidget()
+
+        # ---- 视图 0：2D 排版画布工作区 ----
+        canvas_page = QWidget()
+        cp_lay = QVBoxLayout(canvas_page)
+        cp_lay.setContentsMargins(0, 0, 0, 0)
+        cp_lay.setSpacing(0)
+
+        # 顶部紧凑工具区（变换 + 图像加工 + 基础图形与手绘）
+        tb_frame = QFrame()
+        tb_frame.setObjectName("toolbarStrip")
+        tb_lay = QVBoxLayout(tb_frame)
+        tb_lay.setContentsMargins(10, 5, 10, 5)
+        tb_lay.setSpacing(4)
+
+        # 行 1：几何变换 + 图像处理快捷入口
         t_bar = QHBoxLayout()
-        t_bar.setSpacing(5)
+        t_bar.setSpacing(4)
         self.x_spin = QDoubleSpinBox(); self.x_spin.setRange(-200, 300); self.x_spin.setValue(20.0); self.x_spin.setPrefix("X ")
         self.y_spin = QDoubleSpinBox(); self.y_spin.setRange(-200, 250); self.y_spin.setValue(20.0); self.y_spin.setPrefix("Y ")
         self.w_spin = QDoubleSpinBox(); self.w_spin.setRange(1.0, 280.0); self.w_spin.setValue(60.0); self.w_spin.setPrefix("宽 "); self.w_spin.setSuffix("mm")
@@ -220,64 +469,21 @@ class PcMainWindow(QMainWindow):
         self.scale_spin.valueChanged.connect(self._on_transform_spin)
         self.rot_spin.valueChanged.connect(self._on_rot_spin)
 
-        for w_ctl in (self.x_spin, self.y_spin, self.w_spin, self.h_spin, self.scale_spin, self.rot_spin):
-            w_ctl.setMaximumWidth(104)
+        for w_ctl in (self.x_spin, self.y_spin):
+            w_ctl.setMaximumWidth(96)
+            w_ctl.setMinimumWidth(0)
+        for w_ctl in (self.w_spin, self.h_spin):
+            w_ctl.setMaximumWidth(114)
+            w_ctl.setMinimumWidth(0)
+        for w_ctl in (self.scale_spin, self.rot_spin):
+            w_ctl.setMaximumWidth(86)
+            w_ctl.setMinimumWidth(0)
         for w_ctl in (self.x_spin, self.y_spin, self.w_spin, self.h_spin, self.lock_aspect_chk, self.scale_spin, self.rot_spin):
             t_bar.addWidget(w_ctl)
         t_bar.addStretch()
-        left_lay.addLayout(t_bar)
+        tb_lay.addLayout(t_bar)
 
-        t_bar2 = QHBoxLayout()
-        t_bar2.setSpacing(6)
-        self.crop_mode_btn = QPushButton("裁剪图片")
-        self.crop_mode_btn.setCheckable(True)
-        self.crop_mode_btn.setToolTip("选中位图后点击进入画布自由裁剪模式，直接拖动金色边角手柄无损裁剪")
-        self.crop_mode_btn.clicked.connect(self._toggle_crop_mode)
-        self.reset_crop_btn = QPushButton("重置裁剪")
-        self.reset_crop_btn.clicked.connect(self._reset_crop)
-        self.vectorize_btn = QPushButton("转为线条雕刻…")
-        self.vectorize_btn.setToolTip("将选中位图提取为中心线单线或亚像素轮廓矢量（线稿雕刻提速 5–20 倍，支持替换或叠加线稿层）")
-        self.vectorize_btn.setEnabled(False)
-        self.vectorize_btn.clicked.connect(self._open_vectorize_dialog)
-        self.cross_hatch_btn = QPushButton("45° 艺术排线…")
-        self.cross_hatch_btn.setToolTip("利用 CoreXY ±45° 单电机零振动红利生成多级素描交叉排线")
-        self.cross_hatch_btn.setEnabled(False)
-        self.cross_hatch_btn.clicked.connect(self._open_cross_hatch_dialog)
-        self.hybrid_comic_btn = QPushButton("先勾线后上色…")
-        self.hybrid_comic_btn.setToolTip("动漫/插画混合模式：矢量主墨线 + 淡化阴影光栅/排线上色，单份 .mtjob 自动先上色再勾线")
-        self.hybrid_comic_btn.setEnabled(False)
-        self.hybrid_comic_btn.clicked.connect(self._open_hybrid_comic_dialog)
-        self.edit_fence_quick_btn = QPushButton("调节打印板范围")
-        self.edit_fence_quick_btn.setCheckable(True)
-        self.edit_fence_quick_btn.setToolTip("直接在画布拖拽绿色打印板围栏角点，并在「设备控制与围栏」页同步保存到 RDK")
-        self.edit_fence_quick_btn.clicked.connect(self._toggle_quick_fence_edit)
-        self.fit_btn = QPushButton("适应台面")
-        self.fit_btn.clicked.connect(lambda: self.canvas.fit_bed())
-        self.zoom_out_btn = QPushButton("−")
-        self.zoom_out_btn.setFixedWidth(34)
-        self.zoom_out_btn.setToolTip("缩小画布（平板也可用双指捏合）")
-        self.zoom_out_btn.clicked.connect(lambda: self.canvas.zoom_by(1.0 / 1.25))
-        self.zoom_in_btn = QPushButton("＋")
-        self.zoom_in_btn.setFixedWidth(34)
-        self.zoom_in_btn.setToolTip("放大画布（平板也可用双指张开）")
-        self.zoom_in_btn.clicked.connect(lambda: self.canvas.zoom_by(1.25))
-
-        for b in (
-            self.crop_mode_btn,
-            self.reset_crop_btn,
-            self.vectorize_btn,
-            self.cross_hatch_btn,
-            self.hybrid_comic_btn,
-            self.edit_fence_quick_btn,
-            self.zoom_out_btn,
-            self.zoom_in_btn,
-            self.fit_btn,
-        ):
-            t_bar2.addWidget(b)
-        t_bar2.addStretch()
-        left_lay.addLayout(t_bar2)
-
-        # 行 3：平板触控友好「基础图形与手绘画图工具条」
+        # 行 2：基础图形与手绘画图工具条 + 图像转换快捷按钮
         draw_bar = QHBoxLayout()
         draw_bar.setSpacing(3)
         self.draw_tool_group = QButtonGroup(self)
@@ -288,19 +494,20 @@ class PcMainWindow(QMainWindow):
             ("pan", "抓手", "平板单指/左键拖动画布平移（桌面端右键拖动平移与双指缩放随时可用）"),
             ("line", "直线", "拖拽绘制直线段（按住 Shift 吸附 0°/45°/90°）"),
             ("rect", "矩形", "拖拽绘制闭合矩形（按住 Shift 绘制正方形）"),
-            ("round_rect", "圆角", "拖拽绘制圆角矩形（可在下方或右侧随时调节圆角半径，适合切牌子外框）"),
+            ("round_rect", "圆角", "拖拽绘制圆角矩形（可随时调节圆角半径）"),
             ("ellipse", "圆/椭", "拖拽绘制圆或椭圆（按住 Shift 绘制正圆，弦高误差 <= 0.05 mm）"),
             ("triangle", "三角", "拖拽绘制闭合三角形"),
-            ("polygon_reg", "多边", "拖拽绘制正多边形（下方可设置 3~16 边）"),
+            ("polygon_reg", "多边", "拖拽绘制正多边形（3~16 边）"),
             ("star", "星形", "拖拽绘制五角星"),
-            ("polyline", "折线", "连续点击添加顶点，靠近起点点击闭合，双击或点「完成折线」结束"),
-            ("freehand", "手绘", "鼠标/平板手指/触控笔自由手绘，抬笔自动平滑抽稀为激光矢量（双指捏合缩放平移）"),
-            ("eraser", "橡皮", "点击或划过矢量图形/手绘笔画即可精确擦除（支持撤销）"),
+            ("polyline", "折线", "连续点击添加顶点，靠近起点闭合，双击或点「完成折线」结束"),
+            ("freehand", "手绘", "鼠标/平板手指/触控笔自由手绘，抬笔自动平滑抽稀为激光矢量"),
+            ("eraser", "橡皮", "点击或划过矢量图形/手绘笔画精确擦除（支持撤销）"),
         )
         for mode_key, label, tip in tool_defs:
             btn = QPushButton(label)
             btn.setCheckable(True)
             btn.setProperty("drawTool", True)
+            btn.setMinimumWidth(0)
             btn.setToolTip(tip)
             if mode_key == "select":
                 btn.setChecked(True)
@@ -310,8 +517,8 @@ class PcMainWindow(QMainWindow):
             draw_bar.addWidget(btn)
 
         sep = QFrame()
-        sep.setFrameShape(QFrame.VLine)
-        sep.setStyleSheet("color:#334155;")
+        sep.setFixedSize(1, 16)
+        sep.setStyleSheet(f"background:{BORDER_SUBTLE};")
         draw_bar.addWidget(sep)
 
         self.undo_btn = QPushButton("撤销")
@@ -341,16 +548,57 @@ class PcMainWindow(QMainWindow):
         self.quick_shape_btn.setMenu(q_menu)
         draw_bar.addWidget(self.quick_shape_btn)
         draw_bar.addStretch()
-        left_lay.addLayout(draw_bar)
+        tb_lay.addLayout(draw_bar)
 
-        # 行 4：绘图上下文选项子条（新绘用途 + 手绘平滑/闭合/合笔 + 圆角/边数 + 折线触控完成按钮）
+        # 行 3：图像加工快捷操作 + 绘图上下文子条
         draw_opt = QHBoxLayout()
-        draw_opt.setSpacing(6)
+        draw_opt.setSpacing(4)
+
+        self.crop_mode_btn = QPushButton("裁剪图片")
+        self.crop_mode_btn.setCheckable(True)
+        self.crop_mode_btn.setProperty("btnVariant", "ghost")
+        self.crop_mode_btn.setToolTip("选中位图后点击进入画布自由裁剪模式，直接拖动金色边角手柄无损裁剪")
+        self.crop_mode_btn.clicked.connect(self._toggle_crop_mode)
+        self.reset_crop_btn = QPushButton("重置裁剪")
+        self.reset_crop_btn.setProperty("btnVariant", "ghost")
+        self.reset_crop_btn.clicked.connect(self._reset_crop)
+        self.vectorize_btn = QPushButton("转线雕")
+        self.vectorize_btn.setProperty("btnVariant", "ghost")
+        self.vectorize_btn.setToolTip("将选中位图提取为中心线单线或亚像素轮廓矢量")
+        self.vectorize_btn.setEnabled(False)
+        self.vectorize_btn.clicked.connect(self._open_vectorize_dialog)
+        self.cross_hatch_btn = QPushButton("45°排线")
+        self.cross_hatch_btn.setProperty("btnVariant", "ghost")
+        self.cross_hatch_btn.setToolTip("利用 CoreXY ±45° 单电机零振动红利生成多级素描交叉排线")
+        self.cross_hatch_btn.setEnabled(False)
+        self.cross_hatch_btn.clicked.connect(self._open_cross_hatch_dialog)
+        self.hybrid_comic_btn = QPushButton("先勾后涂")
+        self.hybrid_comic_btn.setProperty("btnVariant", "ghost")
+        self.hybrid_comic_btn.setToolTip("动漫/插画混合模式：矢量主墨线 + 淡化阴影光栅/排线上色")
+        self.hybrid_comic_btn.setEnabled(False)
+        self.hybrid_comic_btn.clicked.connect(self._open_hybrid_comic_dialog)
+
+        for b in (
+            self.crop_mode_btn,
+            self.reset_crop_btn,
+            self.vectorize_btn,
+            self.cross_hatch_btn,
+            self.hybrid_comic_btn,
+        ):
+            b.setMinimumWidth(0)
+            draw_opt.addWidget(b)
+
+        sep2 = QFrame()
+        sep2.setFixedSize(1, 14)
+        sep2.setStyleSheet(f"background:{BORDER_SUBTLE};")
+        draw_opt.addWidget(sep2)
+
         self.draw_proc_combo = QComboBox()
-        self.draw_proc_combo.addItem("新绘：线条雕刻 (橙)", "vector_engrave")
-        self.draw_proc_combo.addItem("新绘：折痕半切 (紫)", "score_halfcut")
-        self.draw_proc_combo.addItem("新绘：贯穿切割 (青)", "through_cut")
-        self.draw_proc_combo.setToolTip("新绘制图形或手绘笔画的默认加工用途（画完后也可随时在右侧一键转换）")
+        self.draw_proc_combo.addItem("新绘：线条雕刻", "vector_engrave")
+        self.draw_proc_combo.addItem("新绘：折痕半切", "score_halfcut")
+        self.draw_proc_combo.addItem("新绘：贯穿切割", "through_cut")
+        self.draw_proc_combo.setMinimumWidth(0)
+        self.draw_proc_combo.setToolTip("新绘制图形或手绘笔画的默认加工用途")
         self.draw_proc_combo.currentIndexChanged.connect(self._on_draw_proc_changed)
         draw_opt.addWidget(self.draw_proc_combo)
 
@@ -358,12 +606,11 @@ class PcMainWindow(QMainWindow):
         self.freehand_opt_w = QWidget()
         fh_lay = QHBoxLayout(self.freehand_opt_w)
         fh_lay.setContentsMargins(0, 0, 0, 0)
-        fh_lay.setSpacing(5)
+        fh_lay.setSpacing(4)
         self.fh_smooth_spin = QSpinBox()
         self.fh_smooth_spin.setRange(0, 5)
         self.fh_smooth_spin.setValue(2)
         self.fh_smooth_spin.setPrefix("平滑 ")
-        self.fh_smooth_spin.setToolTip("手绘平滑与抽稀等级（0=原始折线，2=平衡流畅，4–5=强力滤抖）")
         self.fh_smooth_spin.valueChanged.connect(self._on_freehand_opt_changed)
 
         self.fh_close_spin = QDoubleSpinBox()
@@ -373,16 +620,14 @@ class PcMainWindow(QMainWindow):
         self.fh_close_spin.setValue(3.0)
         self.fh_close_spin.setPrefix("自闭 ")
         self.fh_close_spin.setSuffix("mm")
-        self.fh_close_spin.setToolTip("手绘起终点距离小于该值时自动闭合为封闭图形（设为 0 关闭）")
         self.fh_close_spin.valueChanged.connect(self._on_freehand_opt_changed)
 
-        self.fh_merge_chk = QCheckBox("连笔合图")
+        self.fh_merge_chk = QCheckBox("合图")
         self.fh_merge_chk.setChecked(True)
-        self.fh_merge_chk.setToolTip("开启后连续多笔手绘自动归入同一张手绘草图，便于整体移动缩放与逐笔撤销")
         self.fh_merge_chk.toggled.connect(self._on_freehand_opt_changed)
 
-        self.fh_new_sketch_btn = QPushButton("新起草图")
-        self.fh_new_sketch_btn.setToolTip("结束当前合笔草图，下一笔手绘将创建新对象")
+        self.fh_new_sketch_btn = QPushButton("新起")
+        self.fh_new_sketch_btn.setProperty("btnVariant", "ghost")
         self.fh_new_sketch_btn.clicked.connect(lambda: self.canvas.start_new_sketch())
 
         for ctl in (self.fh_smooth_spin, self.fh_close_spin, self.fh_merge_chk, self.fh_new_sketch_btn):
@@ -399,7 +644,7 @@ class PcMainWindow(QMainWindow):
         self.draw_radius_spin.setSingleStep(1.0)
         self.draw_radius_spin.setDecimals(1)
         self.draw_radius_spin.setValue(4.0)
-        self.draw_radius_spin.setPrefix("圆角 R ")
+        self.draw_radius_spin.setPrefix("R ")
         self.draw_radius_spin.setSuffix("mm")
         self.draw_radius_spin.valueChanged.connect(lambda v: self.canvas.set_draw_corner_radius(v))
         rr_lay.addWidget(self.draw_radius_spin)
@@ -419,28 +664,46 @@ class PcMainWindow(QMainWindow):
         self.poly_reg_opt_w.setVisible(False)
         draw_opt.addWidget(self.poly_reg_opt_w)
 
-        # 折线/多边形触控完成操作区（平板无右键/回车键时一键结束）
+        # 折线/多边形触控完成操作区
         self.polyline_opt_w = QWidget()
         pl_lay = QHBoxLayout(self.polyline_opt_w)
         pl_lay.setContentsMargins(0, 0, 0, 0)
         pl_lay.setSpacing(4)
         self.pl_finish_open_btn = QPushButton("完成折线")
+        self.pl_finish_open_btn.setProperty("btnVariant", "primarySm")
         self.pl_finish_open_btn.clicked.connect(lambda: self.canvas.finish_polyline(close_path=False))
         self.pl_finish_close_btn = QPushButton("闭合完成")
+        self.pl_finish_close_btn.setProperty("btnVariant", "primarySm")
         self.pl_finish_close_btn.clicked.connect(lambda: self.canvas.finish_polyline(close_path=True))
         self.pl_cancel_btn = QPushButton("取消")
+        self.pl_cancel_btn.setProperty("btnVariant", "ghost")
         self.pl_cancel_btn.clicked.connect(lambda: self.canvas.cancel_active_draft())
         for b in (self.pl_finish_open_btn, self.pl_finish_close_btn, self.pl_cancel_btn):
             pl_lay.addWidget(b)
         self.polyline_opt_w.setVisible(False)
         draw_opt.addWidget(self.polyline_opt_w)
 
-        self.tool_hint_lbl = QLabel("左键拖图/拖手柄缩放 · 右键拖画布 · 平板支持双指缩放平移")
-        self.tool_hint_lbl.setStyleSheet("color:#94a3b8; font-size:12px;")
+        self.tool_hint_lbl = QLabel("左键拖图/缩放 · 右键拖画布 · 双指缩放")
+        self.tool_hint_lbl.setStyleSheet(f"color:{TEXT_MUTED}; font-size:11px;")
         self.tool_hint_lbl.setMinimumWidth(0)
         self.tool_hint_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         draw_opt.addWidget(self.tool_hint_lbl, 1)
-        left_lay.addLayout(draw_opt)
+        tb_lay.addLayout(draw_opt)
+        cp_lay.addWidget(tb_frame)
+
+        # 画布舞台 + 左上角悬浮 HUD 芯片层
+        stage_wrap = QWidget()
+        stage_grid = QGridLayout(stage_wrap)
+        stage_grid.setContentsMargins(10, 8, 10, 8)
+        stage_grid.setSpacing(0)
+
+        canvas_frame = QFrame()
+        canvas_frame.setStyleSheet(
+            f"background:#121316; border:1px solid #24262A; border-radius:8px;"
+        )
+        cf_grid = QGridLayout(canvas_frame)
+        cf_grid.setContentsMargins(1, 1, 1, 1)
+        cf_grid.setSpacing(0)
 
         self.canvas = WorkspaceCanvas()
         self.canvas.validationChanged.connect(self._on_validation_changed)
@@ -451,18 +714,364 @@ class PcMainWindow(QMainWindow):
         self.canvas.toolModeChanged.connect(self._on_canvas_tool_changed)
         self.canvas.historyChanged.connect(self._on_canvas_history_changed)
         self.canvas.drawingStatusChanged.connect(self._set_status_msg)
-        left_lay.addWidget(self.canvas, 1)
+        cf_grid.addWidget(self.canvas, 0, 0)
 
+        # 悬浮半透明 HUD 状态条（复刻 .viewport-hud，鼠标穿透绝不干扰绘图/拖拽）
+        self.hud_overlay = QWidget()
+        self.hud_overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.hud_overlay.setStyleSheet("background:transparent;")
+        hud_lay = QHBoxLayout(self.hud_overlay)
+        hud_lay.setContentsMargins(10, 8, 10, 8)
+        hud_lay.setSpacing(8)
+        hud_lay.setSizeConstraint(QHBoxLayout.SetFixedSize)
+
+        self.hud_chip1 = QFrame()
+        self.hud_chip1.setObjectName("hudChip")
+        c1_lay = QHBoxLayout(self.hud_chip1)
+        c1_lay.setContentsMargins(10, 4, 10, 4)
+        c1_lay.setSizeConstraint(QHBoxLayout.SetFixedSize)
+        self.hud_xyz_lbl = QLabel("X 0.0 | Y 0.0 | Z 0.0 mm")
+        self.hud_xyz_lbl.setStyleSheet(
+            f"color:{TEXT_PRIMARY}; font-family:{FONT_MONO}; font-size:11px; font-weight:600;"
+        )
+        c1_lay.addWidget(self.hud_xyz_lbl)
+
+        self.hud_chip2 = QFrame()
+        self.hud_chip2.setObjectName("hudChip")
+        c2_lay = QHBoxLayout(self.hud_chip2)
+        c2_lay.setContentsMargins(10, 4, 10, 4)
+        c2_lay.setSizeConstraint(QHBoxLayout.SetFixedSize)
+        self.hud_pwr_lbl = QLabel("激光 0% | 温度 --°C")
+        self.hud_pwr_lbl.setStyleSheet(
+            f"color:{TEXT_SECONDARY}; font-family:{FONT_MONO}; font-size:11px; font-weight:600;"
+        )
+        c2_lay.addWidget(self.hud_pwr_lbl)
+
+        hud_lay.addWidget(self.hud_chip1)
+        hud_lay.addWidget(self.hud_chip2)
+        cf_grid.addWidget(self.hud_overlay, 0, 0, Qt.AlignTop | Qt.AlignLeft)
+
+        stage_grid.addWidget(canvas_frame, 0, 0)
+        cp_lay.addWidget(stage_wrap, 1)
+
+        # 底部越界检查横幅
+        oob_wrap = QWidget()
+        oob_lay = QHBoxLayout(oob_wrap)
+        oob_lay.setContentsMargins(10, 0, 10, 10)
         self.oob_banner = QLabel("尚未导入图稿（绿色框为 RDK 打印板围栏，任意越界部分将精确加粗标红并禁止下发）")
         self.oob_banner.setWordWrap(True)
         self.oob_banner.setMinimumWidth(0)
         self.oob_banner.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.oob_banner.setStyleSheet("background:#1e293b; color:#cbd5e1; padding:7px 12px; border-radius:6px; font-weight:600;")
-        left_lay.addWidget(self.oob_banner)
-        split.addWidget(left_w)
+        self.oob_banner.setStyleSheet(
+            f"background:{BG_SUBCARD}; color:{TEXT_SECONDARY}; border:1px solid {BORDER_SUBTLE}; "
+            "padding:6px 10px; border-radius:6px; font-size:11px; font-weight:600;"
+        )
+        oob_lay.addWidget(self.oob_banner)
+        cp_lay.addWidget(oob_wrap)
 
-        # 右区：四页签（排版与工艺 / 设备控制与围栏 / 实时监控 / 队列与历史）
+        self.viewport_stack.addWidget(canvas_page)  # index 0
+
+        # ---- 视图 1：实时摄像头监控面板 ----
+        self.camera_panel = CameraMonitorPanel(self.client)
+        self.camera_panel.underlayRequested.connect(self._on_camera_underlay_captured)
+        self.camera_panel.remoteNotice.connect(self._set_status_msg)
+        self.viewport_stack.addWidget(self.camera_panel)  # index 1
+
+        lay.addWidget(self.viewport_stack, 1)
+        return card
+
+    # ======================== 左下卡片：当前打印 (.card-job) ========================
+
+    def _build_current_job_card(self) -> PanelCard:
+        card = PanelCard()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        head = QFrame()
+        head.setObjectName("panelHeader")
+        head.setFixedHeight(38)
+        hlay = QHBoxLayout(head)
+        hlay.setContentsMargins(12, 0, 10, 0)
+        hlay.setSpacing(6)
+        title = QLabel("当前打印")
+        title.setObjectName("panelTitle")
+        hlay.addWidget(title)
+        hlay.addStretch(1)
+
+        self.pause_btn = QPushButton("暂停")
+        self.pause_btn.setProperty("btnVariant", "ghost")
+        self.resume_btn = QPushButton("继续")
+        self.resume_btn.setProperty("btnVariant", "primarySm")
+        self.abort_btn = QPushButton("停止")
+        self.abort_btn.setProperty("btnVariant", "dangerSm")
+        self.pause_btn.clicked.connect(lambda: self._active_action("pause"))
+        self.resume_btn.clicked.connect(lambda: self._active_action("resume"))
+        self.abort_btn.clicked.connect(lambda: self._active_action("abort"))
+        for b in (self.pause_btn, self.resume_btn, self.abort_btn):
+            hlay.addWidget(b)
+        lay.addWidget(head)
+
+        body = QWidget()
+        blay = QHBoxLayout(body)
+        blay.setContentsMargins(12, 10, 12, 12)
+        blay.setSpacing(14)
+
+        self.job_thumb = JobThumbIcon(size=82)
+        blay.addWidget(self.job_thumb)
+
+        info = QVBoxLayout()
+        info.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.active_lbl = QLabel("当前无活动打印任务")
+        self.active_lbl.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:13px; font-weight:600;")
+        self.active_lbl.setMinimumWidth(0)
+        self.active_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.job_elapsed_lbl = QLabel("耗时 --h --m")
+        self.job_elapsed_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-family:{FONT_MONO}; font-size:11px;")
+        row1.addWidget(self.active_lbl, 1)
+        row1.addWidget(self.job_elapsed_lbl)
+        info.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        self.job_state_lbl = QLabel("空闲")
+        self.job_state_lbl.setStyleSheet(f"color:{ACCENT_GREEN}; font-size:12px; font-weight:600;")
+        self.job_eta_lbl = QLabel("等待队列任务")
+        self.job_eta_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:11px;")
+        row2.addWidget(self.job_state_lbl)
+        row2.addStretch()
+        row2.addWidget(self.job_eta_lbl)
+        info.addLayout(row2)
+
+        self.active_prog = QProgressBar()
+        self.active_prog.setRange(0, 100)
+        self.active_prog.setValue(0)
+        self.active_prog.setTextVisible(False)
+        self.active_prog.setFixedHeight(7)
+        info.addWidget(self.active_prog)
+
+        row3 = QHBoxLayout()
+        self.job_pct_lbl = QLabel("0%")
+        self.job_pct_lbl.setStyleSheet(
+            f"color:{ACCENT_CYAN}; font-family:{FONT_MONO}; font-size:12px; font-weight:700;"
+        )
+        self.job_layers_lbl = QLabel("待打 0 · 历史 0")
+        self.job_layers_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-family:{FONT_MONO}; font-size:11px;")
+        self.job_remain_lbl = QLabel("--min")
+        self.job_remain_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-family:{FONT_MONO}; font-size:11px;")
+        row3.addWidget(self.job_pct_lbl)
+        row3.addStretch()
+        row3.addWidget(self.job_layers_lbl)
+        row3.addStretch()
+        row3.addWidget(self.job_remain_lbl)
+        info.addLayout(row3)
+
+        blay.addLayout(info, 1)
+        lay.addWidget(body)
+        return card
+
+    # ======================== 右上卡片：设备设置与 2×3 实时子卡片 ========================
+
+    def _build_quick_settings_card(self) -> PanelCard:
+        card = PanelCard()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        head = QFrame()
+        head.setObjectName("panelHeader")
+        head.setFixedHeight(36)
+        hlay = QHBoxLayout(head)
+        hlay.setContentsMargins(12, 0, 10, 0)
+        hlay.setSpacing(8)
+
+        title = QLabel("设备状态与快捷设置")
+        title.setObjectName("panelTitle")
+        hlay.addWidget(title)
+        hlay.addStretch(1)
+
+        self.quick_home_btn = QPushButton("XYZ 回零")
+        self.quick_home_btn.setProperty("btnVariant", "primarySm")
+        self.quick_home_btn.clicked.connect(
+            lambda: self._run_quick_device_cmd(lambda: self.client.jog("home_all"), "已启动 XYZ 一键回零")
+        )
+        self.quick_unlock_btn = QPushButton("解锁急停")
+        self.quick_unlock_btn.setProperty("btnVariant", "ghost")
+        self.quick_unlock_btn.clicked.connect(
+            lambda: self._run_quick_device_cmd(lambda: self.client.jog("unlock"), "已发送解除急停锁存")
+        )
+        hlay.addWidget(self.quick_home_btn)
+        hlay.addWidget(self.quick_unlock_btn)
+        lay.addWidget(head)
+
+        # 2 行 × 3 列深灰圆角子卡片网格（复刻 .subcards-grid）
+        grid_wrap = QWidget()
+        grid = QGridLayout(grid_wrap)
+        grid.setContentsMargins(10, 8, 10, 10)
+        grid.setSpacing(8)
+
+        # 卡 1：激光功率 & 5% 弱光
+        c_laser = SubCard()
+        c_laser.setFixedHeight(66)
+        cl1 = QVBoxLayout(c_laser)
+        cl1.setContentsMargins(10, 7, 10, 7)
+        cl1.setSpacing(4)
+        h1 = QHBoxLayout()
+        t1 = QLabel("激光功率")
+        t1.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:11px; font-weight:600;")
+        self.quick_aim_sw = ToggleSwitch()
+        self.quick_aim_sw.setToolTip("开关 5% 安全弱光辅助对焦定位")
+        self.quick_aim_sw.clicked.connect(self._on_quick_aim_toggled)
+        h1.addWidget(t1)
+        h1.addStretch()
+        h1.addWidget(self.quick_aim_sw)
+        cl1.addLayout(h1)
+        b1 = QHBoxLayout()
+        self.card_laser_val = QLabel("0 %")
+        self.card_laser_val.setStyleSheet(
+            f"color:{TEXT_PRIMARY}; font-family:{FONT_MONO}; font-size:15px; font-weight:700;"
+        )
+        self.card_aim_sub = QLabel("5%弱光 关")
+        self.card_aim_sub.setStyleSheet(f"color:{TEXT_MUTED}; font-size:10px;")
+        b1.addWidget(self.card_laser_val)
+        b1.addStretch()
+        b1.addWidget(self.card_aim_sub)
+        cl1.addLayout(b1)
+        grid.addWidget(c_laser, 0, 0)
+
+        # 卡 2：模组温度 & 当前 Z 高度
+        c_temp = SubCard()
+        c_temp.setFixedHeight(66)
+        cl2 = QVBoxLayout(c_temp)
+        cl2.setContentsMargins(10, 7, 10, 7)
+        cl2.setSpacing(4)
+        h2 = QHBoxLayout()
+        t2 = QLabel("舱内温度")
+        t2.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:11px; font-weight:600;")
+        self.card_z_val = QLabel("Z --")
+        self.card_z_val.setStyleSheet(f"color:{TEXT_MUTED}; font-family:{FONT_MONO}; font-size:10px;")
+        h2.addWidget(t2)
+        h2.addStretch()
+        h2.addWidget(self.card_z_val)
+        cl2.addLayout(h2)
+        b2 = QHBoxLayout()
+        self.card_temp_val = QLabel("-- °C")
+        self.card_temp_val.setStyleSheet(
+            f"color:{TEXT_PRIMARY}; font-family:{FONT_MONO}; font-size:15px; font-weight:700;"
+        )
+        sub2 = QLabel("SHT4x")
+        sub2.setStyleSheet(f"color:{TEXT_MUTED}; font-size:10px;")
+        b2.addWidget(self.card_temp_val)
+        b2.addStretch()
+        b2.addWidget(sub2)
+        cl2.addLayout(b2)
+        grid.addWidget(c_temp, 0, 1)
+
+        # 卡 3：排烟风扇
+        c_fan = SubCard()
+        c_fan.setFixedHeight(66)
+        cl3 = QVBoxLayout(c_fan)
+        cl3.setContentsMargins(10, 7, 10, 7)
+        cl3.setSpacing(4)
+        h3 = QHBoxLayout()
+        t3 = QLabel("排烟风扇")
+        t3.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:11px; font-weight:600;")
+        self.quick_fan_sw = ToggleSwitch()
+        self.quick_fan_sw.setToolTip("开关机舱排烟风扇")
+        self.quick_fan_sw.clicked.connect(self._on_quick_fan_toggled)
+        h3.addWidget(t3)
+        h3.addStretch()
+        h3.addWidget(self.quick_fan_sw)
+        cl3.addLayout(h3)
+        self.card_fan_txt = QLabel("排烟待机关闭")
+        self.card_fan_txt.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:11px;")
+        cl3.addWidget(self.card_fan_txt)
+        grid.addWidget(c_fan, 0, 2)
+
+        # 卡 4：限位与回零状态
+        c_home = SubCard()
+        c_home.setFixedHeight(64)
+        cl4 = QVBoxLayout(c_home)
+        cl4.setContentsMargins(10, 7, 10, 7)
+        cl4.setSpacing(5)
+        h4 = QHBoxLayout()
+        t4 = QLabel("回零联锁")
+        t4.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:11px; font-weight:600;")
+        self.card_origin_badge = QLabel("未连接")
+        set_dynamic_prop(self.card_origin_badge, "pillBadge", "idle")
+        h4.addWidget(t4)
+        h4.addStretch()
+        h4.addWidget(self.card_origin_badge)
+        cl4.addLayout(h4)
+        chips = QHBoxLayout()
+        chips.setSpacing(4)
+        self.chip_xh = QLabel("XH")
+        self.chip_yh = QLabel("YH")
+        self.chip_zh = QLabel("ZH")
+        for ch in (self.chip_xh, self.chip_yh, self.chip_zh):
+            ch.setAlignment(Qt.AlignCenter)
+            set_dynamic_prop(ch, "safetyChip", "idle")
+            chips.addWidget(ch, 1)
+        cl4.addLayout(chips)
+        grid.addWidget(c_home, 1, 0)
+
+        # 卡 5：打印板安全围栏
+        c_fence = SubCard()
+        c_fence.setFixedHeight(64)
+        cl5 = QVBoxLayout(c_fence)
+        cl5.setContentsMargins(10, 7, 10, 7)
+        cl5.setSpacing(5)
+        h5 = QHBoxLayout()
+        t5 = QLabel("安全围栏")
+        t5.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:11px; font-weight:600;")
+        self.card_fence_badge = QLabel("全幅面")
+        set_dynamic_prop(self.card_fence_badge, "pillBadge", "idle")
+        h5.addWidget(t5)
+        h5.addStretch()
+        h5.addWidget(self.card_fence_badge)
+        cl5.addLayout(h5)
+        self.card_fence_val = QLabel("280 × 180 mm")
+        self.card_fence_val.setStyleSheet(f"color:{TEXT_SECONDARY}; font-family:{FONT_MONO}; font-size:11px;")
+        cl5.addWidget(self.card_fence_val)
+        grid.addWidget(c_fence, 1, 1)
+
+        # 卡 6：画布与切片概览
+        c_slice = SubCard()
+        c_slice.setFixedHeight(64)
+        cl6 = QVBoxLayout(c_slice)
+        cl6.setContentsMargins(10, 7, 10, 7)
+        cl6.setSpacing(5)
+        h6 = QHBoxLayout()
+        t6 = QLabel("切片工作台")
+        t6.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:11px; font-weight:600;")
+        b6 = QLabel("256 级")
+        set_dynamic_prop(b6, "pillBadge", "ok")
+        h6.addWidget(t6)
+        h6.addStretch()
+        h6.addWidget(b6)
+        cl6.addLayout(h6)
+        self.card_slice_val = QLabel("0 对象 · 空台面")
+        self.card_slice_val.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:11px;")
+        cl6.addWidget(self.card_slice_val)
+        grid.addWidget(c_slice, 1, 2)
+
+        for col in range(3):
+            grid.setColumnStretch(col, 1)
+        lay.addWidget(grid_wrap)
+        return card
+
+    # ======================== 右下卡片：网页同款下划线多标签面板 ========================
+
+    def _build_right_tabs_card(self) -> PanelCard:
+        card = PanelCard()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(6, 2, 6, 6)
+        lay.setSpacing(0)
+
         self.right_tabs = QTabWidget()
+        self.right_tabs.setObjectName("webTabs")
         self.right_tabs.addTab(self._build_process_tab(), "排版与工艺")
 
         self.device_panel = DeviceControlPanel(self.client)
@@ -470,35 +1079,180 @@ class PcMainWindow(QMainWindow):
         self.device_panel.regionPreviewRequested.connect(self._on_panel_region_preview)
         self.device_panel.fenceEditToggled.connect(self._on_panel_fence_edit_toggled)
         self.device_panel.regionSyncedFromDevice.connect(self._on_device_region_synced)
-        self.right_tabs.addTab(self.device_panel, "设备控制与围栏")
-
-        self.camera_panel = CameraMonitorPanel(self.client)
-        self.camera_panel.underlayRequested.connect(self.canvas.set_background_image)
-        self.camera_panel.remoteNotice.connect(self._set_status_msg)
-        self.right_tabs.addTab(self.camera_panel, "实时监控")
+        self.right_tabs.addTab(self.device_panel, "XYZ 与围栏")
 
         self.right_tabs.addTab(self._build_queue_tab(), "队列与历史")
-        self.right_tabs.setMinimumWidth(455)
-        split.addWidget(self.right_tabs)
-        split.setSizes([880, 470])
-        main_lay.addWidget(split, 1)
+        self.right_tabs.addTab(self._build_diag_tab(), "硬件诊断")
 
-        # 底部状态栏
-        self.footer_lbl = QLabel("就绪 · 256 级真灰度切片 · 支持基础图形与手绘画图、多图排版裁剪与局域网设备操控")
-        self.footer_lbl.setMinimumWidth(0)
-        self.footer_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.footer_lbl.setStyleSheet(
-            "color:#94a3b8; font-size:12px; border-top:1px solid #1e293b; padding:3px 4px 1px 4px;"
+        lay.addWidget(self.right_tabs, 1)
+        return card
+
+    def _build_diag_tab(self) -> QWidget:
+        """硬件状态摘要与实时事件日志页（复刻网页 pane-diag 与日志区风格）。"""
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 8, 6, 6)
+        lay.setSpacing(8)
+
+        info_box = QGroupBox("实时连接与硬件摘要")
+        ig = QGridLayout(info_box)
+        ig.setSpacing(6)
+        self.diag_conn_lbl = QLabel("未连接")
+        self.diag_addr_lbl = QLabel(f"{self.client.host}:{self.client.port}")
+        self.diag_zbase_lbl = QLabel("-56.0 mm（物理空台板基准）")
+        self.diag_coord_lbl = QLabel("X 0.0 / Y 0.0 / Z 0.0 mm")
+        for idx, (k, lv) in enumerate(
+            (
+                ("链路状态", self.diag_conn_lbl),
+                ("RDK 端点", self.diag_addr_lbl),
+                ("焦面基准", self.diag_zbase_lbl),
+                ("实时坐标", self.diag_coord_lbl),
+            )
+        ):
+            cell = QFrame()
+            cell.setObjectName("kvCell")
+            cl = QVBoxLayout(cell)
+            cl.setContentsMargins(10, 6, 10, 6)
+            cl.setSpacing(3)
+            lk = QLabel(k)
+            lk.setStyleSheet(f"color:{TEXT_MUTED}; font-size:10px;")
+            lv.setWordWrap(True)
+            lv.setStyleSheet(f"color:{TEXT_PRIMARY}; font-family:{FONT_MONO}; font-size:11px; font-weight:600;")
+            cl.addWidget(lk)
+            cl.addWidget(lv)
+            ig.addWidget(cell, idx // 2, idx % 2)
+        ig.setColumnStretch(0, 1)
+        ig.setColumnStretch(1, 1)
+        lay.addWidget(info_box)
+
+        log_head = QHBoxLayout()
+        lh_lbl = QLabel("系统事件与操作日志")
+        lh_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:12px; font-weight:600;")
+        clear_log_btn = QPushButton("清空日志")
+        clear_log_btn.setProperty("btnVariant", "ghost")
+        clear_log_btn.clicked.connect(self._clear_diag_logs)
+        log_head.addWidget(lh_lbl)
+        log_head.addStretch()
+        log_head.addWidget(clear_log_btn)
+        lay.addLayout(log_head)
+
+        self.diag_log_list = QPlainTextEdit()
+        self.diag_log_list.setReadOnly(True)
+        self.diag_log_list.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.diag_log_list.setMaximumBlockCount(120)
+        self.diag_log_list.setStyleSheet(f"font-family:{FONT_MONO}; font-size:11px;")
+        lay.addWidget(self.diag_log_list, 1)
+        return w
+
+    def _append_diag_log(self, level: str, msg: str) -> None:
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self._diag_logs.append((ts, level, msg))
+        if len(self._diag_logs) > 80:
+            self._diag_logs = self._diag_logs[-80:]
+        if hasattr(self, "diag_log_list"):
+            color = ACCENT_GREEN if level == "INFO" else (ACCENT_AMBER if level == "WARN" else ACCENT_RED)
+            safe_msg = (
+                str(msg)
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            self.diag_log_list.appendHtml(
+                f'<span style="color:{TEXT_MUTED};">[{ts}]</span> '
+                f'<span style="color:{color}; font-weight:600;">[{level}]</span> '
+                f'<span style="color:{TEXT_PRIMARY};">{safe_msg}</span>'
+            )
+
+    def _clear_diag_logs(self) -> None:
+        self._diag_logs.clear()
+        if hasattr(self, "diag_log_list"):
+            self.diag_log_list.clear()
+
+    def _switch_viewport_view(self, index: int) -> None:
+        self.viewport_stack.setCurrentIndex(index)
+        is_canvas = index == 0
+        self.btn_view_canvas.setChecked(is_canvas)
+        self.btn_view_camera.setChecked(not is_canvas)
+        self.viewport_title_lbl.setText("2D 排版工作台" if is_canvas else "实时摄像头监控")
+        for b in (self.hud_toggle_btn, self.edit_fence_quick_btn, self.zoom_out_btn, self.zoom_in_btn, self.fit_btn):
+            b.setVisible(is_canvas)
+
+    def _on_hud_toggled(self, checked: bool) -> None:
+        self.hud_overlay.setVisible(bool(checked))
+
+    def _on_camera_underlay_captured(self, jpeg: bytes) -> None:
+        self.canvas.set_background_image(jpeg)
+        self._switch_viewport_view(0)
+
+    def _on_top_refresh_clicked(self) -> None:
+        if not self.client.token:
+            self._open_api_config_dialog()
+            return
+        self._run_quick_device_cmd(lambda: self.client.get_status(), "已刷新设备实时状态", on_done=self.wsStatusReceived.emit)
+
+    def _run_quick_device_cmd(self, fn, ok_msg: str, on_done=None) -> None:
+        def _work():
+            try:
+                res = fn()
+                self.asyncMessage.emit(ok_msg)
+                if on_done is not None:
+                    on_done(res)
+            except Exception as exc:
+                self.asyncMessage.emit(f"远程操作失败：{exc}")
+
+        threading.Thread(target=_work, daemon=True, name="pc-quick-cmd").start()
+
+    def _on_quick_fan_toggled(self, checked: bool) -> None:
+        self.card_fan_txt.setText("排烟运行中" if checked else "排烟待机关闭")
+        self._run_quick_device_cmd(
+            lambda: self.client.jog("fan", enabled=bool(checked)),
+            "排烟风扇已开启" if checked else "排烟风扇已关闭",
         )
-        main_lay.addWidget(self.footer_lbl)
 
-        self.wsStatusReceived.connect(self._on_ws_status)
-        self.wsEventReceived.connect(self._on_ws_event)
-        self.asyncMessage.connect(self._set_status_msg)
-        self.discoveredEndpoint.connect(self._apply_discovered_endpoint)
-        self.uploadFinished.connect(self._on_upload_finished)
-        self._on_material_changed()
-        self._refresh_object_list()
+    def _on_quick_aim_toggled(self, checked: bool) -> None:
+        self.card_aim_sub.setText("5%弱光 开" if checked else "5%弱光 关")
+        self._run_quick_device_cmd(
+            lambda: self.client.jog("laser", permille=50 if checked else 0),
+            "5% 安全弱光定位已开启" if checked else "弱光定位已关闭",
+        )
+
+    def _open_api_config_dialog(self) -> None:
+        dlg = ApiConfigDialog(
+            host_port=self.host_edit.text().strip() or f"{self.client.host}:{self.client.port}",
+            token_saved=bool(self.client.token),
+            device_id=self.client.device_id or "MT_LP_F407VG_01",
+            on_discover=self._discover_devices,
+            on_connect=self._connect_from_dialog,
+            parent=self,
+        )
+        self._active_api_dialog = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._active_api_dialog = None
+
+    def _connect_from_dialog(self, addr: str) -> None:
+        if addr:
+            self.host_edit.setText(addr)
+        self._pair_and_connect()
+
+    def _open_device_info_dialog(self) -> None:
+        dev = (self.last_status.get("device") or {}) if self.last_status else {}
+        tel = dev.get("telemetry") or {}
+        cal = (self.last_status.get("calibration") or {}) if self.last_status else {}
+        reg = cal.get("region") or {}
+        info_pairs = [
+            ("设备标识", self.client.device_id or "MT_LP_F407VG_01"),
+            ("连接地址", f"{self.client.host}:{self.client.port}"),
+            ("通信状态", str(dev.get("connection", "未连接"))),
+            ("实时坐标", f"X {tel.get('X', '--')} · Y {tel.get('Y', '--')} · Z {tel.get('ZM', tel.get('Z', '--'))} mm"),
+            ("回零标志", f"XH={tel.get('XH', '?')} · YH={tel.get('YH', '?')} · ZH={tel.get('ZH', '?')}"),
+            ("舱内温度", f"{tel.get('TEMP', '--')} °C"),
+            ("空台面基准", "-56.0 mm（固定物理基准）"),
+            ("安全围栏", f"已启用 ({len(reg.get('polygon') or [])} 点)" if reg.get("enabled") else "全幅面 280×180 mm"),
+        ]
+        dlg = DeviceInfoDialog(info_pairs, self.last_status or {"host": self.client.host, "port": self.client.port}, parent=self)
+        dlg.exec()
 
     # ======================== 右侧排版与工艺页（材料功率基准 + 组合树 + 分对象专属参数） ========================
 
@@ -515,25 +1269,27 @@ class PcMainWindow(QMainWindow):
         w = QWidget()
         w.setMinimumWidth(0)
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(6, 4, 12, 4)
-        lay.setSpacing(6)
+        lay.setContentsMargins(4, 10, 10, 6)
+        lay.setSpacing(8)
 
         # 1. 全局参数区：料板材质（仅提供建议功率/板厚）与定料高策略；实际功率完全由各对象独立设定
         self.global_box = QGroupBox("全局参数（材料 · 定料高）")
         mlay = QVBoxLayout(self.global_box)
-        mlay.setSpacing(5)
+        mlay.setSpacing(6)
 
         mat_row1 = QHBoxLayout()
         mat_row1.setSpacing(5)
         mat_lbl = QLabel("料板材质:")
         self.mat_combo = QComboBox()
         self.mat_combo.setMinimumWidth(0)
+        self.mat_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.mat_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.mat_combo.setMinimumContentsLength(8)
+        self.mat_combo.setMinimumContentsLength(6)
         self.mat_combo.addItems(get_material_names())
         self.mat_combo.currentTextChanged.connect(self._on_material_changed)
 
-        self.apply_mat_all_btn = QPushButton("全对象套用建议")
+        self.apply_mat_all_btn = QPushButton("套用建议")
+        self.apply_mat_all_btn.setProperty("btnVariant", "ghost")
         self.apply_mat_all_btn.setMinimumWidth(0)
         self.apply_mat_all_btn.setToolTip("将画布上全部对象的功率、速度与遍数重置为当前料板的建议参数")
         self.apply_mat_all_btn.clicked.connect(self._apply_material_to_all_objects)
@@ -548,8 +1304,9 @@ class PcMainWindow(QMainWindow):
         z_lbl = QLabel("定料高:")
         self.z_mode_combo = QComboBox()
         self.z_mode_combo.setMinimumWidth(0)
+        self.z_mode_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.z_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.z_mode_combo.setMinimumContentsLength(8)
+        self.z_mode_combo.setMinimumContentsLength(6)
         self.z_mode_combo.addItem("按板厚推算 (manual_thickness)", "manual_thickness")
         self.z_mode_combo.addItem("沿用手动焦面 (manual_direct)", "manual_direct")
         self.z_mode_combo.setToolTip("打印前 Z 轴定料高对焦策略（全局作用于本次任务）")
@@ -561,8 +1318,9 @@ class PcMainWindow(QMainWindow):
         self.thick_spin.setDecimals(1)
         self.thick_spin.setValue(3.0)
         self.thick_spin.setPrefix("板厚 ")
-        self.thick_spin.setSuffix(" mm")
+        self.thick_spin.setSuffix("mm")
         self.thick_spin.setMinimumWidth(0)
+        self.thick_spin.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.thick_spin.setToolTip("当前放置料板的厚度（mm），按板厚推算焦面时生效（自动同步至 RDK）")
         self.thick_spin.valueChanged.connect(self._on_thickness_changed)
 
@@ -573,12 +1331,16 @@ class PcMainWindow(QMainWindow):
 
         self.z_focus_preview_lbl = QLabel("")
         self.z_focus_preview_lbl.setWordWrap(True)
-        self.z_focus_preview_lbl.setStyleSheet("color:#38bdf8; font-size:11px;")
+        self.z_focus_preview_lbl.setMinimumWidth(0)
+        self.z_focus_preview_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.z_focus_preview_lbl.setStyleSheet(f"color:{ACCENT_GREEN}; font-size:11px;")
         mlay.addWidget(self.z_focus_preview_lbl)
 
         self.mat_ref_lbl = QLabel("")
         self.mat_ref_lbl.setWordWrap(True)
-        self.mat_ref_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        self.mat_ref_lbl.setMinimumWidth(0)
+        self.mat_ref_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.mat_ref_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:11px;")
         mlay.addWidget(self.mat_ref_lbl)
         lay.addWidget(self.global_box)
 
@@ -626,14 +1388,20 @@ class PcMainWindow(QMainWindow):
 
         for idx, b in enumerate((self.obj_group_btn, self.obj_ungroup_btn, self.obj_dup_btn, self.obj_del_btn)):
             b.setMinimumWidth(0)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             obj_ops1.addWidget(b, 0, idx)
         for idx, b in enumerate((self.obj_up_btn, self.obj_dn_btn, self.obj_clr_btn)):
             b.setMinimumWidth(0)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             obj_ops1.addWidget(b, 1, idx)
         self.obj_count_lbl = QLabel("0 对象")
         self.obj_count_lbl.setAlignment(Qt.AlignCenter)
-        self.obj_count_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        self.obj_count_lbl.setMinimumWidth(0)
+        self.obj_count_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.obj_count_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:11px;")
         obj_ops1.addWidget(self.obj_count_lbl, 1, 3)
+        for col in range(4):
+            obj_ops1.setColumnStretch(col, 1)
         obj_lay.addLayout(obj_ops1)
         lay.addWidget(obj_box)
 
@@ -753,6 +1521,7 @@ class PcMainWindow(QMainWindow):
 
         for ctl in (self.raster_pwr_spin, self.raster_spd_spin, self.raster_reset_mat_btn):
             ctl.setMinimumWidth(0)
+            ctl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         rp_grid.addWidget(self.raster_pwr_spin, 0, 0)
         rp_grid.addWidget(self.raster_spd_spin, 0, 1)
         rp_grid.addWidget(self.raster_reset_mat_btn, 0, 2)
@@ -768,8 +1537,9 @@ class PcMainWindow(QMainWindow):
         mode_row.setSpacing(4)
         self.raster_mode_combo = QComboBox()
         self.raster_mode_combo.setMinimumWidth(0)
+        self.raster_mode_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.raster_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.raster_mode_combo.setMinimumContentsLength(10)
+        self.raster_mode_combo.setMinimumContentsLength(6)
         for label, key in RASTER_MODE_CHOICES:
             self.raster_mode_combo.addItem(label, key)
         self.raster_mode_combo.currentIndexChanged.connect(self._on_raster_mode_changed)
@@ -812,7 +1582,8 @@ class PcMainWindow(QMainWindow):
 
         for sp in (self.gamma_spin, self.dot_gain_spin, self.sharpen_spin):
             sp.setMinimumWidth(0)
-            pre_row.addWidget(sp)
+            sp.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            pre_row.addWidget(sp, 1)
         rform.addRow("预处理:", pre_row)
 
         self.threshold_row_w = QWidget()
@@ -917,13 +1688,15 @@ class PcMainWindow(QMainWindow):
 
         for sp in (self.line_interval_spin, self.overscan_spin, self.backlash_spin):
             sp.setMinimumWidth(0)
-            ras_row.addWidget(sp)
+            sp.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            ras_row.addWidget(sp, 1)
         rform.addRow(ras_row)
 
         self.raster_scan_axis_combo = QComboBox()
         self.raster_scan_axis_combo.setMinimumWidth(0)
+        self.raster_scan_axis_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.raster_scan_axis_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.raster_scan_axis_combo.setMinimumContentsLength(10)
+        self.raster_scan_axis_combo.setMinimumContentsLength(6)
         self.raster_scan_axis_combo.addItem("沿 X 轴横向扫描 (默认)", "x")
         self.raster_scan_axis_combo.addItem("沿 Y 轴纵向扫描 (抑制 X 轴微振)", "y")
         self.raster_scan_axis_combo.addItem("沿 45° 单电机斜扫 (256级·无波浪)", "d45")
@@ -934,8 +1707,9 @@ class PcMainWindow(QMainWindow):
 
         self.raster_scan_dir_combo = QComboBox()
         self.raster_scan_dir_combo.setMinimumWidth(0)
+        self.raster_scan_dir_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.raster_scan_dir_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.raster_scan_dir_combo.setMinimumContentsLength(10)
+        self.raster_scan_dir_combo.setMinimumContentsLength(6)
         self.raster_scan_dir_combo.addItem("单向高精度 (消波浪/零回差 · 推荐)", False)
         self.raster_scan_dir_combo.addItem("双向扫描 (更快)", True)
         self.raster_scan_dir_combo.currentIndexChanged.connect(self._on_raster_param_changed)
@@ -962,16 +1736,21 @@ class PcMainWindow(QMainWindow):
         self.crop_b_spin = QSpinBox(); self.crop_b_spin.setRange(5, 100); self.crop_b_spin.setValue(100); self.crop_b_spin.setPrefix("下 "); self.crop_b_spin.setSuffix("%")
         for sp in (self.crop_l_spin, self.crop_t_spin, self.crop_r_spin, self.crop_b_spin):
             sp.setMinimumWidth(0)
+            sp.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             sp.valueChanged.connect(self._on_crop_spin_changed)
         crop_row.addWidget(self.crop_l_spin, 0, 0)
         crop_row.addWidget(self.crop_t_spin, 0, 1)
         crop_row.addWidget(self.crop_r_spin, 0, 2)
         crop_row.addWidget(self.crop_b_spin, 0, 3)
+        for col in range(4):
+            crop_row.setColumnStretch(col, 1)
         rlay.addLayout(crop_row)
 
         self.res_info_lbl = QLabel("原图分辨率：—")
         self.res_info_lbl.setWordWrap(True)
-        self.res_info_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        self.res_info_lbl.setMinimumWidth(0)
+        self.res_info_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.res_info_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:11px;")
         rlay.addWidget(self.res_info_lbl)
         rlay.addStretch()
         self.obj_param_stack.addWidget(self.obj_page_raster)  # index 2
@@ -1064,6 +1843,7 @@ class PcMainWindow(QMainWindow):
             self.obj_reset_mat_btn,
         ):
             ctl.setMinimumWidth(0)
+            ctl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         for sp in (self.obj_pwr_spin, self.obj_min_pwr_spin, self.obj_spd_spin, self.obj_passes_spin, self.obj_zstep_spin):
             sp.valueChanged.connect(self._on_obj_custom_param_changed)
         cg.addWidget(self.obj_pwr_spin, 0, 0)
@@ -1103,12 +1883,15 @@ class PcMainWindow(QMainWindow):
         self.obj_radius_spin.setToolTip("实时修改选中矩形/圆角矩形的圆角半径")
         self.obj_radius_spin.valueChanged.connect(self._on_selected_radius_changed)
         for ctl in (self.obj_close_path_btn, self.obj_open_path_btn, self.obj_split_strokes_btn, self.obj_radius_spin):
+            ctl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             geom_row.addWidget(ctl, 1)
         vlay.addLayout(geom_row)
 
         self.obj_proc_summary_lbl = QLabel("")
         self.obj_proc_summary_lbl.setWordWrap(True)
-        self.obj_proc_summary_lbl.setStyleSheet("color:#94a3b8; font-size:11px;")
+        self.obj_proc_summary_lbl.setMinimumWidth(0)
+        self.obj_proc_summary_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.obj_proc_summary_lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:11px;")
         vlay.addWidget(self.obj_proc_summary_lbl)
         vlay.addStretch()
         self.obj_param_stack.addWidget(self.obj_page_vector)  # index 3
@@ -1154,7 +1937,7 @@ class PcMainWindow(QMainWindow):
 
         foot_sep = QFrame()
         foot_sep.setFrameShape(QFrame.HLine)
-        foot_sep.setStyleSheet("color:#334155;")
+        foot_sep.setStyleSheet(f"color:{BORDER_SUBTLE};")
         flay.addWidget(foot_sep)
 
         tl_row = QHBoxLayout()
@@ -1171,23 +1954,25 @@ class PcMainWindow(QMainWindow):
         tl_row.addWidget(self.timelapse_iv_combo)
         flay.addLayout(tl_row)
 
-        self.export_btn = QPushButton("导出本地 .mtjob 切片包")
+        self.export_btn = QPushButton("导出本地 .mtjob")
+        self.export_btn.setProperty("btnVariant", "ghost")
         self.export_btn.clicked.connect(self._export_local_mtjob)
-        self.queue_only_btn = QPushButton("仅加入 RDK 队列")
+        self.queue_only_btn = QPushButton("仅加入队列")
         self.queue_only_btn.clicked.connect(lambda: self._send_to_rdk(auto_start=False))
         self.auto_print_btn = QPushButton("发送并自动打印")
         self.auto_print_btn.setObjectName("primary")
-        self.auto_print_btn.setMinimumHeight(40)
+        self.auto_print_btn.setMinimumHeight(36)
         self.auto_print_btn.clicked.connect(lambda: self._send_to_rdk(auto_start=True))
 
         self.export_btn.setEnabled(False)
         self.queue_only_btn.setEnabled(False)
         self.auto_print_btn.setEnabled(False)
 
-        flay.addWidget(self.export_btn)
         btn_row = QHBoxLayout()
-        btn_row.addWidget(self.queue_only_btn, 1)
-        btn_row.addWidget(self.auto_print_btn, 2)
+        btn_row.setSpacing(6)
+        btn_row.addWidget(self.export_btn, 2)
+        btn_row.addWidget(self.queue_only_btn, 2)
+        btn_row.addWidget(self.auto_print_btn, 3)
         flay.addLayout(btn_row)
         outer_lay.addWidget(foot)
         return outer_w
@@ -1197,44 +1982,41 @@ class PcMainWindow(QMainWindow):
     def _build_queue_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(6, 8, 6, 6)
         lay.setSpacing(8)
 
-        self.active_lbl = QLabel("当前无活动打印任务")
-        self.active_prog = QProgressBar()
-        self.active_prog.setRange(0, 100)
-        lay.addWidget(self.active_lbl)
-        lay.addWidget(self.active_prog)
-
-        ctl_row = QHBoxLayout()
-        self.pause_btn = QPushButton("暂停")
-        self.resume_btn = QPushButton("继续")
-        self.abort_btn = QPushButton("终止")
-        self.pause_btn.clicked.connect(lambda: self._active_action("pause"))
-        self.resume_btn.clicked.connect(lambda: self._active_action("resume"))
-        self.abort_btn.clicked.connect(lambda: self._active_action("abort"))
-        for b in (self.pause_btn, self.resume_btn, self.abort_btn):
-            ctl_row.addWidget(b)
-        lay.addLayout(ctl_row)
+        q_head = QHBoxLayout()
+        qh_lbl = QLabel("RDK 打印队列与历史加工记录")
+        qh_lbl.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:12px; font-weight:600;")
+        q_hint = QLabel("当前活动任务进度实时显示在左下「当前打印」卡片")
+        q_hint.setStyleSheet(f"color:{TEXT_MUTED}; font-size:11px;")
+        q_head.addWidget(qh_lbl)
+        q_head.addStretch()
+        q_head.addWidget(q_hint)
+        lay.addLayout(q_head)
 
         self.queue_list = QListWidget()
         lay.addWidget(self.queue_list, 1)
 
         q_ops = QHBoxLayout()
-        self.start_q_btn = QPushButton("启动选中")
-        self.requeue_btn = QPushButton("历史复打")
+        q_ops.setSpacing(6)
         self.dl_tl_btn = QPushButton("下载延时 MP4")
+        self.dl_tl_btn.setProperty("btnVariant", "ghost")
+        self.requeue_btn = QPushButton("历史复打")
+        self.start_q_btn = QPushButton("启动选中")
+        self.start_q_btn.setObjectName("primary")
         self.start_q_btn.clicked.connect(lambda: self._selected_job_action("start"))
         self.requeue_btn.clicked.connect(lambda: self._selected_job_action("requeue"))
         self.dl_tl_btn.clicked.connect(self._download_selected_timelapse)
-        for b in (self.start_q_btn, self.requeue_btn, self.dl_tl_btn):
+        for b in (self.dl_tl_btn, self.requeue_btn, self.start_q_btn):
+            b.setMinimumWidth(0)
             q_ops.addWidget(b)
         lay.addLayout(q_ops)
         return w
 
-    # ======================== 材料基准、组合树、变换与分对象参数联动 ========================
-
     def _set_status_msg(self, msg: str) -> None:
         self.footer_lbl.setText(msg)
+        self._append_diag_log("INFO", msg)
 
     def _effective_vector_params(self, obj: CanvasObject) -> dict:
         """解析单个矢量对象的当前生效工艺参数（与导出 `.mtjob` 100% 严格一致，无隐式倍率或材料截断）。"""
@@ -1600,14 +2382,14 @@ class PcMainWindow(QMainWindow):
         for m in members:
             row_f = QFrame()
             row_f.setStyleSheet(
-                "QFrame { background:#1e293b; border:1px solid #334155; border-radius:6px; }"
+                f"QFrame {{ background:{BG_INPUT}; border:1px solid {BORDER_SUBTLE}; border-radius:6px; }}"
             )
             rl = QHBoxLayout(row_f)
             rl.setContentsMargins(7, 4, 5, 4)
             rl.setSpacing(6)
             lbl = QLabel(self._format_object_node_text(m))
             lbl.setWordWrap(True)
-            lbl.setStyleSheet("color:#e2e8f0; font-size:11px; border:none; background:transparent;")
+            lbl.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:11px; border:none; background:transparent;")
             btn = QPushButton("调参 →")
             btn.setMinimumWidth(0)
             btn.setFixedWidth(60)
@@ -2289,12 +3071,23 @@ class PcMainWindow(QMainWindow):
         self.export_btn.setEnabled(ok)
         self.queue_only_btn.setEnabled(ok and not self._uploading)
         self.auto_print_btn.setEnabled(ok and not self._uploading)
+        n_obj = len(self.canvas.objects)
         if ok:
             self.oob_banner.setText(f"√ {result.summary}")
-            self.oob_banner.setStyleSheet("background:#064e3b; color:#a7f3d0; padding:7px 12px; border-radius:6px; font-weight:700;")
+            self.oob_banner.setStyleSheet(
+                "background:rgba(34,197,94,0.12); color:#86EFAC; border:1px solid rgba(34,197,94,0.38); "
+                "padding:6px 10px; border-radius:6px; font-size:11px; font-weight:600;"
+            )
+            if hasattr(self, "card_slice_val"):
+                self.card_slice_val.setText(f"{n_obj} 对象 · 校验通过")
         else:
             self.oob_banner.setText(f"× {result.summary}（越界路径已加粗标红，下发按钮已锁定）")
-            self.oob_banner.setStyleSheet("background:#7f1d1d; color:#fecaca; padding:7px 12px; border-radius:6px; font-weight:700;")
+            self.oob_banner.setStyleSheet(
+                "background:rgba(239,68,68,0.16); color:#FCA5A5; border:1px solid rgba(239,68,68,0.55); "
+                "padding:6px 10px; border-radius:6px; font-size:11px; font-weight:600;"
+            )
+            if hasattr(self, "card_slice_val"):
+                self.card_slice_val.setText(f"{n_obj} 对象 · 越界拦截" if n_obj else "0 对象 · 空台面")
 
     # ======================== 图稿导入（支持多图叠加排版） ========================
 
@@ -2809,8 +3602,13 @@ class PcMainWindow(QMainWindow):
         threading.Thread(target=_work, daemon=True).start()
 
     def _apply_discovered_endpoint(self, host: str, port: int) -> None:
-        self.host_edit.setText(f"{host}:{port}")
+        addr = f"{host}:{port}"
+        self.host_edit.setText(addr)
         self.client.set_endpoint(host, port)
+        if hasattr(self, "diag_addr_lbl"):
+            self.diag_addr_lbl.setText(addr)
+        if self._active_api_dialog is not None:
+            self._active_api_dialog.set_discovered_addr(addr)
 
     def _parse_host_port(self) -> tuple[str, int]:
         raw = self.host_edit.text().strip()
@@ -2864,9 +3662,80 @@ class PcMainWindow(QMainWindow):
         self.last_status = data
         dev = data.get("device") or {}
         tel = dev.get("telemetry") or {}
-        conn = dev.get("connection", "disconnected")
-        self.conn_badge.setText(f"已连接 · {conn} · T={tel.get('TEMP', '--')}°C")
-        self.conn_badge.setStyleSheet("background:#065f46; color:#a7f3d0; padding:4px 10px; border-radius:10px; font-weight:700;")
+        conn = str(dev.get("connection", "disconnected"))
+        x_txt = str(tel.get("X", "0.0"))
+        y_txt = str(tel.get("Y", "0.0"))
+        z_txt = str(tel.get("ZM", tel.get("Z", "0.0")))
+        temp_txt = str(tel.get("TEMP", "--"))
+        state_txt = str(tel.get("ST", tel.get("STATE", "IDLE"))).upper()
+        try:
+            laser_pm = int(tel.get("LASER", "0") or 0)
+        except (TypeError, ValueError):
+            laser_pm = 0
+        laser_pct = int(round(laser_pm / 10.0)) if laser_pm > 100 else laser_pm
+        fan_on = str(tel.get("FAN", "0")) == "1"
+        aim_on = str(tel.get("AIM", "0")) == "1"
+        xh = str(tel.get("XH", "0"))
+        yh = str(tel.get("YH", "0"))
+        zh = str(tel.get("ZH", "0"))
+
+        # 顶栏设备胶囊 & 快捷遥测条
+        if self.client.device_id:
+            self.top_device_id.setText(self.client.device_id)
+        self.conn_badge.setText(f"已连接 · {conn} · T={temp_txt}°C")
+        if conn in ("ready", "connected", "online"):
+            self.conn_dot.set_state("online")
+            set_dynamic_prop(self.conn_badge, "state", "online")
+        elif conn in ("bootloader", "connecting"):
+            self.conn_dot.set_state("warn")
+            set_dynamic_prop(self.conn_badge, "state", "warn")
+        else:
+            self.conn_dot.set_state("offline")
+            set_dynamic_prop(self.conn_badge, "state", "error")
+
+        self.strip_x_lbl._val_label.setText(x_txt)  # type: ignore[attr-defined]
+        self.strip_y_lbl._val_label.setText(y_txt)  # type: ignore[attr-defined]
+        self.strip_z_lbl._val_label.setText(z_txt)  # type: ignore[attr-defined]
+        self.strip_state_lbl.setText(state_txt)
+        st_color = ACCENT_RED if "ESTOP" in state_txt else (ACCENT_GREEN if state_txt == "IDLE" else ACCENT_AMBER)
+        self.strip_state_lbl.setStyleSheet(
+            f"color:{st_color}; font-family:{FONT_MONO}; font-size:12px; font-weight:700;"
+        )
+
+        # 画布悬浮 HUD 芯片（自动撑开胶囊宽度，防止长坐标溢出或互相重叠）
+        self.hud_xyz_lbl.setText(f"X {x_txt} | Y {y_txt} | Z {z_txt} mm")
+        self.hud_pwr_lbl.setText(f"激光 {laser_pct}% | 温度 {temp_txt}°C")
+        self.hud_chip1.adjustSize()
+        self.hud_chip2.adjustSize()
+        self.hud_overlay.adjustSize()
+
+        # 右上 2×3 实时子卡片
+        self.card_laser_val.setText(f"{laser_pct} %")
+        self.card_temp_val.setText(f"{temp_txt} °C")
+        self.card_z_val.setText(f"Z {z_txt}mm")
+        if not self.quick_fan_sw.isDown():
+            self.quick_fan_sw.blockSignals(True)
+            self.quick_fan_sw.setChecked(fan_on)
+            self.quick_fan_sw.blockSignals(False)
+        self.card_fan_txt.setText("排烟运行中" if fan_on else "排烟待机关闭")
+        if not self.quick_aim_sw.isDown():
+            self.quick_aim_sw.blockSignals(True)
+            self.quick_aim_sw.setChecked(aim_on)
+            self.quick_aim_sw.blockSignals(False)
+        self.card_aim_sub.setText("5%弱光 开" if aim_on else "5%弱光 关")
+
+        all_homed = (xh == "1" and yh == "1" and zh == "1")
+        self.card_origin_badge.setText("已回零" if all_homed else "未回零")
+        set_dynamic_prop(self.card_origin_badge, "pillBadge", "ok" if all_homed else "warn")
+        for lbl_c, flag, tag in ((self.chip_xh, xh, "XH"), (self.chip_yh, yh, "YH"), (self.chip_zh, zh, "ZH")):
+            lbl_c.setText(f"{tag}✓" if flag == "1" else tag)
+            set_dynamic_prop(lbl_c, "safetyChip", "ok" if flag == "1" else "idle")
+
+        # 硬件诊断页摘要
+        if hasattr(self, "diag_conn_lbl"):
+            self.diag_conn_lbl.setText(f"{conn} ({state_txt})")
+            self.diag_addr_lbl.setText(f"{self.client.host}:{self.client.port}")
+            self.diag_coord_lbl.setText(f"X {x_txt} / Y {y_txt} / Z {z_txt} mm")
 
         # 同步设备控制面板与料高标定基准状态
         self.device_panel.update_from_status(data)
@@ -2876,31 +3745,60 @@ class PcMainWindow(QMainWindow):
             self._refresh_z_focus_preview()
 
         # 未在画布围栏拖拽草稿态时，同步设备围栏与激光头位置到画布
+        reg = (data.get("calibration") or {}).get("region") or {}
+        poly = reg.get("polygon") if reg.get("enabled") else None
+        if poly and len(poly) >= 3:
+            xs = [float(p[0]) for p in poly]
+            ys = [float(p[1]) for p in poly]
+            self.card_fence_badge.setText("已启用")
+            set_dynamic_prop(self.card_fence_badge, "pillBadge", "ok")
+            self.card_fence_val.setText(f"{max(xs) - min(xs):.0f} × {max(ys) - min(ys):.0f} mm")
+        else:
+            self.card_fence_badge.setText("全幅面")
+            set_dynamic_prop(self.card_fence_badge, "pillBadge", "idle")
+            self.card_fence_val.setText("280 × 180 mm")
+
         if not self.canvas.fence_edit_mode:
-            reg = (data.get("calibration") or {}).get("region") or {}
-            poly = reg.get("polygon") if reg.get("enabled") else None
             if poly != self.canvas.region_polygon:
                 self.canvas.set_region_polygon(poly)
         try:
             hx, hy = float(tel.get("X", 0.0)), float(tel.get("Y", 0.0))
-            laser_on = int(tel.get("LASER", "0") or 0) > 0
-            self.canvas.set_head_position(hx, hy, laser_on=laser_on)
+            self.canvas.set_head_position(hx, hy, laser_on=(laser_pm > 0))
         except ValueError:
             pass
 
-        # 刷新队列页
+        # 刷新左下「当前打印」卡片与队列页
         jq = data.get("queue") or {}
         strm = jq.get("streamer") or {}
-        st = strm.get("status", "idle")
+        st = str(strm.get("status", "idle"))
+        queued_items = jq.get("queued") or []
+        hist_items = jq.get("history") or []
         if st in ("preparing", "prefilling", "running", "pausing", "paused", "cooldown"):
+            pct = int(round(float(strm.get("progress_pct", 0.0))))
             self.active_lbl.setText(f"{strm.get('job_name', '')} · {strm.get('message', st)}")
-            self.active_prog.setValue(int(round(float(strm.get("progress_pct", 0.0)))))
+            self.active_prog.setValue(pct)
+            self.job_pct_lbl.setText(f"{pct}%")
+            is_paused = st in ("pausing", "paused")
+            self.job_state_lbl.setText("已暂停" if is_paused else "加工中")
+            self.job_state_lbl.setStyleSheet(
+                f"color:{ACCENT_AMBER if is_paused else ACCENT_GREEN}; font-size:12px; font-weight:600;"
+            )
+            self.job_eta_lbl.setText(str(strm.get("message", st)))
         else:
             self.active_lbl.setText("当前无活动打印任务")
             self.active_prog.setValue(0)
+            self.job_pct_lbl.setText("0%")
+            if "ESTOP" in state_txt:
+                self.job_state_lbl.setText("急停锁存")
+                self.job_state_lbl.setStyleSheet(f"color:{ACCENT_RED}; font-size:12px; font-weight:600;")
+            else:
+                self.job_state_lbl.setText("空闲")
+                self.job_state_lbl.setStyleSheet(f"color:{ACCENT_GREEN}; font-size:12px; font-weight:600;")
+            self.job_eta_lbl.setText("等待队列任务")
+        self.job_layers_lbl.setText(f"待打 {len(queued_items)} · 历史 {len(hist_items)}")
 
         self.queue_list.clear()
-        for grp_name, items in (("待打", jq.get("queued") or []), ("历史", jq.get("history") or [])):
+        for grp_name, items in (("待打", queued_items), ("历史", hist_items)):
             for j in items:
                 r_rows = int(j.get("total_raster_rows", 0) or 0)
                 v_segs = int(j.get("total_segments", 0) or 0)
@@ -2910,7 +3808,11 @@ class PcMainWindow(QMainWindow):
                 self.queue_list.addItem(it)
 
     def _on_ws_event(self, ev: dict) -> None:
-        self._set_status_msg(f"设备事件：{ev.get('code', '')} {ev.get('detail', '')}")
+        code = str(ev.get("code", ""))
+        detail = str(ev.get("detail", ""))
+        lv = "ERROR" if any(k in code.upper() for k in ("ERR", "ESTOP", "FAIL", "ABORT")) else "WARN"
+        self._append_diag_log(lv, f"{code} {detail}".strip())
+        self.footer_lbl.setText(f"设备事件：{code} {detail}")
 
     def _send_estop(self) -> None:
         threading.Thread(target=lambda: self.client.jog("estop"), daemon=True).start()

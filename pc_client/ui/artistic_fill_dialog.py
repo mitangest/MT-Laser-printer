@@ -54,7 +54,7 @@ class _ArtisticPreviewCanvas(QGraphicsView):
         self.setScene(self._scene)
         self.setRenderHint(QPainter.Antialiasing, True)
         self.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        self.setBackgroundBrush(QBrush(QColor("#0b1220")))
+        self.setBackgroundBrush(QBrush(QColor("#121316")))
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
@@ -209,7 +209,9 @@ class CrossHatchDialog(QDialog):
         left_lay.addWidget(self.preview_view, 1)
 
         self.stats_lbl = QLabel("正在生成 45° 素描排线…")
-        self.stats_lbl.setStyleSheet("color:#fde68a; font-size:12px; padding:5px 8px; background:#1e293b; border-radius:5px;")
+        self.stats_lbl.setStyleSheet(
+            "color:#FDE68A; font-size:12px; padding:5px 8px; background:#24262A; border:1px solid #2A2C31; border-radius:6px;"
+        )
         left_lay.addWidget(self.stats_lbl)
         root.addWidget(left_w, 1)
 
@@ -403,7 +405,9 @@ class HybridComicDialog(QDialog):
         left_lay.addWidget(self.preview_view, 1)
 
         self.stats_lbl = QLabel("正在分离主墨线与阴影层…")
-        self.stats_lbl.setStyleSheet("color:#a7f3d0; font-size:12px; padding:5px 8px; background:#1e293b; border-radius:5px;")
+        self.stats_lbl.setStyleSheet(
+            "color:#86EFAC; font-size:12px; padding:5px 8px; background:#24262A; border:1px solid #2A2C31; border-radius:6px;"
+        )
         left_lay.addWidget(self.stats_lbl)
         root.addWidget(left_w, 1)
 

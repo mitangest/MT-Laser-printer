@@ -518,6 +518,94 @@ class PcClientEndToEndTests(unittest.TestCase):
             win.close()
             self._app.processEvents()
 
+    def test_web_console_ui_refactor_panels_hud_and_dialogs(self):
+        """验证网页工业控制台重构后的顶栏遥测、视口切换、HUD、当前打印卡片、2×3 状态卡与配置/信息弹窗。"""
+        from pc_client.ui.theme import ApiConfigDialog, DeviceInfoDialog
+
+        client = LanClient(host="127.0.0.1", port=self.port, config_path=self.cfg_path)
+        client.device_id = "MT_LP_TEST_01"
+        win = PcMainWindow(host="127.0.0.1", port=self.port, client=client)
+        try:
+            win.resize(1380, 860)
+            win.show()
+            self._app.processEvents()
+
+            # 1. 默认视口为 2D 排版画布，可一键切换实时画面并切回
+            self.assertEqual(win.viewport_stack.currentIndex(), 0)
+            win.btn_view_camera.click()
+            self._app.processEvents()
+            self.assertEqual(win.viewport_stack.currentIndex(), 1)
+            win.btn_view_canvas.click()
+            self._app.processEvents()
+            self.assertEqual(win.viewport_stack.currentIndex(), 0)
+
+            # 2. HUD 悬浮芯片默认可见，点击 HUD 按钮可切换显隐
+            self.assertTrue(win.hud_overlay.isVisibleTo(win))
+            win.hud_toggle_btn.click()
+            self._app.processEvents()
+            self.assertFalse(win.hud_overlay.isVisibleTo(win))
+            win.hud_toggle_btn.click()
+            self._app.processEvents()
+            self.assertTrue(win.hud_overlay.isVisibleTo(win))
+
+            # 3. 模拟 WS 在线遥测，验证顶栏、HUD、右上 2×3 卡片与左下当前打印卡片同步联动
+            win._on_ws_status({
+                "device": {
+                    "connection": "ready",
+                    "telemetry": {
+                        "X": "123.5", "Y": "88.0", "ZM": "-52.5", "TEMP": "27.8",
+                        "LASER": "400", "FAN": "1", "AIM": "1",
+                        "XH": "1", "YH": "1", "ZH": "1", "ST": "RUN",
+                    },
+                },
+                "calibration": {
+                    "height": {"mode": "manual_thickness", "z_bed_mm": -56.0, "focal_offset_mm": 0.0, "z_focus_mm": -52.5},
+                    "region": {"enabled": True, "polygon": [[10, 10], [210, 10], [210, 150], [10, 150]]},
+                },
+                "queue": {
+                    "streamer": {"status": "running", "job_name": "demo_45.mtjob", "message": "雕刻中", "progress_pct": 63.0},
+                    "queued": [{"job_id": "q1", "name": "next.mtjob", "status": "queued", "total_segments": 50}],
+                    "history": [],
+                },
+            })
+            self._app.processEvents()
+
+            self.assertEqual(win.top_device_id.text(), "MT_LP_TEST_01")
+            self.assertIn("27.8", win.conn_badge.text())
+            self.assertEqual(win.strip_state_lbl.text(), "RUN")
+            self.assertIn("123.5", win.hud_xyz_lbl.text())
+            self.assertEqual(win.card_laser_val.text(), "40 %")
+            self.assertEqual(win.card_temp_val.text(), "27.8 °C")
+            self.assertTrue(win.quick_fan_sw.isChecked())
+            self.assertTrue(win.quick_aim_sw.isChecked())
+            self.assertEqual(win.card_origin_badge.text(), "已回零")
+            self.assertEqual(win.card_fence_badge.text(), "已启用")
+            self.assertEqual(win.active_prog.value(), 63)
+            self.assertEqual(win.job_pct_lbl.text(), "63%")
+            self.assertEqual(win.job_state_lbl.text(), "加工中")
+
+            # 4. 验证顶栏两个弹窗（接口配置 / 设备信息）均可正常实例化并展示
+            dlg_api = ApiConfigDialog(
+                host_port="127.0.0.1:8090",
+                token_saved=False,
+                device_id="MT_LP_TEST_01",
+                on_discover=lambda: None,
+                on_connect=lambda _a: None,
+                parent=win,
+            )
+            dlg_api.show()
+            self._app.processEvents()
+            self.assertEqual(dlg_api.addr_edit.text(), "127.0.0.1:8090")
+            dlg_api.close()
+
+            dlg_info = DeviceInfoDialog([("设备标识", "MT_LP_TEST_01"), ("空台面基准", "-56.0 mm")], {"ok": True}, parent=win)
+            dlg_info.show()
+            self._app.processEvents()
+            dlg_info.close()
+        finally:
+            win.close()
+            self._app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

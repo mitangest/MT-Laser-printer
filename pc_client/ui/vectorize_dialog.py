@@ -48,7 +48,7 @@ class _VectorizePreviewCanvas(QGraphicsView):
         self.setScene(self._scene)
         self.setRenderHint(QPainter.Antialiasing, True)
         self.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        self.setBackgroundBrush(QBrush(QColor("#0b1220")))
+        self.setBackgroundBrush(QBrush(QColor("#121316")))
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
@@ -222,7 +222,9 @@ class VectorizeDialog(QDialog):
         left_lay.addWidget(self.preview_view, 1)
 
         self.stats_lbl = QLabel("正在分析线稿…")
-        self.stats_lbl.setStyleSheet("color:#67e8f9; font-size:12px; padding:5px 8px; background:#1e293b; border-radius:5px;")
+        self.stats_lbl.setStyleSheet(
+            "color:#86EFAC; font-size:12px; padding:5px 8px; background:#24262A; border:1px solid #2A2C31; border-radius:6px;"
+        )
         left_lay.addWidget(self.stats_lbl)
         root.addWidget(left_w, 1)
 
