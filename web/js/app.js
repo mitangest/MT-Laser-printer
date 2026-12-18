@@ -8,7 +8,18 @@ const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
 const $ = (id) => document.getElementById(id);
 
+const ORDER_STATUS_META = {
+  pending:   { label: '待审核', cls: 'pending' },
+  approved:  { label: '已入队', cls: 'approved' },
+  printing:  { label: '打印中', cls: 'printing' },
+  completed: { label: '已完成', cls: 'completed' },
+  rejected:  { label: '已驳回', cls: 'rejected' },
+  cancelled: { label: '已撤回', cls: 'cancelled' },
+  aborted:   { label: '已中止', cls: 'aborted' },
+};
+
 const appState = {
+  me: null,
   status: null,
   activeView: 'canvas',
   activeTab: 'process',
@@ -18,6 +29,11 @@ const appState = {
   camMode: 'live',
   streamOn: false,
   selectedQueueId: null,
+  orderFilter: 'all',
+  orders: [],
+  lastPendingCount: -1,
+  previewOrderId: null,
+  rejectOrderId: null,
   checkedObjectIds: new Set(),
   logs: [],
   pollTimer: null,
@@ -44,6 +60,13 @@ function formatDurationHM(sec) {
   const s = Math.floor(sec % 60);
   if (h > 0) return `耗时 ${h}h ${m}m`;
   return `耗时 ${m}m ${s}s`;
+}
+
+function formatTimeShort(tsSec) {
+  if (!tsSec) return '--';
+  const d = new Date(tsSec * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function showToast(msg, type = 'info') {
@@ -82,7 +105,7 @@ function getCurrentMaterialPreset() {
 function openModal(id) { $(id)?.classList.remove('hidden'); }
 function closeModal(id) { $(id)?.classList.add('hidden'); }
 
-function openApiConfigModal() {
+async function openApiConfigModal() {
   const rt = api.getRuntimeConfig();
   $('cfgTransportMode').value = rt.transportMode;
   $('cfgPollMs').value = rt.pollIntervalMs;
@@ -91,6 +114,17 @@ function openApiConfigModal() {
   $('cfgCameraUrl').value = rt.cameraStreamUrl;
   $('cfgAuthToken').value = rt.authToken;
   $('cfgPairPin').value = '';
+  if ($('cfgUpstreamBaseUrl')) {
+    $('cfgUpstreamToken').value = '';
+    try {
+      const up = await api.getAdminUpstream();
+      if (up?.ok && up.upstream) {
+        $('cfgUpstreamBaseUrl').value = up.upstream.base_url || '';
+        $('cfgUpstreamCameraUrl').value = up.upstream.camera_url || '';
+        $('cfgUpstreamToken').placeholder = up.upstream.has_token ? '已保存服务端令牌（留空保持不变）' : '可选：输入上游 RDK Bearer Token';
+      }
+    } catch {}
+  }
   openModal('apiConfigModal');
 }
 
@@ -470,9 +504,22 @@ function renderStatus(st) {
 
   // Tab 4 硬件诊断摘要
   $('diagConnVal').textContent = `${st.connection} (${m.state})`;
-  $('diagEndpointVal').textContent = api.getRuntimeConfig().apiBaseUrl || '同源 / Mock';
+  $('diagEndpointVal').textContent = st.source === 'rdk_upstream' ? '云端桥接 RDK 实机' : (api.getRuntimeConfig().apiBaseUrl || '云端服务 / 内置状态机');
   $('diagCoordVal').textContent = `X ${xStr} / Y ${yStr} / Z ${zStr} mm`;
   if (m.rawFrame) $('rawTelemetryLine').textContent = m.rawFrame;
+
+  // 同步待审核订单角标
+  if (typeof st.pendingOrders === 'number') {
+    const bPend = $('badgePendingOrders');
+    if (bPend) {
+      bPend.textContent = String(st.pendingOrders);
+      bPend.classList.toggle('zero', st.pendingOrders === 0);
+    }
+    if (st.pendingOrders !== appState.lastPendingCount) {
+      appState.lastPendingCount = st.pendingOrders;
+      refreshAdminOrders();
+    }
+  }
 
   refreshZFocusPreview();
   canvas.updateTelemetry(m, s.laserPower);
@@ -697,13 +744,163 @@ function buildProjectPayload() {
       rasterCount: canvas.objects.filter((o) => o.kind === 'raster').length * 160,
       vectorCount: canvas.objects.filter((o) => o.kind === 'vector').reduce((acc, o) => acc + (o.paths?.length || 1) * 16, 0),
     },
-    objects: canvas.objects.map((o) => ({
-      id: o.id, kind: o.kind, name: o.name, x: o.x, y: o.y, w: o.w, h: o.h, rotation: o.rotation,
-      groupId: o.groupId, groupName: o.groupName,
-      rasterParams: o.rasterParams, presetParams: o.presetParams,
-      processType: o.processType, power: o.power, minPower: o.minPower, speed: o.speed, passes: o.passes, zStep: o.zStep,
-    })),
+    objects: canvas.exportProjectObjects(),
   };
+}
+
+/* ==================== 管理员订单审核与用户概览 ==================== */
+
+function renderAdminOrders() {
+  const box = $('adminOrdersList');
+  if (!box) return;
+  const list = appState.orders || [];
+  if (!list.length) {
+    box.innerHTML = '<div class="tree-empty">当前筛选条件下暂无用户打印订单</div>';
+    return;
+  }
+
+  box.innerHTML = list.map((o) => {
+    const st = ORDER_STATUS_META[o.status] || { label: o.status, cls: '' };
+    const thumb = o.preview_data_url
+      ? `<img class="order-thumb" src="${o.preview_data_url}" alt="预览" data-admin-preview="${escapeHtml(o.order_id)}" />`
+      : '<div class="order-thumb-empty">无预览图</div>';
+    const notesHtml = o.notes ? `<div class="order-note-line">用户备注：${escapeHtml(o.notes)}</div>` : '';
+    const reviewHtml = o.review_note
+      ? `<div class="order-review-line ${o.status === 'rejected' ? 'rejected' : 'approved'}">审核记录（${escapeHtml(o.reviewed_by || '管理员')}）：${escapeHtml(o.review_note)}</div>`
+      : '';
+    const canApprove = o.status === 'pending' || o.status === 'rejected';
+    const canReject = o.status === 'pending';
+    return `
+      <div class="order-card ${o.status}">
+        <div class="order-card-top">
+          ${thumb}
+          <div class="order-meta">
+            <div class="order-title-row">
+              <span class="order-title" title="${escapeHtml(o.title)}">${escapeHtml(o.title)}</span>
+              <span class="order-status-pill ${st.cls}">${st.label}</span>
+            </div>
+            <div class="order-sub">提交人：<strong>${escapeHtml(o.username)}</strong> · ${escapeHtml(o.order_id)} · ${formatTimeShort(o.created_at)}</div>
+            <div class="order-sub">${escapeHtml(o.summary_text || `${o.material} (${o.thickness_mm}mm)`)}</div>
+          </div>
+        </div>
+        ${notesHtml}
+        ${reviewHtml}
+        <div class="order-actions">
+          <button class="btn-ghost-sm" data-admin-load="${escapeHtml(o.order_id)}">载入画布复查</button>
+          ${canApprove ? `<button class="btn-secondary-sm" data-admin-queue="${escapeHtml(o.order_id)}">仅批准入队</button>` : ''}
+          ${canApprove ? `<button class="btn-primary-sm" data-admin-approve="${escapeHtml(o.order_id)}">批准并开始打印</button>` : ''}
+          ${canReject ? `<button class="btn-danger-sm" data-admin-reject="${escapeHtml(o.order_id)}">驳回</button>` : ''}
+          <button class="btn-ghost-sm" data-admin-delete="${escapeHtml(o.order_id)}" title="删除此条订单记录">删除</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function refreshAdminOrders() {
+  if (!$('adminOrdersList')) return;
+  try {
+    const res = await api.listOrders(appState.orderFilter);
+    if (res?.ok) {
+      appState.orders = res.orders || [];
+      const cnt = Number(res.pending_count ?? 0);
+      appState.lastPendingCount = cnt;
+      const bPend = $('badgePendingOrders');
+      if (bPend) {
+        bPend.textContent = String(cnt);
+        bPend.classList.toggle('zero', cnt === 0);
+      }
+      renderAdminOrders();
+    }
+  } catch {}
+}
+
+async function refreshAdminUsers() {
+  const bar = $('adminUsersBar');
+  if (!bar) return;
+  try {
+    const res = await api.getAdminUsers();
+    if (res?.ok && Array.isArray(res.users)) {
+      const chips = res.users.map((u) => (
+        `<span class="user-chip-mini ${u.role === 'admin' ? 'admin' : ''}">${u.role === 'admin' ? '管' : '用'}:${escapeHtml(u.username)}</span>`
+      )).join('');
+      bar.innerHTML = `<span>已注册账号 (${res.users.length})：</span>${chips}`;
+    }
+  } catch {
+    bar.innerHTML = '<span>账号概览：仅云端服务端在线时可用</span>';
+  }
+}
+
+async function refreshServerLogs() {
+  try {
+    const res = await api.getServerLogs();
+    if (res?.ok && Array.isArray(res.logs) && res.logs.length) {
+      const box = $('systemLogList');
+      if (!box) return;
+      box.innerHTML = res.logs.map((l) => (
+        `<div class="log-item"><span class="log-ts">[${escapeHtml(l.ts)}]</span><span class="log-lv ${escapeHtml(l.level)}">[${escapeHtml(l.level)}]</span><span class="log-msg">${escapeHtml(l.msg)}</span></div>`
+      )).join('');
+      box.scrollTop = box.scrollHeight;
+    }
+  } catch {}
+}
+
+async function loadOrderIntoCanvas(orderId) {
+  try {
+    const res = await api.getOrder(orderId);
+    if (!res?.ok || !res.order) { showToast('未找到订单工程数据', 'warn'); return; }
+    const o = res.order;
+    const proj = o.project || {};
+    if (o.material && cfg.materialPresets[o.material]) {
+      $('selMaterial').value = o.material;
+      onMaterialChanged(false);
+    }
+    if (o.thickness_mm !== undefined) {
+      $('inpThickness').value = Number(o.thickness_mm).toFixed(1);
+      refreshZFocusPreview();
+    }
+    await canvas.loadProjectObjects(proj.objects || [], getCurrentMaterialPreset().preset);
+    switchViewport('canvas');
+    showToast(`已将用户 ${o.username} 的订单「${o.title}」载入 2D 画布复查`);
+    setStatusMsg(`已载入订单 ${o.order_id} 排版到画布复查`);
+  } catch (err) {
+    showToast(`载入失败：${err.serverMessage || err.message}`, 'error');
+  }
+}
+
+function openOrderPreview(orderId) {
+  const o = appState.orders.find((x) => x.order_id === orderId);
+  if (!o) return;
+  appState.previewOrderId = orderId;
+  const st = ORDER_STATUS_META[o.status] || { label: o.status };
+  $('orderPreviewTitle').textContent = `审核预览 — ${o.title}（${o.username}）`;
+  const img = $('orderPreviewImg');
+  if (o.preview_data_url) {
+    img.src = o.preview_data_url;
+    img.classList.remove('hidden');
+  } else {
+    img.classList.add('hidden');
+  }
+  const meta = [
+    ['订单编号', o.order_id],
+    ['下单用户', o.username],
+    ['当前状态', st.label],
+    ['料板材质', `${o.material} (${Number(o.thickness_mm).toFixed(1)} mm)`],
+    ['对象摘要', o.summary_text || `${o.object_count} 个对象`],
+    ['用户备注', o.notes || '无'],
+  ];
+  $('orderPreviewMeta').innerHTML = meta.map(([k, v]) => `<div class="info-item"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>`).join('');
+  openModal('orderPreviewModal');
+}
+
+function openRejectModal(orderId) {
+  const o = appState.orders.find((x) => x.order_id === orderId);
+  if (!o) return;
+  appState.rejectOrderId = orderId;
+  $('rejectOrderTarget').textContent = `正在驳回用户「${o.username}」的订单：${o.title} (${o.order_id})`;
+  $('inpRejectReason').value = '';
+  openModal('rejectOrderModal');
+  setTimeout(() => $('inpRejectReason').focus(), 40);
 }
 
 function exportProjectJson() {
@@ -761,8 +958,13 @@ function bindEvents() {
 
   // 顶栏按钮
   $('btnHomeRefresh').addEventListener('click', async () => {
-    await refreshStatusOnce();
-    showToast('设备实时状态已刷新');
+    await Promise.all([refreshStatusOnce(), refreshAdminOrders(), refreshServerLogs()]);
+    showToast('设备状态与待审订单已刷新');
+  });
+
+  $('btnLogout')?.addEventListener('click', async () => {
+    try { await api.logout(); } catch {}
+    window.location.replace('/');
   });
 
   $('btnImportRaster').addEventListener('click', () => $('inpImportRaster').click());
@@ -976,6 +1178,111 @@ function bindEvents() {
     appState.activeTab = btn.dataset.tab;
     document.querySelectorAll('#mainTabNav .tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
     document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${btn.dataset.tab}`));
+    if (btn.dataset.tab === 'orders') {
+      refreshAdminOrders();
+      refreshAdminUsers();
+    } else if (btn.dataset.tab === 'diag') {
+      refreshServerLogs();
+    }
+  });
+
+  // Tab 2：用户订单审核事件
+  document.querySelectorAll('#adminOrderFilterBar .filter-pill').forEach((p) => {
+    p.addEventListener('click', () => {
+      appState.orderFilter = p.dataset.orderStatus;
+      document.querySelectorAll('#adminOrderFilterBar .filter-pill').forEach((x) => x.classList.toggle('active', x === p));
+      refreshAdminOrders();
+    });
+  });
+  $('btnRefreshAdminOrders')?.addEventListener('click', () => {
+    refreshAdminOrders();
+    refreshAdminUsers();
+  });
+  $('adminOrdersList')?.addEventListener('click', async (ev) => {
+    const prev = ev.target.closest('[data-admin-preview]');
+    if (prev) { openOrderPreview(prev.dataset.adminPreview); return; }
+
+    const load = ev.target.closest('[data-admin-load]');
+    if (load) { await loadOrderIntoCanvas(load.dataset.adminLoad); return; }
+
+    const approve = ev.target.closest('[data-admin-approve]');
+    if (approve) {
+      const oid = approve.dataset.adminApprove;
+      try {
+        const res = await api.approveOrder(oid, { autoStart: true, reviewNote: '管理员审核通过并启动打印' });
+        showToast(res?.job?.auto_started ? `已批准并开始打印 (${oid})` : `已批准并加入打印队列 (${oid})`);
+        await Promise.all([refreshAdminOrders(), refreshStatusOnce()]);
+      } catch (err) {
+        showToast(`批准失败：${err.serverMessage || err.message}`, 'error');
+      }
+      return;
+    }
+
+    const queueOnly = ev.target.closest('[data-admin-queue]');
+    if (queueOnly) {
+      const oid = queueOnly.dataset.adminQueue;
+      try {
+        await api.approveOrder(oid, { autoStart: false, reviewNote: '管理员审核通过（已入队待打）' });
+        showToast(`已批准入队 (${oid})`);
+        await Promise.all([refreshAdminOrders(), refreshStatusOnce()]);
+      } catch (err) {
+        showToast(`入队失败：${err.serverMessage || err.message}`, 'error');
+      }
+      return;
+    }
+
+    const reject = ev.target.closest('[data-admin-reject]');
+    if (reject) { openRejectModal(reject.dataset.adminReject); return; }
+
+    const del = ev.target.closest('[data-admin-delete]');
+    if (del) {
+      const oid = del.dataset.adminDelete;
+      try {
+        await api.deleteOrder(oid);
+        showToast(`已删除订单记录 ${oid}`);
+        await refreshAdminOrders();
+      } catch (err) {
+        showToast(`删除失败：${err.serverMessage || err.message}`, 'error');
+      }
+    }
+  });
+
+  $('btnPreviewLoadCanvas')?.addEventListener('click', async () => {
+    if (!appState.previewOrderId) return;
+    closeModal('orderPreviewModal');
+    await loadOrderIntoCanvas(appState.previewOrderId);
+  });
+
+  document.querySelectorAll('#rejectPresetBtns [data-reject-text]').forEach((b) => {
+    b.addEventListener('click', () => { $('inpRejectReason').value = b.dataset.rejectText; });
+  });
+
+  $('btnConfirmRejectOrder')?.addEventListener('click', async () => {
+    if (!appState.rejectOrderId) return;
+    const reason = $('inpRejectReason').value.trim() || '参数或排版不符合安全要求，请调整后重新提交';
+    try {
+      await api.rejectOrder(appState.rejectOrderId, reason);
+      closeModal('rejectOrderModal');
+      showToast(`已驳回订单 ${appState.rejectOrderId}`, 'warn');
+      await refreshAdminOrders();
+    } catch (err) {
+      showToast(`驳回失败：${err.serverMessage || err.message}`, 'error');
+    }
+  });
+
+  $('btnSaveUpstreamCfg')?.addEventListener('click', async () => {
+    const baseUrl = $('cfgUpstreamBaseUrl').value.trim();
+    const cameraUrl = $('cfgUpstreamCameraUrl').value.trim();
+    const tokenVal = $('cfgUpstreamToken').value.trim();
+    try {
+      const payload = { baseUrl, cameraUrl };
+      if (tokenVal) payload.token = tokenVal;
+      await api.saveAdminUpstream(payload);
+      showToast(baseUrl ? `已保存云端上游桥接：${baseUrl}` : '已切换为云端内置仿真状态机');
+      await refreshStatusOnce();
+    } catch (err) {
+      showToast(`保存上游桥接失败：${err.serverMessage || err.message}`, 'error');
+    }
   });
 
   // Tab 1 全局参数
@@ -1338,8 +1645,11 @@ function bindEvents() {
   });
   $('btnStopDemo').addEventListener('click', async () => { await api.sendRawCommand('DEMO=STOP'); await refreshStatusOnce(); });
 
-  // Tab 4：日志与终端
-  $('btnClearLogs').addEventListener('click', () => { appState.logs = []; $('systemLogList').innerHTML = ''; });
+  // Tab 5：日志与终端
+  $('btnClearLogs').addEventListener('click', async () => {
+    await refreshServerLogs();
+    showToast('已刷新服务端审计日志');
+  });
   const sendConsole = async () => {
     const raw = $('inpRawCmd').value.trim();
     if (!raw) return;
@@ -1407,6 +1717,25 @@ function bindEvents() {
 /* ==================== 启动初始化 ==================== */
 
 async function bootstrap() {
+  try {
+    const me = await api.getMe();
+    if (me?.ok && me.user) {
+      if (me.user.role !== 'admin') {
+        window.location.replace('/user.html');
+        return;
+      }
+      appState.me = me.user;
+      if ($('adminIdentityPill')) {
+        $('adminIdentityPill').textContent = `管理员 · ${me.user.display_name || me.user.username}`;
+      }
+    }
+  } catch (err) {
+    if (err?.status === 401) {
+      window.location.replace('/');
+      return;
+    }
+  }
+
   initMaterialSelector();
   renderMotorsAndDemo();
 
@@ -1444,7 +1773,7 @@ async function bootstrap() {
 
   api.onTelemetryPush((norm) => renderStatus(norm));
   api.connectWebSocket();
-  await refreshStatusOnce();
+  await Promise.all([refreshStatusOnce(), refreshAdminOrders(), refreshAdminUsers(), refreshServerLogs()]);
   restartPolling();
 }
 

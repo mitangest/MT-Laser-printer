@@ -34,6 +34,12 @@ window.APP_CONFIG = {
   /** 后端 REST 接口映射（兼容 RDK X5 实机接口与通用网关接口） */
   endpoints: {
     health:          '/api/v1/health',
+    authLogin:       '/api/v1/auth/login',
+    authLogout:      '/api/v1/auth/logout',
+    authMe:          '/api/v1/auth/me',
+    orders:          '/api/v1/orders',
+    adminUsers:      '/api/v1/admin/users',
+    adminUpstream:   '/api/v1/admin/upstream',
     pair:            '/api/v1/pair',
     deviceInfo:      '/api/v1/device/info',
     deviceStatus:    '/api/v1/device/status',

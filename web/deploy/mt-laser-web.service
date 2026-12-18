@@ -1,0 +1,15 @@
+[Unit]
+Description=MT-Laser Cloud Web Console & Order Review Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mt-laser-web
+ExecStart=/opt/mt-laser-web/venv/bin/python /opt/mt-laser-web/server/app.py --host 127.0.0.1 --port 8085 --web-root /opt/mt-laser-web --db /var/lib/mt-laser-web/mt_laser.db --uploads /var/lib/mt-laser-web/uploads
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

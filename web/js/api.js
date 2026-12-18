@@ -49,6 +49,10 @@ function normalizeStatusPayload(raw, machineCfg) {
 
     return {
       backendKind: 'rdk',
+      source: String(raw.source || 'rdk'),
+      role: String(raw.role || ''),
+      pendingOrders: Number(raw.pending_orders ?? 0),
+      cameraConfigured: Boolean(raw.camera_configured),
       connection: String(dev.connection || 'ready'),
       deviceId: String(raw.device_id || dev.device_id || machineCfg.deviceId),
       motion: {
@@ -495,9 +499,9 @@ export class DeviceAPI {
 
   resolveWsUrl() {
     if (this.runtime.wsUrl) return this.runtime.wsUrl;
-    const isRdk = this.runtime.transportMode === 'rdk' || this.backendKind === 'rdk';
-    const wsPath = isRdk ? '/api/v1/ws' : '/ws/telemetry';
-    const q = this.runtime.authToken && isRdk ? `?token=${encodeURIComponent(this.runtime.authToken)}` : '';
+    const isV1 = ['rdk', 'auto'].includes(this.runtime.transportMode) || this.backendKind === 'rdk';
+    const wsPath = isV1 ? '/api/v1/ws' : '/ws/telemetry';
+    const q = this.runtime.authToken && isV1 ? `?token=${encodeURIComponent(this.runtime.authToken)}` : '';
     if (this.runtime.apiBaseUrl) {
       return this.runtime.apiBaseUrl.replace(/^http/, 'ws').replace(/\/+$/, '') + wsPath + q;
     }
@@ -505,7 +509,7 @@ export class DeviceAPI {
     return `${proto}//${window.location.host}${wsPath}${q}`;
   }
 
-  async request(method, path, body = null, rawContentType = null) {
+  async request(method, path, body = null, rawContentType = null, { redirectOn401 = true } = {}) {
     if (this.runtime.transportMode === 'mock') throw new Error('MOCK_MODE');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.baseConfig.requestTimeoutMs);
@@ -518,11 +522,23 @@ export class DeviceAPI {
       const resp = await fetch(this.resolveUrl(path), {
         method,
         headers,
+        credentials: 'same-origin',
         body: body === null ? null : (rawContentType || body instanceof FormData ? body : JSON.stringify(body)),
         signal: controller.signal,
       });
-      if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
-      const data = await resp.json();
+      const text = await resp.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+      if (!resp.ok) {
+        const msg = data?.error || data?.message || `HTTP_${resp.status}`;
+        const err = new Error(msg);
+        err.status = resp.status;
+        err.serverMessage = msg;
+        if (resp.status === 401 && redirectOn401 && !window.location.pathname.endsWith('/index.html') && window.location.pathname !== '/') {
+          window.location.replace('/');
+        }
+        throw err;
+      }
       this.activeSource = this.ws && this.ws.readyState === WebSocket.OPEN ? 'ws' : 'rest';
       return data;
     } finally {
@@ -538,6 +554,9 @@ export class DeviceAPI {
     try {
       return await apiCall();
     } catch (err) {
+      if (err && typeof err.status === 'number') {
+        throw err;
+      }
       if (this.runtime.transportMode === 'auto') {
         this.activeSource = 'mock';
         return mockCall();
@@ -545,6 +564,72 @@ export class DeviceAPI {
       this.activeSource = 'offline';
       throw err;
     }
+  }
+
+  /* ==================== 账户认证与订单审核接口 ==================== */
+
+  getMe() {
+    return this.request('GET', this.baseConfig.endpoints.authMe || '/api/v1/auth/me', null, null, { redirectOn401: false });
+  }
+
+  login(username, password) {
+    return this.request('POST', this.baseConfig.endpoints.authLogin || '/api/v1/auth/login', { username, password }, null, { redirectOn401: false });
+  }
+
+  logout() {
+    return this.request('POST', this.baseConfig.endpoints.authLogout || '/api/v1/auth/logout', {}, null, { redirectOn401: false });
+  }
+
+  listOrders(status = 'all') {
+    const q = new URLSearchParams({ status });
+    return this.request('GET', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}?${q.toString()}`);
+  }
+
+  getOrder(orderId) {
+    return this.request('GET', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}`);
+  }
+
+  createOrder(payload) {
+    return this.request('POST', this.baseConfig.endpoints.orders || '/api/v1/orders', payload);
+  }
+
+  cancelOrder(orderId) {
+    return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/cancel`, {});
+  }
+
+  approveOrder(orderId, { autoStart = true, reviewNote = '' } = {}) {
+    return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/approve`, {
+      auto_start: autoStart,
+      review_note: reviewNote,
+    });
+  }
+
+  rejectOrder(orderId, reviewNote = '') {
+    return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/reject`, {
+      review_note: reviewNote,
+    });
+  }
+
+  deleteOrder(orderId) {
+    return this.request('DELETE', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}`);
+  }
+
+  getServerLogs() {
+    return this.request('GET', this.baseConfig.endpoints.logs || '/api/v1/logs');
+  }
+
+  getAdminUsers() {
+    return this.request('GET', this.baseConfig.endpoints.adminUsers || '/api/v1/admin/users');
+  }
+
+  getAdminUpstream() {
+    return this.request('GET', this.baseConfig.endpoints.adminUpstream || '/api/v1/admin/upstream');
+  }
+
+  saveAdminUpstream({ baseUrl, cameraUrl, token }) {
+    const body = { base_url: baseUrl ?? '', camera_url: cameraUrl ?? '' };
+    if (token !== undefined) body.token = token;
+    return this.request('PUT', this.baseConfig.endpoints.adminUpstream || '/api/v1/admin/upstream', body);
   }
 
   async pairWithPin(pin) {

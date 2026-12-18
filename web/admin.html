@@ -1,0 +1,925 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
+  <link rel="stylesheet" href="css/style.css?v=20261218b" />
+</head>
+<body>
+  <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="icon-btn-sm" id="btnHomeRefresh" title="刷新设备状态、订单列表与连接">刷新</button>
+
+      <div class="device-tab" id="deviceTab">
+        <span class="status-dot idle" id="connDot"></span>
+        <span class="device-tab-name" id="topDeviceId">MT_LP_F407VG_01</span>
+        <span class="device-tab-badge" id="topSourceBadge">探测中</span>
+      </div>
+
+      <span class="topbar-vsep"></span>
+
+      <div class="quick-telemetry-strip">
+        <span>X <strong id="stripX">140.0</strong></span>
+        <span>Y <strong id="stripY">90.0</strong></span>
+        <span>Z <strong id="stripZ">-53.0</strong><small>mm</small></span>
+        <span>状态 <strong id="stripState" class="text-green">IDLE</strong></span>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <input type="file" id="inpImportRaster" accept="image/*" multiple hidden />
+      <input type="file" id="inpImportSvg" accept=".svg" multiple hidden />
+      <input type="file" id="inpImportGcode" accept=".gcode,.gc,.nc,.txt" hidden />
+
+      <button class="btn-ghost-sm" id="btnImportRaster" title="导入多张位图同台排版（256 级真灰度）">+ 位图</button>
+
+      <div class="dropdown-wrap" id="presetMenuWrap">
+        <button class="btn-ghost-sm" id="btnPresetMenu" aria-haspopup="true" aria-expanded="false">+ 矢量/预设 ▾</button>
+        <div class="dropdown-menu hidden" id="presetDropdown" role="menu">
+          <button class="dropdown-item" id="actImportSvg">导入 SVG 矢量图…</button>
+          <button class="dropdown-item" id="actImportGcode">导入 GRBL G-code…</button>
+          <div class="dropdown-sep"></div>
+          <button class="dropdown-item" id="actLoadTestGrid">40W 功率-速度测试网格</button>
+          <button class="dropdown-item" id="actLoadBidirCalib">双向游标对齐标尺 (RLAG 校准)</button>
+        </div>
+      </div>
+
+      <span class="topbar-vsep"></span>
+
+      <button class="btn-estop" id="btnGlobalEstop" title="立即急停所有电机并关闭激光 (ESTOP)">ESTOP 急停</button>
+
+      <span class="role-pill admin" id="adminIdentityPill">管理员 · --</span>
+      <a class="topbar-link" id="linkUserView" href="/user.html" title="切换到普通用户下单视角">用户视角</a>
+      <button class="topbar-link" id="btnOpenApiConfig" title="配置云端上游 RDK 桥接、PIN 配对与通信模式">接口配置</button>
+      <button class="topbar-link" id="btnOpenDeviceInfo" title="查看硬件参数、焦面基准与实时状态快照">设备信息</button>
+      <button class="topbar-link danger-hover" id="btnLogout" title="退出管理员登录">退出</button>
+    </div>
+  </header>
+
+  <!-- ======================== 主体双栏四象限工作区 ======================== -->
+  <main class="workspace-grid">
+    <!-- ==================== 左侧列：2D 排版画布/实时画面 + 当前打印 ==================== -->
+    <section class="col-left">
+      <div class="panel card-viewport">
+        <div class="panel-header">
+          <div class="panel-title">
+            <span id="viewportTitle">2D 排版工作台</span>
+          </div>
+
+          <div class="viewport-controls">
+            <div class="segmented-mini" role="tablist">
+              <button class="seg-mini-btn active" id="btnViewCanvas" data-view="canvas">2D 排版画布</button>
+              <button class="seg-mini-btn" id="btnViewCamera" data-view="camera">实时画面</button>
+            </div>
+
+            <button class="icon-btn-sm active" id="btnToggleHud" data-canvas-only="1" title="开关画布左上角悬浮坐标 HUD">HUD</button>
+            <button class="icon-btn-sm" id="btnQuickFenceEdit" data-canvas-only="1" title="在画布直接拖拽绿色打印板围栏角点">调节围栏</button>
+            <button class="icon-btn-sm square" id="btnZoomOut" data-canvas-only="1" title="缩小画布">−</button>
+            <button class="icon-btn-sm square" id="btnZoomIn" data-canvas-only="1" title="放大画布">+</button>
+            <button class="icon-btn-sm" id="btnFitBed" data-canvas-only="1" title="适应 280×180 mm 工作台面">适应台面</button>
+            <button class="icon-btn-sm square" id="btnFullscreenViewport" title="全屏监控视图" aria-label="全屏">⛶</button>
+          </div>
+        </div>
+
+        <!-- 视图 0：2D 排版画布 -->
+        <div class="viewport-pane active" id="paneViewCanvas">
+          <div class="canvas-toolbars">
+            <div class="tb-row">
+              <label class="spin-chip"><span>X</span><input type="number" id="inpObjX" step="0.5" value="20.0" /></label>
+              <label class="spin-chip"><span>Y</span><input type="number" id="inpObjY" step="0.5" value="20.0" /></label>
+              <label class="spin-chip wide"><span>宽</span><input type="number" id="inpObjW" min="1" max="280" step="0.5" value="60.0" /><small>mm</small></label>
+              <label class="spin-chip wide"><span>高</span><input type="number" id="inpObjH" min="1" max="180" step="0.5" value="60.0" /><small>mm</small></label>
+              <label class="mini-check"><input type="checkbox" id="chkLockAspect" checked /><span>锁比例</span></label>
+              <label class="spin-chip"><span>×</span><input type="number" id="inpObjScale" min="0.1" max="10" step="0.1" value="1.0" /></label>
+              <label class="spin-chip"><span>角度</span><input type="number" id="inpObjRot" min="-180" max="180" step="15" value="0" /><small>°</small></label>
+            </div>
+
+            <div class="tb-row" id="drawToolBar">
+              <button class="draw-btn active" data-tool="select" title="选择、拖拽移动与 8 手柄缩放 (Esc)">选择</button>
+              <button class="draw-btn" data-tool="pan" title="左键/单指拖动画布平移">抓手</button>
+              <button class="draw-btn" data-tool="line" title="拖拽绘制直线（Shift 吸附 45°）">直线</button>
+              <button class="draw-btn" data-tool="rect" title="拖拽绘制闭合矩形（Shift 正方形）">矩形</button>
+              <button class="draw-btn" data-tool="round_rect" title="拖拽绘制圆角矩形">圆角</button>
+              <button class="draw-btn" data-tool="ellipse" title="拖拽绘制圆/椭圆（Shift 正圆）">圆/椭</button>
+              <button class="draw-btn" data-tool="triangle" title="拖拽绘制三角形">三角</button>
+              <button class="draw-btn" data-tool="polygon_reg" title="拖拽绘制正多边形">多边</button>
+              <button class="draw-btn" data-tool="star" title="拖拽绘制五角星">星形</button>
+              <button class="draw-btn" data-tool="polyline" title="逐点绘制折线，双击或点完成结束">折线</button>
+              <button class="draw-btn" data-tool="freehand" title="鼠标/触控笔自由手绘，自动平滑抽稀">手绘</button>
+              <button class="draw-btn" data-tool="eraser" title="划过矢量/手绘对象擦除">橡皮</button>
+
+              <span class="tb-vsep"></span>
+              <button class="draw-btn" id="btnUndo" disabled title="撤销 (Ctrl+Z)">撤销</button>
+              <button class="draw-btn" id="btnRedo" disabled title="重做 (Ctrl+Y)">重做</button>
+
+              <div class="dropdown-wrap" id="quickShapeWrap">
+                <button class="draw-btn" id="btnQuickShape">+图形 ▾</button>
+                <div class="dropdown-menu hidden" id="quickShapeDropdown">
+                  <button class="dropdown-item" data-insert-shape="rect" data-w="40" data-h="30">矩形 (40×30 mm)</button>
+                  <button class="dropdown-item" data-insert-shape="round_rect" data-w="50" data-h="35">圆角矩形 (50×35 mm)</button>
+                  <button class="dropdown-item" data-insert-shape="ellipse" data-w="30" data-h="30">正圆 (Ø30 mm)</button>
+                  <button class="dropdown-item" data-insert-shape="line" data-w="50" data-h="1">水平直线 (50 mm)</button>
+                  <button class="dropdown-item" data-insert-shape="triangle" data-w="35" data-h="30">三角形 (35×30 mm)</button>
+                  <button class="dropdown-item" data-insert-shape="polygon_reg" data-w="36" data-h="36">正六边形 (Ø36 mm)</button>
+                  <button class="dropdown-item" data-insert-shape="star" data-w="36" data-h="36">五角星 (Ø36 mm)</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="tb-row">
+              <button class="btn-ghost-sm" id="btnCropMode" title="选中位图进入无损裁剪模式">裁剪图片</button>
+              <button class="btn-ghost-sm" id="btnResetCrop">重置裁剪</button>
+              <button class="btn-ghost-sm" id="btnVectorize" disabled title="提取选中位图轮廓转为矢量线雕">转线雕</button>
+              <button class="btn-ghost-sm" id="btnCrossHatch" disabled title="为选中位图生成 45°/135° 单电机艺术排线">45°排线</button>
+              <button class="btn-ghost-sm" id="btnHybridComic" disabled title="组合生成阴影底图 + 主墨线轮廓">先勾后涂</button>
+
+              <span class="tb-vsep"></span>
+
+              <select class="select-compact" id="selDrawProc" title="新绘制图形或手绘笔画的默认工艺">
+                <option value="vector_engrave">新绘：线条雕刻</option>
+                <option value="score_halfcut">新绘：折痕半切</option>
+                <option value="through_cut">新绘：贯穿切割</option>
+              </select>
+
+              <div class="ctx-group hidden" id="ctxFreehand">
+                <label class="spin-chip sm"><span>平滑</span><input type="number" id="inpFhSmooth" min="0" max="5" value="2" /></label>
+                <label class="spin-chip sm"><span>自闭</span><input type="number" id="inpFhClose" min="0" max="15" step="1" value="3" /><small>mm</small></label>
+              </div>
+              <div class="ctx-group hidden" id="ctxRoundRect">
+                <label class="spin-chip sm"><span>R</span><input type="number" id="inpDrawRadius" min="0" max="50" step="1" value="4" /><small>mm</small></label>
+              </div>
+              <div class="ctx-group hidden" id="ctxPolyReg">
+                <label class="spin-chip sm"><span>边数</span><input type="number" id="inpDrawSides" min="3" max="16" value="6" /></label>
+              </div>
+              <div class="ctx-group hidden" id="ctxPolyline">
+                <button class="btn-primary-sm" id="btnPolyFinishOpen">完成折线</button>
+                <button class="btn-primary-sm" id="btnPolyFinishClose">闭合完成</button>
+                <button class="btn-ghost-sm" id="btnPolyCancel">取消</button>
+              </div>
+
+              <span class="tool-hint" id="toolHintText">左键选拖/缩放 · 右键拖画布 · 滚轮缩放</span>
+            </div>
+          </div>
+
+          <div class="viewport-stage" id="viewportStage">
+            <canvas id="bedCanvas"></canvas>
+
+            <div class="viewport-hud" id="viewportHud">
+              <div class="hud-chip">
+                <span class="hud-val" id="hudXyz">X 140.0 | Y 90.0 | Z -53.0 mm</span>
+              </div>
+              <div class="hud-chip">
+                <span class="hud-val muted" id="hudPwrTemp">激光 0% | 温度 23.4°C</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="oob-wrap">
+            <div class="oob-banner" id="oobBanner">尚未导入图稿（绿色框为 RDK 打印板围栏，任意越界部分将精确加粗标红并禁止下发）</div>
+          </div>
+        </div>
+
+        <!-- 视图 1：实时摄像头监控（管理员含硬件标定辅助条） -->
+        <div class="viewport-pane" id="paneViewCamera">
+          <div class="camera-pane-body">
+            <div class="camera-toolbar">
+              <button class="btn-primary-sm" id="btnToggleStream">开启实况流</button>
+              <div class="segmented-mini">
+                <button class="seg-mini-btn active" id="btnCamLive" data-cam-mode="live">流畅 10fps</button>
+                <button class="seg-mini-btn" id="btnCamHd" data-cam-mode="hd">高清 2fps</button>
+              </div>
+              <button class="btn-ghost-sm" id="btnReloadCamera">重连流</button>
+              <div class="spacer"></div>
+              <button class="btn-ghost-sm" id="btnCaptureUnderlay">抓拍设为画布底图</button>
+            </div>
+
+            <div class="camera-stage" id="cameraStage">
+              <img id="cameraStreamImg" class="camera-img hidden" alt="实时摄像头画面" />
+              <div class="camera-loading" id="cameraPlaceholder">
+                <div class="spinner-rays" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span>
+                  <span></span><span></span><span></span><span></span>
+                  <span></span><span></span><span></span><span></span>
+                </div>
+                <div class="camera-loading-text" id="cameraStatusText">等待摄像头视频流接入</div>
+                <div class="camera-loading-sub" id="cameraSubText">点击左上「开启实况流」查看 RDK H200S 实时画面（流畅 640×360@10fps / 高清 720P@2fps）</div>
+                <div class="camera-loading-actions">
+                  <button class="btn-ghost-sm" id="btnSwitchToCanvasQuick">返回 2D 排版画布</button>
+                  <button class="btn-ghost-sm" id="btnConfigCameraQuick">配置流地址</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="camera-status-line" id="cameraStatusLine">摄像头流未启动 · 已保留 /api/v1/camera/stream 接入位</div>
+
+            <div class="camera-aux-card">
+              <button class="btn-secondary-sm" id="btnCamAim">5% 瞄准开</button>
+              <button class="btn-secondary-sm" data-cal-region="record_point">记录围栏顶点</button>
+              <button class="btn-secondary-sm" data-cal-region="commit">闭合保存围栏</button>
+              <button class="btn-secondary-sm" data-cal-region="trace_boundary">5% 沿边巡检</button>
+              <button class="btn-secondary-sm" data-cal-height="set_bed">重置基准(-56mm)</button>
+              <button class="btn-secondary-sm" data-cal-height="latch_current">锁存当前 Z 焦面</button>
+              <button class="btn-secondary-sm" data-quick-step="-5,0">X -5mm</button>
+              <button class="btn-secondary-sm" data-quick-step="5,0">X +5mm</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 左下卡片：当前打印（管理员含暂停/继续/停止） -->
+      <div class="panel card-job">
+        <div class="panel-header compact">
+          <div class="panel-title"><span>当前打印</span></div>
+          <div class="job-header-actions">
+            <button class="btn-ghost-sm" id="btnJobPause">暂停</button>
+            <button class="btn-primary-sm" id="btnJobResume">继续</button>
+            <button class="btn-danger-sm" id="btnJobStop">停止</button>
+          </div>
+        </div>
+
+        <div class="job-body">
+          <div class="job-thumb" id="jobThumb">
+            <svg viewBox="0 0 64 64" width="52" height="52" fill="none">
+              <path d="M32 8L54 20v24L32 56 10 44V20L32 8z" fill="#D1D5DB" fill-opacity="0.9"></path>
+              <path d="M32 8L54 20 32 32 10 20 32 8z" fill="#F9FAFB"></path>
+              <path d="M32 32v24L10 44V20l22 12z" fill="#9CA3AF"></path>
+              <path d="M32 32l22-12v24L32 56V32z" fill="#E5E7EB"></path>
+              <path d="M32 17l11 6-11 6-11-6 11-6z" fill="#18191B"></path>
+            </svg>
+          </div>
+
+          <div class="job-info">
+            <div class="job-top-row">
+              <div class="job-name" id="jobFilename">当前无活动打印任务</div>
+              <span class="job-elapsed" id="jobElapsed">耗时 --h --m</span>
+            </div>
+
+            <div class="job-status-row">
+              <span class="job-state-text text-green" id="jobStateText">空闲</span>
+              <span class="job-eta" id="jobEta">等待队列任务</span>
+            </div>
+
+            <div class="progress-track">
+              <div class="progress-fill" id="jobProgressFill" style="width: 0%"></div>
+            </div>
+
+            <div class="job-bottom-row">
+              <span class="job-pct" id="jobProgressPct">0%</span>
+              <span class="job-layers" id="jobLayers">待打 0 · 历史 0</span>
+              <span class="job-remain" id="jobRemaining">--min</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 右侧列：2×3 设备快捷状态 + 五页签工作区 ==================== -->
+    <section class="col-right">
+      <div class="panel card-settings">
+        <div class="panel-header compact">
+          <div class="panel-title"><span>设备状态与快捷设置</span></div>
+          <div class="header-actions">
+            <button class="btn-primary-sm" id="btnQuickHomeAll">XYZ 回零</button>
+            <button class="btn-ghost-sm" id="btnQuickUnlock">解锁急停</button>
+          </div>
+        </div>
+
+        <div class="subcards-grid">
+          <div class="subcard">
+            <div class="subcard-head">
+              <span class="subcard-title">激光功率</span>
+              <label class="switch" title="开关 5% 安全弱光辅助对焦定位">
+                <input type="checkbox" id="chkWeakLight" />
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+            <div class="subcard-foot">
+              <span class="metric-value" id="valLaserPower">0 %</span>
+              <span class="subcard-muted" id="valWeakLightTxt">5%弱光 关</span>
+            </div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <span class="subcard-title">舱内温度</span>
+              <span class="subcard-mono" id="valCardZ">Z -53.0mm</span>
+            </div>
+            <div class="subcard-foot">
+              <span class="metric-value" id="valLaserTemp">23.4 °C</span>
+              <span class="subcard-muted">SHT4x</span>
+            </div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <span class="subcard-title">排烟风扇</span>
+              <label class="switch" title="开关机舱排烟风扇">
+                <input type="checkbox" id="chkFan" />
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+            <div class="subcard-foot">
+              <span class="subcard-hint" id="valFanText">排烟待机关闭</span>
+            </div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <span class="subcard-title">回零联锁</span>
+              <span class="badge-xs ok" id="badgeOrigin">已回零</span>
+            </div>
+            <div class="safety-chips">
+              <span class="safety-chip ok" id="chipXH">XH✓</span>
+              <span class="safety-chip ok" id="chipYH">YH✓</span>
+              <span class="safety-chip ok" id="chipZH">ZH✓</span>
+            </div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <span class="subcard-title">安全围栏</span>
+              <span class="badge-xs ok" id="badgeFence">已启用</span>
+            </div>
+            <div class="subcard-foot">
+              <span class="subcard-mono-main" id="valCardFence">230 × 150 mm</span>
+            </div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <span class="subcard-title">切片工作台</span>
+              <span class="badge-xs ok">256 级</span>
+            </div>
+            <div class="subcard-foot">
+              <span class="subcard-hint" id="valCardSlice">0 对象 · 空台面</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右下卡片：五页签工作区（新增「订单审核」带待审角标） -->
+      <div class="panel card-tabs">
+        <nav class="tab-nav" id="mainTabNav" role="tablist">
+          <button class="tab-btn active" data-tab="process">排版与工艺</button>
+          <button class="tab-btn" data-tab="orders">
+            订单审核
+            <span class="tab-badge zero" id="badgePendingOrders">0</span>
+          </button>
+          <button class="tab-btn" data-tab="xyz">XYZ 与围栏</button>
+          <button class="tab-btn" data-tab="queue">队列与历史</button>
+          <button class="tab-btn" data-tab="diag">硬件诊断</button>
+        </nav>
+
+        <div class="tab-body">
+          <!-- ========== Tab 1：排版与工艺 ========== -->
+          <div class="tab-pane active" id="pane-process">
+            <div class="process-scroll">
+              <div class="group-card">
+                <div class="group-title">全局参数（材料 · 定料高）</div>
+                <div class="row-flex">
+                  <span class="field-lbl">料板材质:</span>
+                  <select class="ctrl-input flex-1" id="selMaterial"></select>
+                  <button class="btn-ghost-sm" id="btnApplyMatAll" title="将全部对象功率、速度与遍数重置为当前料板建议参数">套用建议</button>
+                </div>
+                <div class="row-flex">
+                  <span class="field-lbl">定料高:</span>
+                  <select class="ctrl-input flex-3" id="selZMode">
+                    <option value="manual_thickness">按板厚推算 (manual_thickness)</option>
+                    <option value="manual_direct">沿用手动焦面 (manual_direct)</option>
+                  </select>
+                  <label class="spin-chip flex-2"><span>板厚</span><input type="number" id="inpThickness" min="0" max="56" step="0.5" value="3.0" /><small>mm</small></label>
+                </div>
+                <div class="hint-green" id="lblZFocusPreview">推算焦面：空台面 -56.0 + 板厚 3.0 = Z -53.00 mm（打印前自动就位）</div>
+                <div class="hint-muted" id="lblMatRef"></div>
+              </div>
+
+              <div class="group-card">
+                <div class="group-title">画布图稿与组合（拖动整组联动 · 点击子层单独调参）</div>
+                <div class="object-tree" id="objectTree">
+                  <div class="tree-empty">画布暂无对象，可导入位图 / SVG 或在左侧绘图</div>
+                </div>
+                <div class="obj-ops-grid">
+                  <button class="btn-group-sm" id="btnObjGroup" disabled>组合</button>
+                  <button class="btn-group-sm" id="btnObjUngroup" disabled>解散</button>
+                  <button class="btn-secondary-sm" id="btnObjDup" disabled>复制</button>
+                  <button class="btn-secondary-sm" id="btnObjDel" disabled>删除</button>
+                  <button class="btn-secondary-sm" id="btnObjUp" disabled>上移</button>
+                  <button class="btn-secondary-sm" id="btnObjDown" disabled>下移</button>
+                  <button class="btn-secondary-sm" id="btnObjClear">清空</button>
+                  <span class="obj-count" id="lblObjCount">0 对象</span>
+                </div>
+              </div>
+
+              <div class="group-card">
+                <div class="group-title" id="lblObjParamTitle">对象打印参数（分对象独立设置）</div>
+
+                <div class="obj-param-page active" id="objPageEmpty">
+                  <p class="empty-tip">
+                    尚未选中对象。点击顶栏「+ 位图 / + 矢量/预设」导入图稿，或使用画布顶部绘图工具绘制基础图形与手绘笔画。<br />
+                    选中任意对象（或展开组合点击单个子层）即可在此单独设置其工艺、功率、速度与扫描轴向。
+                  </p>
+                </div>
+
+                <div class="obj-param-page" id="objPageGroup">
+                  <div class="row-flex">
+                    <input type="text" class="ctrl-input flex-1" id="inpGroupName" placeholder="组合名称" />
+                    <button class="btn-secondary-sm" id="btnGroupRename">重命名</button>
+                    <button class="btn-group-sm" id="btnGroupUngroupInline">解散组合</button>
+                  </div>
+                  <div class="hint-purple">拖动/缩放/旋转画布时组内各层严格同步对齐；点击下方任一子层可单独设置打印参数：</div>
+                  <div class="group-members-list" id="groupMembersList"></div>
+                  <button class="btn-secondary-sm full-w" id="btnGroupResetMat">整组套用当前料板推荐参数</button>
+                </div>
+
+                <div class="obj-param-page" id="objPageRaster">
+                  <div class="group-banner hidden" id="rasGroupBar">
+                    <span id="rasGroupBarText">所属组合</span>
+                    <button class="btn-group-sm" id="btnRasBackGroup">查看组合</button>
+                  </div>
+
+                  <div class="grid-3">
+                    <label class="spin-chip"><span>功率</span><input type="number" id="inpRasPower" min="0" max="1000" step="10" value="550" /><small>‰</small></label>
+                    <label class="spin-chip"><span>速度</span><input type="number" id="inpRasSpeed" min="5" max="100" step="5" value="30" /><small>mm/s</small></label>
+                    <button class="btn-ghost-sm" id="btnRasResetMat">料板默认</button>
+                  </div>
+
+                  <div class="form-row">
+                    <span>灰度/加网:</span>
+                    <select class="ctrl-input flex-1" id="selRasMode">
+                      <option value="grayscale_256">256 级真灰度 (8-bit PWM · 推荐)</option>
+                      <option value="grayscale_16">16 级灰度 (4-bit 兼容)</option>
+                      <option value="blue_noise">FM 蓝噪声抖动 (Blue Noise)</option>
+                      <option value="ostromoukhov">FM Ostromoukhov 自适应误差扩散</option>
+                      <option value="jarvis">FM Jarvis-Judice-Ninke 细腻扩散</option>
+                      <option value="floyd_steinberg">FM Floyd-Steinberg 经典扩散</option>
+                      <option value="am_euclidean">AM 欧氏圆网点 (新闻纸风格)</option>
+                      <option value="threshold">二值黑白阈值</option>
+                    </select>
+                  </div>
+
+                  <div class="grid-3">
+                    <label class="spin-chip"><span>γ</span><input type="number" id="inpRasGamma" min="0.4" max="2.5" step="0.05" value="1.00" /></label>
+                    <label class="spin-chip"><span>扩点</span><input type="number" id="inpRasDotGain" min="0" max="45" step="1" value="0" /><small>%</small></label>
+                    <label class="spin-chip"><span>锐化</span><input type="number" id="inpRasSharpen" min="0" max="2" step="0.1" value="0.0" /></label>
+                  </div>
+
+                  <div class="row-flex">
+                    <label class="mini-check"><input type="checkbox" id="chkPreserveNativeRes" checked /><span>保持原图分辨率 (最高 50µm)</span></label>
+                    <label class="mini-check"><input type="checkbox" id="chkIslandMode" /><span>孤岛分区跳过空白</span></label>
+                  </div>
+
+                  <div class="grid-3">
+                    <label class="spin-chip"><span>行距</span><input type="number" id="inpLineInterval" min="0.05" max="0.5" step="0.05" value="0.15" /><small>mm</small></label>
+                    <label class="spin-chip"><span>过冲</span><input type="number" id="inpOverscan" min="1" max="15" step="0.5" value="6.0" /><small>mm</small></label>
+                    <label class="spin-chip"><span>回差</span><input type="number" id="inpBacklash" min="0" max="3" step="0.05" value="0.00" /><small>mm</small></label>
+                  </div>
+
+                  <div class="form-row">
+                    <span>扫描轴向:</span>
+                    <select class="ctrl-input flex-1" id="selScanAxis">
+                      <option value="x">沿 X 轴横向扫描 (默认)</option>
+                      <option value="y">沿 Y 轴纵向扫描 (抑制 X 轴微振)</option>
+                      <option value="d45">沿 45° 单电机斜扫 (256级·无波浪)</option>
+                      <option value="d135">沿 135° 单电机斜扫 (256级·无波浪)</option>
+                      <option value="cross45">45°+135° 双遍交叉 (每遍半功率·256级)</option>
+                    </select>
+                  </div>
+
+                  <div class="form-row">
+                    <span>扫描方向:</span>
+                    <select class="ctrl-input flex-1" id="selScanDir">
+                      <option value="uni">单向高精度 (消波浪/零回差 · 推荐)</option>
+                      <option value="bi">双向扫描 (更快)</option>
+                    </select>
+                  </div>
+
+                  <div class="ghost-warn hidden" id="rasGhostHint">
+                    提示：当前为「双向扫描」且回差为 0.00 mm。若实机出现重影，请先加载「双向对齐标尺」标定基准相位延迟 RLAG，精细图优先用「单向高精度」。
+                  </div>
+
+                  <div class="grid-4">
+                    <label class="spin-chip"><span>左</span><input type="number" id="inpCropL" min="0" max="95" value="0" /><small>%</small></label>
+                    <label class="spin-chip"><span>上</span><input type="number" id="inpCropT" min="0" max="95" value="0" /><small>%</small></label>
+                    <label class="spin-chip"><span>右</span><input type="number" id="inpCropR" min="5" max="100" value="100" /><small>%</small></label>
+                    <label class="spin-chip"><span>下</span><input type="number" id="inpCropB" min="5" max="100" value="100" /><small>%</small></label>
+                  </div>
+
+                  <div class="hint-muted" id="lblResInfo">原图分辨率：—</div>
+                </div>
+
+                <div class="obj-param-page" id="objPageVector">
+                  <div class="group-banner hidden" id="vecGroupBar">
+                    <span id="vecGroupBarText">所属组合</span>
+                    <button class="btn-group-sm" id="btnVecBackGroup">查看组合</button>
+                  </div>
+
+                  <div class="proc-grid" id="vecProcBtns">
+                    <button class="proc-btn" data-proc="vector_engrave">线条雕刻</button>
+                    <button class="proc-btn" data-proc="fill_engrave">填充深雕</button>
+                    <button class="proc-btn" data-proc="score_halfcut">折痕半切</button>
+                    <button class="proc-btn" data-proc="through_cut">贯穿切割</button>
+                  </div>
+
+                  <div class="grid-2">
+                    <label class="spin-chip"><span>功率</span><input type="number" id="inpVecPower" min="0" max="1000" step="10" value="650" /><small>‰</small></label>
+                    <label class="spin-chip"><span>底限</span><input type="number" id="inpVecMinPower" min="0" max="1000" step="10" value="0" /><small>‰</small></label>
+                    <label class="spin-chip"><span>速度</span><input type="number" id="inpVecSpeed" min="0.5" max="100" step="0.5" value="35.0" /><small>mm/s</small></label>
+                    <label class="spin-chip"><span>遍数</span><input type="number" id="inpVecPasses" min="1" max="50" step="1" value="1" /></label>
+                    <label class="spin-chip"><span>下沉</span><input type="number" id="inpVecZStep" min="0" max="10" step="0.5" value="0.0" /><small>mm</small></label>
+                    <button class="btn-ghost-sm" id="btnVecResetMat">套用料板推荐</button>
+                  </div>
+
+                  <label class="mini-check"><input type="checkbox" id="chkVecCustomLock" /><span>锁定自定义参数（切换料板时不重置）</span></label>
+
+                  <div class="grid-4">
+                    <button class="btn-secondary-sm" id="btnVecClose">闭合</button>
+                    <button class="btn-secondary-sm" id="btnVecOpen">断开</button>
+                    <button class="btn-secondary-sm" id="btnVecSplit">拆笔画</button>
+                    <label class="spin-chip"><span>R</span><input type="number" id="inpVecRadius" min="0" max="50" step="1" value="0.0" /><small>mm</small></label>
+                  </div>
+
+                  <div class="hint-muted" id="lblVecSummary"></div>
+                </div>
+
+                <div class="obj-param-page" id="objPagePreset">
+                  <div class="form-row">
+                    <span>标尺功率:</span>
+                    <label class="spin-chip flex-1"><input type="number" id="inpPresetPower" min="60" max="1000" step="10" value="300" /><small>‰</small></label>
+                  </div>
+                  <div class="form-row">
+                    <span>扫描速度:</span>
+                    <label class="spin-chip flex-1"><input type="number" id="inpPresetSpeed" min="10" max="100" step="5" value="40" /><small>mm/s</small></label>
+                  </div>
+                  <div class="form-row">
+                    <span>加减速过冲:</span>
+                    <label class="spin-chip flex-1"><input type="number" id="inpPresetOverscan" min="1" max="15" step="0.5" value="6.0" /><small>mm</small></label>
+                  </div>
+                  <div class="form-row">
+                    <span>校准轴向:</span>
+                    <select class="ctrl-input flex-1" id="selPresetAxis">
+                      <option value="x">沿 X 轴横向校准</option>
+                      <option value="y">沿 Y 轴纵向校准</option>
+                      <option value="d45">沿 45° 单电机斜扫校准</option>
+                      <option value="d135">沿 135° 单电机斜扫校准</option>
+                    </select>
+                  </div>
+                  <div class="hint-muted">提示：标尺锁定 1:1 比例、单遍雕刻且强制 0 mm 回差，支持拖动至安全区内任意位置。</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="process-footer">
+              <div class="row-flex">
+                <label class="mini-check flex-1"><input type="checkbox" id="chkTimelapse" /><span>开启本次延时摄影（默认关闭）</span></label>
+                <select class="select-compact" id="selTimelapseInterval" disabled>
+                  <option value="5">每 5 秒</option>
+                  <option value="15">每 15 秒</option>
+                  <option value="30">每 30 秒</option>
+                  <option value="60">每 60 秒</option>
+                </select>
+              </div>
+              <div class="footer-btn-row">
+                <button class="btn-ghost-sm" id="btnExportProject" disabled>导出本地工程</button>
+                <button class="btn-secondary" id="btnSendQueueOnly" disabled>仅加入队列</button>
+                <button class="btn-primary" id="btnSendAutoPrint" disabled>发送并自动打印</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ========== Tab 2：用户订单审核（管理员核心工作台） ========== -->
+          <div class="tab-pane" id="pane-orders">
+            <div class="order-filter-bar">
+              <div class="order-filter-pills" id="adminOrderFilterBar">
+                <button class="filter-pill active" data-order-status="all">全部</button>
+                <button class="filter-pill" data-order-status="pending">待审核</button>
+                <button class="filter-pill" data-order-status="approved">已入队</button>
+                <button class="filter-pill" data-order-status="printing">打印中</button>
+                <button class="filter-pill" data-order-status="rejected">已驳回</button>
+              </div>
+              <button class="btn-ghost-sm" id="btnRefreshAdminOrders">刷新订单</button>
+            </div>
+
+            <div class="orders-list" id="adminOrdersList">
+              <div class="tree-empty">暂无用户提交的打印订单</div>
+            </div>
+
+            <div class="admin-users-bar" id="adminUsersBar">
+              <span>已注册账号：加载中…</span>
+            </div>
+          </div>
+
+          <!-- ========== Tab 3：XYZ 与围栏 ========== -->
+          <div class="tab-pane" id="pane-xyz">
+            <div class="tab-scroll">
+              <div class="group-card">
+                <div class="group-title">设备实时遥测</div>
+                <div class="telem-pos" id="xyzPosSummary">坐标：X 140.0  Y 90.0  Z -53.0 mm</div>
+                <div class="hint-muted" id="xyzFlagsSummary">连接:仿真模式 · 回零 X:1 Y:1 Z:1 · 风扇:关 · 弱光:关 · 温度:23.4°C</div>
+              </div>
+
+              <div class="group-card">
+                <div class="group-title">XYZ 方向盘与远程外设</div>
+
+                <div class="xyz-mode-bar">
+                  <div class="segmented-mini">
+                    <button class="seg-mini-btn active" id="btnJogModeStep" data-jog-mode="step">定距点动</button>
+                    <button class="seg-mini-btn" id="btnJogModeHold" data-jog-mode="hold">按住连移</button>
+                  </div>
+                  <div class="step-pills" id="stepPills">
+                    <button class="step-pill" data-step="0.5">0.5</button>
+                    <button class="step-pill" data-step="1">1</button>
+                    <button class="step-pill active" data-step="5">5</button>
+                    <button class="step-pill" data-step="10">10</button>
+                    <button class="step-pill" data-step="25">25</button>
+                    <span class="unit-muted">mm</span>
+                  </div>
+                  <label class="spin-chip sm"><span>转速</span><input type="number" id="inpManualRpm" min="10" max="180" step="5" value="45" /><small>RPM</small></label>
+                </div>
+
+                <div class="xyz-pad-split">
+                  <div class="jog-grid" id="xyJogGrid">
+                    <button class="jog-btn" data-dir="UL" data-dx="-1" data-dy="-1" title="左上">↖</button>
+                    <button class="jog-btn" data-dir="U"  data-dx="0"  data-dy="-1" title="Y-">↑ Y-</button>
+                    <button class="jog-btn" data-dir="UR" data-dx="1"  data-dy="-1" title="右上">↗</button>
+                    <button class="jog-btn" data-dir="L"  data-dx="-1" data-dy="0"  title="X-">← X-</button>
+                    <button class="jog-btn jog-home" id="btnPadStop" title="平稳停止运动">停 STOP</button>
+                    <button class="jog-btn" data-dir="R"  data-dx="1"  data-dy="0"  title="X+">→ X+</button>
+                    <button class="jog-btn" data-dir="DL" data-dx="-1" data-dy="1"  title="左下">↙</button>
+                    <button class="jog-btn" data-dir="D"  data-dx="0"  data-dy="1"  title="Y+">↓ Y+</button>
+                    <button class="jog-btn" data-dir="DR" data-dx="1"  data-dy="1"  title="右下">↘</button>
+                  </div>
+
+                  <div class="z-box">
+                    <div class="z-box-title">Z 轴升降</div>
+                    <button class="jog-btn" id="btnZUp">Z↑ 上升</button>
+                    <button class="jog-btn" id="btnZDown">Z↓ 下降</button>
+                  </div>
+                </div>
+
+                <div class="goto-row-3">
+                  <label class="spin-chip"><span>X</span><input type="number" id="inpGotoX" min="0" max="280" step="0.5" value="50.0" /></label>
+                  <label class="spin-chip"><span>Y</span><input type="number" id="inpGotoY" min="0" max="180" step="0.5" value="50.0" /></label>
+                  <button class="btn-primary-sm" id="btnSendGotoXy">前往 XY</button>
+                </div>
+
+                <div class="goto-row-3">
+                  <label class="spin-chip"><span>Z</span><input type="number" id="inpGotoZ" min="-56" max="0" step="0.5" value="0.0" /><small>mm</small></label>
+                  <button class="btn-primary-sm" id="btnSendGotoZ">前往 Z</button>
+                  <button class="btn-ghost-sm" data-cal-height="set_bed" title="将空台面基准重置为 -56.0 mm 并清零焦距偏置">重置基准(-56mm)</button>
+                </div>
+
+                <div class="grid-3">
+                  <button class="btn-primary-sm" data-jog-action="home_all">一键回零 XYZ</button>
+                  <button class="btn-ghost-sm" data-jog-action="home_xy">仅 XY 回零</button>
+                  <button class="btn-ghost-sm" data-jog-action="home_z">仅 Z 回零</button>
+                  <button class="btn-ghost-sm" id="btnXyzFan">排烟风扇：关</button>
+                  <button class="btn-ghost-sm" id="btnXyzAim">5% 弱光：关</button>
+                  <button class="btn-ghost-sm" data-jog-action="unlock">解除急停/解锁</button>
+                </div>
+              </div>
+
+              <div class="group-card">
+                <div class="group-title">打印板安全围栏调节（同步 RDK 与用户端）</div>
+                <div class="row-flex">
+                  <button class="btn-secondary-sm flex-2" id="btnFenceEditPanel">在画布上拖拽调节围栏</button>
+                  <button class="btn-ghost-sm flex-1" id="btnFenceFullBed">铺满全板</button>
+                </div>
+                <div class="grid-2">
+                  <label class="spin-chip"><span>X起</span><input type="number" id="inpRegX0" min="0" max="275" step="0.5" value="15.0" /></label>
+                  <label class="spin-chip"><span>X止</span><input type="number" id="inpRegX1" min="5" max="280" step="0.5" value="245.0" /></label>
+                  <label class="spin-chip"><span>Y起</span><input type="number" id="inpRegY0" min="0" max="175" step="0.5" value="15.0" /></label>
+                  <label class="spin-chip"><span>Y止</span><input type="number" id="inpRegY1" min="5" max="180" step="0.5" value="165.0" /></label>
+                </div>
+                <label class="spin-chip"><span>安全内缩</span><input type="number" id="inpRegInset" min="0" max="20" step="0.5" value="0.0" /><small>mm</small></label>
+                <div class="hint-muted" id="lblRegSummary">设备围栏已启用：范围 X[15.0..245.0] × Y[15.0..165.0] mm</div>
+                <div class="grid-3">
+                  <button class="btn-ghost-sm" id="btnReadRegion">从设备读取</button>
+                  <button class="btn-primary col-span-2" id="btnSaveRegion">保存打印板范围到设备</button>
+                  <button class="btn-ghost-sm" data-cal-region="record_point">光头采点</button>
+                  <button class="btn-ghost-sm" data-cal-region="commit">闭合采点</button>
+                  <button class="btn-ghost-sm" data-cal-region="trace_boundary">5% 沿边巡检</button>
+                </div>
+                <button class="btn-danger-sm full-w" id="btnClearRegion">清除围栏（恢复全幅面 280×180 mm）</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ========== Tab 4：队列与历史 ========== -->
+          <div class="tab-pane" id="pane-queue">
+            <div class="queue-header">
+              <div>
+                <div class="files-title">RDK 打印队列与历史加工记录</div>
+                <div class="hint-muted">当前活动任务进度实时显示在左下「当前打印」卡片</div>
+              </div>
+              <div class="files-actions">
+                <input type="file" id="inpJobUpload" accept=".mtjob,.gcode,.gc,.nc,.svg" hidden />
+                <button class="btn-secondary-sm" id="btnTriggerJobUpload">上传 .mtjob</button>
+                <button class="btn-ghost-sm" id="btnRefreshQueue">刷新</button>
+              </div>
+            </div>
+
+            <div class="queue-list" id="queueList"></div>
+
+            <div class="demo-shapes-section">
+              <div class="demo-shapes-head">
+                <span>STM32 内置 7 种轨迹演示（<code>DEMO=START,0..6</code>）</span>
+                <button class="btn-danger-sm" id="btnStopDemo">停止演示</button>
+              </div>
+              <div class="demo-shapes-grid" id="demoShapesGrid"></div>
+            </div>
+
+            <div class="queue-footer-ops">
+              <button class="btn-ghost-sm" id="btnDownloadTl">下载延时 MP4</button>
+              <button class="btn-secondary" id="btnRequeueJob">历史复打</button>
+              <button class="btn-primary" id="btnStartSelectedJob">启动选中</button>
+            </div>
+          </div>
+
+          <!-- ========== Tab 5：硬件诊断 ========== -->
+          <div class="tab-pane" id="pane-diag">
+            <div class="diag-pane-body">
+              <div class="group-card">
+                <div class="group-title">实时连接与硬件摘要</div>
+                <div class="kv-grid-2">
+                  <div class="kv-cell"><span>链路状态</span><strong id="diagConnVal">云端在线 (IDLE)</strong></div>
+                  <div class="kv-cell"><span>RDK 端点</span><strong id="diagEndpointVal">同源云端服务</strong></div>
+                  <div class="kv-cell"><span>焦面基准</span><strong>-56.0 mm（物理空台板基准）</strong></div>
+                  <div class="kv-cell"><span>实时坐标</span><strong id="diagCoordVal">X 140.0 / Y 90.0 / Z -53.0 mm</strong></div>
+                </div>
+              </div>
+
+              <div class="diag-motors-grid" id="diagMotorsGrid"></div>
+
+              <div class="log-box-section">
+                <div class="log-box-head">
+                  <span>系统审计与操作日志</span>
+                  <button class="btn-ghost-sm" id="btnClearLogs">刷新日志</button>
+                </div>
+                <div class="log-list" id="systemLogList"></div>
+              </div>
+
+              <div class="console-section">
+                <div class="raw-frame-bar">
+                  <span class="raw-tag">RX</span>
+                  <code id="rawTelemetryLine">$CXY,X=140.0,Y=90.0,...*00</code>
+                </div>
+                <div class="console-input-row">
+                  <input type="text" id="inpRawCmd" placeholder="输入 STM32 指令（如 HOME=XY / GOTO=140,90,45 / EN=1）" />
+                  <button class="btn-primary-sm" id="btnSendRawCmd">发送指令</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer-bar" id="footerBar">
+    就绪 · MT Laser printer 管理员控制台 · 全设备硬件控制 + 用户订单审核放行
+  </footer>
+
+  <!-- ======================== 弹窗 1：服务器与上游 RDK 桥接配置 ======================== -->
+  <div class="modal-backdrop hidden" id="apiConfigModal" role="dialog" aria-modal="true" aria-labelledby="apiConfigTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="apiConfigTitle">服务器与上游 RDK X5 桥接配置</h3>
+        <button class="modal-close" data-close-modal="apiConfigModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="upstream-divider">一、云端服务端桥接实机 RDK X5（保存后全站生效，普通用户仅可只读观看，不可见令牌）</div>
+        <div class="form-grid">
+          <label class="form-field full">
+            <span>上游 RDK X5 服务地址（如通过隧道/公网映射的 http://x.x.x.x:8090，留空则使用云端仿真状态机）</span>
+            <input type="text" id="cfgUpstreamBaseUrl" placeholder="留空表示云端内置仿真状态机，接入实机后填 RDK API 基址" />
+          </label>
+          <label class="form-field">
+            <span>上游摄像头 MJPEG 流地址（可选）</span>
+            <input type="text" id="cfgUpstreamCameraUrl" placeholder="留空自动使用 上游基址/api/v1/camera/stream" />
+          </label>
+          <label class="form-field">
+            <span>上游 RDK Bearer Token（服务端安全保存）</span>
+            <input type="password" id="cfgUpstreamToken" placeholder="输入新令牌以更新，留空保持原令牌" />
+          </label>
+        </div>
+        <div class="row-flex" style="justify-content: flex-end;">
+          <button class="btn-primary-sm" id="btnSaveUpstreamCfg" type="button">保存云端桥接配置</button>
+        </div>
+
+        <div class="upstream-divider">二、浏览器本地高级通信参数（一般保持同源默认即可）</div>
+        <div class="form-grid">
+          <label class="form-field">
+            <span>数据通信模式</span>
+            <select id="cfgTransportMode">
+              <option value="auto">自动探测（默认同源云端服务）</option>
+              <option value="rdk">局域网直连 RDK X5（PIN 配对 + /api/v1/ws）</option>
+              <option value="rest">通用 HTTP REST 轮询模式</option>
+              <option value="ws">通用 WebSocket 推送 + REST 控制</option>
+              <option value="mock">离线仿真演示模式（Mock）</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>轮询间隔 (ms)</span>
+            <input type="number" id="cfgPollMs" min="200" max="10000" step="100" value="800" />
+          </label>
+          <label class="form-field full">
+            <span>浏览器直连 API 基址（云端部署请留空）</span>
+            <input type="text" id="cfgApiBaseUrl" placeholder="云端部署留空，仅局域网直连时填写 http://10.42.0.101:8090" />
+          </label>
+          <label class="form-field">
+            <span>局域网 6 位 PIN 配对码</span>
+            <div class="pair-inline">
+              <input type="text" id="cfgPairPin" maxlength="8" placeholder="输入 RDK 屏幕 6 位 PIN" />
+              <button class="btn-primary-sm" id="btnPairPin" type="button">配对</button>
+            </div>
+          </label>
+          <label class="form-field">
+            <span>本地直连 Bearer Token</span>
+            <input type="password" id="cfgAuthToken" placeholder="免密令牌（可选）" />
+          </label>
+          <label class="form-field">
+            <span>WebSocket 遥测地址（可选）</span>
+            <input type="text" id="cfgWsUrl" placeholder="留空自动推导 /api/v1/ws" />
+          </label>
+          <label class="form-field">
+            <span>本地摄像头流地址（MJPEG）</span>
+            <input type="text" id="cfgCameraUrl" placeholder="/api/v1/camera/stream" />
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="btnResetApiCfg">恢复默认</button>
+        <button class="btn-primary" id="btnSaveApiCfg">保存本地连接设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== 弹窗 2：设备信息 ======================== -->
+  <div class="modal-backdrop hidden" id="deviceInfoModal" role="dialog" aria-modal="true" aria-labelledby="deviceInfoTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="deviceInfoTitle">设备信息 — MT Laser printer</h3>
+        <button class="modal-close" data-close-modal="deviceInfoModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="info-grid" id="deviceInfoGrid"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="btnCopyDeviceJson">复制设备 JSON</button>
+        <button class="btn-primary" data-close-modal="deviceInfoModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== 弹窗 3：订单排版预览放大 ======================== -->
+  <div class="modal-backdrop hidden" id="orderPreviewModal" role="dialog" aria-modal="true" aria-labelledby="orderPreviewTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="orderPreviewTitle">订单排版预览</h3>
+        <button class="modal-close" data-close-modal="orderPreviewModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <img id="orderPreviewImg" class="preview-full-img" alt="订单排版预览图" />
+        <div class="info-grid" id="orderPreviewMeta"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="btnPreviewLoadCanvas">载入到 2D 画布复查</button>
+        <button class="btn-primary" data-close-modal="orderPreviewModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== 弹窗 4：驳回订单填写理由 ======================== -->
+  <div class="modal-backdrop hidden" id="rejectOrderModal" role="dialog" aria-modal="true" aria-labelledby="rejectOrderTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="rejectOrderTitle">驳回打印订单</h3>
+        <button class="modal-close" data-close-modal="rejectOrderModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="hint-muted" id="rejectOrderTarget">正在驳回订单：--</div>
+        <div class="reject-presets" id="rejectPresetBtns">
+          <button type="button" class="filter-pill" data-reject-text="排版接近安全围栏边界，请内缩 5mm 后重新提交">排版过近边界</button>
+          <button type="button" class="filter-pill" data-reject-text="激光功率与所选板材厚度不匹配，存在烧穿风险，请调整参数">功率参数过高</button>
+          <button type="button" class="filter-pill" data-reject-text="当前工位暂缺指定厚度板材，请更换材质或联系管理员确认">暂缺对应板材</button>
+        </div>
+        <label class="form-field full">
+          <span>驳回理由（将实时展示给下单用户）</span>
+          <input type="text" id="inpRejectReason" maxlength="300" placeholder="请输入驳回原因" />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="rejectOrderModal">取消</button>
+        <button class="btn-danger-sm" id="btnConfirmRejectOrder" style="height: 32px; padding: 0 14px;">确认驳回</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="js/config.js?v=20261218b"></script>
+  <script type="module" src="js/app.js?v=20261218b"></script>
+</body>
+</html>

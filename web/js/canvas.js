@@ -619,6 +619,171 @@ export class WorkspaceCanvas2D {
     this.notifyChanged();
   }
 
+  /** 导出缩放后的当前画布快照（用于订单审核预览图） */
+  exportPreviewDataUrl(maxWidth = 640) {
+    try {
+      const src = this.canvas;
+      if (!src || !src.width || !src.height) return '';
+      const scale = Math.min(1, maxWidth / src.width);
+      const off = document.createElement('canvas');
+      off.width = Math.max(1, Math.round(src.width * scale));
+      off.height = Math.max(1, Math.round(src.height * scale));
+      const ctx = off.getContext('2d');
+      ctx.fillStyle = '#0D0E10';
+      ctx.fillRect(0, 0, off.width, off.height);
+      ctx.drawImage(src, 0, 0, off.width, off.height);
+      return off.toDataURL('image/jpeg', 0.82);
+    } catch {
+      return '';
+    }
+  }
+
+  /** 将画布所有对象序列化为可跨端复现的 JSON 数组 */
+  exportProjectObjects() {
+    return this.objects.map((o) => {
+      const base = {
+        id: o.id,
+        kind: o.kind,
+        name: o.name,
+        x: o.x,
+        y: o.y,
+        w: o.w,
+        h: o.h,
+        rotation: o.rotation || 0,
+        groupId: o.groupId || null,
+        groupName: o.groupName || '',
+      };
+      if (o.kind === 'raster') {
+        let thumb = '';
+        try {
+          if (o.img) {
+            const nw = o.img.naturalWidth || o.img.width || 1;
+            const nh = o.img.naturalHeight || o.img.height || 1;
+            const s = Math.min(1, 320 / Math.max(nw, nh));
+            const off = document.createElement('canvas');
+            off.width = Math.max(1, Math.round(nw * s));
+            off.height = Math.max(1, Math.round(nh * s));
+            off.getContext('2d').drawImage(o.img, 0, 0, off.width, off.height);
+            thumb = off.toDataURL('image/jpeg', 0.78);
+          }
+        } catch {}
+        return {
+          ...base,
+          srcW: o.srcW || 0,
+          srcH: o.srcH || 0,
+          cropBox: o.cropBox || [0, 0, 1, 1],
+          rasterParams: o.rasterParams,
+          rasterThumbUrl: thumb,
+        };
+      }
+      if (o.kind === 'preset') {
+        return { ...base, presetParams: o.presetParams };
+      }
+      return {
+        ...base,
+        shapeKind: o.shapeKind || 'custom',
+        cornerRadius: o.cornerRadius || 0,
+        paths: o.paths || [],
+        processType: o.processType || 'vector_engrave',
+        power: o.power,
+        minPower: o.minPower,
+        speed: o.speed,
+        passes: o.passes,
+        zStep: o.zStep,
+      };
+    });
+  }
+
+  /** 从订单工程 JSON 恢复画布对象（管理员复查排版专用） */
+  async loadProjectObjects(items = [], matDefaults = null) {
+    this._pushUndo();
+    this.objects = [];
+    this.selectedId = null;
+    this.selectedGroupId = null;
+    this.cropMode = false;
+
+    for (const raw of items || []) {
+      if (!raw || typeof raw !== 'object') continue;
+      if (raw.kind === 'raster' && raw.rasterThumbUrl) {
+        const img = await new Promise((resolve) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => resolve(null);
+          el.src = raw.rasterThumbUrl;
+        });
+        if (img) {
+          this.objects.push({
+            id: raw.id || nextUid('ras'),
+            kind: 'raster',
+            name: raw.name || '用户位图',
+            x: Number(raw.x ?? 25),
+            y: Number(raw.y ?? 25),
+            w: Math.max(5, Number(raw.w ?? 60)),
+            h: Math.max(5, Number(raw.h ?? 60)),
+            baseW: Math.max(5, Number(raw.w ?? 60)),
+            baseH: Math.max(5, Number(raw.h ?? 60)),
+            rotation: Number(raw.rotation ?? 0),
+            img,
+            srcW: raw.srcW || img.naturalWidth,
+            srcH: raw.srcH || img.naturalHeight,
+            cropBox: Array.isArray(raw.cropBox) ? raw.cropBox : [0, 0, 1, 1],
+            groupId: raw.groupId || null,
+            groupName: raw.groupName || '',
+            rasterParams: raw.rasterParams || {
+              power: matDefaults?.raster_engrave?.power ?? 550,
+              speed: matDefaults?.raster_engrave?.speed ?? 30,
+              mode: 'grayscale_256', gamma: 1.0, dotGain: 0, sharpen: 0,
+              preserveNativeRes: true, islandMode: false, lineInterval: 0.15,
+              overscan: 6.0, backlash: 0, scanAxis: 'x', bidirectional: false, customLocked: false,
+            },
+          });
+          continue;
+        }
+      }
+      if (raw.kind === 'preset') {
+        this.objects.push({
+          id: raw.id || nextUid('cal'),
+          kind: 'preset',
+          name: raw.name || '双向对齐标尺',
+          x: Number(raw.x ?? 25), y: Number(raw.y ?? 25),
+          w: Math.max(5, Number(raw.w ?? 52)), h: Math.max(5, Number(raw.h ?? 32)),
+          baseW: Math.max(5, Number(raw.w ?? 52)), baseH: Math.max(5, Number(raw.h ?? 32)),
+          rotation: Number(raw.rotation ?? 0),
+          groupId: raw.groupId || null, groupName: raw.groupName || '',
+          presetParams: raw.presetParams || { power: 300, speed: 40, overscan: 6, scanAxis: 'x' },
+        });
+        continue;
+      }
+      const w = Math.max(1, Number(raw.w ?? 40));
+      const h = Math.max(1, Number(raw.h ?? 30));
+      const paths = Array.isArray(raw.paths) && raw.paths.length
+        ? raw.paths
+        : buildShapeLocalPaths(raw.shapeKind || 'rect', w, h, { cornerRadius: raw.cornerRadius || 0 });
+      this.objects.push({
+        id: raw.id || nextUid('vec'),
+        kind: 'vector',
+        shapeKind: raw.shapeKind || 'custom',
+        name: raw.name || '矢量对象',
+        x: Number(raw.x ?? 25), y: Number(raw.y ?? 25),
+        w, h, baseW: w, baseH: h,
+        rotation: Number(raw.rotation ?? 0),
+        cornerRadius: Number(raw.cornerRadius ?? 0),
+        paths,
+        processType: raw.processType || 'vector_engrave',
+        power: Number(raw.power ?? matDefaults?.vector_engrave?.power ?? 650),
+        minPower: Number(raw.minPower ?? 0),
+        speed: Number(raw.speed ?? matDefaults?.vector_engrave?.speed ?? 35),
+        passes: Number(raw.passes ?? 1),
+        zStep: Number(raw.zStep ?? 0),
+        customLocked: false,
+        groupId: raw.groupId || null,
+        groupName: raw.groupName || '',
+      });
+    }
+    if (this.objects.length) this.selectedId = this.objects[0].id;
+    this.notifyChanged();
+  }
+
   _cleanupSingletons() {
     const counts = new Map();
     for (const o of this.objects) {

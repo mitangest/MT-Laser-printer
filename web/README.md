@@ -1,31 +1,59 @@
-# MT Laser printer 远程网页控制台 (`web/`)
+# MT Laser printer — 云端远程网页控制台与订单审核系统
 
-本目录为 MT Laser printer 远程网页端代码，已与 PC 桌面端（`pc_client/`）同步为统一的深炭黑工业控制台 UI 与四象限工作区。
+本目录包含 **MT Laser printer** 的多角色远程网页系统（统一登录入口 + 管理员全权控制台 + 普通用户只读监控与下单工作台 + aiohttp/SQLite 鉴权审核服务端），完整同步 PC 桌面端（`pc_client/`）的深炭黑工业控制台 UI 与 `-56.0 mm` 物理空台板基准。
 
-## 核心特性
+## 目录结构
 
-- **与 PC 端同步的视觉与布局**：炭黑主画布（`#111214` / `#161719` / `#1B1C1F` / `#24262A`）+ 翡翠绿高亮（`#22C55E`）+ 柔红框急停 + 下划线多标签 + 3D 立方体当前打印卡片 + 2×3 实时设备状态子卡。
-- **2D 排版画布与实时画面一键切换**：
-  - 支持导入多张位图（PNG/JPG/BMP/WebP）、SVG 矢量、G-code、40W 测试网格与双向游标对齐标尺；
-  - 支持基础图形绘制（直线/矩形/圆角矩形/圆与椭圆/三角形/多边形/星形/折线）、自由手绘（自动平滑抽稀）、橡皮擦、左键选拖/8 手柄缩放/无损裁剪、对象组合（Group）与解散、右键拖拽漫游、滚轮缩放、撤销/重做；
-  - 实时打印板安全围栏可视化与拖拽调节，任意越界图稿精确加粗标红并锁定下发。
-- **完整同步最新工艺与硬件模型**：
-  - 7 种 40W 料板档案（仅提供建议功率，无全局功率倍率、无材料功率上限截断）；
-  - 定料高固定以空台板 `-56.0 mm` 起算（按板厚推算 / 沿用手动焦面，已取消向下接触测高）；
-  - 位图支持 256 级真灰度、FM/AM 半色调、沿 X / Y / 45° / 135° / 45°+135° 双遍交叉扫描；
-  - 矢量支持线条雕刻 / 填充深雕 / 折痕半切 / 贯穿切割（速度下限 `0.5 mm/s`、最高 `50` 遍与逐遍 Z 下沉）。
-- **双协议后端对接 + 离线仿真**：
-  - 自动探测并原生兼容 RDK X5 局域网 API（`/api/v1/health`、`/api/v1/pair`、`/api/v1/device/status`、`/api/v1/ws`、`/api/v1/control/jog`、`/api/v1/calibration/*`、`/api/v1/jobs`、`/api/v1/camera/*`）；
-  - 无真实后端或手动切至 Mock 模式时自动平滑降级为本地高保真仿真，便于离线预览与排障。
-
-## 本地预览与部署
-
-纯静态前端，无构建依赖：
-
-```powershell
-# 本地快速启动预览
-python -m http.server 8088 --directory web
-# 浏览器打开 http://127.0.0.1:8088/
+```text
+web/
+├── index.html                   # 统一登录入口页（未登录门户）
+├── admin.html                   # 管理员全权控制台（设备全权控制 + 订单审核 + 上游 RDK 桥接）
+├── user.html                    # 普通用户工作台（仅 2D 排版下单 + 我的订单 + 只读状态与摄像头）
+├── css/style.css                # 工业深色主题样式（四象限工作区 + 登录页 + 订单审核卡）
+├── js/
+│   ├── config.js                # 40W 材料工艺建议、端点与物理基准配置
+│   ├── api.js                   # 会话认证 / 订单审核 / RDK X5 实时遥测与控制客户端
+│   ├── canvas.js                # 2D 排版与绘图画布（含预览快照与工程序列化/反序列化）
+│   ├── login.js                 # 登录页逻辑
+│   ├── user_app.js              # 普通用户端逻辑（严禁包含任何硬件控制调用）
+│   └── app.js                   # 管理员端逻辑（设备控制 + 订单审核 + 上游桥接）
+├── server/
+│   ├── app.py                   # aiohttp 服务端（PBKDF2 认证、页面守卫、RBAC 强制拦截、订单审核、上游代理）
+│   ├── db.py                    # SQLite 数据层（users / sessions / orders / kv_config / audit_logs）
+│   ├── init_accounts.py         # 账号初始化工具（从 JSON/stdin 导入，仓库无明文密码）
+│   └── requirements.txt         # Python 依赖（aiohttp）
+├── deploy/
+│   ├── edge-tunnel-8080.conf    # Nginx 本地 127.0.0.1:8080 反向代理配置（对接 Cloudflare Tunnel）
+│   └── mt-laser-web.service     # systemd 守护进程配置
+└── tests/
+    └── test_web_server.py       # 后端 RBAC 越权拦截、订单审核闭环与前端 DOM 完整性单测
 ```
 
-部署到 Nginx 或 RDK X5 静态目录时，直接将本目录内 `index.html`、`css/`、`js/` 复制到站点根目录即可；跨域连接 RDK X5 时在网页右上角「接口配置」中填写 RDK 地址（如 `http://10.42.0.101:8090`）并输入 6 位 PIN 配对即可。
+## 角色权限矩阵
+
+| 功能模块 | 普通用户 (`user`) | 管理员 (`admin`) |
+| --- | :---: | :---: |
+| 查看设备实时坐标、温度、进度与围栏 | 只读 | 完整读写 |
+| 查看机舱实时摄像头视频流（流畅 / 高清） | 只读观看 & 抓拍对位底图 | 观看 + 硬件瞄准/采点 |
+| 2D 画布导入位图/SVG/绘图排版与参数设置 | 允许 | 允许 |
+| 提交打印订单 / 查看本人订单 / 撤回待审订单 | 允许 | 允许 |
+| 审核所有用户订单（批准打印 / 入队 / 驳回 / 载入画布复查） | 后端 403 拦截 | 允许 |
+| ESTOP 急停 / XYZ 运动 / 5%弱光 / 排烟风扇 / 围栏修改 / 原始指令 | 后端 403 拦截 | 允许 |
+| 配置云端上游 RDK X5 实机桥接与查看注册账号 | 后端 403 拦截 | 允许 |
+
+## 本地运行与测试
+
+```bash
+# 运行后端 RBAC 与订单审核自动化单测
+python -m unittest discover -s web/tests -v
+
+# 本地开发启动服务端（默认监听 127.0.0.1:8085）
+python web/server/app.py --host 127.0.0.1 --port 8085 --web-root web --db ./tmp_mt_laser.db --uploads ./tmp_uploads
+```
+
+## 云端部署说明（Cloudflare Tunnel + Nginx + systemd）
+
+1. 将 `web/` 同步至 `/opt/mt-laser-web/` 并创建虚拟环境安装 `server/requirements.txt`。
+2. 通过标准输入调用 `python server/init_accounts.py --db /var/lib/mt-laser-web/mt_laser.db` 初始化管理员与普通用户账号（使用 PBKDF2-HMAC-SHA256 加盐哈希落盘）。
+3. 安装 `deploy/mt-laser-web.service` 并启用 `systemctl enable --now mt-laser-web`。
+4. 将 `deploy/edge-tunnel-8080.conf` 部署至 Nginx 站点配置并执行 `nginx -t && systemctl reload nginx`，即可通过 Cloudflare Tunnel 绑定的域名 HTTPS 访问。
