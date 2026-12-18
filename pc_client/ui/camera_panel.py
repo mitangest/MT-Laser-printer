@@ -81,8 +81,8 @@ class CameraMonitorPanel(QWidget):
         self.trace_btn = QPushButton("5% 沿边巡检")
         self.trace_btn.clicked.connect(lambda: self._call_bg(lambda: self.client.calibration_region("trace_boundary"), "沿边巡检完成"))
 
-        self.set_bed_btn = QPushButton("设为空台面基准")
-        self.set_bed_btn.clicked.connect(lambda: self._call_bg(lambda: self.client.calibration_height("set_bed"), "已将当前 Z 设为空台面基准"))
+        self.set_bed_btn = QPushButton("重置基准(-56mm)")
+        self.set_bed_btn.clicked.connect(lambda: self._call_bg(lambda: self.client.calibration_height("set_bed"), "已重置空台面基准为 -56.0 mm 并清零偏置"))
         self.latch_z_btn = QPushButton("锁存当前 Z 焦面")
         self.latch_z_btn.clicked.connect(lambda: self._call_bg(lambda: self.client.calibration_height("latch_current"), "已锁存当前 Z 为焦面"))
         self.step_xm = QPushButton("X-5mm")

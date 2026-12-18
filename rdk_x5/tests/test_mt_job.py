@@ -147,12 +147,20 @@ class MtJobAndGeometryTests(unittest.TestCase):
             self.assertEqual(cal2.get_region_hash(), reg["region_hash"])
             self.assertIn("3mm治具", cal2.snapshot()["region"]["presets"])
 
-            # 兼容历史 calibration.json 中的 mode=auto_probe：自动迁移为 manual_direct
+            # 兼容历史 calibration.json 中的 mode=auto_probe 与旧 z_bed_mm=-51.6：自动迁移为 -56.0 空台板基准
             legacy_p = Path(tmp) / "legacy_calib.json"
-            legacy_p.write_text('{"height": {"mode": "auto_probe", "last_probe_z_mm": -42.0, "z_focus_mm": -42.0}}', encoding="utf-8")
+            legacy_p.write_text(
+                '{"height": {"mode": "auto_probe", "z_bed_mm": -51.6, "last_probe_z_mm": -42.0, "z_focus_mm": -42.0}}',
+                encoding="utf-8",
+            )
             cal_legacy = calibration.CalibrationManager(path=legacy_p)
             lh = cal_legacy.get_height_state()
             self.assertEqual(lh["mode"], "manual_direct")
+            self.assertAlmostEqual(lh["z_bed_mm"], -56.0, places=2)
+            # 即使历史存有非 -56.0 的 z_bed_mm，按板厚推算也必须固定从 -56.0 mm 开始
+            th_h = cal_legacy.set_manual_thickness(4.0)
+            self.assertAlmostEqual(th_h["z_bed_mm"], -56.0, places=2)
+            self.assertAlmostEqual(th_h["z_focus_mm"], -52.0, places=2)
             self.assertNotIn("last_probe_z_mm", lh)
             self.assertAlmostEqual(lh["z_focus_mm"], -42.0, places=2)
 

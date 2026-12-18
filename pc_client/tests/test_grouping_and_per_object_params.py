@@ -327,13 +327,14 @@ class GroupingAndPerObjectParamsTests(unittest.TestCase):
                 self.assertTrue(hasattr(win.device_panel, "set_bed_btn"))
                 self.assertFalse(hasattr(win.camera_panel, "auto_probe_btn"))
                 self.assertTrue(hasattr(win.camera_panel, "set_bed_btn"))
+                # 物理空台板固定为 -56.0 mm，即使远端带有历史旧 z_bed_mm=-51.6 也必须从 -56.0 起算
                 win._on_ws_status({"calibration": {"height": {"mode": "manual_thickness", "z_bed_mm": -51.6, "focal_offset_mm": 0.0, "z_focus_mm": -48.6}}})
                 win.thick_spin.setValue(4.0)
                 self._app.processEvents()
-                self.assertIn("-47.60 mm", win.z_focus_preview_lbl.text())
+                self.assertIn("-52.00 mm", win.z_focus_preview_lbl.text())
                 win.thick_spin.setValue(0.5)
                 self._app.processEvents()
-                self.assertIn("-51.10 mm", win.z_focus_preview_lbl.text())
+                self.assertIn("-55.50 mm", win.z_focus_preview_lbl.text())
 
                 win.canvas.set_region_polygon([[10, 10], [220, 10], [220, 160], [10, 160]])
                 v1 = win.canvas.add_basic_shape("rect", width_mm=20.0, height_mm=20.0, center_mm=(40.0, 40.0), content_type="vector_engrave")

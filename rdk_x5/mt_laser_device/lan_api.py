@@ -294,11 +294,7 @@ class DeviceHubService:
         if action == "latch_current":
             return self.calibration.latch_current_z_as_focus(self.controller)
         if action == "set_bed":
-            if "z_bed_mm" in body and body["z_bed_mm"] is not None:
-                return self.calibration.set_bed_reference(float(body["z_bed_mm"]))
-            tel = self.controller.snapshot().get("telemetry") or {}
-            zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
-            return self.calibration.set_bed_reference(zm)
+            return self.calibration.set_bed_reference()
         if action == "set_thickness":
             return self.calibration.set_manual_thickness(float(body["thickness_mm"]))
         if action == "set_focal_offset":

@@ -519,7 +519,7 @@ class MaterialHeightDialog(QDialog):
         # 模式 2：按料板厚度推算 + 焦距偏置
         card_b2, lay_b2 = _card()
         lay_b2.addWidget(_label("模式 2：按料板厚度推算", "cardTitle"))
-        lay_b2.addWidget(_label(f"焦面 = 钳位(空台面基准 + 料厚 + 焦距偏置, {WORK_Z_MIN_MM:.1f}..0.0)", "muted", True))
+        lay_b2.addWidget(_label(f"焦面 = 钳位({WORK_Z_MIN_MM:.1f} + 料厚 + 焦距偏置, {WORK_Z_MIN_MM:.1f}..0.0)", "muted", True))
         th_row = QHBoxLayout()
         for t_mm in (1.5, 2.0, 3.0, 5.0):
             th_row.addWidget(_btn(f"{t_mm:g}mm", lambda _=False, v=t_mm: self.apply_thickness(v), min_h=40))
@@ -529,7 +529,7 @@ class MaterialHeightDialog(QDialog):
         off_row.addWidget(_btn("-0.5", lambda: self._nudge_offset(-0.5), min_h=36))
         off_row.addWidget(_btn("+0.5", lambda: self._nudge_offset(0.5), min_h=36))
         lay_b2.addLayout(off_row)
-        self.set_bed_btn = _btn("将当前 Z 设为空台面基准", self.set_current_as_bed, min_h=42)
+        self.set_bed_btn = _btn(f"重置基准 ({WORK_Z_MIN_MM:.1f} / 偏置归零)", self.set_current_as_bed, min_h=42)
         lay_b2.addWidget(self.set_bed_btn)
         grid.addWidget(card_b2, 1)
 
@@ -592,13 +592,9 @@ class MaterialHeightDialog(QDialog):
         self._refresh()
 
     def set_current_as_bed(self) -> None:
-        zm = self._current_zm()
-        if zm is None:
-            self.msg_lbl.setText("无法读取当前 Z 坐标")
-            return
         try:
-            h = self.calibration.set_bed_reference(zm)
-            self.msg_lbl.setText(f"已将空台面基准设为 {h['z_bed_mm']:.2f} mm")
+            h = self.calibration.set_bed_reference()
+            self.msg_lbl.setText(f"已重置空台面基准为 {h['z_bed_mm']:.1f} mm，焦距偏置已归零")
         except CalibrationError as exc:
             self.msg_lbl.setText(str(exc))
         self._refresh()

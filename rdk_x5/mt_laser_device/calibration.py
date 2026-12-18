@@ -108,6 +108,17 @@ class CalibrationManager:
                 base["height"].pop("last_probe_z_mm", None)
                 if base["height"].get("mode") not in ("manual_direct", "manual_thickness"):
                     base["height"]["mode"] = "manual_direct"
+                # 物理空台板固定为 -56.0 mm (WORK_Z_MIN_MM)，避免历史测高残留的旧基准导致按板厚推算偏移
+                old_bed = base["height"].get("z_bed_mm")
+                base["height"]["z_bed_mm"] = WORK_Z_MIN_MM
+                if base["height"]["mode"] == "manual_thickness":
+                    try:
+                        th = max(0.0, min(abs(WORK_Z_MIN_MM), float(base["height"].get("material_thickness_mm", 0.0))))
+                        off = float(base["height"].get("focal_offset_mm", 0.0))
+                        if old_bed is not None and abs(float(old_bed) - WORK_Z_MIN_MM) > 0.01:
+                            base["height"]["z_focus_mm"] = _clamp_z(WORK_Z_MIN_MM + th + off)
+                    except (TypeError, ValueError):
+                        pass
             if isinstance(raw.get("region"), dict):
                 base["region"].update(raw["region"])
             # 兜底重算 region_hash 与面积
@@ -174,22 +185,25 @@ class CalibrationManager:
             raise CalibrationError("焦距抬升偏置必须在 -30.0..30.0 mm 范围内")
         with self.lock:
             h = self.data["height"]
+            h["z_bed_mm"] = WORK_Z_MIN_MM
             h["focal_offset_mm"] = round(val, 3)
             if h["mode"] == "manual_thickness":
-                h["z_focus_mm"] = _clamp_z(h["z_bed_mm"] + h["material_thickness_mm"] + val)
+                h["z_focus_mm"] = _clamp_z(WORK_Z_MIN_MM + h["material_thickness_mm"] + val)
             h["calibrated_at"] = _iso_now()
         self.save()
         return self.get_height_state()
 
-    def set_bed_reference(self, z_bed_mm: float) -> dict:
+    def set_bed_reference(self, z_bed_mm: float = WORK_Z_MIN_MM) -> dict:
+        """重置空台面基准为物理空台板 -56.0 mm，并将焦距偏置归零。"""
         val = float(z_bed_mm)
         if not math.isfinite(val) or not (WORK_Z_MIN_MM - 0.01 <= val <= WORK_Z_MAX_MM + 0.01):
             raise CalibrationError(f"空台面基准必须在 [{WORK_Z_MIN_MM:.1f}, {WORK_Z_MAX_MM:.1f}] mm 内")
         with self.lock:
             h = self.data["height"]
-            h["z_bed_mm"] = _clamp_z(val)
+            h["z_bed_mm"] = WORK_Z_MIN_MM
+            h["focal_offset_mm"] = 0.0
             if h["mode"] == "manual_thickness":
-                h["z_focus_mm"] = _clamp_z(h["z_bed_mm"] + h["material_thickness_mm"] + h["focal_offset_mm"])
+                h["z_focus_mm"] = _clamp_z(WORK_Z_MIN_MM + h["material_thickness_mm"])
             h["calibrated_at"] = _iso_now()
         self.save()
         return self.get_height_state()
@@ -224,8 +238,9 @@ class CalibrationManager:
         with self.lock:
             h = self.data["height"]
             h["mode"] = "manual_thickness"
+            h["z_bed_mm"] = WORK_Z_MIN_MM
             h["material_thickness_mm"] = round(val, 3)
-            h["z_focus_mm"] = _clamp_z(h["z_bed_mm"] + val + h["focal_offset_mm"])
+            h["z_focus_mm"] = _clamp_z(WORK_Z_MIN_MM + val + h["focal_offset_mm"])
             h["calibrated_at"] = _iso_now()
         self.save()
         return self.get_height_state()

@@ -2618,10 +2618,8 @@ class PcMainWindow(QMainWindow):
             return
         mode = self.z_mode_combo.currentData() or "manual_thickness"
         h = self._rdk_height_state or {}
-        try:
-            z_bed = float(h.get("z_bed_mm", -56.0))
-        except (TypeError, ValueError):
-            z_bed = -56.0
+        # 物理空台板基准固定为 -56.0 mm，按板厚推算始终从 -56.0 mm 起算
+        z_bed = -56.0
         try:
             offset = float(h.get("focal_offset_mm", 0.0))
         except (TypeError, ValueError):
