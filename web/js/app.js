@@ -1,0 +1,1451 @@
+/**
+ * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
+ */
+import { DeviceAPI } from './api.js';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js';
+
+const cfg = window.APP_CONFIG;
+const api = new DeviceAPI(cfg);
+const $ = (id) => document.getElementById(id);
+
+const appState = {
+  status: null,
+  activeView: 'canvas',
+  activeTab: 'process',
+  jogMode: 'step',
+  stepMm: 5,
+  manualRpm: 45,
+  camMode: 'live',
+  streamOn: false,
+  selectedQueueId: null,
+  checkedObjectIds: new Set(),
+  logs: [],
+  pollTimer: null,
+  holdTimer: null,
+  syncingInputs: false,
+};
+
+let canvas = null;
+
+/* ==================== 工具函数 ==================== */
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function formatDurationHM(sec) {
+  if (!sec || sec <= 0) return '耗时 --h --m';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  if (h > 0) return `耗时 ${h}h ${m}m`;
+  return `耗时 ${m}m ${s}s`;
+}
+
+function showToast(msg, type = 'info') {
+  const box = $('toastContainer');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 2600);
+}
+
+function setStatusMsg(msg, level = 'INFO') {
+  $('footerBar').textContent = msg;
+  appendLog(level, msg);
+}
+
+function appendLog(level, msg) {
+  const ts = new Date().toTimeString().slice(0, 8);
+  appState.logs.push({ ts, level, msg });
+  if (appState.logs.length > 80) appState.logs.shift();
+  const box = $('systemLogList');
+  if (!box) return;
+  box.innerHTML = appState.logs.map((l) => (
+    `<div class="log-item"><span class="log-ts">[${l.ts}]</span><span class="log-lv ${l.level}">[${l.level}]</span><span class="log-msg">${escapeHtml(l.msg)}</span></div>`
+  )).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+function getCurrentMaterialPreset() {
+  const name = $('selMaterial').value || Object.keys(cfg.materialPresets)[0];
+  return { name, preset: cfg.materialPresets[name] };
+}
+
+/* ==================== 弹窗管理 ==================== */
+
+function openModal(id) { $(id)?.classList.remove('hidden'); }
+function closeModal(id) { $(id)?.classList.add('hidden'); }
+
+function openApiConfigModal() {
+  const rt = api.getRuntimeConfig();
+  $('cfgTransportMode').value = rt.transportMode;
+  $('cfgPollMs').value = rt.pollIntervalMs;
+  $('cfgApiBaseUrl').value = rt.apiBaseUrl;
+  $('cfgWsUrl').value = rt.wsUrl;
+  $('cfgCameraUrl').value = rt.cameraStreamUrl;
+  $('cfgAuthToken').value = rt.authToken;
+  $('cfgPairPin').value = '';
+  openModal('apiConfigModal');
+}
+
+function openDeviceInfoModal() {
+  const st = appState.status;
+  const rt = api.getRuntimeConfig();
+  const m = st?.motion || {};
+  const s = st?.settings || {};
+  const reg = st?.calibration?.region || {};
+  const items = [
+    ['设备标识', st?.deviceId || cfg.machine.deviceId],
+    ['后端端点', rt.apiBaseUrl || '同源 / 本地仿真'],
+    ['链路模式', api.activeSource.toUpperCase()],
+    ['实时坐标', `X ${(m.x ?? 0).toFixed(1)} · Y ${(m.y ?? 0).toFixed(1)} · Z ${(m.zMm ?? -53).toFixed(1)} mm`],
+    ['回零状态', `XH=${m.xHomed ? 1 : 0} · YH=${m.yHomed ? 1 : 0} · ZH=${m.zHomed ? 1 : 0}`],
+    ['舱内温度', `${s.tempC !== null && s.tempC !== undefined ? s.tempC : '--'} °C`],
+    ['空台面基准', '-56.0 mm（固定物理基准）'],
+    ['安全围栏', reg.enabled ? `已启用 (${reg.polygon?.length || 4} 顶点)` : '全幅面 280×180 mm'],
+  ];
+  $('deviceInfoGrid').innerHTML = items.map(([k, v]) => (
+    `<div class="info-item"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>`
+  )).join('');
+  openModal('deviceInfoModal');
+}
+
+/* ==================== 全局材料与 -56.0mm 焦面推算 ==================== */
+
+function initMaterialSelector() {
+  const sel = $('selMaterial');
+  sel.innerHTML = Object.keys(cfg.materialPresets)
+    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+    .join('');
+  onMaterialChanged(false);
+}
+
+function refreshZFocusPreview() {
+  const mode = $('selZMode').value;
+  const h = appState.status?.calibration?.height || { z_bed_mm: -56.0, focal_offset_mm: 0.0, z_focus_mm: null };
+  const zBed = -56.0; // 物理空台板基准固定 -56.0 mm
+  const offset = Number(h.focal_offset_mm || 0);
+  if (mode === 'manual_thickness') {
+    const th = Number($('inpThickness').value || 0);
+    const targetZ = Math.max(-56.0, Math.min(0.0, zBed + th + offset));
+    const offTxt = Math.abs(offset) >= 0.01 ? ` + 偏置 ${offset > 0 ? '+' : ''}${offset.toFixed(1)}` : '';
+    $('lblZFocusPreview').textContent = `推算焦面：空台面 ${zBed.toFixed(1)} + 板厚 ${th.toFixed(1)}${offTxt} = Z ${targetZ.toFixed(2)} mm（打印前自动就位）`;
+  } else if (h.z_focus_mm !== null && h.z_focus_mm !== undefined) {
+    $('lblZFocusPreview').textContent = `沿用手动焦面：Z ${Number(h.z_focus_mm).toFixed(2)} mm（打印前自动就位）`;
+  } else {
+    $('lblZFocusPreview').textContent = '沿用手动焦面：未锁存（打印前保持当前 Z 位置）';
+  }
+}
+
+function onMaterialChanged(updateUnboundObjects = true) {
+  const { name, preset } = getCurrentMaterialPreset();
+  if (!preset) return;
+  $('inpThickness').value = preset.thicknessMm.toFixed(1);
+  refreshZFocusPreview();
+  const r = preset.raster_engrave, v = preset.vector_engrave, c = preset.through_cut;
+  $('lblMatRef').textContent =
+    `建议参考（${name}，无功率上限截断）：光栅 ${r.power}‰·${r.speed}mm/s | 线雕 ${v.power}‰·${v.speed}mm/s | 切割 ${c.power}‰·${c.speed}mm/s·${c.passes}遍`;
+
+  if (updateUnboundObjects && canvas) {
+    for (const o of canvas.objects) {
+      if (o.kind === 'vector' && !o.customLocked) {
+        const d = preset[o.processType] || preset.vector_engrave;
+        o.power = d.power; o.speed = d.speed; o.minPower = d.minPower; o.passes = d.passes; o.zStep = d.zStep;
+      } else if (o.kind === 'raster' && !o.rasterParams.customLocked) {
+        o.rasterParams.power = preset.raster_engrave.power;
+        o.rasterParams.speed = preset.raster_engrave.speed;
+      }
+    }
+    syncObjectTree();
+    syncSelectedInspector();
+  }
+}
+
+/* ==================== 对象组合树 & 分对象参数面板同步 ==================== */
+
+function formatObjectSummary(o) {
+  if (o.kind === 'raster') {
+    const rp = o.rasterParams;
+    return `[光栅] ${o.name} · ${rp.power}‰·${rp.speed}mm/s (${o.w.toFixed(0)}×${o.h.toFixed(0)})`;
+  }
+  if (o.kind === 'preset') {
+    const pp = o.presetParams;
+    return `[标尺] ${o.name} · ${pp.power}‰·${pp.scanAxis.toUpperCase()}`;
+  }
+  const tag = PROCESS_TAGS[o.processType] || '矢量';
+  return `[${tag}] ${o.name} · ${o.power}‰·${o.speed}mm/s${o.passes > 1 ? `·${o.passes}遍` : ''} (${o.w.toFixed(0)}×${o.h.toFixed(0)})`;
+}
+
+function syncObjectTree() {
+  const tree = $('objectTree');
+  const objs = canvas.objects;
+  $('lblObjCount').textContent = `${objs.length} 对象`;
+  if (!objs.length) {
+    tree.innerHTML = '<div class="tree-empty">画布暂无对象，可导入位图 / SVG 或在左侧绘图</div>';
+    updateObjActionButtons();
+    return;
+  }
+
+  const renderedGroups = new Set();
+  const rows = [];
+  for (const o of objs) {
+    if (o.groupId) {
+      if (renderedGroups.has(o.groupId)) continue;
+      renderedGroups.add(o.groupId);
+      const members = canvas.getGroupMembers(o.groupId);
+      const gSelected = canvas.selectedGroupId === o.groupId;
+      rows.push(
+        `<div class="tree-node ${gSelected ? 'selected' : ''}" data-select-group="${escapeHtml(o.groupId)}">
+          <span class="tree-node-text">[组合 · ${members.length}层] ${escapeHtml(o.groupName || '组合')}</span>
+        </div>`
+      );
+      for (const m of members) {
+        const mSel = !canvas.selectedGroupId && canvas.selectedId === m.id;
+        rows.push(
+          `<div class="tree-node child ${mSel ? 'selected' : ''}" data-select-obj="${escapeHtml(m.id)}">
+            <input type="checkbox" data-chk-obj="${escapeHtml(m.id)}" ${appState.checkedObjectIds.has(m.id) ? 'checked' : ''} />
+            <span class="tree-node-text">${escapeHtml(formatObjectSummary(m))}</span>
+          </div>`
+        );
+      }
+    } else {
+      const sel = !canvas.selectedGroupId && canvas.selectedId === o.id;
+      rows.push(
+        `<div class="tree-node ${sel ? 'selected' : ''}" data-select-obj="${escapeHtml(o.id)}">
+          <input type="checkbox" data-chk-obj="${escapeHtml(o.id)}" ${appState.checkedObjectIds.has(o.id) ? 'checked' : ''} />
+          <span class="tree-node-text">${escapeHtml(formatObjectSummary(o))}</span>
+        </div>`
+      );
+    }
+  }
+  tree.innerHTML = rows.join('');
+  updateObjActionButtons();
+}
+
+function updateObjActionButtons() {
+  const hasSel = Boolean(canvas.selectedId || canvas.selectedGroupId);
+  const inGroup = Boolean(canvas.selectedGroupId || canvas.selectedObject()?.groupId);
+  const canGroup = appState.checkedObjectIds.size >= 2 || (!inGroup && canvas.objects.length >= 2);
+  $('btnObjGroup').disabled = !canGroup;
+  $('btnObjUngroup').disabled = !inGroup;
+  $('btnObjDup').disabled = !hasSel;
+  $('btnObjDel').disabled = !hasSel;
+  $('btnObjUp').disabled = !hasSel;
+  $('btnObjDown').disabled = !hasSel;
+}
+
+function syncTransformBar() {
+  const b = canvas.getSelectionBounds();
+  const sel = canvas.selectedObject();
+  appState.syncingInputs = true;
+  if (b) {
+    $('inpObjX').value = b.x0.toFixed(1);
+    $('inpObjY').value = b.y0.toFixed(1);
+    $('inpObjW').value = b.w.toFixed(1);
+    $('inpObjH').value = b.h.toFixed(1);
+    $('inpObjScale').value = sel ? (sel.w / Math.max(1, sel.baseW)).toFixed(2) : '1.00';
+    $('inpObjRot').value = sel ? Math.round(sel.rotation || 0) : 0;
+  }
+  const isRaster = Boolean(!canvas.selectedGroupId && sel && sel.kind === 'raster');
+  $('btnVectorize').disabled = !isRaster;
+  $('btnCrossHatch').disabled = !isRaster;
+  $('btnHybridComic').disabled = !isRaster;
+  $('btnCropMode').classList.toggle('active', Boolean(canvas.cropMode));
+  appState.syncingInputs = false;
+}
+
+function setParamPage(pageId, title) {
+  $('lblObjParamTitle').textContent = title;
+  document.querySelectorAll('.obj-param-page').forEach((p) => p.classList.toggle('active', p.id === pageId));
+}
+
+function syncSelectedInspector() {
+  syncTransformBar();
+  syncObjectTree();
+
+  if (canvas.selectedGroupId) {
+    const members = canvas.getGroupMembers(canvas.selectedGroupId);
+    if (members.length >= 2) {
+      const gname = members[0].groupName || '组合';
+      setParamPage('objPageGroup', `组合整体：${gname}（${members.length} 层 · 拖动联动）`);
+      $('inpGroupName').value = gname;
+      $('groupMembersList').innerHTML = members.map((m) => (
+        `<div class="group-member-row">
+          <span>${escapeHtml(formatObjectSummary(m))}</span>
+          <button class="btn-ghost-sm" data-focus-member="${escapeHtml(m.id)}">调参 →</button>
+        </div>`
+      )).join('');
+      return;
+    }
+  }
+
+  const sel = canvas.selectedObject();
+  if (!sel) {
+    setParamPage('objPageEmpty', '对象打印参数（分对象独立设置）');
+    return;
+  }
+
+  appState.syncingInputs = true;
+  if (sel.kind === 'raster') {
+    setParamPage('objPageRaster', `位图对象参数：${sel.name}`);
+    const rp = sel.rasterParams;
+    $('rasGroupBar').classList.toggle('hidden', !sel.groupId);
+    if (sel.groupId) $('rasGroupBarText').textContent = `所属组合：${sel.groupName || '组合'}`;
+    $('inpRasPower').value = rp.power;
+    $('inpRasSpeed').value = rp.speed;
+    $('selRasMode').value = rp.mode;
+    $('inpRasGamma').value = rp.gamma.toFixed(2);
+    $('inpRasDotGain').value = rp.dotGain;
+    $('inpRasSharpen').value = rp.sharpen.toFixed(1);
+    $('chkPreserveNativeRes').checked = rp.preserveNativeRes;
+    $('chkIslandMode').checked = rp.islandMode;
+    $('inpLineInterval').value = rp.lineInterval.toFixed(2);
+    $('inpOverscan').value = rp.overscan.toFixed(1);
+    $('inpBacklash').value = rp.backlash.toFixed(2);
+    $('selScanAxis').value = rp.scanAxis;
+    $('selScanDir').value = rp.bidirectional ? 'bi' : 'uni';
+    $('rasGhostHint').classList.toggle('hidden', !(rp.bidirectional && rp.backlash <= 0.001));
+    const [cl, ct, cr, cb] = sel.cropBox;
+    $('inpCropL').value = Math.round(cl * 100);
+    $('inpCropT').value = Math.round(ct * 100);
+    $('inpCropR').value = Math.round(cr * 100);
+    $('inpCropB').value = Math.round(cb * 100);
+    const dpi = sel.srcW > 0 ? Math.round((sel.srcW * (cr - cl)) / (sel.w / 25.4)) : 0;
+    $('lblResInfo').textContent = `原图：${sel.srcW}×${sel.srcH} px · 有效输出约 ${dpi} DPI`;
+  } else if (sel.kind === 'vector') {
+    setParamPage('objPageVector', `矢量工艺参数：${sel.name}`);
+    $('vecGroupBar').classList.toggle('hidden', !sel.groupId);
+    if (sel.groupId) $('vecGroupBarText').textContent = `所属组合：${sel.groupName || '组合'}`;
+    document.querySelectorAll('#vecProcBtns .proc-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.proc === sel.processType);
+    });
+    $('inpVecPower').value = sel.power;
+    $('inpVecMinPower').value = sel.minPower;
+    $('inpVecSpeed').value = sel.speed.toFixed(1);
+    $('inpVecPasses').value = sel.passes;
+    $('inpVecZStep').value = sel.zStep.toFixed(1);
+    $('chkVecCustomLock').checked = sel.customLocked;
+    $('inpVecRadius').value = (sel.cornerRadius || 0).toFixed(1);
+    $('lblVecSummary').textContent =
+      `生效参数（${sel.customLocked ? '自定义锁定' : '跟随料板建议'}）：${PROCESS_TAGS[sel.processType] || '矢量'} · ${sel.power}‰ · ${sel.speed}mm/s · ${sel.passes}遍`;
+  } else if (sel.kind === 'preset') {
+    setParamPage('objPagePreset', `双向对齐标尺参数：${sel.name}`);
+    const pp = sel.presetParams;
+    $('inpPresetPower').value = pp.power;
+    $('inpPresetSpeed').value = pp.speed;
+    $('inpPresetOverscan').value = pp.overscan;
+    $('selPresetAxis').value = pp.scanAxis;
+  }
+  appState.syncingInputs = false;
+}
+
+/* ==================== 状态渲染（顶栏 / HUD / 左下任务 / 右上 2×3 / 队列 / 诊断） ==================== */
+
+function renderConnectionBadge(status) {
+  const dot = $('connDot');
+  const badge = $('topSourceBadge');
+  const temp = status?.settings?.tempC;
+  const tempTxt = (temp !== null && temp !== undefined) ? ` · T=${temp.toFixed(1)}°C` : '';
+  dot.className = 'status-dot';
+  badge.className = 'device-tab-badge';
+  if (api.activeSource === 'ws') {
+    dot.classList.add('online');
+    badge.classList.add('online');
+    badge.textContent = `WS 实时${tempTxt}`;
+  } else if (api.activeSource === 'rest') {
+    dot.classList.add('online');
+    badge.classList.add('online');
+    badge.textContent = `已连接${tempTxt}`;
+  } else if (api.activeSource === 'mock') {
+    dot.classList.add('mock');
+    badge.classList.add('warn');
+    badge.textContent = `仿真模式${tempTxt}`;
+  } else {
+    dot.classList.add('offline');
+    badge.classList.add('error');
+    badge.textContent = '未连接';
+  }
+}
+
+function renderStatus(st) {
+  if (!st) return;
+  appState.status = st;
+  const m = st.motion;
+  const s = st.settings;
+  const j = st.job;
+  const reg = st.calibration?.region || {};
+
+  $('topDeviceId').textContent = st.deviceId || cfg.machine.deviceId;
+  renderConnectionBadge(st);
+
+  const xStr = m.x.toFixed(1);
+  const yStr = m.y.toFixed(1);
+  const zStr = m.zMm.toFixed(1);
+  const tempStr = (s.tempC !== null && s.tempC !== undefined) ? s.tempC.toFixed(1) : '--';
+
+  // 顶栏遥测条 + 画布 HUD
+  $('stripX').textContent = xStr;
+  $('stripY').textContent = yStr;
+  $('stripZ').textContent = zStr;
+  const stEl = $('stripState');
+  stEl.textContent = m.state;
+  stEl.className = m.state === 'ESTOP' ? 'text-red' : (m.state === 'IDLE' ? 'text-green' : 'text-amber');
+
+  $('hudXyz').textContent = `X ${xStr} | Y ${yStr} | Z ${zStr} mm`;
+  $('hudPwrTemp').textContent = `激光 ${s.laserPower}% | 温度 ${tempStr}°C`;
+
+  // 右上 2×3 实时子卡片
+  $('valLaserPower').textContent = `${s.laserPower} %`;
+  $('chkWeakLight').checked = s.laserWeakLight;
+  $('valWeakLightTxt').textContent = s.laserWeakLight ? '5%弱光 开' : '5%弱光 关';
+
+  $('valLaserTemp').textContent = `${tempStr} °C`;
+  $('valCardZ').textContent = `Z ${zStr}mm`;
+
+  $('chkFan').checked = s.fanOn;
+  $('valFanText').textContent = s.fanOn ? '排烟运行中' : '排烟待机关闭';
+
+  const bOrg = $('badgeOrigin');
+  bOrg.textContent = m.originValid ? '已回零' : '未回零';
+  bOrg.className = `badge-xs ${m.originValid ? 'ok' : 'warn'}`;
+  for (const [id, ok, tag] of [['chipXH', m.xHomed, 'XH'], ['chipYH', m.yHomed, 'YH'], ['chipZH', m.zHomed, 'ZH']]) {
+    const el = $(id);
+    el.textContent = ok ? `${tag}✓` : tag;
+    el.className = `safety-chip ${ok ? 'ok' : ''}`;
+  }
+
+  // 安全围栏卡片与 XYZ 页同步
+  if (reg.enabled && reg.polygon && reg.polygon.length >= 3) {
+    const xs = reg.polygon.map((p) => p[0]);
+    const ys = reg.polygon.map((p) => p[1]);
+    const w = Math.max(...xs) - Math.min(...xs);
+    const h = Math.max(...ys) - Math.min(...ys);
+    $('badgeFence').textContent = '已启用';
+    $('badgeFence').className = 'badge-xs ok';
+    $('valCardFence').textContent = `${w.toFixed(0)} × ${h.toFixed(0)} mm`;
+    if (!canvas.fenceEditMode) {
+      syncRegionSpinners(reg.polygon);
+      canvas.setRegionPolygon(reg.polygon);
+    }
+  } else {
+    $('badgeFence').textContent = '全幅面';
+    $('badgeFence').className = 'badge-xs';
+    $('valCardFence').textContent = '280 × 180 mm';
+    if (!canvas.fenceEditMode) canvas.setRegionPolygon(null);
+  }
+
+  // 左下「当前打印」卡片
+  $('jobFilename').textContent = j.active ? j.filename : '当前无活动打印任务';
+  $('jobElapsed').textContent = formatDurationHM(j.elapsedSec);
+  $('jobProgressFill').style.width = `${j.active ? j.progress : 0}%`;
+  $('jobProgressPct').textContent = `${j.active ? j.progress : 0}%`;
+  $('jobRemaining').textContent = j.active && j.remainingSec > 0 ? `${Math.ceil(j.remainingSec / 60)}min` : '--min';
+  $('jobLayers').textContent = `待打 ${st.queue.queued.length} · 历史 ${st.queue.history.length}`;
+  $('jobEta').textContent = j.active ? (j.message || '加工中') : '等待队列任务';
+
+  const jState = $('jobStateText');
+  if (m.state === 'ESTOP') { jState.textContent = '急停锁存'; jState.className = 'job-state-text text-red'; }
+  else if (j.active && j.state === 'PAUSED') { jState.textContent = '已暂停'; jState.className = 'job-state-text text-amber'; }
+  else if (j.active) { jState.textContent = '加工中'; jState.className = 'job-state-text text-green'; }
+  else { jState.textContent = '空闲'; jState.className = 'job-state-text text-green'; }
+
+  // Tab 2 XYZ 摘要
+  $('xyzPosSummary').textContent = `坐标：X ${xStr}  Y ${yStr}  Z ${zStr} mm`;
+  $('xyzFlagsSummary').textContent = `连接:${api.activeSource} · 回零 X:${m.xHomed ? 1 : 0} Y:${m.yHomed ? 1 : 0} Z:${m.zHomed ? 1 : 0} · 风扇:${s.fanOn ? '开' : '关'} · 弱光:${s.laserWeakLight ? '开' : '关'} · 温度:${tempStr}°C`;
+  $('btnXyzFan').textContent = `排烟风扇：${s.fanOn ? '开' : '关'}`;
+  $('btnXyzFan').classList.toggle('active', s.fanOn);
+  $('btnXyzAim').textContent = `5% 弱光：${s.laserWeakLight ? '开' : '关'}`;
+  $('btnXyzAim').classList.toggle('active', s.laserWeakLight);
+  $('btnCamAim').textContent = s.laserWeakLight ? '5% 瞄准关' : '5% 瞄准开';
+  $('btnCamAim').classList.toggle('active', s.laserWeakLight);
+
+  // Tab 3 队列与历史
+  renderQueueList(st.queue);
+
+  // Tab 4 硬件诊断摘要
+  $('diagConnVal').textContent = `${st.connection} (${m.state})`;
+  $('diagEndpointVal').textContent = api.getRuntimeConfig().apiBaseUrl || '同源 / Mock';
+  $('diagCoordVal').textContent = `X ${xStr} / Y ${yStr} / Z ${zStr} mm`;
+  if (m.rawFrame) $('rawTelemetryLine').textContent = m.rawFrame;
+
+  refreshZFocusPreview();
+  canvas.updateTelemetry(m, s.laserPower);
+}
+
+function renderQueueList(queue) {
+  const list = $('queueList');
+  const rows = [];
+  for (const j of queue.queued || []) rows.push({ group: '待打', ...j });
+  for (const j of queue.history || []) rows.push({ group: '历史', ...j });
+  if (!rows.length) {
+    list.innerHTML = '<div class="tree-empty">暂无待打或历史任务</div>';
+    return;
+  }
+  if (!appState.selectedQueueId || !rows.some((r) => r.job_id === appState.selectedQueueId)) {
+    appState.selectedQueueId = rows[0].job_id;
+  }
+  list.innerHTML = rows.map((j) => {
+    const r = Number(j.total_raster_rows || 0), v = Number(j.total_segments || 0);
+    const cnt = r && v ? `${r}行+${v}段` : (r ? `光栅${r}行` : `${v}段`);
+    return `<div class="queue-item ${j.job_id === appState.selectedQueueId ? 'selected' : ''}" data-job-id="${escapeHtml(j.job_id)}">
+      <span class="queue-item-name">[${j.group}/${escapeHtml(j.status)}] ${escapeHtml(j.name)}</span>
+      <span class="badge-xs ${j.status === 'completed' ? 'ok' : ''}">${cnt}</span>
+    </div>`;
+  }).join('');
+}
+
+function renderMotorsAndDemo() {
+  const motors = api.getMotorsSnapshot();
+  $('diagMotorsGrid').innerHTML = motors.map((mt) => (
+    `<div class="diag-motor-card">
+      <div class="diag-motor-head"><span>${mt.id} · ${mt.role}</span><span class="badge-xs ok">在线</span></div>
+      <div class="diag-motor-meta">${mt.uart} · ${mt.microsteps} 细分</div>
+      <div class="diag-motor-meta">${mt.mode}</div>
+    </div>`
+  )).join('');
+
+  $('demoShapesGrid').innerHTML = cfg.machine.demoShapes.map((s) => (
+    `<button class="shape-btn" data-shape-id="${s.id}" title="${escapeHtml(s.desc)}">${s.id + 1}. ${escapeHtml(s.name)}</button>`
+  )).join('');
+}
+
+/* ==================== 围栏数值同步 ==================== */
+
+function syncRegionSpinners(poly) {
+  if (!poly || poly.length < 3) return;
+  const xs = poly.map((p) => p[0]);
+  const ys = poly.map((p) => p[1]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  $('inpRegX0').value = x0.toFixed(1);
+  $('inpRegX1').value = x1.toFixed(1);
+  $('inpRegY0').value = y0.toFixed(1);
+  $('inpRegY1').value = y1.toFixed(1);
+  $('lblRegSummary').textContent = `当前围栏：X[${x0.toFixed(1)}..${x1.toFixed(1)}] × Y[${y0.toFixed(1)}..${y1.toFixed(1)}] mm（${(x1 - x0).toFixed(1)}×${(y1 - y0).toFixed(1)} mm）`;
+}
+
+function getRegionPointsFromSpinners() {
+  const x0 = Math.min(Number($('inpRegX0').value) || 0, Number($('inpRegX1').value) || 280);
+  const x1 = Math.max(Number($('inpRegX0').value) || 0, Number($('inpRegX1').value) || 280);
+  const y0 = Math.min(Number($('inpRegY0').value) || 0, Number($('inpRegY1').value) || 180);
+  const y1 = Math.max(Number($('inpRegY0').value) || 0, Number($('inpRegY1').value) || 180);
+  return [[x0, y0], [Math.max(x0 + 5, x1), y0], [Math.max(x0 + 5, x1), Math.max(y0 + 5, y1)], [x0, Math.max(y0 + 5, y1)]];
+}
+
+function setFenceEditMode(enabled) {
+  canvas.setFenceEditMode(enabled);
+  $('btnQuickFenceEdit').classList.toggle('active', enabled);
+  $('btnFenceEditPanel').classList.toggle('active', enabled);
+  $('btnFenceEditPanel').textContent = enabled ? '退出围栏拖拽编辑' : '在画布上拖拽调节围栏';
+  if (enabled) {
+    switchViewport('canvas');
+    setStatusMsg('已进入打印板围栏编辑模式：直接拖动绿色角点，完成后点击「保存打印板范围到设备」');
+  }
+}
+
+/* ==================== 视口切换 & 摄像头流 ==================== */
+
+function switchViewport(view) {
+  appState.activeView = view;
+  const isCanvas = view === 'canvas';
+  $('btnViewCanvas').classList.toggle('active', isCanvas);
+  $('btnViewCamera').classList.toggle('active', !isCanvas);
+  $('paneViewCanvas').classList.toggle('active', isCanvas);
+  $('paneViewCamera').classList.toggle('active', !isCanvas);
+  $('viewportTitle').textContent = isCanvas ? '2D 排版工作台' : '实时摄像头监控';
+  document.querySelectorAll('[data-canvas-only="1"]').forEach((el) => el.classList.toggle('hidden', !isCanvas));
+  if (isCanvas) requestAnimationFrame(() => canvas.resize());
+}
+
+function reloadCameraStream() {
+  const img = $('cameraStreamImg');
+  const ph = $('cameraPlaceholder');
+  const rt = api.getRuntimeConfig();
+  if (!appState.streamOn || rt.transportMode === 'mock' || (window.location.protocol === 'file:' && !rt.apiBaseUrl)) {
+    img.classList.add('hidden');
+    ph.classList.remove('hidden');
+    $('cameraStatusText').textContent = appState.streamOn ? '仿真模式下无实机视频流' : '等待摄像头视频流接入';
+    $('cameraStatusLine').textContent = appState.streamOn ? '当前处于仿真模式，配置 RDK 地址后可接入真实 MJPEG 流' : '摄像头流未启动 · 已保留 /api/v1/camera/stream 接入位';
+    return;
+  }
+  const baseUrl = rt.cameraStreamUrl.startsWith('http') ? rt.cameraStreamUrl : api.resolveUrl(rt.cameraStreamUrl);
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  const tokenParam = rt.authToken ? `&token=${encodeURIComponent(rt.authToken)}` : '';
+  const fullUrl = `${baseUrl}${sep}mode=${appState.camMode}${tokenParam}&_t=${Date.now()}`;
+  img.onload = () => { ph.classList.add('hidden'); img.classList.remove('hidden'); $('cameraStatusLine').textContent = `实况流已连接 (${appState.camMode === 'hd' ? '高清 2fps' : '流畅 10fps'})`; };
+  img.onerror = () => { img.classList.add('hidden'); ph.classList.remove('hidden'); $('cameraStatusText').textContent = '无法连接摄像头流'; $('cameraStatusLine').textContent = `连接失败：${baseUrl}`; };
+  img.src = fullUrl;
+}
+
+/* ==================== 导入本地文件（位图 / SVG / G-code） ==================== */
+
+function handleImportRasterFiles(files) {
+  const { preset } = getCurrentMaterialPreset();
+  Array.from(files).forEach((file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        canvas.addRasterImage(img, file.name, 65, preset);
+        setStatusMsg(`已导入位图：${file.name}（${img.naturalWidth}×${img.naturalHeight} px）`);
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function handleImportSvgFiles(files) {
+  const { preset } = getCurrentMaterialPreset();
+  Array.from(files).forEach((file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const doc = new DOMParser().parseFromString(String(reader.result), 'image/svg+xml');
+      const paths = [];
+      doc.querySelectorAll('rect').forEach((el) => {
+        const x = Number(el.getAttribute('x') || 0), y = Number(el.getAttribute('y') || 0);
+        const w = Number(el.getAttribute('width') || 40), h = Number(el.getAttribute('height') || 40);
+        paths.push({ closed: true, points: [[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]] });
+      });
+      doc.querySelectorAll('circle').forEach((el) => {
+        const cx = Number(el.getAttribute('cx') || 20), cy = Number(el.getAttribute('cy') || 20), r = Number(el.getAttribute('r') || 15);
+        const pts = [];
+        for (let i = 0; i <= 36; i++) { const a = (i / 36) * Math.PI * 2; pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); }
+        paths.push({ closed: true, points: pts });
+      });
+      doc.querySelectorAll('polyline, polygon').forEach((el) => {
+        const nums = String(el.getAttribute('points') || '').trim().split(/[\s,]+/).map(Number).filter((n) => !Number.isNaN(n));
+        const pts = [];
+        for (let i = 0; i + 1 < nums.length; i += 2) pts.push([nums[i], nums[i + 1]]);
+        if (pts.length >= 2) {
+          const closed = el.tagName.toLowerCase() === 'polygon';
+          if (closed) pts.push(pts[0]);
+          paths.push({ closed, points: pts });
+        }
+      });
+      if (!paths.length) {
+        paths.push(...buildShapeLocalPaths('rect', 50, 40));
+      }
+      const allPts = paths.flatMap((p) => p.points);
+      const minX = Math.min(...allPts.map((p) => p[0])), maxX = Math.max(...allPts.map((p) => p[0]));
+      const minY = Math.min(...allPts.map((p) => p[1])), maxY = Math.max(...allPts.map((p) => p[1]));
+      const rw = Math.max(1, maxX - minX), rh = Math.max(1, maxY - minY);
+      const scale = Math.min(80 / rw, 60 / rh, 1);
+      const normPaths = paths.map((p) => ({ closed: p.closed, points: p.points.map(([x, y]) => [(x - minX) * scale, (y - minY) * scale]) }));
+      canvas.addVectorObject({ name: file.name, shapeKind: 'svg', w: rw * scale, h: rh * scale, paths: normPaths, matDefaults: preset });
+      setStatusMsg(`已导入 SVG 矢量：${file.name}（${normPaths.length} 条路径）`);
+    };
+    reader.readAsText(file);
+  });
+}
+
+function handleImportGcodeFile(file) {
+  const { preset } = getCurrentMaterialPreset();
+  const reader = new FileReader();
+  reader.onload = () => {
+    const lines = String(reader.result).split(/\r?\n/);
+    const paths = [];
+    let cur = null, lx = 0, ly = 0;
+    for (const raw of lines) {
+      const l = raw.replace(/;.*$/, '').trim().toUpperCase();
+      if (!l) continue;
+      const mx = l.match(/X(-?\d+(\.\d+)?)/), my = l.match(/Y(-?\d+(\.\d+)?)/);
+      const nx = mx ? Number(mx[1]) : lx, ny = my ? Number(my[1]) : ly;
+      if (l.startsWith('G1')) {
+        if (!cur) { cur = { closed: false, points: [[lx, ly]] }; paths.push(cur); }
+        cur.points.push([nx, ny]);
+      } else if (l.startsWith('G0')) {
+        cur = null;
+      }
+      lx = nx; ly = ny;
+    }
+    if (!paths.length) {
+      showToast('未在 G-code 中解析到有效 G1 切削段', 'warn');
+      return;
+    }
+    const allPts = paths.flatMap((p) => p.points);
+    const minX = Math.min(...allPts.map((p) => p[0])), maxX = Math.max(...allPts.map((p) => p[0]));
+    const minY = Math.min(...allPts.map((p) => p[1])), maxY = Math.max(...allPts.map((p) => p[1]));
+    const w = Math.max(1, maxX - minX), h = Math.max(1, maxY - minY);
+    const normPaths = paths.map((p) => ({ closed: false, points: p.points.map(([x, y]) => [x - minX, y - minY]) }));
+    canvas.addVectorObject({ name: file.name, shapeKind: 'gcode', w, h, paths: normPaths, matDefaults: preset });
+    setStatusMsg(`已导入 G-code：${file.name}（${normPaths.length} 段轨迹）`);
+  };
+  reader.readAsText(file);
+}
+
+/* ==================== 导出工程 / 下发至 RDK ==================== */
+
+function buildProjectPayload() {
+  return {
+    name: `${canvas.objects[0]?.name || 'web_job'}.mtjob`,
+    material: $('selMaterial').value,
+    z_policy: {
+      mode: $('selZMode').value,
+      thickness_mm: Number($('inpThickness').value || 3.0),
+      z_bed_mm: -56.0,
+    },
+    timelapse_enabled: $('chkTimelapse').checked,
+    timelapse_interval_s: Number($('selTimelapseInterval').value || 5),
+    region_polygon: canvas.regionPolygon,
+    summary: {
+      rasterCount: canvas.objects.filter((o) => o.kind === 'raster').length * 160,
+      vectorCount: canvas.objects.filter((o) => o.kind === 'vector').reduce((acc, o) => acc + (o.paths?.length || 1) * 16, 0),
+    },
+    objects: canvas.objects.map((o) => ({
+      id: o.id, kind: o.kind, name: o.name, x: o.x, y: o.y, w: o.w, h: o.h, rotation: o.rotation,
+      groupId: o.groupId, groupName: o.groupName,
+      rasterParams: o.rasterParams, presetParams: o.presetParams,
+      processType: o.processType, power: o.power, minPower: o.minPower, speed: o.speed, passes: o.passes, zStep: o.zStep,
+    })),
+  };
+}
+
+function exportProjectJson() {
+  const payload = buildProjectPayload();
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${payload.name.replace(/\.mtjob$/, '')}_mtlaser.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  setStatusMsg(`已导出本地排版工程：${a.download}`);
+  showToast('已导出本地排版工程 JSON');
+}
+
+async function sendWorkspaceToRdk(autoStart) {
+  if (!canvas.lastValidation.ok) {
+    showToast('存在越界对象，请先调整至绿色安全围栏内', 'error');
+    return;
+  }
+  const payload = buildProjectPayload();
+  try {
+    const res = await api.submitWorkspaceProject(payload, { autoStart });
+    showToast(autoStart ? `已下发并启动打印：${res.name || payload.name}` : `已加入 RDK 打印队列：${res.name || payload.name}`);
+    setStatusMsg(autoStart ? `已下发并自动启动：${res.name || payload.name}` : `已加入队列：${res.name || payload.name}`);
+    await refreshStatusOnce();
+  } catch (err) {
+    showToast(`下发失败：${err.message}`, 'error');
+    setStatusMsg(`下发失败：${err.message}`, 'ERROR');
+  }
+}
+
+/* ==================== 轮询与事件绑定 ==================== */
+
+async function refreshStatusOnce() {
+  try {
+    const st = await api.getDeviceStatus();
+    renderStatus(st);
+  } catch {
+    renderConnectionBadge(appState.status);
+  }
+}
+
+function restartPolling() {
+  if (appState.pollTimer) clearInterval(appState.pollTimer);
+  const ms = Math.max(250, api.getRuntimeConfig().pollIntervalMs || 800);
+  appState.pollTimer = setInterval(refreshStatusOnce, ms);
+}
+
+function bindEvents() {
+  // 点击空白关闭所有下拉菜单
+  document.addEventListener('click', (ev) => {
+    if (!ev.target.closest('#presetMenuWrap')) $('presetDropdown').classList.add('hidden');
+    if (!ev.target.closest('#quickShapeWrap')) $('quickShapeDropdown').classList.add('hidden');
+  });
+
+  // 顶栏按钮
+  $('btnHomeRefresh').addEventListener('click', async () => {
+    await refreshStatusOnce();
+    showToast('设备实时状态已刷新');
+  });
+
+  $('btnImportRaster').addEventListener('click', () => $('inpImportRaster').click());
+  $('inpImportRaster').addEventListener('change', (ev) => { handleImportRasterFiles(ev.target.files); ev.target.value = ''; });
+  $('inpImportSvg').addEventListener('change', (ev) => { handleImportSvgFiles(ev.target.files); ev.target.value = ''; });
+  $('inpImportGcode').addEventListener('change', (ev) => { if (ev.target.files?.[0]) handleImportGcodeFile(ev.target.files[0]); ev.target.value = ''; });
+
+  $('btnPresetMenu').addEventListener('click', (ev) => { ev.stopPropagation(); $('presetDropdown').classList.toggle('hidden'); });
+  $('actImportSvg').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportSvg').click(); });
+  $('actImportGcode').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportGcode').click(); });
+  $('actLoadTestGrid').addEventListener('click', () => {
+    $('presetDropdown').classList.add('hidden');
+    canvas.addTestGrid(getCurrentMaterialPreset().preset);
+    setStatusMsg('已加载 40W 功率-速度测试网格');
+  });
+  $('actLoadBidirCalib').addEventListener('click', () => {
+    $('presetDropdown').classList.add('hidden');
+    canvas.addPresetCalibration('x');
+    setStatusMsg('已加载双向游标对齐标尺 (RLAG 校准)');
+  });
+
+  $('btnGlobalEstop').addEventListener('click', async () => {
+    await api.jog('estop');
+    showToast('已触发全局急停 (ESTOP) 并关闭激光！', 'error');
+    setStatusMsg('已触发全局急停 E-STOP！', 'ERROR');
+    await refreshStatusOnce();
+  });
+  $('btnOpenApiConfig').addEventListener('click', openApiConfigModal);
+  $('btnConfigCameraQuick').addEventListener('click', openApiConfigModal);
+  $('btnOpenDeviceInfo').addEventListener('click', openDeviceInfoModal);
+
+  // 视口头部控件
+  $('btnViewCanvas').addEventListener('click', () => switchViewport('canvas'));
+  $('btnViewCamera').addEventListener('click', () => switchViewport('camera'));
+  $('btnSwitchToCanvasQuick').addEventListener('click', () => switchViewport('canvas'));
+  $('btnToggleHud').addEventListener('click', (ev) => {
+    const active = ev.currentTarget.classList.toggle('active');
+    $('viewportHud').classList.toggle('hidden', !active);
+  });
+  $('btnQuickFenceEdit').addEventListener('click', () => setFenceEditMode(!canvas.fenceEditMode));
+  $('btnZoomOut').addEventListener('click', () => canvas.zoomBy(1 / 1.25));
+  $('btnZoomIn').addEventListener('click', () => canvas.zoomBy(1.25));
+  $('btnFitBed').addEventListener('click', () => canvas.fitBed());
+  $('btnFullscreenViewport').addEventListener('click', () => {
+    const el = document.querySelector('.card-viewport');
+    if (document.fullscreenElement) document.exitFullscreen();
+    else el.requestFullscreen?.();
+  });
+
+  // 变换栏联动
+  $('inpObjX').addEventListener('change', () => !appState.syncingInputs && canvas.setSelectedGeometry({ x: Number($('inpObjX').value) }));
+  $('inpObjY').addEventListener('change', () => !appState.syncingInputs && canvas.setSelectedGeometry({ y: Number($('inpObjY').value) }));
+  $('inpObjW').addEventListener('change', () => !appState.syncingInputs && canvas.setSelectedGeometry({ w: Number($('inpObjW').value) }));
+  $('inpObjH').addEventListener('change', () => !appState.syncingInputs && canvas.setSelectedGeometry({ h: Number($('inpObjH').value) }));
+  $('chkLockAspect').addEventListener('change', (ev) => { canvas.lockAspect = ev.target.checked; });
+  $('inpObjScale').addEventListener('change', () => !appState.syncingInputs && canvas.setSelectedGeometry({ scale: Number($('inpObjScale').value) }));
+  $('inpObjRot').addEventListener('change', () => !appState.syncingInputs && canvas.setSelectedGeometry({ rotation: Number($('inpObjRot').value) }));
+
+  // 绘图工具条
+  $('drawToolBar').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.draw-btn[data-tool]');
+    if (!btn) return;
+    canvas.setToolMode(btn.dataset.tool);
+  });
+  $('btnUndo').addEventListener('click', () => canvas.undo());
+  $('btnRedo').addEventListener('click', () => canvas.redo());
+  $('btnQuickShape').addEventListener('click', (ev) => { ev.stopPropagation(); $('quickShapeDropdown').classList.toggle('hidden'); });
+  $('quickShapeDropdown').addEventListener('click', (ev) => {
+    const item = ev.target.closest('[data-insert-shape]');
+    if (!item) return;
+    $('quickShapeDropdown').classList.add('hidden');
+    const kind = item.dataset.insertShape;
+    const w = Number(item.dataset.w), h = Number(item.dataset.h);
+    canvas.addVectorObject({
+      name: item.textContent.split(' ')[0],
+      shapeKind: kind, w, h,
+      cornerRadius: kind === 'round_rect' ? canvas.drawCornerRadius : 0,
+      matDefaults: getCurrentMaterialPreset().preset,
+    });
+  });
+
+  // 图像快捷操作 & 绘图上下文
+  $('btnCropMode').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'raster') { showToast('请先选中一张位图对象', 'warn'); return; }
+    canvas.cropMode = !canvas.cropMode;
+    $('btnCropMode').classList.toggle('active', canvas.cropMode);
+    canvas.render();
+  });
+  $('btnResetCrop').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'raster') return;
+    sel.cropBox = [0, 0, 1, 1];
+    canvas.notifyChanged();
+  });
+  $('btnVectorize').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'raster') return;
+    canvas.addVectorObject({
+      name: `${sel.name.replace(/\.[^.]+$/, '')}_轮廓线雕`,
+      shapeKind: 'rect', x: sel.x, y: sel.y, w: sel.w, h: sel.h,
+      processType: 'vector_engrave',
+      matDefaults: getCurrentMaterialPreset().preset,
+    });
+    showToast('已生成对齐矢量线雕轮廓层');
+  });
+  $('btnCrossHatch').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'raster') return;
+    const paths = [];
+    for (let d = 4; d < sel.w + sel.h; d += 4.5) {
+      const x0 = Math.max(0, d - sel.h), y0 = Math.min(sel.h, d);
+      const x1 = Math.min(sel.w, d), y1 = Math.max(0, d - sel.w);
+      paths.push({ closed: false, points: [[x0, y0], [x1, y1]] });
+    }
+    canvas.addVectorObject({
+      name: `${sel.name.replace(/\.[^.]+$/, '')}_45°排线`,
+      shapeKind: 'custom', x: sel.x, y: sel.y, w: sel.w, h: sel.h, paths,
+      processType: 'vector_engrave',
+      matDefaults: getCurrentMaterialPreset().preset,
+    });
+    showToast('已生成 45° 单电机艺术排线层');
+  });
+  $('btnHybridComic').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'raster') return;
+    const outline = canvas.addVectorObject({
+      name: `${sel.name.replace(/\.[^.]+$/, '')}_主墨线层`,
+      shapeKind: 'rect', x: sel.x, y: sel.y, w: sel.w, h: sel.h,
+      processType: 'vector_engrave',
+      matDefaults: getCurrentMaterialPreset().preset,
+    });
+    canvas.groupObjects([sel.id, outline.id], sel.name.replace(/\.[^.]+$/, ''));
+    showToast('已生成阴影底图 + 主墨线自动组合');
+  });
+
+  $('selDrawProc').addEventListener('change', (ev) => { canvas.drawProc = ev.target.value; });
+  $('inpFhSmooth').addEventListener('change', (ev) => { canvas.freehandSmooth = Number(ev.target.value); });
+  $('inpFhClose').addEventListener('change', (ev) => { canvas.freehandAutoClose = Number(ev.target.value); });
+  $('inpDrawRadius').addEventListener('change', (ev) => { canvas.drawCornerRadius = Number(ev.target.value); });
+  $('inpDrawSides').addEventListener('change', (ev) => { canvas.drawPolySides = Number(ev.target.value); });
+  $('btnPolyFinishOpen').addEventListener('click', () => canvas.finishPolyline(false));
+  $('btnPolyFinishClose').addEventListener('click', () => canvas.finishPolyline(true));
+  $('btnPolyCancel').addEventListener('click', () => canvas.cancelDraft());
+
+  // 键盘快捷键（Esc 回选择、Ctrl+Z 撤销、Ctrl+Y 重做、Delete 删除）
+  window.addEventListener('keydown', (ev) => {
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    if (ev.key === 'Escape') { canvas.cancelDraft(); canvas.setToolMode('select'); }
+    else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') { ev.preventDefault(); canvas.undo(); }
+    else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'y') { ev.preventDefault(); canvas.redo(); }
+    else if (ev.key === 'Delete') { canvas.removeSelected(); }
+  });
+
+  // 摄像头视图控制
+  $('btnToggleStream').addEventListener('click', () => {
+    appState.streamOn = !appState.streamOn;
+    $('btnToggleStream').textContent = appState.streamOn ? '停止实况流' : '开启实况流';
+    reloadCameraStream();
+  });
+  $('btnCamLive').addEventListener('click', () => {
+    appState.camMode = 'live';
+    $('btnCamLive').classList.add('active'); $('btnCamHd').classList.remove('active');
+    if (appState.streamOn) reloadCameraStream();
+  });
+  $('btnCamHd').addEventListener('click', () => {
+    appState.camMode = 'hd';
+    $('btnCamHd').classList.add('active'); $('btnCamLive').classList.remove('active');
+    if (appState.streamOn) reloadCameraStream();
+  });
+  $('btnReloadCamera').addEventListener('click', () => { appState.streamOn = true; $('btnToggleStream').textContent = '停止实况流'; reloadCameraStream(); });
+  $('btnCaptureUnderlay').addEventListener('click', () => {
+    const img = $('cameraStreamImg');
+    if (!img.classList.contains('hidden') && img.naturalWidth > 0) {
+      canvas.setUnderlayImage(img);
+      switchViewport('canvas');
+      showToast('已将当前实况画面铺设为画布底图');
+    } else {
+      showToast('请先开启并连接实况摄像头流再抓拍底图', 'warn');
+    }
+  });
+  $('btnCamAim').addEventListener('click', async () => {
+    const want = !appState.status?.settings?.laserWeakLight;
+    await api.jog('laser', { permille: want ? 50 : 0 });
+    await refreshStatusOnce();
+  });
+
+  // 左下任务控制
+  $('btnJobPause').addEventListener('click', async () => { await api.jobAction(appState.status?.job?.jobId || 'active', 'pause'); await refreshStatusOnce(); });
+  $('btnJobResume').addEventListener('click', async () => { await api.jobAction(appState.status?.job?.jobId || 'active', 'resume'); await refreshStatusOnce(); });
+  $('btnJobStop').addEventListener('click', async () => { await api.jobAction(appState.status?.job?.jobId || 'active', 'abort'); await refreshStatusOnce(); });
+
+  // 右上快捷设置卡片
+  $('btnQuickHomeAll').addEventListener('click', async () => { await api.jog('home_all'); showToast('已启动 XYZ 一键回零'); await refreshStatusOnce(); });
+  $('btnQuickUnlock').addEventListener('click', async () => { await api.jog('unlock'); showToast('已发送解除急停指令'); await refreshStatusOnce(); });
+  $('chkWeakLight').addEventListener('change', async (ev) => {
+    await api.jog('laser', { permille: ev.target.checked ? 50 : 0 });
+    showToast(ev.target.checked ? '5% 安全弱光定位已开启' : '弱光定位已关闭');
+    await refreshStatusOnce();
+  });
+  $('chkFan').addEventListener('change', async (ev) => {
+    await api.jog('fan', { enabled: ev.target.checked });
+    showToast(ev.target.checked ? '排烟风扇已开启' : '排烟风扇已关闭');
+    await refreshStatusOnce();
+  });
+
+  // 右下多标签切换
+  $('mainTabNav').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.tab-btn');
+    if (!btn) return;
+    appState.activeTab = btn.dataset.tab;
+    document.querySelectorAll('#mainTabNav .tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `pane-${btn.dataset.tab}`));
+  });
+
+  // Tab 1 全局参数
+  $('selMaterial').addEventListener('change', () => onMaterialChanged(true));
+  $('btnApplyMatAll').addEventListener('click', () => {
+    const { preset } = getCurrentMaterialPreset();
+    for (const o of canvas.objects) {
+      if (o.kind === 'vector') {
+        const d = preset[o.processType] || preset.vector_engrave;
+        o.power = d.power; o.speed = d.speed; o.minPower = d.minPower; o.passes = d.passes; o.zStep = d.zStep; o.customLocked = false;
+      } else if (o.kind === 'raster') {
+        o.rasterParams.power = preset.raster_engrave.power;
+        o.rasterParams.speed = preset.raster_engrave.speed;
+        o.rasterParams.customLocked = false;
+      }
+    }
+    syncSelectedInspector();
+    showToast('已将全部对象参数重置为当前料板建议值');
+  });
+  $('selZMode').addEventListener('change', refreshZFocusPreview);
+  $('inpThickness').addEventListener('change', async () => {
+    refreshZFocusPreview();
+    await api.calibrationHeight('set_thickness', { thickness_mm: Number($('inpThickness').value || 3.0) });
+  });
+
+  // 对象组合树交互
+  $('objectTree').addEventListener('click', (ev) => {
+    const chk = ev.target.closest('input[data-chk-obj]');
+    if (chk) {
+      const id = chk.dataset.chkObj;
+      if (chk.checked) appState.checkedObjectIds.add(id); else appState.checkedObjectIds.delete(id);
+      updateObjActionButtons();
+      return;
+    }
+    const gNode = ev.target.closest('[data-select-group]');
+    if (gNode) { canvas.selectGroup(gNode.dataset.selectGroup); return; }
+    const oNode = ev.target.closest('[data-select-obj]');
+    if (oNode) { canvas.selectObject(oNode.dataset.selectObj); }
+  });
+
+  $('btnObjGroup').addEventListener('click', () => {
+    const ids = appState.checkedObjectIds.size >= 2
+      ? Array.from(appState.checkedObjectIds)
+      : canvas.objects.filter((o) => !o.groupId).map((o) => o.id);
+    if (ids.length < 2) { showToast('请勾选至少 2 个对象进行组合', 'warn'); return; }
+    canvas.groupObjects(ids);
+    appState.checkedObjectIds.clear();
+    showToast(`已组合 ${ids.length} 个对象，拖动缩放同步对齐`);
+  });
+  $('btnObjUngroup').addEventListener('click', () => { if (canvas.ungroupActive()) showToast('已解散当前组合'); });
+  $('btnObjDup').addEventListener('click', () => canvas.duplicateSelected());
+  $('btnObjDel').addEventListener('click', () => canvas.removeSelected());
+  $('btnObjUp').addEventListener('click', () => canvas.moveSelectedOrder(-1));
+  $('btnObjDown').addEventListener('click', () => canvas.moveSelectedOrder(1));
+  $('btnObjClear').addEventListener('click', () => canvas.clearAll());
+
+  // 组合页交互
+  $('btnGroupRename').addEventListener('click', () => {
+    if (canvas.selectedGroupId) canvas.renameGroup(canvas.selectedGroupId, $('inpGroupName').value);
+  });
+  $('btnGroupUngroupInline').addEventListener('click', () => canvas.ungroupActive());
+  $('groupMembersList').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-focus-member]');
+    if (btn) canvas.selectObject(btn.dataset.focusMember);
+  });
+  $('btnGroupResetMat').addEventListener('click', () => {
+    if (!canvas.selectedGroupId) return;
+    const { preset } = getCurrentMaterialPreset();
+    for (const o of canvas.getGroupMembers(canvas.selectedGroupId)) {
+      if (o.kind === 'vector') {
+        const d = preset[o.processType] || preset.vector_engrave;
+        o.power = d.power; o.speed = d.speed; o.passes = d.passes; o.customLocked = false;
+      } else if (o.kind === 'raster') {
+        o.rasterParams.power = preset.raster_engrave.power; o.rasterParams.speed = preset.raster_engrave.speed;
+      }
+    }
+    syncSelectedInspector();
+    showToast('已整组套用当前料板推荐参数');
+  });
+  $('btnRasBackGroup').addEventListener('click', () => { const s = canvas.selectedObject(); if (s?.groupId) canvas.selectGroup(s.groupId); });
+  $('btnVecBackGroup').addEventListener('click', () => { const s = canvas.selectedObject(); if (s?.groupId) canvas.selectGroup(s.groupId); });
+
+  // 位图对象参数绑定
+  const bindRasterParam = (id, fn) => $(id).addEventListener('change', () => {
+    if (appState.syncingInputs) return;
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'raster') return;
+    fn(sel, sel.rasterParams);
+    syncSelectedInspector();
+    canvas.render();
+  });
+  bindRasterParam('inpRasPower', (_, rp) => { rp.power = Math.max(0, Math.min(1000, Number($('inpRasPower').value) || 0)); rp.customLocked = true; });
+  bindRasterParam('inpRasSpeed', (_, rp) => { rp.speed = Math.max(5, Math.min(100, Number($('inpRasSpeed').value) || 30)); rp.customLocked = true; });
+  bindRasterParam('selRasMode', (_, rp) => { rp.mode = $('selRasMode').value; });
+  bindRasterParam('inpRasGamma', (_, rp) => { rp.gamma = Number($('inpRasGamma').value) || 1.0; });
+  bindRasterParam('inpRasDotGain', (_, rp) => { rp.dotGain = Number($('inpRasDotGain').value) || 0; });
+  bindRasterParam('inpRasSharpen', (_, rp) => { rp.sharpen = Number($('inpRasSharpen').value) || 0; });
+  bindRasterParam('chkPreserveNativeRes', (_, rp) => { rp.preserveNativeRes = $('chkPreserveNativeRes').checked; });
+  bindRasterParam('chkIslandMode', (_, rp) => { rp.islandMode = $('chkIslandMode').checked; });
+  bindRasterParam('inpLineInterval', (_, rp) => { rp.lineInterval = Number($('inpLineInterval').value) || 0.15; });
+  bindRasterParam('inpOverscan', (_, rp) => { rp.overscan = Number($('inpOverscan').value) || 6.0; });
+  bindRasterParam('inpBacklash', (_, rp) => { rp.backlash = Number($('inpBacklash').value) || 0.0; });
+  bindRasterParam('selScanAxis', (_, rp) => { rp.scanAxis = $('selScanAxis').value; });
+  bindRasterParam('selScanDir', (_, rp) => { rp.bidirectional = $('selScanDir').value === 'bi'; });
+  ['inpCropL', 'inpCropT', 'inpCropR', 'inpCropB'].forEach((id) => bindRasterParam(id, (sel) => {
+    const l = Math.min(90, Math.max(0, Number($('inpCropL').value) || 0)) / 100;
+    const t = Math.min(90, Math.max(0, Number($('inpCropT').value) || 0)) / 100;
+    const r = Math.min(100, Math.max(l * 100 + 5, Number($('inpCropR').value) || 100)) / 100;
+    const b = Math.min(100, Math.max(t * 100 + 5, Number($('inpCropB').value) || 100)) / 100;
+    sel.cropBox = [l, t, r, b];
+  }));
+  $('btnRasResetMat').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'raster') return;
+    const d = getCurrentMaterialPreset().preset.raster_engrave;
+    sel.rasterParams.power = d.power; sel.rasterParams.speed = d.speed; sel.rasterParams.customLocked = false;
+    syncSelectedInspector();
+  });
+
+  // 矢量对象参数绑定
+  $('vecProcBtns').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.proc-btn');
+    const sel = canvas.selectedObject();
+    if (!btn || !sel || sel.kind !== 'vector') return;
+    sel.processType = btn.dataset.proc;
+    if (!sel.customLocked) {
+      const d = getCurrentMaterialPreset().preset[sel.processType];
+      if (d) { sel.power = d.power; sel.speed = d.speed; sel.minPower = d.minPower; sel.passes = d.passes; sel.zStep = d.zStep; }
+    }
+    syncSelectedInspector();
+    canvas.render();
+  });
+  const bindVecParam = (id, fn) => $(id).addEventListener('change', () => {
+    if (appState.syncingInputs) return;
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'vector') return;
+    fn(sel);
+    syncSelectedInspector();
+    canvas.render();
+  });
+  bindVecParam('inpVecPower', (o) => { o.power = Math.max(0, Math.min(1000, Number($('inpVecPower').value) || 0)); o.customLocked = true; });
+  bindVecParam('inpVecMinPower', (o) => { o.minPower = Math.max(0, Math.min(1000, Number($('inpVecMinPower').value) || 0)); o.customLocked = true; });
+  bindVecParam('inpVecSpeed', (o) => { o.speed = Math.max(0.5, Math.min(100, Number($('inpVecSpeed').value) || 30)); o.customLocked = true; });
+  bindVecParam('inpVecPasses', (o) => { o.passes = Math.max(1, Math.min(50, Math.round(Number($('inpVecPasses').value) || 1))); o.customLocked = true; });
+  bindVecParam('inpVecZStep', (o) => { o.zStep = Math.max(0, Math.min(10, Number($('inpVecZStep').value) || 0)); o.customLocked = true; });
+  bindVecParam('chkVecCustomLock', (o) => { o.customLocked = $('chkVecCustomLock').checked; });
+  bindVecParam('inpVecRadius', (o) => {
+    o.cornerRadius = Math.max(0, Math.min(50, Number($('inpVecRadius').value) || 0));
+    if (['rect', 'round_rect'].includes(o.shapeKind)) {
+      o.shapeKind = o.cornerRadius > 0 ? 'round_rect' : 'rect';
+      o.paths = buildShapeLocalPaths(o.shapeKind, o.w, o.h, { cornerRadius: o.cornerRadius });
+    }
+  });
+  $('btnVecResetMat').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'vector') return;
+    const d = getCurrentMaterialPreset().preset[sel.processType] || getCurrentMaterialPreset().preset.vector_engrave;
+    sel.power = d.power; sel.speed = d.speed; sel.minPower = d.minPower; sel.passes = d.passes; sel.zStep = d.zStep; sel.customLocked = false;
+    syncSelectedInspector();
+  });
+  $('btnVecClose').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'vector' || !sel.paths) return;
+    sel.paths.forEach((p) => { if (!p.closed && p.points.length >= 3) { p.points.push(p.points[0]); p.closed = true; } });
+    canvas.render();
+  });
+  $('btnVecOpen').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'vector' || !sel.paths) return;
+    sel.paths.forEach((p) => { if (p.closed && p.points.length > 2) { p.points.pop(); p.closed = false; } });
+    canvas.render();
+  });
+  $('btnVecSplit').addEventListener('click', () => {
+    const sel = canvas.selectedObject();
+    if (!sel || sel.kind !== 'vector' || !sel.paths || sel.paths.length < 2) { showToast('当前对象仅包含单条笔画', 'warn'); return; }
+    const { preset } = getCurrentMaterialPreset();
+    const parts = sel.paths;
+    canvas.removeSelected();
+    parts.forEach((p, idx) => {
+      canvas.addVectorObject({ name: `${sel.name}_${idx + 1}`, x: sel.x, y: sel.y, w: sel.w, h: sel.h, paths: [p], processType: sel.processType, matDefaults: preset });
+    });
+  });
+
+  // 标尺对象参数绑定
+  ['inpPresetPower', 'inpPresetSpeed', 'inpPresetOverscan', 'selPresetAxis'].forEach((id) => {
+    $(id).addEventListener('change', () => {
+      const sel = canvas.selectedObject();
+      if (!sel || sel.kind !== 'preset') return;
+      sel.presetParams.power = Number($('inpPresetPower').value) || 300;
+      sel.presetParams.speed = Number($('inpPresetSpeed').value) || 40;
+      sel.presetParams.overscan = Number($('inpPresetOverscan').value) || 6;
+      sel.presetParams.scanAxis = $('selPresetAxis').value;
+      sel.name = `双向对齐标尺_${sel.presetParams.scanAxis.toUpperCase()}`;
+      syncSelectedInspector();
+      canvas.render();
+    });
+  });
+
+  // 底部常驻导出与下发
+  $('chkTimelapse').addEventListener('change', (ev) => { $('selTimelapseInterval').disabled = !ev.target.checked; });
+  $('btnExportProject').addEventListener('click', exportProjectJson);
+  $('btnSendQueueOnly').addEventListener('click', () => sendWorkspaceToRdk(false));
+  $('btnSendAutoPrint').addEventListener('click', () => sendWorkspaceToRdk(true));
+
+  // Tab 2：XYZ 与围栏
+  $('btnJogModeStep').addEventListener('click', () => {
+    appState.jogMode = 'step';
+    $('btnJogModeStep').classList.add('active'); $('btnJogModeHold').classList.remove('active');
+  });
+  $('btnJogModeHold').addEventListener('click', () => {
+    appState.jogMode = 'hold';
+    $('btnJogModeHold').classList.add('active'); $('btnJogModeStep').classList.remove('active');
+  });
+  $('stepPills').addEventListener('click', (ev) => {
+    const p = ev.target.closest('.step-pill');
+    if (!p) return;
+    appState.stepMm = Number(p.dataset.step);
+    document.querySelectorAll('#stepPills .step-pill').forEach((x) => x.classList.toggle('active', x === p));
+  });
+  $('inpManualRpm').addEventListener('change', (ev) => { appState.manualRpm = Number(ev.target.value) || 45; });
+  $('btnPadStop').addEventListener('click', async () => { await api.jog('stop'); showToast('已发送平稳停止'); await refreshStatusOnce(); });
+
+  document.querySelectorAll('#xyJogGrid .jog-btn[data-dir]').forEach((btn) => {
+    const dx = Number(btn.dataset.dx), dy = Number(btn.dataset.dy);
+    btn.addEventListener('click', async () => {
+      await api.jog('step', { dx: dx * appState.stepMm, dy: dy * appState.stepMm, rpm: appState.manualRpm });
+      await refreshStatusOnce();
+    });
+  });
+  $('btnZUp').addEventListener('click', async () => { await api.jog('z_step', { dz_mm: Math.min(appState.stepMm, 10), rpm: 35 }); await refreshStatusOnce(); });
+  $('btnZDown').addEventListener('click', async () => { await api.jog('z_step', { dz_mm: -Math.min(appState.stepMm, 10), rpm: 35 }); await refreshStatusOnce(); });
+  $('btnSendGotoXy').addEventListener('click', async () => {
+    await api.jog('goto', { x: Number($('inpGotoX').value), y: Number($('inpGotoY').value), rpm: appState.manualRpm });
+    await refreshStatusOnce();
+  });
+  $('btnSendGotoZ').addEventListener('click', async () => {
+    await api.jog('z_goto', { z_mm: Number($('inpGotoZ').value), rpm: 35 });
+    await refreshStatusOnce();
+  });
+
+  document.querySelectorAll('[data-jog-action]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const act = b.dataset.jogAction;
+      await api.jog(act, act === 'home_xy' ? { axes: 'XY' } : {});
+      showToast(`已发送指令：${b.textContent}`);
+      await refreshStatusOnce();
+    });
+  });
+  $('btnXyzFan').addEventListener('click', async () => {
+    await api.jog('fan', { enabled: !appState.status?.settings?.fanOn });
+    await refreshStatusOnce();
+  });
+  $('btnXyzAim').addEventListener('click', async () => {
+    await api.jog('laser', { permille: appState.status?.settings?.laserWeakLight ? 0 : 50 });
+    await refreshStatusOnce();
+  });
+
+  // 摄像头/XYZ 共用标定快捷键
+  document.querySelectorAll('[data-cal-height]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api.calibrationHeight(b.dataset.calHeight);
+      showToast(b.dataset.calHeight === 'set_bed' ? '已重置空台面基准为 -56.0 mm' : '已锁存当前 Z 为焦面');
+      await refreshStatusOnce();
+    });
+  });
+  document.querySelectorAll('[data-cal-region]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api.calibrationRegion(b.dataset.calRegion, { inset_mm: Number($('inpRegInset').value || 0) });
+      showToast(`围栏操作已执行：${b.textContent}`);
+      await refreshStatusOnce();
+    });
+  });
+  document.querySelectorAll('[data-quick-step]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const [dx, dy] = b.dataset.quickStep.split(',').map(Number);
+      await api.jog('step', { dx, dy, rpm: 45 });
+      await refreshStatusOnce();
+    });
+  });
+
+  // 安全围栏面板交互
+  $('btnFenceEditPanel').addEventListener('click', () => setFenceEditMode(!canvas.fenceEditMode));
+  $('btnFenceFullBed').addEventListener('click', () => {
+    const pts = [[0, 0], [280, 0], [280, 180], [0, 180]];
+    syncRegionSpinners(pts);
+    canvas.setRegionPolygon(pts);
+  });
+  ['inpRegX0', 'inpRegX1', 'inpRegY0', 'inpRegY1'].forEach((id) => {
+    $(id).addEventListener('change', () => {
+      const pts = getRegionPointsFromSpinners();
+      canvas.setRegionPolygon(pts);
+      syncRegionSpinners(pts);
+    });
+  });
+  $('btnReadRegion').addEventListener('click', async () => {
+    const poly = await api.readRegionFromDevice();
+    canvas.setRegionPolygon(poly);
+    if (poly) syncRegionSpinners(poly);
+    showToast('已从设备读取安全围栏');
+  });
+  $('btnSaveRegion').addEventListener('click', async () => {
+    const pts = getRegionPointsFromSpinners();
+    await api.saveRegionPolygon(pts, 'rect', Number($('inpRegInset').value || 0));
+    setFenceEditMode(false);
+    showToast('打印板围栏已同步保存至设备');
+    await refreshStatusOnce();
+  });
+  $('btnClearRegion').addEventListener('click', async () => {
+    await api.calibrationRegion('clear_region');
+    setFenceEditMode(false);
+    canvas.setRegionPolygon(null);
+    showToast('已清除安全围栏（恢复 280×180 mm 全幅面）');
+    await refreshStatusOnce();
+  });
+
+  // Tab 3：队列与历史
+  $('queueList').addEventListener('click', (ev) => {
+    const it = ev.target.closest('.queue-item');
+    if (!it) return;
+    appState.selectedQueueId = it.dataset.jobId;
+    document.querySelectorAll('#queueList .queue-item').forEach((x) => x.classList.toggle('selected', x === it));
+  });
+  $('btnTriggerJobUpload').addEventListener('click', () => $('inpJobUpload').click());
+  $('inpJobUpload').addEventListener('change', async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    try {
+      await api.uploadMtjobBinary(file, { autoStart: false, timelapseEnabled: $('chkTimelapse').checked, timelapseIntervalS: Number($('selTimelapseInterval').value || 5) });
+      showToast(`已上传任务至队列：${file.name}`);
+      await refreshStatusOnce();
+    } catch (err) {
+      showToast(`上传失败：${err.message}`, 'error');
+    } finally { ev.target.value = ''; }
+  });
+  $('btnRefreshQueue').addEventListener('click', refreshStatusOnce);
+  $('btnStartSelectedJob').addEventListener('click', async () => {
+    if (!appState.selectedQueueId) return;
+    await api.jobAction(appState.selectedQueueId, 'start');
+    showToast('已启动选中任务');
+    await refreshStatusOnce();
+  });
+  $('btnRequeueJob').addEventListener('click', async () => {
+    if (!appState.selectedQueueId) return;
+    await api.jobAction(appState.selectedQueueId, 'requeue');
+    showToast('已重新加入待打队列');
+    await refreshStatusOnce();
+  });
+  $('btnDownloadTl').addEventListener('click', () => {
+    if (!appState.selectedQueueId) return;
+    const url = api.resolveUrl(`${cfg.endpoints.timelapseMedia}/${encodeURIComponent(appState.selectedQueueId)}`);
+    window.open(url, '_blank');
+  });
+  $('demoShapesGrid').addEventListener('click', async (ev) => {
+    const b = ev.target.closest('.shape-btn');
+    if (!b) return;
+    await api.sendRawCommand(`DEMO=START,${b.dataset.shapeId}`);
+    switchViewport('canvas');
+    showToast(`已启动演示轨迹：${b.textContent}`);
+    await refreshStatusOnce();
+  });
+  $('btnStopDemo').addEventListener('click', async () => { await api.sendRawCommand('DEMO=STOP'); await refreshStatusOnce(); });
+
+  // Tab 4：日志与终端
+  $('btnClearLogs').addEventListener('click', () => { appState.logs = []; $('systemLogList').innerHTML = ''; });
+  const sendConsole = async () => {
+    const raw = $('inpRawCmd').value.trim();
+    if (!raw) return;
+    const res = await api.sendRawCommand(raw);
+    setStatusMsg(`已发送指令：${res?.frame || raw}`);
+    $('inpRawCmd').value = '';
+    await refreshStatusOnce();
+  };
+  $('btnSendRawCmd').addEventListener('click', sendConsole);
+  $('inpRawCmd').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') sendConsole(); });
+
+  // 弹窗操作
+  document.querySelectorAll('[data-close-modal]').forEach((b) => b.addEventListener('click', () => closeModal(b.dataset.closeModal)));
+  document.querySelectorAll('.modal-backdrop').forEach((bg) => bg.addEventListener('click', (ev) => { if (ev.target === bg) closeModal(bg.id); }));
+
+  $('btnPairPin').addEventListener('click', async () => {
+    const base = $('cfgApiBaseUrl').value.trim();
+    const pin = $('cfgPairPin').value.trim();
+    if (!pin) { showToast('请输入 RDK 屏幕上显示的 6 位 PIN 码', 'warn'); return; }
+    api.saveRuntimeConfig({ apiBaseUrl: base, transportMode: 'rdk' });
+    try {
+      const res = await api.pairWithPin(pin);
+      $('cfgAuthToken').value = res.token || '';
+      $('cfgTransportMode').value = 'rdk';
+      showToast('RDK 6 位 PIN 配对成功，Token 已持久化保存');
+      await refreshStatusOnce();
+    } catch (err) {
+      showToast(`配对失败：${err.message}`, 'error');
+    }
+  });
+
+  $('btnSaveApiCfg').addEventListener('click', async () => {
+    api.saveRuntimeConfig({
+      transportMode: $('cfgTransportMode').value,
+      pollIntervalMs: Math.max(250, Number($('cfgPollMs').value) || 800),
+      apiBaseUrl: $('cfgApiBaseUrl').value.trim(),
+      wsUrl: $('cfgWsUrl').value.trim(),
+      cameraStreamUrl: $('cfgCameraUrl').value.trim(),
+      authToken: $('cfgAuthToken').value.trim(),
+    });
+    closeModal('apiConfigModal');
+    reloadCameraStream();
+    restartPolling();
+    await refreshStatusOnce();
+    showToast('接口配置已保存并重新连接');
+  });
+
+  $('btnResetApiCfg').addEventListener('click', () => {
+    $('cfgTransportMode').value = cfg.transportMode;
+    $('cfgPollMs').value = cfg.pollIntervalMs;
+    $('cfgApiBaseUrl').value = cfg.apiBaseUrl;
+    $('cfgWsUrl').value = cfg.wsUrl;
+    $('cfgCameraUrl').value = cfg.cameraStreamUrl;
+    $('cfgAuthToken').value = '';
+  });
+
+  $('btnCopyDeviceJson').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(appState.status || {}, null, 2));
+      showToast('已复制设备状态 JSON 到剪贴板');
+    } catch { showToast('复制失败，请检查剪贴板权限', 'warn'); }
+  });
+}
+
+/* ==================== 启动初始化 ==================== */
+
+async function bootstrap() {
+  initMaterialSelector();
+  renderMotorsAndDemo();
+
+  canvas = new WorkspaceCanvas2D($('bedCanvas'), cfg.machine, {
+    getMatDefaults: () => getCurrentMaterialPreset().preset,
+    onObjectsChanged: () => syncSelectedInspector(),
+    onSelectionChanged: () => syncSelectedInspector(),
+    onTransformChanged: () => syncTransformBar(),
+    onRegionEdited: (poly) => syncRegionSpinners(poly),
+    onHistoryChanged: (canUndo, canRedo) => {
+      $('btnUndo').disabled = !canUndo;
+      $('btnRedo').disabled = !canRedo;
+    },
+    onToolChanged: (mode) => {
+      document.querySelectorAll('#drawToolBar .draw-btn[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === mode));
+      $('ctxFreehand').classList.toggle('hidden', mode !== 'freehand');
+      $('ctxRoundRect').classList.toggle('hidden', mode !== 'round_rect');
+      $('ctxPolyReg').classList.toggle('hidden', mode !== 'polygon_reg');
+      $('ctxPolyline').classList.toggle('hidden', mode !== 'polyline');
+    },
+    onValidationChanged: (ok, res) => {
+      const n = canvas ? canvas.objects.length : 0;
+      const banner = $('oobBanner');
+      banner.textContent = ok ? `√ ${res.summary}` : (n ? `× ${res.summary}（越界路径已加粗标红，下发按钮已锁定）` : res.summary);
+      banner.className = `oob-banner ${ok ? 'ok' : (n ? 'err' : '')}`;
+      $('btnExportProject').disabled = !ok;
+      $('btnSendQueueOnly').disabled = !ok;
+      $('btnSendAutoPrint').disabled = !ok;
+      $('valCardSlice').textContent = n ? `${n} 对象 · ${ok ? '校验通过' : '越界拦截'}` : '0 对象 · 空台面';
+    },
+  });
+
+  bindEvents();
+  appendLog('INFO', 'MT-Laser 远程网页控制台已就绪，与 PC 端 UI 与 -56.0 mm 基准同步');
+
+  api.onTelemetryPush((norm) => renderStatus(norm));
+  api.connectWebSocket();
+  await refreshStatusOnce();
+  restartPolling();
+}
+
+bootstrap();
