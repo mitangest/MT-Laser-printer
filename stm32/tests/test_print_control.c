@@ -17,6 +17,8 @@ static uint32_t g_z_done_at_ms = 0U;
 static float    g_z_target_mm = 0.0f;
 static uint8_t  g_xy_in_pos = 1U;
 static uint8_t  g_xy_delay_inpos_ticks = 0U;
+static uint8_t  g_xy_never_inpos = 0U;
+static uint32_t g_stub_last_curve_ms = 0U;
 static unsigned g_stop_calls = 0U;
 static unsigned g_move_xy_calls = 0U;
 static unsigned g_move_curve_calls = 0U;
@@ -107,9 +109,15 @@ static uint8_t stub_move_xy_curve(float tx, float ty, uint16_t rpm, uint8_t acc,
     return 1U;
 }
 static uint8_t stub_is_xy_in_pos(void) { return g_xy_in_pos; }
+static uint32_t stub_get_last_curve_ms(void) { return g_stub_last_curve_ms; }
 static void stub_poll_xy_flags(void)
 {
     g_poll_flags_calls++;
+    if (g_xy_never_inpos != 0U)
+    {
+        g_xy_in_pos = 0U;
+        return;
+    }
     if (g_xy_delay_inpos_ticks > 0U)
     {
         g_xy_delay_inpos_ticks--;
@@ -184,6 +192,8 @@ static void reset_env(void)
     g_z_target_mm          = 0.0f;
     g_xy_in_pos            = 1U;
     g_xy_delay_inpos_ticks = 0U;
+    g_xy_never_inpos       = 0U;
+    g_stub_last_curve_ms   = 0U;
     g_stop_calls           = 0U;
     g_move_xy_calls        = 0U;
     g_move_curve_calls     = 0U;
@@ -213,7 +223,8 @@ static void reset_env(void)
         .move_xy_curve      = stub_move_xy_curve,
         .is_xy_in_position  = stub_is_xy_in_pos,
         .poll_xy_flags      = stub_poll_xy_flags,
-        .set_laser_isr      = stub_set_laser_isr
+        .set_laser_isr      = stub_set_laser_isr,
+        .get_last_curve_ms  = stub_get_last_curve_ms
     };
     PrintControl_SetHooks(&hooks);
     PrintControl_SetShaperFreqHz(10.0f);
@@ -838,6 +849,109 @@ int main(void)
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 5U && g_laser_permille == 0U);
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. 1-RPM slow cut, micro-seg corner no-livelock, 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 15a. 慢速切割闭环关光防缺口验收：74 mm @ 10 mm/s·1000‰，外部双电机真实耗时(含 skew_xy+取整)加长至 7750 ms，
+     *      且到位标志再延后 15 次 0x3A 轮询 (~300 ms) 才就绪；全程必须维持 1000‰ 绝不提前灭光，到位后再 750‰ 收口 10 ms 精确关光 */
+    reset_env();
+    g_stub_last_curve_ms   = 7750U;
+    g_xy_delay_inpos_ticks = 15U;
+    PrintJob_t job_cut_inpos = { .job_id = 77U, .total_segments = 1U };
+    assert(PrintControl_Begin(&job_cut_inpos) == PRINT_RESULT_OK);
+    PrintSegment_t cut_y = make_seg(77U, 1U, 0, 74000, 0, 10000U, 1000U, 1U);
+    assert(PrintControl_Submit(&cut_y) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(77U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(77U) == PRINT_RESULT_OK);
+
+    now = 40000U;
+    uint32_t cut_launch_ms = 0U;
+    uint16_t min_any_tail_laser = 1000U;
+    uint16_t min_closed_tail_laser = 1000U;
+    uint8_t  saw_skew_ext_sample = 0U;
+    uint8_t  saw_closed_tail_sample = 0U;
+    uint8_t  saw_750_hold = 0U;
+    unsigned hold_750_ms = 0U;
+    for (unsigned step = 0U; step < 900U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+            if (cut_launch_ms > 0U)
+            {
+                uint32_t el = now - cut_launch_ms;
+                if ((el >= 7420U) && (g_xy_in_pos == 0U))
+                {
+                    if (el <= 7725U)
+                    {
+                        saw_skew_ext_sample = 1U;
+                        assert(g_laser_permille == 1000U); /* skew_xy/取整加长段全程满功率 */
+                    }
+                    if (el >= 7755U)
+                    {
+                        saw_closed_tail_sample = 1U;
+                        if (g_laser_permille < min_closed_tail_laser)
+                        {
+                            min_closed_tail_laser = g_laser_permille;
+                        }
+                    }
+                    if (g_laser_permille < min_any_tail_laser)
+                    {
+                        min_any_tail_laser = g_laser_permille;
+                    }
+                }
+                if ((g_xy_in_pos != 0U) && (g_laser_permille == 750U))
+                {
+                    saw_750_hold = 1U;
+                    hold_750_ms++;
+                }
+            }
+        }
+        unsigned prev_calls = g_move_curve_calls;
+        PrintControl_Tick(now);
+        if ((prev_calls == 0U) && (g_move_curve_calls == 1U))
+        {
+            cut_launch_ms = now;
+        }
+        PrintControl_GetStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_laser_permille == 0U);
+    assert(saw_skew_ext_sample == 1U && saw_closed_tail_sample == 1U);
+    assert(min_any_tail_laser >= 750U && min_closed_tail_laser == 1000U); /* 追尾全程零提前关光且超时后恢复 1000‰ */
+    assert(g_poll_flags_calls >= 15U);                                    /* 每 20 ms 周期性轮询 0x3A 直到真正到位 */
+    assert(saw_750_hold == 1U && hold_750_ms >= 9U && hold_750_ms <= 11U); /* 到位后 750‰ 收口 10 ms 精确灭光 */
+
+    /* 15b. 闭环到位永不返回时的硬超时安全兜底：绝不死等无限开光，按自适应超时 (250 ms) 强制灭光收口 */
+    reset_env();
+    g_xy_never_inpos       = 1U;
+    g_xy_delay_inpos_ticks = 99U;
+    PrintJob_t job_cut_tmo = { .job_id = 78U, .total_segments = 1U };
+    assert(PrintControl_Begin(&job_cut_tmo) == PRINT_RESULT_OK);
+    PrintSegment_t cut_short = make_seg(78U, 1U, 5000, 0, 0, 10000U, 1000U, 1U); /* 5 mm @ 10 mm/s ≈ 518 ms */
+    assert(PrintControl_Submit(&cut_short) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(78U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(78U) == PRINT_RESULT_OK);
+    now = 60000U;
+    uint32_t tmo_launch_ms = 0U, tmo_done_seg_ms = 0U;
+    for (unsigned step = 0U; step < 150U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+        }
+        unsigned prev_calls = g_move_curve_calls;
+        PrintControl_Tick(now);
+        if ((prev_calls == 0U) && (g_move_curve_calls == 1U)) tmo_launch_ms = now;
+        PrintControl_GetStatus(&st);
+        if ((st.completed_segment_id == 1U) && (tmo_done_seg_ms == 0U)) tmo_done_seg_ms = now;
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_laser_permille == 0U);
+    assert(g_poll_flags_calls >= 10U);
+    assert(tmo_launch_ms > 0U && tmo_done_seg_ms >= tmo_launch_ms + 760U && tmo_done_seg_ms <= tmo_launch_ms + 820U);
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. closed-loop slow-cut shutoff, 1-RPM slow cut, micro-seg corner no-livelock, 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }

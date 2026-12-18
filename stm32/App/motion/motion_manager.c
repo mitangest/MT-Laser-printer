@@ -534,6 +534,11 @@ static void Bridge_PrintPollXYFlags(void)
     }
 }
 
+static uint32_t Bridge_PrintGetLastCurveMs(void)
+{
+    return CoreXYKin_GetLastCurveMoveMs();
+}
+
 static void Bridge_SetLaserIsr(uint16_t permille)
 {
     if ((permille == 0U) || (s_mgr.over_temp_latched != 0U))
@@ -1117,7 +1122,8 @@ void Motion_Init(const MotionHooks_t *hooks)
         .move_xy_curve      = Bridge_PrintMoveXYCurve,
         .is_xy_in_position  = Bridge_PrintIsXYInPosition,
         .poll_xy_flags      = Bridge_PrintPollXYFlags,
-        .set_laser_isr      = Bridge_SetLaserIsr
+        .set_laser_isr      = Bridge_SetLaserIsr,
+        .get_last_curve_ms  = Bridge_PrintGetLastCurveMs
     };
     PrintControl_SetHooks(&p_hooks);
     PrintControl_Init();

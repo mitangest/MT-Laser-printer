@@ -467,6 +467,46 @@ class ArtisticFillTests(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_6_ultra_dense_45_deg_cross_hatch_spacing_and_dialog_ranges(self):
+        """验收 6：45° 排线支持下探至 0.08 mm 极细线距，默认 0.30 mm / 混合 0.35 mm，弹窗范围同步放宽。"""
+        from PySide6.QtWidgets import QApplication
+        from pc_client.ui.artistic_fill_dialog import CrossHatchDialog, HybridComicDialog
+
+        app = QApplication.instance() or QApplication([])
+
+        # 1. 默认配置与 0.08..0.10 mm 超密排线生效校验
+        self.assertAlmostEqual(CrossHatchConfig().base_spacing_mm, 0.30, places=3)
+        arr = np.full((120, 120), 40, dtype=np.uint8)
+        img = Image.fromarray(arr, mode="L")
+        paths_default, _ = generate_cross_hatch_paths_with_stats(
+            img, width_mm=20.0, height_mm=20.0, cfg=CrossHatchConfig(base_spacing_mm=0.30)
+        )
+        paths_dense, _ = generate_cross_hatch_paths_with_stats(
+            img, width_mm=20.0, height_mm=20.0, cfg=CrossHatchConfig(base_spacing_mm=0.10)
+        )
+        paths_min, _ = generate_cross_hatch_paths_with_stats(
+            img, width_mm=20.0, height_mm=20.0, cfg=CrossHatchConfig(base_spacing_mm=0.08)
+        )
+        self.assertGreater(len(paths_dense), int(len(paths_default) * 2.5), "0.10 mm 线距应显著密于 0.30 mm")
+        self.assertGreater(len(paths_min), len(paths_dense), "0.08 mm 线距应密于 0.10 mm（不再被 0.15 mm 截断）")
+
+        # 2. 对话框下限、步进与默认值校验
+        hdlg = CrossHatchDialog(img, width_mm=20.0, height_mm=20.0)
+        try:
+            self.assertAlmostEqual(hdlg.spacing_spin.minimum(), 0.08, places=3)
+            self.assertAlmostEqual(hdlg.spacing_spin.singleStep(), 0.02, places=3)
+            self.assertAlmostEqual(hdlg.spacing_spin.value(), 0.30, places=3)
+        finally:
+            hdlg.close()
+
+        cdlg = HybridComicDialog(img, width_mm=20.0, height_mm=20.0)
+        try:
+            self.assertAlmostEqual(cdlg.hatch_sp_spin.minimum(), 0.08, places=3)
+            self.assertAlmostEqual(cdlg.hatch_sp_spin.singleStep(), 0.02, places=3)
+            self.assertAlmostEqual(cdlg.hatch_sp_spin.value(), 0.35, places=3)
+        finally:
+            cdlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

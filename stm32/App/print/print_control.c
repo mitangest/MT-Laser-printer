@@ -113,8 +113,13 @@ typedef struct {
     /* 单次长目标 0xFD 闭环执行状态 */
     uint8_t             ss_active;
     uint8_t             ss_inpos_polled;
+    uint8_t             ss_arrived_latched;
+    uint8_t             ss_arrived_timeout;
     uint32_t            ss_start_ms;
     uint32_t            ss_total_ms;
+    uint32_t            ss_inpos_timeout_ms;
+    uint32_t            ss_last_poll_ms;
+    uint32_t            ss_arrived_ms;
     float               ss_total_dist_mm;
     float               ss_actual_v_mms;
     float               ss_t_acc_ms;
@@ -131,12 +136,15 @@ typedef struct {
     uint8_t             settling_done;
     uint32_t            settle_start_ms;
 
-    /* TIM6 1 kHz ISR 共享曲线动态调光上下文（含 RLAG 相位滞后对齐与拐角起辉/收口保持） */
+    /* TIM6 1 kHz ISR 共享曲线动态调光上下文（含 RLAG 相位滞后对齐、闭环到位门控与拐角收口保持） */
     volatile uint8_t    isr_armed;
     volatile uint8_t    isr_seen;
+    volatile uint8_t    isr_inpos_arrived;
     volatile float      isr_lag_ms;
     volatile uint32_t   isr_elapsed_ms;
+    volatile uint32_t   isr_inpos_elapsed_ms;
     volatile float      isr_total_ms;
+    volatile float      isr_hard_off_ms;
     volatile float      isr_total_dist_mm;
     volatile float      isr_cruise_v_mms;
     volatile float      isr_t_acc_ms;
@@ -309,6 +317,11 @@ static void HookPollXYFlags(void)
     }
 }
 
+static uint32_t HookGetLastCurveMs(void)
+{
+    return (s_p.hooks.get_last_curve_ms != NULL) ? s_p.hooks.get_last_curve_ms() : 0U;
+}
+
 static uint8_t HookStartZGoto(float z_mm, uint16_t rpm, uint32_t now_ms)
 {
     if (s_p.hooks.start_z_goto != NULL)
@@ -391,9 +404,24 @@ static void DisarmIsrAndLaserOff(void)
 {
     uint32_t pm;
     PRINT_IRQ_SAVE(pm);
-    s_p.isr_armed = 0U;
+    s_p.isr_armed         = 0U;
+    s_p.isr_inpos_arrived = 0U;
     PRINT_IRQ_RESTORE(pm);
     HookSetLaser(0U);
+}
+
+static uint32_t CalcInposWaitMaxMs(uint32_t total_ms)
+{
+    uint32_t cap = total_ms / 4U;
+    if (cap < PRINT_INPOS_WAIT_MAX_MS)
+    {
+        cap = PRINT_INPOS_WAIT_MAX_MS;
+    }
+    if (cap > PRINT_INPOS_WAIT_HARD_CAP_MS)
+    {
+        cap = PRINT_INPOS_WAIT_HARD_CAP_MS;
+    }
+    return cap;
 }
 
 static float CalcMotorScale(float ux, float uy)
@@ -733,15 +761,16 @@ static uint16_t CalcDynamicLaserPwm(uint16_t cmd_permille, float v_cur, float v_
 }
 
 /* 拐角与起止点起辉/收口温和功率：
- * 高于 40W 二极管+料板起燃阈值且不超过巡航功率的 45%（或显式 min_floor），
- * 确保 90° 拐角与 0.3~2.0 mm 短字模清晰闭合且绝不过烧发黑。 */
-static uint16_t CalcCornerHoldPwm(uint16_t cmd_permille, uint16_t min_floor)
+ * - 高速雕刻 (>15 mm/s)：采用 45% 巡航功率（下限 45‰ 或显式 min_floor），闭合 90° 拐角且防细线过烧发黑；
+ * - 慢速切割 (<=15 mm/s)：加减速距离 < 0.15 mm，提高至 75% 巡航功率，确保瓦楞纸板/椴木板拐角完全切透不断连。 */
+static uint16_t CalcCornerHoldPwm(uint16_t cmd_permille, uint16_t min_floor, float cruise_v_mms)
 {
     if (cmd_permille == 0U)
     {
         return 0U;
     }
-    float hold_f = (float)cmd_permille * 0.45f;
+    float factor = (cruise_v_mms <= PRINT_SLOW_CUT_V_MMS) ? 0.75f : 0.45f;
+    float hold_f = (float)cmd_permille * factor;
     if (hold_f < (float)PRINT_DIODE_THRESH_PERMILLE)
     {
         hold_f = (float)PRINT_DIODE_THRESH_PERMILLE;
@@ -967,15 +996,48 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
         return 0U;
     }
 
-    s_p.ss_active        = 1U;
-    s_p.ss_inpos_polled  = 0U;
-    s_p.ss_start_ms      = now_ms;
-    s_p.ss_total_ms      = total_ms;
-    s_p.ss_total_dist_mm = rem_mm;
-    s_p.ss_actual_v_mms  = actual_v_mms;
-    s_p.ss_t_acc_ms      = t_acc_ms;
-    s_p.ss_lag_ms        = PrintControl_CalcEffectiveLagMs(actual_v_mms);
-    s_p.ss_cmd_rpm       = dom_rpm;
+    /* 采纳双电机实际最大曲线耗时（覆盖 skew_xy 斜切补偿与从电机整数 RPM 取整导致的竖边/斜边加长耗时） */
+    uint32_t hw_ms = HookGetLastCurveMs();
+    if (hw_ms > total_ms)
+    {
+        total_ms = hw_ms;
+        if ((float)total_ms > (2.0f * t_acc_ms))
+        {
+            float eff_v = rem_mm / (((float)total_ms - t_acc_ms) * 0.001f);
+            if ((eff_v >= 0.2f) && (eff_v < actual_v_mms))
+            {
+                actual_v_mms = eff_v;
+            }
+        }
+    }
+
+    uint32_t launch_ms = now_ms;
+#if defined(__arm__) || defined(__thumb__)
+    /* CoreXYKin_MoveToAbsTargetMM(force_send=1) 可能插入 3 ms 串口 IDLE 间隙，发帧后立即重读 HAL_GetTick() 对齐真实起点 */
+    launch_ms = HAL_GetTick();
+#endif
+
+    uint32_t inpos_timeout_ms = CalcInposWaitMaxMs(total_ms);
+    uint32_t hold_ms = (is_rapid != 0U)
+                           ? 0U
+                           : ((actual_v_mms <= PRINT_SLOW_CUT_V_MMS)
+                                  ? (uint32_t)PRINT_SLOW_CUT_OFF_HOLD_MS
+                                  : (uint32_t)PRINT_LASER_OFF_HOLD_MS);
+
+    s_p.ss_active           = 1U;
+    s_p.ss_inpos_polled     = 0U;
+    s_p.ss_arrived_latched  = 0U;
+    s_p.ss_arrived_timeout  = 0U;
+    s_p.ss_start_ms         = launch_ms;
+    s_p.ss_total_ms         = total_ms;
+    s_p.ss_inpos_timeout_ms = inpos_timeout_ms;
+    s_p.ss_last_poll_ms     = launch_ms;
+    s_p.ss_arrived_ms       = 0U;
+    s_p.ss_total_dist_mm    = rem_mm;
+    s_p.ss_actual_v_mms     = actual_v_mms;
+    s_p.ss_t_acc_ms         = t_acc_ms;
+    s_p.ss_lag_ms           = PrintControl_CalcEffectiveLagMs(actual_v_mms);
+    s_p.ss_cmd_rpm          = dom_rpm;
 
     HookUpdateRtRpm(dom_rpm);
     HookSetFan((s_p.active.seg.fan_permille > 0U) ? 1U : 0U);
@@ -984,16 +1046,19 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
     {
         uint32_t pm;
         PRINT_IRQ_SAVE(pm);
-        s_p.isr_seen          = 0U;
-        s_p.isr_lag_ms        = s_p.ss_lag_ms;
-        s_p.isr_elapsed_ms    = 0UL;
-        s_p.isr_total_ms      = (float)total_ms;
-        s_p.isr_total_dist_mm = rem_mm;
-        s_p.isr_cruise_v_mms  = actual_v_mms;
-        s_p.isr_t_acc_ms      = t_acc_ms;
-        s_p.isr_cmd_permille  = s_p.active.seg.laser_permille;
-        s_p.isr_min_power     = s_p.job_min_power;
-        s_p.isr_armed         = 1U;
+        s_p.isr_seen             = 0U;
+        s_p.isr_inpos_arrived    = 0U;
+        s_p.isr_lag_ms           = s_p.ss_lag_ms;
+        s_p.isr_elapsed_ms       = 0UL;
+        s_p.isr_inpos_elapsed_ms = 0UL;
+        s_p.isr_total_ms         = (float)total_ms;
+        s_p.isr_hard_off_ms      = (float)(total_ms + inpos_timeout_ms + hold_ms + 20U);
+        s_p.isr_total_dist_mm    = rem_mm;
+        s_p.isr_cruise_v_mms     = actual_v_mms;
+        s_p.isr_t_acc_ms         = t_acc_ms;
+        s_p.isr_cmd_permille     = s_p.active.seg.laser_permille;
+        s_p.isr_min_power        = s_p.job_min_power;
+        s_p.isr_armed            = 1U;
         PRINT_IRQ_RESTORE(pm);
     }
     else
@@ -1017,6 +1082,8 @@ static void CompleteActiveXYSegment(uint32_t now_ms, uint8_t keep_beam_running)
     s_p.has_active           = 0U;
     s_p.ss_active            = 0U;
     s_p.ss_inpos_polled      = 0U;
+    s_p.ss_arrived_latched   = 0U;
+    s_p.ss_arrived_timeout   = 0U;
 
     if (keep_beam_running == 0U)
     {
@@ -1187,6 +1254,8 @@ PrintResult_t PrintControl_Begin(const PrintJob_t *job)
     s_p.prev_abs_vy_mms      = 0.0f;
     s_p.ss_active            = 0U;
     s_p.ss_inpos_polled      = 0U;
+    s_p.ss_arrived_latched   = 0U;
+    s_p.ss_arrived_timeout   = 0U;
     s_p.settling_inter       = 0U;
     s_p.settling_pause       = 0U;
     s_p.settling_done        = 0U;
@@ -1549,19 +1618,61 @@ void PrintControl_Isr1kHz(void)
         return;
     }
 
-    float off_end_ms = s_p.isr_total_ms + (float)PRINT_LASER_OFF_HOLD_MS;
-    if (t >= off_end_ms)
+    /* 硬限时安全兜底：即使双电机彻底失联/掉帧，也绝不允许无限开光 */
+    if (t >= s_p.isr_hard_off_ms)
     {
-        s_p.isr_armed = 0U;
+        s_p.isr_armed         = 0U;
+        s_p.isr_inpos_arrived = 0U;
         HookSetLaserIsr(0U);
         return;
     }
 
-    uint16_t hold_pm = CalcCornerHoldPwm(s_p.isr_cmd_permille, s_p.isr_min_power);
+    uint8_t  is_slow_cut = (s_p.isr_cruise_v_mms <= PRINT_SLOW_CUT_V_MMS) ? 1U : 0U;
+    uint16_t hold_pm     = CalcCornerHoldPwm(s_p.isr_cmd_permille, s_p.isr_min_power, s_p.isr_cruise_v_mms);
+
+    /* 已达理论终点后，严格以双电机真实闭环到位标志 (in_position_flag) 作为关光门控，彻底根治切割提前关光缺口 */
     if (t >= s_p.isr_total_ms)
     {
-        /* 拐角/终点收口保持等待 (PRINT_LASER_OFF_HOLD_MS)：物理头已到达角点，温和收口闭合 90° 拐角再灭光 */
-        HookSetLaserIsr(hold_pm);
+        if ((s_p.isr_inpos_arrived == 0U) && (HookIsXYInPosition() != 0U))
+        {
+            s_p.isr_inpos_arrived    = 1U;
+            s_p.isr_inpos_elapsed_ms = s_p.isr_elapsed_ms;
+        }
+
+        if (s_p.isr_inpos_arrived != 0U)
+        {
+            uint32_t hold_ms = (is_slow_cut != 0U)
+                                   ? (uint32_t)PRINT_SLOW_CUT_OFF_HOLD_MS
+                                   : (uint32_t)PRINT_LASER_OFF_HOLD_MS;
+            if (is_slow_cut != 0U)
+            {
+                /* 慢速切割 (<=15 mm/s)：物理确认到位后再以 75% 功率温和收口 10 ms 闭合拐角，随后精确灭光 */
+                uint32_t since_arr = (uint32_t)(s_p.isr_elapsed_ms - s_p.isr_inpos_elapsed_ms);
+                if (since_arr >= hold_ms)
+                {
+                    s_p.isr_armed = 0U;
+                    HookSetLaserIsr(0U);
+                    return;
+                }
+                HookSetLaserIsr(hold_pm);
+                return;
+            }
+            else
+            {
+                /* 高速雕刻 (>15 mm/s)：若等待 0x3A 期间已在终点以 hold_pm 保持 >= 6 ms，到位即刻灭光防拐角黑点 */
+                if ((t - s_p.isr_total_ms) >= (float)hold_ms)
+                {
+                    s_p.isr_armed = 0U;
+                    HookSetLaserIsr(0U);
+                    return;
+                }
+                HookSetLaserIsr(hold_pm);
+                return;
+            }
+        }
+
+        /* 双电机尚未真正到位：绝不提前关光！慢速切割保持 100% 全额切割功率追尾至角点，高速雕刻维持 hold_pm */
+        HookSetLaserIsr((is_slow_cut != 0U) ? s_p.isr_cmd_permille : hold_pm);
         return;
     }
 
@@ -1770,7 +1881,9 @@ void PrintControl_Tick(uint32_t now_ms)
             return;
         }
 
-        uint32_t elapsed = (uint32_t)(now_ms - s_p.ss_start_ms);
+        uint32_t elapsed = ((int32_t)(now_ms - s_p.ss_start_ms) > 0)
+                               ? (uint32_t)(now_ms - s_p.ss_start_ms)
+                               : 0U;
         float raw_t = (s_p.isr_seen != 0U) ? (float)s_p.isr_elapsed_ms : (float)elapsed;
         float t_eval = raw_t - s_p.ss_lag_ms;
         if (t_eval < 0.0f) t_eval = 0.0f;
@@ -1785,44 +1898,119 @@ void PrintControl_Tick(uint32_t now_ms)
         s_p.cur_v_mms = vel_now;
         HookSyncPos(s_p.cur_x_mm, s_p.cur_y_mm);
 
+        uint8_t  is_laser_on = (s_p.active.seg.laser_permille > 0U) ? 1U : 0U;
+        uint8_t  is_slow_cut = (s_p.ss_actual_v_mms <= PRINT_SLOW_CUT_V_MMS) ? 1U : 0U;
+        uint16_t hold_pm     = CalcCornerHoldPwm(s_p.active.seg.laser_permille,
+                                                 s_p.job_min_power,
+                                                 s_p.ss_actual_v_mms);
         uint32_t lag_ceil_ms = (uint32_t)ceilf(s_p.ss_lag_ms);
-        uint32_t hold_ms = (s_p.active.seg.laser_permille > 0U) ? (uint32_t)PRINT_LASER_OFF_HOLD_MS : 0U;
-        uint32_t end_wait_ms = s_p.ss_total_ms + lag_ceil_ms + hold_ms;
+        uint32_t hold_ms     = (is_laser_on == 0U)
+                                   ? 0U
+                                   : ((is_slow_cut != 0U)
+                                          ? (uint32_t)PRINT_SLOW_CUT_OFF_HOLD_MS
+                                          : (uint32_t)PRINT_LASER_OFF_HOLD_MS);
+        uint32_t est_end_ms  = s_p.ss_total_ms + lag_ceil_ms;
 
-        /* 若宿主机单测未驱动 1 kHz ISR，在 10 ms Tick 同步执行同一曲线动态 PWM + 拐角收口保底公式 */
-        if (s_p.isr_seen == 0U)
+        /* 尚未到达理论终点：若宿主机单测未驱动 1 kHz ISR，在 10 ms Tick 同步执行曲线动态 PWM + 起辉托底 */
+        if (elapsed < est_end_ms)
         {
-            if ((s_p.active.seg.laser_permille > 0U) && (t_eval > 0.0f) && (elapsed < end_wait_ms))
+            if (s_p.isr_seen == 0U)
             {
-                uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_actual_v_mms);
-                uint16_t hold_pm = CalcCornerHoldPwm(s_p.active.seg.laser_permille, s_p.job_min_power);
-                HookSetLaser((pm < hold_pm) ? hold_pm : pm);
+                if ((is_laser_on != 0U) && (t_eval > 0.0f))
+                {
+                    uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_actual_v_mms);
+                    HookSetLaser((pm < hold_pm) ? hold_pm : pm);
+                }
+                else
+                {
+                    HookSetLaser(0U);
+                }
+            }
+            return;
+        }
+
+        /* 已达理论终点：严格以双电机闭环到位标志 (in_position_flag) 作为关光与段完成门控 */
+        if (s_p.ss_arrived_latched == 0U)
+        {
+            uint8_t arrived   = HookIsXYInPosition();
+            uint8_t timed_out = (elapsed >= (est_end_ms + s_p.ss_inpos_timeout_ms)) ? 1U : 0U;
+            if ((arrived == 0U) && (timed_out == 0U))
+            {
+                /* 双电机仍在向角点运动：绝不提前灭光！每 20 ms 周期性轮询 0x3A，无 ISR 时同步保持尾段功率 */
+                if ((s_p.isr_seen == 0U) && (is_laser_on != 0U))
+                {
+                    HookSetLaser((is_slow_cut != 0U) ? s_p.active.seg.laser_permille : hold_pm);
+                }
+                if ((s_p.ss_inpos_polled == 0U) ||
+                    ((uint32_t)(now_ms - s_p.ss_last_poll_ms) >= PRINT_INPOS_POLL_INTERVAL_MS))
+                {
+                    s_p.ss_inpos_polled = 1U;
+                    s_p.ss_last_poll_ms = now_ms;
+                    HookPollXYFlags();
+                }
+                return;
+            }
+
+            s_p.ss_arrived_latched = 1U;
+            s_p.ss_arrived_ms      = now_ms;
+            s_p.ss_arrived_timeout = timed_out;
+
+            if ((timed_out != 0U) || (is_laser_on == 0U))
+            {
+                DisarmIsrAndLaserOff();
             }
             else
             {
-                HookSetLaser(0U);
+                uint32_t pm;
+                PRINT_IRQ_SAVE(pm);
+                if ((s_p.isr_armed != 0U) && (s_p.isr_inpos_arrived == 0U))
+                {
+                    s_p.isr_inpos_arrived    = 1U;
+                    s_p.isr_inpos_elapsed_ms = s_p.isr_elapsed_ms;
+                }
+                PRINT_IRQ_RESTORE(pm);
             }
         }
 
-        if (elapsed >= end_wait_ms)
+        /* 等待拐角/终点温和收口完成（超时、空移、或 1 kHz ISR 已精准灭光时立即结束本段） */
+        uint8_t hold_finished = 0U;
+        if ((s_p.ss_arrived_timeout != 0U) || (is_laser_on == 0U) || (hold_ms == 0U))
+        {
+            hold_finished = 1U;
+        }
+        else if (s_p.isr_seen != 0U)
+        {
+            if ((s_p.isr_armed == 0U) || ((uint32_t)(now_ms - s_p.ss_arrived_ms) >= (hold_ms + COORD_HOLD_DT_MS)))
+            {
+                hold_finished = 1U;
+            }
+        }
+        else
+        {
+            uint32_t since_arr = (uint32_t)(now_ms - s_p.ss_arrived_ms);
+            if ((is_slow_cut == 0U) && (elapsed >= (est_end_ms + hold_ms)))
+            {
+                hold_finished = 1U;
+            }
+            else if (since_arr >= hold_ms)
+            {
+                hold_finished = 1U;
+            }
+            else
+            {
+                HookSetLaser(hold_pm);
+            }
+        }
+
+        if (hold_finished != 0U)
         {
             DisarmIsrAndLaserOff();
-            uint8_t arrived   = HookIsXYInPosition();
-            uint8_t timed_out = (elapsed >= (end_wait_ms + PRINT_INPOS_WAIT_MAX_MS)) ? 1U : 0U;
-            if ((arrived != 0U) || (timed_out != 0U))
-            {
-                s_p.active.done_mm = s_p.active.length_mm;
-                s_p.cur_x_mm       = s_p.active.end_x_mm;
-                s_p.cur_y_mm       = s_p.active.end_y_mm;
-                s_p.cur_v_mms      = 0.0f;
-                HookSyncPos(s_p.cur_x_mm, s_p.cur_y_mm);
-                CompleteActiveXYSegment(now_ms, 0U);
-            }
-            else if (s_p.ss_inpos_polled == 0U)
-            {
-                s_p.ss_inpos_polled = 1U;
-                HookPollXYFlags();
-            }
+            s_p.active.done_mm = s_p.active.length_mm;
+            s_p.cur_x_mm       = s_p.active.end_x_mm;
+            s_p.cur_y_mm       = s_p.active.end_y_mm;
+            s_p.cur_v_mms      = 0.0f;
+            HookSyncPos(s_p.cur_x_mm, s_p.cur_y_mm);
+            CompleteActiveXYSegment(now_ms, 0U);
         }
         return;
     }

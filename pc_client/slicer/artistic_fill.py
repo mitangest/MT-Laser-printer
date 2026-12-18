@@ -319,7 +319,7 @@ class CrossHatchConfig:
     """CoreXY ±45° 单电机多级素描交叉排线参数。"""
 
     levels: int = 4                 # 2..4 档明暗层次
-    base_spacing_mm: float = 0.45   # 最密排线间距 (mm)；浅灰档自动使用 2*base，深灰档居中加密至 base
+    base_spacing_mm: float = 0.30   # 最密排线间距 (mm，最低可调至 0.08 mm 贴近光斑)；浅灰档自动使用 2*base，深灰档居中加密至 base
     angles_deg: tuple[float, ...] = (45.0, 135.0, 45.0, 135.0)
     thresholds: tuple[float, ...] = (0.22, 0.45, 0.68, 0.85)  # 黑度触发阈值 [0..1]
     min_seg_mm: float = 0.35        # 剔除 < 0.35 mm 极短碎点，防止矢量空移过多
@@ -400,7 +400,7 @@ def _tier_schedule(cfg: CrossHatchConfig) -> list[tuple[int, float, float, float
     保证同向斜线绝不重叠双烧且从浅到深逐层呈现出素描叠加层次感。
     """
     n_lvl = max(1, min(4, int(cfg.levels)))
-    base = max(0.15, min(5.0, float(cfg.base_spacing_mm)))
+    base = max(0.08, min(5.0, float(cfg.base_spacing_mm)))
     angles = list(cfg.angles_deg) if cfg.angles_deg else [45.0, 135.0, 45.0, 135.0]
     while len(angles) < 4:
         angles.append(45.0 if len(angles) % 2 == 0 else 135.0)
@@ -470,7 +470,8 @@ def generate_cross_hatch_paths_with_stats(
 
     min_seg = max(0.08, float(c.min_seg_mm))
     bridge_gap = max(0.0, float(c.bridge_gap_mm))
-    ds_mm = 0.08  # 沿斜线 80 µm 高精度步长采样
+    eff_base_sp = max(0.08, float(c.base_spacing_mm))
+    ds_mm = min(0.08, max(0.04, eff_base_sp * 0.5))  # 沿斜线 40..80 µm 自适应高精度采样（超密排线同步细化）
 
     eff_power: int | None = None
     if base_power_permille is not None:

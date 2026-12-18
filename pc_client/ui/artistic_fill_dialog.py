@@ -231,12 +231,14 @@ class CrossHatchDialog(QDialog):
         form.addRow("明暗层次:", self.levels_spin)
 
         self.spacing_spin = QDoubleSpinBox()
-        self.spacing_spin.setRange(0.20, 2.00)
-        self.spacing_spin.setSingleStep(0.05)
+        self.spacing_spin.setRange(0.08, 2.00)
+        self.spacing_spin.setSingleStep(0.02)
         self.spacing_spin.setDecimals(2)
-        self.spacing_spin.setValue(0.45)
+        self.spacing_spin.setValue(0.30)
         self.spacing_spin.setSuffix(" mm")
-        self.spacing_spin.setToolTip("最暗区域排线间距（浅灰区自动使用 2 倍间距，深灰区居中加密）")
+        self.spacing_spin.setToolTip(
+            "最暗区域排线间距（最低支持 0.08 mm 贴近蓝光光斑；浅灰区自动使用 2 倍间距，深灰区居中加密，推荐 0.20–0.35 mm）"
+        )
         self.spacing_spin.valueChanged.connect(lambda _: self._debounce.start(80))
         form.addRow("最密线距:", self.spacing_spin)
 
@@ -473,10 +475,12 @@ class HybridComicDialog(QDialog):
 
         self.hatch_sp_lbl = QLabel("排线间距:")
         self.hatch_sp_spin = QDoubleSpinBox()
-        self.hatch_sp_spin.setRange(0.25, 1.50)
-        self.hatch_sp_spin.setSingleStep(0.05)
-        self.hatch_sp_spin.setValue(0.50)
+        self.hatch_sp_spin.setRange(0.08, 1.50)
+        self.hatch_sp_spin.setSingleStep(0.02)
+        self.hatch_sp_spin.setDecimals(2)
+        self.hatch_sp_spin.setValue(0.35)
         self.hatch_sp_spin.setSuffix(" mm")
+        self.hatch_sp_spin.setToolTip("45° 上色排线最密间距（最低 0.08 mm，推荐 0.20–0.40 mm）")
         self.hatch_sp_spin.valueChanged.connect(lambda _: self._debounce.start(80))
         fform.addRow(self.hatch_sp_lbl, self.hatch_sp_spin)
 

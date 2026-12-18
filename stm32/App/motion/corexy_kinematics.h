@@ -69,6 +69,9 @@ void     CoreXYKin_NoteTx(uint32_t now);
 uint8_t  CoreXYKin_HasTxTimestamp(void);
 uint32_t CoreXYKin_GetLastTxMs(void);
 
+/* 查询最近一次 CoreXYKin_MoveToAbsTargetMM 实际双电机（含 skew_xy 斜切补偿与整数 RPM 取整）最大曲线耗时 (ms) */
+uint32_t CoreXYKin_GetLastCurveMoveMs(void);
+
 /* 双电机独立角度相对运动（用于回零释放微动开关等） */
 HAL_StatusTypeDef CoreXYKin_DualMoveAngleDeg(uint8_t dir1, float angle1_deg,
                                              uint8_t dir2, float angle2_deg,

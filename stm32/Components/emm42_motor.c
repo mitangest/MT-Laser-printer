@@ -331,6 +331,11 @@ void Emm42Motor_ProcessRx(MotorId_t id, uint32_t now)
                     else if ((obj->frame_buf[2] == EMM_STATUS_OK) ||
                              (obj->frame_buf[2] == EMM_STATUS_COND_NOT_MET))
                     {
+                        if (obj->frame_buf[2] == EMM_STATUS_OK)
+                        {
+                            /* 收到新 0xFD 受理应答时再次清零到位标志，消除前序滞留 0x3A 帧导致的假到位竞态 */
+                            obj->state.in_position_flag = 0U;
+                        }
                         obj->state.pos_ack_status = obj->frame_buf[2];
                         obj->state.pos_ack_seq++;
                     }

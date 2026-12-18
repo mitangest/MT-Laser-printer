@@ -15,12 +15,14 @@
 static CoreXYKinState_t s_kin;
 static uint32_t         s_last_tx_ms;
 static uint8_t          s_has_tx_ts;
+static uint32_t         s_last_curve_move_ms;
 
 void CoreXYKin_Init(void)
 {
     memset(&s_kin, 0, sizeof(s_kin));
-    s_last_tx_ms = 0U;
-    s_has_tx_ts  = 0U;
+    s_last_tx_ms         = 0U;
+    s_has_tx_ts          = 0U;
+    s_last_curve_move_ms = 0U;
 }
 
 CoreXYKinState_t *CoreXYKin_GetStateMut(void)
@@ -389,6 +391,17 @@ HAL_StatusTypeDef CoreXYKin_MoveToAbsTargetMM(float target_x_mm, float target_y_
         }
     }
 
+    /* 精确同步双电机真实曲线最大耗时 max(t_m1, t_m2)：涵盖 skew_xy 正交斜切补偿与从电机整数 RPM 舍入造成的实际加长 */
+    {
+        uint32_t ppr1 = Emm42Motor_GetPulsesPerRev(MOTOR_1);
+        uint32_t ppr2 = Emm42Motor_GetPulsesPerRev(MOTOR_2);
+        float d1_mm = (ppr1 > 0U) ? (((float)abs_dp1 / (float)ppr1) * COREXY_BELT_MM_PER_REV) : 0.0f;
+        float d2_mm = (ppr2 > 0U) ? (((float)abs_dp2 / (float)ppr2) * COREXY_BELT_MM_PER_REV) : 0.0f;
+        uint32_t t1_ms = (abs_dp1 > 0U) ? CoreXYKin_CalcCurveMoveTimeMs(d1_mm, rpm1, acc1) : 0U;
+        uint32_t t2_ms = (abs_dp2 > 0U) ? CoreXYKin_CalcCurveMoveTimeMs(d2_mm, rpm2, acc2) : 0U;
+        s_last_curve_move_ms = (t1_ms >= t2_ms) ? t1_ms : t2_ms;
+    }
+
     uint8_t  dir1 = (target_p1 > 0) ? 1U : 0U;
     uint8_t  dir2 = (target_p2 > 0) ? 1U : 0U;
     uint32_t mag1 = (target_p1 >= 0) ? (uint32_t)target_p1 : (uint32_t)(-target_p1);
@@ -471,6 +484,11 @@ uint8_t CoreXYKin_HasTxTimestamp(void)
 uint32_t CoreXYKin_GetLastTxMs(void)
 {
     return s_last_tx_ms;
+}
+
+uint32_t CoreXYKin_GetLastCurveMoveMs(void)
+{
+    return s_last_curve_move_ms;
 }
 
 HAL_StatusTypeDef CoreXYKin_DualMoveAngleDeg(uint8_t dir1, float angle1_deg,
