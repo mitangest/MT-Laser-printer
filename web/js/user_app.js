@@ -2,8 +2,9 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261218d';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261218d';
+import { DeviceAPI } from './api.js?v=20261218e';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261218e';
+import { bindImageConvertModal } from './image_convert.js?v=20261218f';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -902,36 +903,18 @@ function bindEvents() {
     sel.cropBox = [0, 0, 1, 1];
     canvas.notifyChanged();
   });
-  $('btnVectorize').addEventListener('click', () => {
-    const sel = canvas.selectedObject();
-    if (!sel || sel.kind !== 'raster') return;
-    const w = sel.w, h = sel.h;
-    const paths = [
-      { closed: true, points: [[0, 0], [w, 0], [w, h], [0, h], [0, 0]] },
-      { closed: true, points: [[w * 0.12, h * 0.12], [w * 0.88, h * 0.12], [w * 0.88, h * 0.88], [w * 0.12, h * 0.88], [w * 0.12, h * 0.12]] },
-    ];
-    canvas.addVectorObject({ name: `${sel.name}_线雕轮廓`, shapeKind: 'custom', x: sel.x, y: sel.y, w, h, paths, processType: 'vector_engrave', matDefaults: getCurrentMaterialPreset().preset });
-    showToast('已生成矢量轮廓线雕对象');
+  const imgConv = bindImageConvertModal({
+    api,
+    getCanvas: () => canvas,
+    getMaterialPreset: getCurrentMaterialPreset,
+    openModal,
+    closeModal,
+    showToast,
+    setStatusMsg,
   });
-  $('btnCrossHatch').addEventListener('click', () => {
-    const sel = canvas.selectedObject();
-    if (!sel || sel.kind !== 'raster') return;
-    sel.rasterParams.scanAxis = 'cross45';
-    sel.rasterParams.mode = 'grayscale_256';
-    canvas.notifyChanged();
-    showToast('已切换为 45°+135° 单电机斜扫（256 级真灰度）');
-  });
-  $('btnHybridComic').addEventListener('click', () => {
-    const sel = canvas.selectedObject();
-    if (!sel || sel.kind !== 'raster') return;
-    const { preset } = getCurrentMaterialPreset();
-    const vec = canvas.addVectorObject({
-      name: `${sel.name}_主墨线`, shapeKind: 'rect', x: sel.x, y: sel.y, w: sel.w, h: sel.h,
-      processType: 'vector_engrave', matDefaults: preset,
-    });
-    canvas.groupObjects([sel.id, vec.id], `${sel.name}_先勾后涂组合`);
-    showToast('已组合生成「先勾后涂」双层对象');
-  });
+  $('btnVectorize').addEventListener('click', () => imgConv.openConvert('vectorize'));
+  $('btnCrossHatch').addEventListener('click', () => imgConv.openConvert('cross_hatch'));
+  $('btnHybridComic').addEventListener('click', () => imgConv.openConvert('hybrid_comic'));
 
   // Tab 切换
   document.querySelectorAll('#userTabNav .tab-btn').forEach((b) => {

@@ -1,8 +1,9 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261218d';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261218d';
+import { DeviceAPI } from './api.js?v=20261218e';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261218e';
+import { bindImageConvertModal } from './image_convert.js?v=20261218f';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -954,6 +955,15 @@ function exportProjectJson() {
   showToast('已导出本地排版工程 JSON');
 }
 
+function formatSliceMetaBrief(sm) {
+  if (!sm) return '';
+  const axMap = { x: 'X横扫', y: 'Y纵扫', d45: '45°斜扫', d135: '135°斜扫', cross45: '45°+135°双遍' };
+  const parts = [];
+  if (sm.total_raster_rows) parts.push(`光栅 ${sm.total_raster_rows}行(${axMap[sm.scan_axis] || sm.scan_axis || 'X'})`);
+  if (sm.total_segments) parts.push(`矢量 ${sm.total_segments}段`);
+  return parts.length ? ` [${parts.join(' + ')}]` : '';
+}
+
 async function sendWorkspaceToRdk(autoStart) {
   if (!canvas.lastValidation.ok) {
     showToast('存在越界对象，请先调整至绿色安全围栏内', 'error');
@@ -962,12 +972,13 @@ async function sendWorkspaceToRdk(autoStart) {
   const payload = buildProjectPayload();
   try {
     const res = await api.submitWorkspaceProject(payload, { autoStart });
-    showToast(autoStart ? `已下发并启动打印：${res.name || payload.name}` : `已加入 RDK 打印队列：${res.name || payload.name}`);
-    setStatusMsg(autoStart ? `已下发并自动启动：${res.name || payload.name}` : `已加入队列：${res.name || payload.name}`);
+    const brief = formatSliceMetaBrief(res?.slice_meta);
+    showToast((autoStart ? `已切片并启动打印：${res.name || payload.name}` : `已切片入队：${res.name || payload.name}`) + brief);
+    setStatusMsg((autoStart ? `已下发并自动启动：${res.name || payload.name}` : `已加入队列：${res.name || payload.name}`) + brief);
     await refreshStatusOnce();
   } catch (err) {
-    showToast(`下发失败：${err.message}`, 'error');
-    setStatusMsg(`下发失败：${err.message}`, 'ERROR');
+    showToast(`下发失败：${err.serverMessage || err.message}`, 'error');
+    setStatusMsg(`下发失败：${err.serverMessage || err.message}`, 'ERROR');
   }
 }
 
@@ -1099,46 +1110,18 @@ function bindEvents() {
     sel.cropBox = [0, 0, 1, 1];
     canvas.notifyChanged();
   });
-  $('btnVectorize').addEventListener('click', () => {
-    const sel = canvas.selectedObject();
-    if (!sel || sel.kind !== 'raster') return;
-    canvas.addVectorObject({
-      name: `${sel.name.replace(/\.[^.]+$/, '')}_轮廓线雕`,
-      shapeKind: 'rect', x: sel.x, y: sel.y, w: sel.w, h: sel.h,
-      processType: 'vector_engrave',
-      matDefaults: getCurrentMaterialPreset().preset,
-    });
-    showToast('已生成对齐矢量线雕轮廓层');
+  const imgConv = bindImageConvertModal({
+    api,
+    getCanvas: () => canvas,
+    getMaterialPreset: getCurrentMaterialPreset,
+    openModal,
+    closeModal,
+    showToast,
+    setStatusMsg,
   });
-  $('btnCrossHatch').addEventListener('click', () => {
-    const sel = canvas.selectedObject();
-    if (!sel || sel.kind !== 'raster') return;
-    const paths = [];
-    for (let d = 4; d < sel.w + sel.h; d += 4.5) {
-      const x0 = Math.max(0, d - sel.h), y0 = Math.min(sel.h, d);
-      const x1 = Math.min(sel.w, d), y1 = Math.max(0, d - sel.w);
-      paths.push({ closed: false, points: [[x0, y0], [x1, y1]] });
-    }
-    canvas.addVectorObject({
-      name: `${sel.name.replace(/\.[^.]+$/, '')}_45°排线`,
-      shapeKind: 'custom', x: sel.x, y: sel.y, w: sel.w, h: sel.h, paths,
-      processType: 'vector_engrave',
-      matDefaults: getCurrentMaterialPreset().preset,
-    });
-    showToast('已生成 45° 单电机艺术排线层');
-  });
-  $('btnHybridComic').addEventListener('click', () => {
-    const sel = canvas.selectedObject();
-    if (!sel || sel.kind !== 'raster') return;
-    const outline = canvas.addVectorObject({
-      name: `${sel.name.replace(/\.[^.]+$/, '')}_主墨线层`,
-      shapeKind: 'rect', x: sel.x, y: sel.y, w: sel.w, h: sel.h,
-      processType: 'vector_engrave',
-      matDefaults: getCurrentMaterialPreset().preset,
-    });
-    canvas.groupObjects([sel.id, outline.id], sel.name.replace(/\.[^.]+$/, ''));
-    showToast('已生成阴影底图 + 主墨线自动组合');
-  });
+  $('btnVectorize').addEventListener('click', () => imgConv.openConvert('vectorize'));
+  $('btnCrossHatch').addEventListener('click', () => imgConv.openConvert('cross_hatch'));
+  $('btnHybridComic').addEventListener('click', () => imgConv.openConvert('hybrid_comic'));
 
   $('selDrawProc').addEventListener('change', (ev) => { canvas.drawProc = ev.target.value; });
   $('inpFhSmooth').addEventListener('change', (ev) => { canvas.freehandSmooth = Number(ev.target.value); });
@@ -1249,7 +1232,8 @@ function bindEvents() {
       const oid = approve.dataset.adminApprove;
       try {
         const res = await api.approveOrder(oid, { autoStart: true, reviewNote: '管理员审核通过并启动打印' });
-        showToast(res?.job?.auto_started ? `已批准并开始打印 (${oid})` : `已批准并加入打印队列 (${oid})`);
+        const brief = formatSliceMetaBrief(res?.job?.slice_meta);
+        showToast((res?.job?.auto_started ? `已批准并开始打印 (${oid})` : `已批准并加入打印队列 (${oid})`) + brief);
         await Promise.all([refreshAdminOrders(), refreshStatusOnce()]);
       } catch (err) {
         showToast(`批准失败：${err.serverMessage || err.message}`, 'error');
@@ -1261,8 +1245,9 @@ function bindEvents() {
     if (queueOnly) {
       const oid = queueOnly.dataset.adminQueue;
       try {
-        await api.approveOrder(oid, { autoStart: false, reviewNote: '管理员审核通过（已入队待打）' });
-        showToast(`已批准入队 (${oid})`);
+        const res = await api.approveOrder(oid, { autoStart: false, reviewNote: '管理员审核通过（已入队待打）' });
+        const brief = formatSliceMetaBrief(res?.job?.slice_meta);
+        showToast(`已批准入队 (${oid})${brief}`);
         await Promise.all([refreshAdminOrders(), refreshStatusOnce()]);
       } catch (err) {
         showToast(`入队失败：${err.serverMessage || err.message}`, 'error');

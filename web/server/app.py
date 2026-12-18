@@ -28,6 +28,7 @@ from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import WebDatabase
+import web_slicer
 
 SESSION_COOKIE_NAME = "mt_laser_session"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -947,17 +948,35 @@ class CloudWebServer:
         summary = proj.get("summary") or {}
         job_name = f"[{order['username']}] {order['title']}"
         if self._bridge_is_online():
+            loop = asyncio.get_running_loop()
+            reg_snap = (self._bridge_status or {}).get("calibration", {}).get("region") or {}
+            reg_poly = reg_snap.get("polygon") if reg_snap.get("enabled") else None
+            try:
+                mtjob_bytes, full_meta = await loop.run_in_executor(
+                    None,
+                    lambda: web_slicer.slice_web_project_to_mtjob(
+                        proj,
+                        name=job_name,
+                        material=order["material"],
+                        thickness_mm=float(order["thickness_mm"]),
+                        z_mode=str(order["z_mode"]),
+                        region_polygon=reg_poly,
+                        timelapse_enabled=bool(proj.get("timelapse_enabled", False)),
+                        timelapse_interval_s=int(proj.get("timelapse_interval_s", 5)),
+                    ),
+                )
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": f"云端切片校验失败：{exc}"}, status=422)
+
             rpc_res = await self._bridge_rpc(
-                "job_submit_project",
+                "job_upload_b64",
                 {
-                    "name": job_name,
-                    "project": proj,
-                    "material": order["material"],
-                    "thickness_mm": order["thickness_mm"],
-                    "z_mode": order["z_mode"],
+                    "data_b64": base64.b64encode(mtjob_bytes).decode("ascii"),
                     "auto_start": auto_start,
+                    "timelapse_enabled": bool(proj.get("timelapse_enabled", False)),
+                    "timelapse_interval_s": int(proj.get("timelapse_interval_s", 5)),
                 },
-                timeout_s=25.0,
+                timeout_s=30.0,
             )
             if not rpc_res or not rpc_res.get("ok"):
                 return web.json_response(
@@ -966,6 +985,11 @@ class CloudWebServer:
                 )
             job_res = rpc_res.get("data") or {"ok": True, "job_id": "", "auto_started": auto_start}
             job_res.setdefault("auto_started", auto_start)
+            job_res["slice_meta"] = {
+                "total_raster_rows": full_meta.get("total_raster_rows", 0),
+                "total_segments": full_meta.get("total_segments", 0),
+                "scan_axis": (full_meta.get("raster_cfg") or {}).get("scan_axis", ""),
+            }
         else:
             up_res = await self._upstream_json(
                 "POST",
@@ -1101,23 +1125,45 @@ class CloudWebServer:
             body = await request.json()
             auto_start = bool(body.get("auto_start", auto_start))
             if self._bridge_is_online():
+                loop = asyncio.get_running_loop()
+                reg_snap = (self._bridge_status or {}).get("calibration", {}).get("region") or {}
+                reg_poly = reg_snap.get("polygon") if reg_snap.get("enabled") else None
+                z_pol = body.get("z_policy") or {}
+                try:
+                    mtjob_bytes, full_meta = await loop.run_in_executor(
+                        None,
+                        lambda: web_slicer.slice_web_project_to_mtjob(
+                            body,
+                            name=str(body.get("name") or "admin_job"),
+                            material=str(body.get("material") or "3mm 椴木板"),
+                            thickness_mm=float(z_pol.get("thickness_mm", 3.0)),
+                            z_mode=str(z_pol.get("mode", "manual_thickness")),
+                            region_polygon=reg_poly,
+                            timelapse_enabled=bool(body.get("timelapse_enabled", tl_en)),
+                            timelapse_interval_s=int(body.get("timelapse_interval_s", tl_iv)),
+                        ),
+                    )
+                except Exception as exc:
+                    return web.json_response({"ok": False, "error": f"云端切片校验失败：{exc}"}, status=422)
+
                 rpc_res = await self._bridge_rpc(
-                    "job_submit_project",
+                    "job_upload_b64",
                     {
-                        "name": str(body.get("name") or "admin_job.mtjob"),
-                        "project": body,
-                        "material": str(body.get("material") or "3mm 椴木板"),
-                        "thickness_mm": float((body.get("z_policy") or {}).get("thickness_mm", 3.0)),
-                        "z_mode": str((body.get("z_policy") or {}).get("mode", "manual_thickness")),
+                        "data_b64": base64.b64encode(mtjob_bytes).decode("ascii"),
                         "auto_start": auto_start,
                         "timelapse_enabled": bool(body.get("timelapse_enabled", tl_en)),
                         "timelapse_interval_s": int(body.get("timelapse_interval_s", tl_iv)),
                     },
-                    timeout_s=25.0,
+                    timeout_s=30.0,
                 )
                 if not rpc_res or not rpc_res.get("ok"):
                     return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "RDK 提交任务失败"}, status=int((rpc_res or {}).get("_status", 422)))
                 res = rpc_res.get("data") or {"ok": True}
+                res["slice_meta"] = {
+                    "total_raster_rows": full_meta.get("total_raster_rows", 0),
+                    "total_segments": full_meta.get("total_segments", 0),
+                    "scan_axis": (full_meta.get("raster_cfg") or {}).get("scan_axis", ""),
+                }
             else:
                 summary = body.get("summary") or {}
                 res = self.vdev.enqueue_job(
@@ -1221,6 +1267,97 @@ class CloudWebServer:
         self.db.append_log("INFO", admin["username"], f"更新上游 RDK 桥接地址：{next_cfg['base_url'] or '本地云端仿真'}")
         return web.json_response({"ok": True})
 
+    # ==================== 网页端图像转换 API（登录用户与管理员共用，零硬件控制） ====================
+
+    async def handle_image_vectorize(self, request: web.Request) -> web.Response:
+        self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "无效的 JSON 请求"}, status=400)
+        img_url = str(body.get("image_data_url") or "")
+        if not img_url:
+            return web.json_response({"ok": False, "error": "缺少待转换图片数据"}, status=400)
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(
+                None,
+                lambda: web_slicer.convert_image_vectorize(
+                    image_data_url=img_url,
+                    width_mm=float(body.get("width_mm", 60.0)),
+                    height_mm=float(body.get("height_mm", 60.0)),
+                    crop_box=body.get("crop_box"),
+                    mode=str(body.get("mode", "centerline")),
+                    threshold_mode=str(body.get("threshold_mode", "otsu")),
+                    manual_threshold=int(body.get("manual_threshold", 160)),
+                    denoise_radius=int(body.get("denoise_radius", 1)),
+                    simplify_tol_mm=float(body.get("simplify_tol_mm", 0.10)),
+                    prune_spur_mm=float(body.get("prune_spur_mm", 0.6)),
+                    invert=bool(body.get("invert", False)),
+                ),
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"位图转线雕失败：{exc}"}, status=400)
+
+    async def handle_image_cross_hatch(self, request: web.Request) -> web.Response:
+        self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "无效的 JSON 请求"}, status=400)
+        img_url = str(body.get("image_data_url") or "")
+        if not img_url:
+            return web.json_response({"ok": False, "error": "缺少待转换图片数据"}, status=400)
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(
+                None,
+                lambda: web_slicer.convert_image_cross_hatch(
+                    image_data_url=img_url,
+                    width_mm=float(body.get("width_mm", 60.0)),
+                    height_mm=float(body.get("height_mm", 60.0)),
+                    crop_box=body.get("crop_box"),
+                    base_spacing_mm=float(body.get("base_spacing_mm", 0.30)),
+                    levels=int(body.get("levels", 4)),
+                    invert=bool(body.get("invert", False)),
+                    angles_mode=str(body.get("angles_mode", "cross45")),
+                ),
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"45°排线转换失败：{exc}"}, status=400)
+
+    async def handle_image_hybrid_comic(self, request: web.Request) -> web.Response:
+        self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "无效的 JSON 请求"}, status=400)
+        img_url = str(body.get("image_data_url") or "")
+        if not img_url:
+            return web.json_response({"ok": False, "error": "缺少待转换图片数据"}, status=400)
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(
+                None,
+                lambda: web_slicer.convert_image_hybrid_comic(
+                    image_data_url=img_url,
+                    width_mm=float(body.get("width_mm", 60.0)),
+                    height_mm=float(body.get("height_mm", 60.0)),
+                    crop_box=body.get("crop_box"),
+                    outline_threshold=int(body.get("outline_threshold", 95)),
+                    outline_mode=str(body.get("outline_mode", "centerline")),
+                    fill_mode=str(body.get("fill_mode", "raster")),
+                    outline_fade_factor=float(body.get("outline_fade_factor", 0.85)),
+                    hatch_spacing_mm=float(body.get("hatch_spacing_mm", 0.30)),
+                    hatch_levels=int(body.get("hatch_levels", 4)),
+                ),
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"先勾后涂转换失败：{exc}"}, status=400)
+
     async def handle_admin_bridge_get(self, request: web.Request) -> web.Response:
         self._require_admin(request)
         info = self._bridge_summary()
@@ -1310,6 +1447,11 @@ class CloudWebServer:
         app.router.add_post("/api/v1/orders/{order_id}/approve", self.handle_order_approve)
         app.router.add_post("/api/v1/orders/{order_id}/reject", self.handle_order_reject)
         app.router.add_delete("/api/v1/orders/{order_id}", self.handle_order_delete)
+
+        # 网页端实时图片转换（转线雕 / 45°排线 / 先勾后涂）
+        app.router.add_post("/api/v1/image/vectorize", self.handle_image_vectorize)
+        app.router.add_post("/api/v1/image/cross_hatch", self.handle_image_cross_hatch)
+        app.router.add_post("/api/v1/image/hybrid_comic", self.handle_image_hybrid_comic)
 
         # RDK X5 主动反向接入桥接 WSS
         app.router.add_get("/api/v1/bridge/ws", self.handle_bridge_ws)

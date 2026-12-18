@@ -537,12 +537,16 @@ export class WorkspaceCanvas2D {
   addTestGrid(matDefaults = null) {
     const paths = [];
     const cell = 10, gap = 3;
+    const powers = [200, 400, 600, 800, 1000];
+    const speeds = [15, 25, 40, 60];
     for (let r = 0; r < 4; r++) {
       for (let c = 0; c < 5; c++) {
         const x0 = c * (cell + gap);
         const y0 = r * (cell + gap);
-        paths.push({ closed: true, points: [[x0, y0], [x0 + cell, y0], [x0 + cell, y0 + cell], [x0, y0 + cell], [x0, y0]] });
-        paths.push({ closed: false, points: [[x0 + 1, y0 + cell * 0.5], [x0 + cell - 1, y0 + cell * 0.5]] });
+        const pwr = powers[c];
+        const spd = speeds[r];
+        paths.push({ closed: true, power_permille: pwr, speed_mm_s: spd, points: [[x0, y0], [x0 + cell, y0], [x0 + cell, y0 + cell], [x0, y0 + cell], [x0, y0]] });
+        paths.push({ closed: false, power_permille: pwr, speed_mm_s: spd, points: [[x0 + 1, y0 + cell * 0.5], [x0 + cell - 1, y0 + cell * 0.5]] });
       }
     }
     return this.addVectorObject({
@@ -638,52 +642,80 @@ export class WorkspaceCanvas2D {
     }
   }
 
-  /** 将画布所有对象序列化为可跨端复现的 JSON 数组 */
+  /** 导出位图对象的白底合成高保真图片 Data URL（支持裁剪与分辨率上限） */
+  getRasterDataUrl(obj, maxSide = 1200, applyCrop = false) {
+    if (!obj || obj.kind !== 'raster' || !obj.img) return '';
+    try {
+      const nw = obj.img.naturalWidth || obj.img.width || 1;
+      const nh = obj.img.naturalHeight || obj.img.height || 1;
+      let sx = 0, sy = 0, sw = nw, sh = nh;
+      if (applyCrop && Array.isArray(obj.cropBox) && obj.cropBox.length === 4) {
+        const [cl, ct, cr, cb] = obj.cropBox;
+        sx = Math.max(0, Math.floor(cl * nw));
+        sy = Math.max(0, Math.floor(ct * nh));
+        sw = Math.max(1, Math.round((cr - cl) * nw));
+        sh = Math.max(1, Math.round((cb - ct) * nh));
+      }
+      const s = Math.min(1, maxSide / Math.max(sw, sh));
+      const off = document.createElement('canvas');
+      off.width = Math.max(1, Math.round(sw * s));
+      off.height = Math.max(1, Math.round(sh * s));
+      const ctx = off.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, off.width, off.height);
+      ctx.drawImage(obj.img, sx, sy, sw, sh, 0, 0, off.width, off.height);
+      return off.width * off.height <= 420000
+        ? off.toDataURL('image/png')
+        : off.toDataURL('image/jpeg', 0.92);
+    } catch {
+      return '';
+    }
+  }
+
+  /** 将画布所有对象序列化为可跨端高精度切片与复现的 JSON 数组 */
   exportProjectObjects() {
     return this.objects.map((o) => {
       const base = {
         id: o.id,
         kind: o.kind,
         name: o.name,
-        x: o.x,
-        y: o.y,
-        w: o.w,
-        h: o.h,
-        rotation: o.rotation || 0,
+        x: Number(o.x.toFixed(3)),
+        y: Number(o.y.toFixed(3)),
+        w: Number(o.w.toFixed(3)),
+        h: Number(o.h.toFixed(3)),
+        rotation: Number((o.rotation || 0).toFixed(2)),
         groupId: o.groupId || null,
         groupName: o.groupName || '',
       };
       if (o.kind === 'raster') {
-        let thumb = '';
-        try {
-          if (o.img) {
-            const nw = o.img.naturalWidth || o.img.width || 1;
-            const nh = o.img.naturalHeight || o.img.height || 1;
-            const s = Math.min(1, 320 / Math.max(nw, nh));
-            const off = document.createElement('canvas');
-            off.width = Math.max(1, Math.round(nw * s));
-            off.height = Math.max(1, Math.round(nh * s));
-            off.getContext('2d').drawImage(o.img, 0, 0, off.width, off.height);
-            thumb = off.toDataURL('image/jpeg', 0.78);
-          }
-        } catch {}
+        const fullUrl = this.getRasterDataUrl(o, 1200, false);
         return {
           ...base,
           srcW: o.srcW || 0,
           srcH: o.srcH || 0,
           cropBox: o.cropBox || [0, 0, 1, 1],
           rasterParams: o.rasterParams,
-          rasterThumbUrl: thumb,
+          rasterDataUrl: fullUrl,
+          rasterThumbUrl: fullUrl,
         };
       }
       if (o.kind === 'preset') {
         return { ...base, presetParams: o.presetParams };
       }
+      const compactPaths = (o.paths || []).map((p) => {
+        const item = {
+          closed: Boolean(p.closed),
+          points: (p.points || []).map((pt) => [Number(pt[0].toFixed(3)), Number(pt[1].toFixed(3))]),
+        };
+        if (p.power_permille !== undefined && p.power_permille !== null) item.power_permille = p.power_permille;
+        if (p.speed_mm_s !== undefined && p.speed_mm_s !== null) item.speed_mm_s = p.speed_mm_s;
+        return item;
+      });
       return {
         ...base,
         shapeKind: o.shapeKind || 'custom',
         cornerRadius: o.cornerRadius || 0,
-        paths: o.paths || [],
+        paths: compactPaths,
         processType: o.processType || 'vector_engrave',
         power: o.power,
         minPower: o.minPower,
@@ -704,12 +736,13 @@ export class WorkspaceCanvas2D {
 
     for (const raw of items || []) {
       if (!raw || typeof raw !== 'object') continue;
-      if (raw.kind === 'raster' && raw.rasterThumbUrl) {
+      const imgSrc = raw.rasterDataUrl || raw.rasterThumbUrl || '';
+      if (raw.kind === 'raster' && imgSrc) {
         const img = await new Promise((resolve) => {
           const el = new Image();
           el.onload = () => resolve(el);
           el.onerror = () => resolve(null);
-          el.src = raw.rasterThumbUrl;
+          el.src = imgSrc;
         });
         if (img) {
           this.objects.push({
@@ -1573,18 +1606,21 @@ export class WorkspaceCanvas2D {
       ctx.fillText(`RLAG ${o.presetParams?.scanAxis?.toUpperCase() || 'X'}`, p0.x + 5, p0.y + 12);
     } else if (o.kind === 'vector' && o.paths) {
       ctx.strokeStyle = isOob ? '#EF4444' : (PROCESS_COLORS[o.processType] || '#38BDF8');
-      ctx.lineWidth = isOob ? 3.2 : 1.8;
+      ctx.lineWidth = isOob ? 3.2 : (o.paths.length > 80 ? 1.0 : 1.8);
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
+      ctx.beginPath();
       for (const p of o.paths) {
-        if (!p.points || p.points.length < 2) continue;
-        ctx.beginPath();
-        p.points.forEach((pt, idx) => {
-          const sp = this.mmToPx(o.x + pt[0], o.y + pt[1]);
-          if (idx === 0) ctx.moveTo(sp.x, sp.y); else ctx.lineTo(sp.x, sp.y);
-        });
-        ctx.stroke();
+        const pts = p.points;
+        if (!pts || pts.length < 2) continue;
+        const pStart = this.mmToPx(o.x + pts[0][0], o.y + pts[0][1]);
+        ctx.moveTo(pStart.x, pStart.y);
+        for (let i = 1; i < pts.length; i++) {
+          const sp = this.mmToPx(o.x + pts[i][0], o.y + pts[i][1]);
+          ctx.lineTo(sp.x, sp.y);
+        }
       }
+      ctx.stroke();
     }
     ctx.restore();
   }

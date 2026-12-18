@@ -207,29 +207,56 @@ class TestCloudRelayEndToEnd(unittest.IsolatedAsyncioTestCase):
             chunk = await asyncio.wait_for(stream_resp.content.readany(), timeout=4.0)
             self.assertIn(b"image/jpeg", chunk)
 
-        # 5. 普通用户提交订单 -> 管理员审核批准仅入队 -> RDK 真实 job_queue 收到编译后的 .mtjob
+        # 5. 普通用户提交「45°斜扫位图 + 矢量外框」混合订单 -> 管理员审核批准仅入队 -> RDK 真实 .mtjob 保留 d45 与矢量段
+        from PIL import Image, ImageDraw
+        sample_im = Image.new("L", (80, 80), 255)
+        ImageDraw.Draw(sample_im).rectangle((12, 12, 68, 68), fill=40)
+        ibuf = io.BytesIO()
+        sample_im.save(ibuf, format="PNG")
+        img_url = "data:image/png;base64," + base64.b64encode(ibuf.getvalue()).decode("ascii")
+
         ord_res = await self.user.post(
             "/api/v1/orders",
             json={
-                "title": "桥接实机入队测试",
+                "title": "桥接45度与矢量混合单",
                 "material": "3mm 椴木板",
                 "thickness_mm": 3.0,
-                "object_count": 1,
+                "object_count": 2,
                 "project": {
                     "objects": [
+                        {
+                            "id": "r1",
+                            "kind": "raster",
+                            "name": "斜扫图",
+                            "x": 45.0,
+                            "y": 45.0,
+                            "w": 24.0,
+                            "h": 24.0,
+                            "rasterDataUrl": img_url,
+                            "rasterParams": {
+                                "power": 400,
+                                "speed": 40.0,
+                                "mode": "grayscale_256",
+                                "lineInterval": 0.25,
+                                "overscan": 5.0,
+                                "scanAxis": "d45",
+                                "bidirectional": False,
+                            },
+                        },
                         {
                             "id": "v1",
                             "kind": "vector",
                             "name": "矩形_1",
                             "x": 40.0,
                             "y": 40.0,
-                            "w": 30.0,
-                            "h": 20.0,
+                            "w": 34.0,
+                            "h": 34.0,
+                            "processType": "vector_engrave",
                             "power": 500,
                             "speed": 30.0,
                             "passes": 1,
-                            "paths": [{"closed": True, "points": [[0, 0], [30, 0], [30, 20], [0, 20], [0, 0]]}],
-                        }
+                            "paths": [{"closed": True, "points": [[0, 0], [34, 0], [34, 34], [0, 34], [0, 0]]}],
+                        },
                     ]
                 },
             },
@@ -241,7 +268,12 @@ class TestCloudRelayEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app_res.status, 200)
         jq_snap = self.jq.snapshot()
         self.assertEqual(len(jq_snap["queued"]), 1)
-        self.assertIn("桥接实机入队测试", jq_snap["queued"][0]["name"])
+        q_item = jq_snap["queued"][0]
+        self.assertIn("桥接45度与矢量混合单", q_item["name"])
+        mt_meta = read_mtjob_meta(q_item["file_path"], verify_sha256=True)
+        self.assertEqual(mt_meta["raster_cfg"]["scan_axis"], "d45")
+        self.assertGreater(mt_meta["total_raster_rows"], 10)
+        self.assertGreater(mt_meta["total_segments"], 4)
 
 
 if __name__ == "__main__":

@@ -510,10 +510,10 @@ export class DeviceAPI {
     return `${proto}//${window.location.host}${wsPath}${q}`;
   }
 
-  async request(method, path, body = null, rawContentType = null, { redirectOn401 = true } = {}) {
+  async request(method, path, body = null, rawContentType = null, { redirectOn401 = true, timeoutMs = null } = {}) {
     if (this.runtime.transportMode === 'mock') throw new Error('MOCK_MODE');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.baseConfig.requestTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs || this.baseConfig.requestTimeoutMs);
     const headers = {};
     if (rawContentType) headers['Content-Type'] = rawContentType;
     else if (body !== null && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
@@ -591,7 +591,7 @@ export class DeviceAPI {
   }
 
   createOrder(payload) {
-    return this.request('POST', this.baseConfig.endpoints.orders || '/api/v1/orders', payload);
+    return this.request('POST', this.baseConfig.endpoints.orders || '/api/v1/orders', payload, null, { timeoutMs: 35000 });
   }
 
   cancelOrder(orderId) {
@@ -602,7 +602,19 @@ export class DeviceAPI {
     return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/approve`, {
       auto_start: autoStart,
       review_note: reviewNote,
-    });
+    }, null, { timeoutMs: 35000 });
+  }
+
+  convertVectorize(payload) {
+    return this.request('POST', '/api/v1/image/vectorize', payload, null, { timeoutMs: 35000 });
+  }
+
+  convertCrossHatch(payload) {
+    return this.request('POST', '/api/v1/image/cross_hatch', payload, null, { timeoutMs: 35000 });
+  }
+
+  convertHybridComic(payload) {
+    return this.request('POST', '/api/v1/image/hybrid_comic', payload, null, { timeoutMs: 35000 });
   }
 
   rejectOrder(orderId, reviewNote = '') {
@@ -765,7 +777,7 @@ export class DeviceAPI {
 
   submitWorkspaceProject(projectPayload, { autoStart = false } = {}) {
     return this.withFallback(
-      () => this.request('POST', this.baseConfig.endpoints.jobs, { ...projectPayload, auto_start: autoStart }),
+      () => this.request('POST', this.baseConfig.endpoints.jobs, { ...projectPayload, auto_start: autoStart }, null, { timeoutMs: 35000 }),
       () => this.mock.uploadJob(projectPayload.name, projectPayload.summary, autoStart)
     );
   }

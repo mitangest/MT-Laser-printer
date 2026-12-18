@@ -934,9 +934,101 @@
     </div>
   </div>
 
+  <!-- ======================== 弹窗 5：位图转线雕 / 45°排线 / 先勾后涂 ======================== -->
+  <div class="modal-backdrop hidden" id="imgConvertModal" role="dialog" aria-modal="true" aria-labelledby="imgConvertTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="imgConvertTitle">位图智能转换</h3>
+        <button class="modal-close" data-close-modal="imgConvertModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="hint-muted" id="imgConvertTarget">目标位图：--</div>
+
+        <div id="convSecVectorize" class="form-grid hidden">
+          <label class="form-field">
+            <span>提取模式</span>
+            <select id="convVecMode">
+              <option value="centerline">单线中心线（线稿/插画推荐，消除双轨）</option>
+              <option value="outline">双边闭合轮廓（剪影/文字/外框切割）</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>阈值分割方式</span>
+            <select id="convVecThreshMode">
+              <option value="otsu">Otsu 自动最优阈值（推荐）</option>
+              <option value="adaptive">局部自适应阈值（抗光照阴影）</option>
+              <option value="manual">手动固定阈值</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>手动阈值 (1–254)</span>
+            <input type="number" id="convVecManualThresh" min="1" max="254" value="160" />
+          </label>
+          <label class="form-field">
+            <span>折线简化容差 (mm)</span>
+            <input type="number" id="convVecSimplify" min="0.03" max="1.0" step="0.02" value="0.10" />
+          </label>
+          <label class="mini-check full"><input type="checkbox" id="convVecInvert" /><span>反色提取（黑底白线图片）</span></label>
+        </div>
+
+        <div id="convSecHatch" class="form-grid hidden">
+          <label class="form-field">
+            <span>最密排线间距 (mm)</span>
+            <input type="number" id="convHatchSpacing" min="0.08" max="2.0" step="0.05" value="0.30" />
+          </label>
+          <label class="form-field">
+            <span>灰度层次档位 (1–4)</span>
+            <input type="number" id="convHatchLevels" min="1" max="4" step="1" value="4" />
+          </label>
+          <label class="form-field full">
+            <span>排线角度策略</span>
+            <select id="convHatchAngles">
+              <option value="cross45">±45° 单电机交叉素描排线（推荐·无波浪）</option>
+              <option value="d45">纯 +45° 单向斜排线</option>
+              <option value="d135">纯 135° 单向斜排线</option>
+            </select>
+          </label>
+          <label class="mini-check full"><input type="checkbox" id="convHatchInvert" /><span>反色排线</span></label>
+        </div>
+
+        <div id="convSecHybrid" class="form-grid hidden">
+          <label class="form-field">
+            <span>深黑主墨线阈值 (20–220)</span>
+            <input type="number" id="convHybThresh" min="20" max="220" step="5" value="95" />
+          </label>
+          <label class="form-field">
+            <span>上色底图方式</span>
+            <select id="convHybFillMode">
+              <option value="raster">256级 45°单电机斜扫光栅（推荐）</option>
+              <option value="cross_hatch">±45° 矢量素描排线</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>墨线提取方式</span>
+            <select id="convHybOutlineMode">
+              <option value="centerline">单线中心线（推荐）</option>
+              <option value="outline">闭合轮廓线</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>底图黑边淡化比例 (%)</span>
+            <input type="number" id="convHybFade" min="0" max="100" step="5" value="85" />
+          </label>
+        </div>
+
+        <label class="mini-check"><input type="checkbox" id="convReplaceOrig" checked /><span>转换后替换原位图（推荐，防止原图与矢量重叠双烧）</span></label>
+        <div class="hint-green hidden" id="convStatusHint"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="imgConvertModal">取消</button>
+        <button class="btn-primary" id="btnRunImgConvert">立即转换</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261218d"></script>
-  <script type="module" src="js/app.js?v=20261218d"></script>
+  <script src="js/config.js?v=20261218f"></script>
+  <script type="module" src="js/app.js?v=20261218f"></script>
 </body>
 </html>

@@ -215,7 +215,7 @@ def compile_web_project_to_mtjob(
                             "overscan_mm": float(_clamp(float(rp.get("overscan", 6.0)), 1.0, 15.0)),
                             "backlash_mm": float(_clamp(float(rp.get("backlash", 0.0)), 0.0, 3.0)),
                             "sweep_mode": 1 if bidir else 0,
-                            "scan_axis": normalize_raster_scan_axis("x"),
+                            "scan_axis": normalize_raster_scan_axis(rp.get("scanAxis", "x")),
                         }
                 except Exception:
                     pass
