@@ -56,6 +56,7 @@ class FakePrintController:
         self.step_history = []
         self.goto_history = []
         self.inhibited = False
+        self.zm_mm = -20.0
         self.support_ry = True
         self.support_g8 = True
         self.last_eng_scan_axis = None
@@ -99,7 +100,7 @@ class FakePrintController:
                     **({"G8": "1"} if self.support_g8 else {}),
                 },
                 "telemetry": {
-                    "X": "10.0", "Y": "10.0", "ZT": "0.0", "ZM": "-20.0",
+                    "X": "10.0", "Y": "10.0", "ZT": f"{self.zm_mm / 12.0:.3f}", "ZM": f"{self.zm_mm:.2f}",
                     "ORG": "1", "XH": "1", "YH": "1", "ZH": "1",
                     "STATE": "IDLE" if self.pr_state in ("IDLE", "DONE", "ABORT", "FAULT") else "PRINT",
                     "ZS": "IDLE",
@@ -116,6 +117,8 @@ class FakePrintController:
         return {"EN": "1" if enabled else "0"}
 
     def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = True):
+        with self.lock:
+            self.zm_mm = round(float(z_mm), 2)
         self.z_goto_history.append((round(z_mm, 2), rpm))
         return {"Z": f"{z_mm:.2f}", "RPM": str(rpm)}
 
@@ -139,9 +142,6 @@ class FakePrintController:
     def home_z(self):
         self.home_history.append(("Z",))
         return True
-
-    def probe_z_sync(self):
-        return {"Z": "-48.00", "OK": "1"}
 
     def step(self, dx: float, dy: float, rpm: int = 45):
         self.step_history.append((float(dx), float(dy), int(rpm)))
@@ -459,7 +459,7 @@ class PrintStreamerTests(unittest.TestCase):
                             raise Rejected("NAK,58,PRINT_SEG,3,UNSUPPORTED_SEG")
                         if dz != 0 and (seg.laser_permille > 0 or dx != 0 or dy != 0):
                             raise Rejected("NAK,58,PRINT_SEG,3,UNSUPPORTED_SEG")
-                        if seg.z_um < -55500 or seg.z_um > 0:
+                        if seg.z_um < -56000 or seg.z_um > 0:
                             raise Rejected("NAK,58,PRINT_SEG,3,BAD_PRINT_ARG")
                         self.planned_x, self.planned_y, self.planned_z = seg.x_um, seg.y_um, seg.z_um
                         self.submitted_segs.append(seg)
@@ -625,6 +625,82 @@ class PrintStreamerTests(unittest.TestCase):
                 row_pkts_old = [p for p in ctrl.eng_packets if p.startswith("ENG_ROW=")]
                 self.assertEqual(len(row_pkts_old), 4)
                 self.assertTrue(all(p.split("=", 1)[1].split(",")[7] == "G" for p in row_pkts_old))
+        finally:
+            ctrl.close()
+
+    def test_consecutive_thickness_updates_move_z_and_verify_arrival(self):
+        """回归验证：连续多次修改板厚均真实驱动 Z 到位、自动重试未到位与持续失步安全报错。"""
+
+        class FlakyZController(FakePrintController):
+            def __init__(self):
+                super().__init__(queue_cap=64)
+                self.zm_mm = 0.0
+                self.drop_z_moves = 0
+                self.z_calls: list[float] = []
+
+            def snapshot(self):
+                s = super().snapshot()
+                s["telemetry"]["ZM"] = f"{self.zm_mm:.2f}"
+                s["telemetry"]["ZT"] = f"{self.zm_mm / 12.0:.3f}"
+                return s
+
+            def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = True):
+                self.z_calls.append(round(float(z_mm), 2))
+                if self.drop_z_moves > 0:
+                    self.drop_z_moves -= 1
+                    # 模拟首帧 Z_GOTO 静默未到位（ZM 仍停留在旧位置）
+                    return {"Z": f"{z_mm:.2f}", "RPM": str(rpm)}
+                self.zm_mm = round(float(z_mm), 2)
+                return super().z_goto(z_mm, rpm=rpm, sync=sync)
+
+        ctrl = FlakyZController()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.set_bed_reference(-56.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal, sleep_fn=lambda _: None)
+                segs = [mt_job.JobSegment(30000, 30000, 0, 30000, 400, 0, 1, 0)]
+
+                # 第 1 次打印：板厚 4.0 mm -> Z = -52.00 mm
+                p1 = Path(tmp) / "t4.mtjob"
+                mt_job.write_mtjob(p1, {"name": "t4", "fan_cooldown_s": 0, "z_policy": {"mode": "manual_thickness", "thickness_mm": 4.0}}, segs)
+                strm.start(p1, skip_cooldown_for_test=True)
+                strm.join(timeout=6.0)
+                self.assertEqual(strm.snapshot()["status"], "completed", strm.snapshot().get("error"))
+                self.assertAlmostEqual(ctrl.zm_mm, -52.0, places=2)
+
+                # 第 2 次打印：修改板厚为 0.0 mm（且带入陈旧 z_focus_mm=-52.0），必须按新板厚推算并移动到 -56.00 mm
+                p2 = Path(tmp) / "t0.mtjob"
+                mt_job.write_mtjob(
+                    p2,
+                    {"name": "t0", "fan_cooldown_s": 0, "z_policy": {"mode": "manual_thickness", "thickness_mm": 0.0, "z_focus_mm": -52.0}},
+                    segs,
+                )
+                strm.start(p2, skip_cooldown_for_test=True)
+                strm.join(timeout=6.0)
+                self.assertEqual(strm.snapshot()["status"], "completed", strm.snapshot().get("error"))
+                self.assertAlmostEqual(ctrl.zm_mm, -56.0, places=2)
+
+                # 第 3 次打印：历史 auto_probe 模式自动兼容回退为按板厚 2.5 mm 推算 (-53.50 mm)，并模拟首次未到位自动重试成功
+                ctrl.drop_z_moves = 1
+                calls_before = len(ctrl.z_calls)
+                p3 = Path(tmp) / "legacy_auto.mtjob"
+                mt_job.write_mtjob(p3, {"name": "legacy_auto", "fan_cooldown_s": 0, "z_policy": {"mode": "auto_probe", "thickness_mm": 2.5}}, segs)
+                strm.start(p3, skip_cooldown_for_test=True)
+                strm.join(timeout=6.0)
+                self.assertEqual(strm.snapshot()["status"], "completed", strm.snapshot().get("error"))
+                self.assertAlmostEqual(ctrl.zm_mm, -53.5, places=2)
+                self.assertEqual(ctrl.z_calls[calls_before:], [-53.5, -53.5])
+
+                # 第 4 次打印：连续 2 次均未到位必须报错中止，绝不带着错误焦面继续出光
+                ctrl.drop_z_moves = 2
+                p4 = Path(tmp) / "fail_z.mtjob"
+                mt_job.write_mtjob(p4, {"name": "fail_z", "fan_cooldown_s": 0, "z_policy": {"mode": "manual_thickness", "thickness_mm": 6.0}}, segs)
+                strm.start(p4, skip_cooldown_for_test=True)
+                strm.join(timeout=6.0)
+                snap4 = strm.snapshot()
+                self.assertEqual(snap4["status"], "failed")
+                self.assertIn("Z 轴未能到达目标焦面", snap4["error"])
         finally:
             ctrl.close()
 

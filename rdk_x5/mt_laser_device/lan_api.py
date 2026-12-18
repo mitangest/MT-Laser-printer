@@ -23,7 +23,7 @@ from aiohttp import web
 
 from .calibration import CalibrationError
 from .job_queue import JobValidationError
-from .mt_job import MtJobError
+from .mt_job import MtJobError, WORK_Z_MIN_MM
 from .usb_link import LinkError, Rejected
 
 DEFAULT_AUTH_PATH = Path.home() / ".config" / "mt-laser-device" / "lan_auth.json"
@@ -225,8 +225,7 @@ class DeviceHubService:
         if action == "home_z":
             return {"ok": bool(self.controller.home_z()), "action": "home_z"}
         if action == "probe_z":
-            res = self.controller.probe_z_sync()
-            return {"ok": True, "action": "probe_z", "result": res}
+            raise ValueError("自动接触测高功能已取消，请使用手动调焦或按板厚推算")
         if action == "fan":
             en = bool(body.get("enabled", False))
             self.controller.set_fan_sync(en)
@@ -254,7 +253,7 @@ class DeviceHubService:
                 cur_z = float(tel["ZM"]) if "ZM" in tel else float(tel.get("ZT", 0.0)) * 12.0
             except (TypeError, ValueError):
                 cur_z = 0.0
-            target_z = round(max(-55.5, min(0.0, cur_z + dz)), 2)
+            target_z = round(max(WORK_Z_MIN_MM, min(0.0, cur_z + dz)), 2)
             self.controller.z_goto(target_z, rpm=rpm, sync=True)
             return {"ok": True, "z_mm": target_z}
         if action == "goto":
@@ -284,15 +283,10 @@ class DeviceHubService:
 
     def handle_calibration_height(self, body: dict) -> dict:
         action = str(body.get("action", "")).lower()
-        if action in ("auto_probe", "set_manual", "latch_current", "set_bed", "set_thickness", "set_focal_offset"):
-            self._require_remote_allowed()
         if action == "auto_probe":
-            return self.calibration.run_auto_probe(
-                self.controller,
-                probe_x_mm=body.get("probe_x_mm"),
-                probe_y_mm=body.get("probe_y_mm"),
-                move_to_focus=bool(body.get("move_to_focus", True)),
-            )
+            raise ValueError("自动接触测高功能已取消，请使用手动调焦直锁或按板厚推算")
+        if action in ("set_manual", "latch_current", "set_bed", "set_thickness", "set_focal_offset"):
+            self._require_remote_allowed()
         if action == "set_manual":
             if "z_focus_mm" in body and body["z_focus_mm"] is not None:
                 return self.calibration.set_manual_direct(float(body["z_focus_mm"]))

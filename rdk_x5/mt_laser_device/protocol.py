@@ -101,12 +101,12 @@ def format_aim_command(enabled: bool, permille: int = 50) -> str:
 
 
 def format_z_goto_command(z_mm: float, rpm: int = 40) -> str:
-    """构建 STM32 Z_GOTO 精准毫米定位指令（-55.5..0.0 mm, 8..150 rpm）。"""
-    if not (-55.501 <= float(z_mm) <= 0.001):
-        raise ValueError("Z_GOTO target must be within [-55.5, 0.0] mm")
+    """构建 STM32 Z_GOTO 精准毫米定位指令（-56.0..0.0 mm, 8..150 rpm）。"""
+    if not (-56.001 <= float(z_mm) <= 0.001):
+        raise ValueError("Z_GOTO target must be within [-56.0, 0.0] mm")
     if isinstance(rpm, bool) or not isinstance(rpm, int) or not 8 <= rpm <= 150:
         raise ValueError("Z_GOTO rpm must be integer in 8..150")
-    clamped = max(-55.5, min(0.0, float(z_mm)))
+    clamped = max(-56.0, min(0.0, float(z_mm)))
     return f"Z_GOTO={clamped:.2f},{rpm}"
 
 

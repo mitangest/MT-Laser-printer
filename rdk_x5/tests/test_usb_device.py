@@ -585,17 +585,16 @@ class ControllerTests(unittest.TestCase):
         self.controller._update(info={"HW": "STM32F407VE", "LIM": "0"})
         self.assertFalse(self.controller.home_xy("XY"))
 
-    def test_z_current_homing_probing_and_config(self):
+    def test_z_current_homing_and_config(self):
         last_cmd = lambda: ",".join(p.decode_text(self.port.writes[-1])[2:])
+        self.assertFalse(hasattr(self.controller, "probe_z"))
+        self.assertFalse(hasattr(self.controller, "probe_z_sync"))
         self.assertTrue(self.controller.home_all())
         self.controller._cycle()
         self.assertEqual(last_cmd(), "HOME=XYZ")
         self.assertTrue(self.controller.home_z())
         self.controller._cycle()
         self.assertEqual(last_cmd(), "Z_HOME")
-        self.assertTrue(self.controller.probe_z())
-        self.controller._cycle()
-        self.assertEqual(last_cmd(), "Z_PROBE")
         self.assertTrue(self.controller.query_z_config())
         self.controller._cycle()
         self.assertEqual(last_cmd(), "Z_CFG")
@@ -603,19 +602,16 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(snap["z_config"]["HRPM"], 45)
         self.assertEqual(snap["z_config"]["HMA"], 347)
         self.assertEqual(snap["z_config"]["HMS"], 15)
-        self.assertEqual(snap["z_config"]["PMA"], 223)
-        self.assertEqual(snap["z_config"]["PMS"], 1)
         self.assertEqual(snap["z_config"]["XYMA"], 955)
         self.assertEqual(snap["z_config"]["XYMS"], 63)
         self.assertEqual(snap["z_config"]["NVM"], 1)
-        self.assertEqual(snap["z_config"]["PRET"], 3.0)
         self.assertAlmostEqual(snap["z_config"]["SKEW"], 0.0280, places=4)
         self.assertAlmostEqual(snap["z_config"]["SHZ"], 14.0, places=1)
         self.assertAlmostEqual(snap["z_config"]["RLAG"], 7.5, places=1)
         self.assertAlmostEqual(snap["z_config"]["RBL"], 0.28, places=2)
-        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, PMA=53, PMS=1, PRET=2.5, XYMA=973, XYMS=17, SKEW=0.028, SHZ=14.5, RLAG=8.5, RBL=0.35))
+        self.assertTrue(self.controller.set_z_config(HRPM=50, HMA=687, HMS=199, XYMA=973, XYMS=17, SKEW=0.028, SHZ=14.5, RLAG=8.5, RBL=0.35))
         self.controller._cycle()
-        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,PMA=53,PMS=1,PRET=2.5,XYMA=973,XYMS=17,SKEW=0.0280,SHZ=14.5,RLAG=8.5,RBL=0.35")
+        self.assertEqual(last_cmd(), "Z_CFG=HRPM=50,HMA=687,HMS=199,XYMA=973,XYMS=17,SKEW=0.0280,SHZ=14.5,RLAG=8.5,RBL=0.35")
         self.assertFalse(self.controller.set_z_config(SKEW=0.15))
         self.assertFalse(self.controller.set_z_config(SKEW=-0.12))
         self.assertFalse(self.controller.set_z_config(SHZ=4.9))
@@ -658,34 +654,32 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.controller.set_z_config(HMS=0))
         self.assertFalse(self.controller.set_z_config(PMS=201))
         self.assertFalse(self.controller.set_z_config(UNKNOWN=1))
-        # 验证过流事件与 Z 多触轻测确认事件播报
+        # 验证过流事件、Z 向上回零与 Z_GOTO 失败事件播报
         self.controller._frame(["EVT", "OVERCURRENT", "XY", "MA=1150", "M1=1150", "M2=1120"])
         self.assertIn("XY 过流防撞保护", self.controller.snapshot()["message"])
         self.controller._frame(["EVT", "Z_HOME_DONE", "Z=0.0", "MA=260", "N=2"])
         self.assertIn("2 次轻触确认", self.controller.snapshot()["message"])
-        self.controller._frame(["EVT", "Z_PROBE_DONE", "Z=-12.0", "T=-1.0", "MA=220", "RET=2.0", "ZH=1", "N=3"])
-        self.assertIn("3 次轻触确认", self.controller.snapshot()["message"])
-        self.controller._frame(["EVT", "Z_PROBE_FAIL", "INCONSISTENT"])
-        self.assertIn("多次轻触高度偏差过大", self.controller.snapshot()["message"])
+        self.controller._frame(["EVT", "Z_GOTO_FAIL", "NO_ACK"])
+        self.assertIn("Z 轴精准定位失败", self.controller.snapshot()["message"])
         self.controller._frame(["EVT", "HOME_FAIL", "M1_NO_ACK"])
         self.assertIn("M1 电机未应答", self.controller.snapshot()["message"])
-        # 原点与底板防越界保护：X/Y=0 时禁止负向点动与长按，Z=0且ZH=1 时禁止上升，Z=-55.5且ZH=1 时禁止下降与测高
+        # 原点与底板防越界保护：X/Y=0 时禁止负向点动与长按，Z=0且ZH=1 时禁止上升，Z=-56.0且ZH=1 时禁止下降
         self.controller.state["telemetry"].update({"X": "0.0", "Y": "0.0", "XH": "1", "YH": "1", "ZM": "0.0", "ZH": "1"})
         self.assertFalse(self.controller.step(-1, 0, 60))
         self.assertFalse(self.controller.step(0, -1, 60))
         self.assertFalse(self.controller.begin_hold("XY", "L", 60))
         self.assertFalse(self.controller.begin_hold("XY", "U", 60))
         self.assertFalse(self.controller.begin_hold("Z", "U", 60))
-        self.controller.state["telemetry"]["ZM"] = "-55.5"
+        self.assertEqual(p.format_z_goto_command(-56.0, 45), "Z_GOTO=-56.00,45")
+        with self.assertRaises(ValueError):
+            p.format_z_goto_command(-56.1, 45)
+        self.controller.state["telemetry"]["ZM"] = "-56.0"
         self.assertFalse(self.controller.begin_hold("Z", "D", 60))
-        self.assertFalse(self.controller.probe_z())
         self.assertTrue(self.controller.begin_hold("Z", "U", 60))
         self.controller.release_hold()
         self.controller._cycle()
         self.controller._frame(["EVT", "SOFT_LIMIT", "Z_MIN"])
-        self.assertIn("-55.5 mm", self.controller.snapshot()["message"])
-        self.controller._frame(["EVT", "Z_PROBE_FAIL", "Z_LIMIT"])
-        self.assertIn("-55.5 mm", self.controller.snapshot()["message"])
+        self.assertIn("-56.0 mm", self.controller.snapshot()["message"])
         self.controller.state["telemetry"]["ZM"] = "0.0"
         # 向工作区内部移动和 Z 向下移动正常放行
         self.assertTrue(self.controller.step(5, 0, 60))
@@ -694,16 +688,14 @@ class ControllerTests(unittest.TestCase):
         self.controller.release_hold()
         self.controller._cycle()
         # Z 运动期间拒绝发新命令
-        self.controller.state["telemetry"]["ZS"] = "PROBE"
-        self.assertFalse(self.controller.probe_z())
+        self.controller.state["telemetry"]["ZS"] = "HOME"
         self.assertFalse(self.controller.home_z())
         self.assertFalse(self.controller.home_all())
-        self.assertFalse(self.controller.set_z_config(PMA=260))
+        self.assertFalse(self.controller.set_z_config(HMA=260))
         self.controller.state["telemetry"]["ZS"] = "IDLE"
         self.controller._update(info={"HW": "STM32F407VE", "Z_CUR": "0", "LIM": "1"})
         self.assertFalse(self.controller.home_all())
         self.assertFalse(self.controller.home_z())
-        self.assertFalse(self.controller.probe_z())
         self.assertFalse(self.controller.query_z_config())
 
     def test_motor_drv_diagnostics_microstep_and_loop_mode(self):

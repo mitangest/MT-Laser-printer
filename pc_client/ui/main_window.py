@@ -3,7 +3,7 @@
 核心特性：
   - 支持导入多张位图（256 级 8-bit 真灰度 + 原图分辨率保持 + 无损裁剪 + 自由缩放旋转）/ SVG / G-code / 测试网格 / 双向对齐标尺。
   - 无滑块专业 2D 画布：右键按住自由拖动画布、滚轮缩放、左键拖图移动与 8 手柄自由缩放/可视化裁剪、越界精确加粗标红。
-  - 局域网 PC 远程设备控制（XY/Z 点动、直达、回零、测高、排烟风扇、5% 弱光）与可视化/数值调节打印板安全围栏。
+  - 局域网 PC 远程设备控制（XY/Z 点动、直达、回零、定料高、排烟风扇、5% 弱光）与可视化/数值调节打印板安全围栏。
   - 局域网 mDNS 发现、6 位 PIN 配对、WS 10 Hz 实时状态同步、「仅加入队列」/「发送并自动打印」、实时摄像头监控与延时 MP4 下载。
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -134,6 +134,16 @@ class PcMainWindow(QMainWindow):
         self._syncing_transform = False
         self._syncing_obj_params = False
         self._group_row_widgets: list[QWidget] = []
+        self._rdk_height_state: dict = {
+            "mode": "manual_thickness",
+            "z_bed_mm": -56.0,
+            "focal_offset_mm": 0.0,
+            "z_focus_mm": None,
+        }
+        self._thick_sync_timer = QTimer(self)
+        self._thick_sync_timer.setSingleShot(True)
+        self._thick_sync_timer.setInterval(350)
+        self._thick_sync_timer.timeout.connect(self._sync_thickness_to_rdk)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -540,25 +550,31 @@ class PcMainWindow(QMainWindow):
         self.z_mode_combo.setMinimumWidth(0)
         self.z_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.z_mode_combo.setMinimumContentsLength(8)
-        self.z_mode_combo.addItem("自动多触测高 (auto_probe)", "auto_probe")
-        self.z_mode_combo.addItem("沿用手动焦面 (manual_direct)", "manual_direct")
         self.z_mode_combo.addItem("按板厚推算 (manual_thickness)", "manual_thickness")
-        self.z_mode_combo.setToolTip("打印前 Z 轴自动定料高对焦策略（全局作用于本次任务）")
+        self.z_mode_combo.addItem("沿用手动焦面 (manual_direct)", "manual_direct")
+        self.z_mode_combo.setToolTip("打印前 Z 轴定料高对焦策略（全局作用于本次任务）")
+        self.z_mode_combo.currentIndexChanged.connect(self._on_z_policy_changed)
 
         self.thick_spin = QDoubleSpinBox()
-        self.thick_spin.setRange(0.0, 55.5)
+        self.thick_spin.setRange(0.0, 56.0)
         self.thick_spin.setSingleStep(0.5)
         self.thick_spin.setDecimals(1)
         self.thick_spin.setValue(3.0)
         self.thick_spin.setPrefix("板厚 ")
         self.thick_spin.setSuffix(" mm")
         self.thick_spin.setMinimumWidth(0)
-        self.thick_spin.setToolTip("当前放置料板的厚度（mm），按板厚推算焦面时生效")
+        self.thick_spin.setToolTip("当前放置料板的厚度（mm），按板厚推算焦面时生效（自动同步至 RDK）")
+        self.thick_spin.valueChanged.connect(self._on_thickness_changed)
 
         z_row.addWidget(z_lbl)
         z_row.addWidget(self.z_mode_combo, 3)
         z_row.addWidget(self.thick_spin, 2)
         mlay.addLayout(z_row)
+
+        self.z_focus_preview_lbl = QLabel("")
+        self.z_focus_preview_lbl.setWordWrap(True)
+        self.z_focus_preview_lbl.setStyleSheet("color:#38bdf8; font-size:11px;")
+        mlay.addWidget(self.z_focus_preview_lbl)
 
         self.mat_ref_lbl = QLabel("")
         self.mat_ref_lbl.setWordWrap(True)
@@ -1298,6 +1314,7 @@ class PcMainWindow(QMainWindow):
             f"切割 {p_cut.power_permille}‰·{p_cut.speed_mm_s:g}·{p_cut.passes}遍 (mm/s)"
         )
         self.thick_spin.setValue(p_vec.thickness_mm)
+        self._refresh_z_focus_preview()
 
         # 仅更新未自定义锁定的位图对象至新料板建议值；已由用户手动设定的对象功率完整保留、绝不截断
         for obj in self.canvas.objects:
@@ -2571,8 +2588,65 @@ class PcMainWindow(QMainWindow):
             )
         return specs
 
+    def _refresh_z_focus_preview(self) -> None:
+        """实时展示当前定料高策略推算出的目标工作焦面 Z。"""
+        if not hasattr(self, "z_focus_preview_lbl"):
+            return
+        mode = self.z_mode_combo.currentData() or "manual_thickness"
+        h = self._rdk_height_state or {}
+        try:
+            z_bed = float(h.get("z_bed_mm", -56.0))
+        except (TypeError, ValueError):
+            z_bed = -56.0
+        try:
+            offset = float(h.get("focal_offset_mm", 0.0))
+        except (TypeError, ValueError):
+            offset = 0.0
+        if mode == "manual_thickness":
+            th = round(float(self.thick_spin.value()), 2)
+            target_z = max(-56.0, min(0.0, z_bed + th + offset))
+            off_txt = f" + 偏置 {offset:+.1f}" if abs(offset) >= 0.01 else ""
+            self.z_focus_preview_lbl.setText(
+                f"推算焦面：空台面 {z_bed:.1f} + 板厚 {th:.1f}{off_txt} = Z {target_z:.2f} mm（打印前自动就位）"
+            )
+        else:
+            zf = h.get("z_focus_mm")
+            if zf is not None:
+                try:
+                    self.z_focus_preview_lbl.setText(f"沿用手动焦面：Z {float(zf):.2f} mm（打印前自动就位）")
+                    return
+                except (TypeError, ValueError):
+                    pass
+            self.z_focus_preview_lbl.setText("沿用手动焦面：未锁存（打印前保持当前 Z 位置）")
+
+    def _on_z_policy_changed(self) -> None:
+        self._refresh_z_focus_preview()
+        if (self.z_mode_combo.currentData() == "manual_thickness") and self.client.token and self.last_status:
+            self._thick_sync_timer.start()
+
+    def _on_thickness_changed(self) -> None:
+        self._refresh_z_focus_preview()
+        if (self.z_mode_combo.currentData() == "manual_thickness") and self.client.token and self.last_status:
+            self._thick_sync_timer.start()
+
+    def _sync_thickness_to_rdk(self) -> None:
+        """将 PC 调整后的料板厚度防抖同步到 RDK 标定状态（仅更新推算参数，不主动移动电机）。"""
+        if not self.client.token or not self.last_status:
+            return
+        if self.z_mode_combo.currentData() != "manual_thickness":
+            return
+        th = round(float(self.thick_spin.value()), 2)
+
+        def _work():
+            try:
+                self.client.calibration_height("set_thickness", thickness_mm=th)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True, name="pc-sync-thickness").start()
+
     def _build_z_policy(self) -> dict:
-        mode = self.z_mode_combo.currentData() or "auto_probe"
+        mode = self.z_mode_combo.currentData() or "manual_thickness"
         max_z_step = 0.0
         for obj in self.canvas.objects:
             if obj.visible and obj.kind == "vector":
@@ -2766,8 +2840,12 @@ class PcMainWindow(QMainWindow):
         self.conn_badge.setText(f"已连接 · {conn} · T={tel.get('TEMP', '--')}°C")
         self.conn_badge.setStyleSheet("background:#065f46; color:#a7f3d0; padding:4px 10px; border-radius:10px; font-weight:700;")
 
-        # 同步设备控制面板状态
+        # 同步设备控制面板与料高标定基准状态
         self.device_panel.update_from_status(data)
+        h_state = (data.get("calibration") or {}).get("height")
+        if isinstance(h_state, dict):
+            self._rdk_height_state = dict(h_state)
+            self._refresh_z_focus_preview()
 
         # 未在画布围栏拖拽草稿态时，同步设备围栏与激光头位置到画布
         if not self.canvas.fence_edit_mode:

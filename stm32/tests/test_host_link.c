@@ -362,8 +362,8 @@ int main(void) {
     clear_output(); send_command(43,"LASER=250"); assert(laser_duty==250);
     clear_output(); send_command(44,"Z_HOME"); assert(strstr(output,"ACK,44,Z_HOME,RPM=40,MA=300,MS=60") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_HOME);
     clear_output(); send_command(45,"LASER=250"); assert(laser_duty==250);
-    clear_output(); send_command(46,"Z_PROBE"); assert(strstr(output,"ACK,46,Z_PROBE,RPM=25,MA=250,MS=60,RET=2.0") && laser_duty==0 && last_motion.type==MOTION_CMD_Z_PROBE);
-    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=55.5,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000,SHZ=10.0,RLAG=2.0,RBL=0.00") && strlen(output) < HOST_FRAME_CAPACITY);
+    clear_output(); send_command(46,"Z_PROBE"); assert(strstr(output,"NAK,46,Z_PROBE,5,PROBE_DISABLED") && laser_duty==0);
+    clear_output(); send_command(47,"Z_CFG"); assert(strstr(output,"ACK,47,Z_CFG,HRPM=40,HMA=300,HMS=60,HSLR=300,HTMO=20000,HBACK=2.0,PRPM=25,PMA=250,PMS=60,PMAX=56.0,PRET=2.0,XYMA=900,XYMS=80,PITCH=12.0,NVM=0,SKEW=0.0000,SHZ=10.0,RLAG=2.0,RBL=0.00") && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(48,"Z_CFG=HRPM=50,HMA=687,HMS=15,PMA=53,PMS=1,PRET=3.5,XYMA=973,XYMS=199,SKEW=0.0280,SHZ=14.5,RLAG=7.5,RBL=0.28"); assert(strstr(output,"ACK,48,Z_CFG,HRPM=50,HMA=687,HMS=15,") && strstr(output,"PMA=53,PMS=1") && strstr(output,"XYMA=973,XYMS=199") && strstr(output,"NVM=1,SKEW=0.0280,SHZ=14.5,RLAG=7.5,RBL=0.28") && xy_oc_cfg.shaper_hz_x10==145U && xy_oc_cfg.raster_lag_x10==75U && xy_oc_cfg.raster_bl_um==280U && nvm_save_calls==1 && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(49,"Z_CFG=HMA=1001"); assert(strstr(output,"NAK,49,Z_CFG,3,Z_CFG_RANGE"));
     clear_output(); send_command(50,"Z_CFG=XYMA=49"); assert(strstr(output,"NAK,50,Z_CFG,3,Z_CFG_RANGE"));
@@ -399,8 +399,8 @@ int main(void) {
     /* 激光开启时禁止 Z_GOTO */
     clear_output(); send_command(5,"Z_GOTO=-15.5,40"); assert(strstr(output,"NAK,5,Z_GOTO,5,LASER_ON"));
     clear_output(); send_command(6,"AIM=OFF"); assert(strstr(output,"ACK,6,AIM,EN=0,PWR=0") && laser_duty==0);
-    clear_output(); send_command(7,"Z_GOTO=-15.5,40"); assert(strstr(output,"ACK,7,Z_GOTO,Z=-15.50,RPM=40") && last_motion.type==MOTION_CMD_Z_GOTO);
-    clear_output(); send_command(8,"Z_GOTO=-55.6,40"); assert(strstr(output,"NAK,8,Z_GOTO,3,Z_RANGE"));
+    clear_output(); send_command(7,"Z_GOTO=-56.0,40"); assert(strstr(output,"ACK,7,Z_GOTO,Z=-56.00,RPM=40") && last_motion.type==MOTION_CMD_Z_GOTO);
+    clear_output(); send_command(8,"Z_GOTO=-56.1,40"); assert(strstr(output,"NAK,8,Z_GOTO,3,Z_RANGE"));
     clear_output(); send_command(9,"Z_GOTO=0.2,40");   assert(strstr(output,"NAK,9,Z_GOTO,3,Z_RANGE"));
 
     /* PRINT_BEGIN + 3 段批 PRINT_SEG + PRINT_STAT + PRINT_START + 打印期拒绝手动命令 + OTA_ENTER 优先中止 */

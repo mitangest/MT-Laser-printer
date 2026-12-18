@@ -417,7 +417,7 @@ class ShapesAndDrawingTests(unittest.TestCase):
                 z_only_segs = [s for s in segs2 if (s.flags & mt_job.SEG_FLAG_Z_ONLY)]
                 self.assertGreaterEqual(len(z_only_segs), 5, "多遍 Z 下沉切割应生成关光 Z 换层段")
                 self.assertTrue(all(s.laser_permille == 0 for s in z_only_segs))
-                self.assertTrue(all(s.z_um >= -55500 for s in segs2), "Z 下沉必须严格钳位 >= -55.5 mm")
+                self.assertTrue(all(s.z_um >= -56000 for s in segs2), "Z 下沉必须严格钳位 >= -56.0 mm")
 
                 # 6. 将图形拖到围栏外 -> 实时加粗标红并锁定下发按钮
                 win.canvas.set_selected_geometry(x_mm=160.0, y_mm=120.0)

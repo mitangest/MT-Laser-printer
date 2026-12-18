@@ -317,6 +317,23 @@ class GroupingAndPerObjectParamsTests(unittest.TestCase):
                 self.assertTrue(hasattr(win, "mat_combo"))
                 self.assertIs(win.z_mode_combo.parentWidget(), win.global_box)
                 self.assertIs(win.thick_spin.parentWidget(), win.global_box)
+                # 自动接触测高已取消，默认按板厚推算且支持 0..56.0 mm 实时推算焦面
+                z_modes = [win.z_mode_combo.itemData(i) for i in range(win.z_mode_combo.count())]
+                self.assertEqual(z_modes, ["manual_thickness", "manual_direct"])
+                self.assertEqual(win.z_mode_combo.currentData(), "manual_thickness")
+                self.assertAlmostEqual(win.thick_spin.maximum(), 56.0, places=1)
+                self.assertAlmostEqual(win.device_panel.goto_z_spin.minimum(), -56.0, places=1)
+                self.assertFalse(hasattr(win.device_panel, "auto_probe_btn"))
+                self.assertTrue(hasattr(win.device_panel, "set_bed_btn"))
+                self.assertFalse(hasattr(win.camera_panel, "auto_probe_btn"))
+                self.assertTrue(hasattr(win.camera_panel, "set_bed_btn"))
+                win._on_ws_status({"calibration": {"height": {"mode": "manual_thickness", "z_bed_mm": -51.6, "focal_offset_mm": 0.0, "z_focus_mm": -48.6}}})
+                win.thick_spin.setValue(4.0)
+                self._app.processEvents()
+                self.assertIn("-47.60 mm", win.z_focus_preview_lbl.text())
+                win.thick_spin.setValue(0.5)
+                self._app.processEvents()
+                self.assertIn("-51.10 mm", win.z_focus_preview_lbl.text())
 
                 win.canvas.set_region_polygon([[10, 10], [220, 10], [220, 160], [10, 160]])
                 v1 = win.canvas.add_basic_shape("rect", width_mm=20.0, height_mm=20.0, center_mm=(40.0, 40.0), content_type="vector_engrave")

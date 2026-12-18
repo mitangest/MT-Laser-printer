@@ -135,10 +135,6 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
     {
         zs_str = "HOME";
     }
-    else if (snap->z_op_mode == Z_OP_PROBE)
-    {
-        zs_str = "PROBE";
-    }
     else if (snap->z_op_mode == Z_OP_GOTO)
     {
         zs_str = "GOTO";

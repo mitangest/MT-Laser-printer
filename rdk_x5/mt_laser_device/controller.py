@@ -15,7 +15,7 @@ from .protocol import (
 from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkError, Rejected, Interrupted
 
 
-Z_MAX_DOWN_MM = 55.5
+Z_MAX_DOWN_MM = 56.0
 
 DEFAULT_Z_CONFIG = {
     "HRPM": 40,
@@ -417,29 +417,8 @@ class DeviceController:
                 self._message(f"Z 轴向上回零失败：{detail or '请检查电机与碰撞阈值'}")
             elif code == "Z_HOME_ABORT":
                 self._message(f"Z 轴向上回零已中止（{detail or 'STOP'}）")
-            elif code == "Z_PROBE_START":
-                self._message(f"正在向下多触轻测料板高度（{detail or '0x27'}）…")
-            elif code == "Z_PROBE_DONE":
-                kv = fields(frame[2:])
-                z_val = kv.get("Z", "—")
-                ma_val = kv.get("MA", "—")
-                ret_val = kv.get("RET", "0.0")
-                n_prefix = f"{kv['N']} 次轻触确认，" if "N" in kv else ""
-                self._message(f"料板高度检测完成：Z={z_val} mm（{n_prefix}峰值 {ma_val} mA，已回退 {ret_val} mm）")
-            elif code == "Z_PROBE_FAIL":
-                reason_map = {
-                    "INCONSISTENT": "多次轻触高度偏差过大，请检查料板稳定性或微调电流阈值",
-                    "NO_CLEARANCE": "距离顶部原点过近，无法微退复测",
-                    "Z_LIMIT": f"已到达底板最大安全距离（-{Z_MAX_DOWN_MM:.1f} mm）仍未触碰料板，已保护停机",
-                    "MAX_TRAVEL": "达到最大下探行程仍未触碰料板",
-                    "CUR_TIMEOUT": "相电流采样超时，请检查 Z 轴电机连线",
-                    "OFFLINE": "Z 轴电机离线或无应答",
-                    "STALL_PROT": "Z 轴触发堵转保护",
-                }
-                reason_text = reason_map.get(detail, detail or "请检查相电流阈值与行程")
-                self._message(f"料板高度检测失败：{reason_text}")
-            elif code == "Z_PROBE_ABORT":
-                self._message(f"料板高度检测已中止（{detail or 'STOP'}）")
+            elif code == "Z_GOTO_FAIL":
+                self._message(f"Z 轴精准定位失败：{detail or '驱动无应答，请检查电机连线与使能状态'}")
             elif code == "PRINT_PAUSED":
                 self._message(f"打印已暂停（{detail or 'PAUSED'}）")
             elif code == "PRINT_DONE":
@@ -607,22 +586,6 @@ class DeviceController:
                 self._message("当前 STM32 固件不支持 Z 轴电流回零，请先升级固件")
                 return False
         return self._submit("Z_HOME")
-
-    def probe_z(self):
-        with self.lock:
-            if self.state["info"].get("Z_CUR") != "1":
-                self._message("当前 STM32 固件不支持 Z 轴电流测高，请先升级固件")
-                return False
-            tel = self.state["telemetry"]
-            if tel.get("ZH") == "1":
-                try:
-                    zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
-                except (KeyError, ValueError):
-                    zm = None
-                if zm is not None and zm <= -(Z_MAX_DOWN_MM - 0.2):
-                    self._message(f"已到达 Z 轴底板下限（-{Z_MAX_DOWN_MM:.1f} mm），无法继续向下测高")
-                    return False
-        return self._submit("Z_PROBE")
 
     def query_z_config(self):
         with self.lock:
@@ -952,7 +915,7 @@ class DeviceController:
             return True
 
     def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = False):
-        """精准控制 Z 轴绝对高度（-55.5..0.0 mm，8..150 rpm）。"""
+        """精准控制 Z 轴绝对高度（-56.0..0.0 mm，8..150 rpm）。"""
         cmd = format_z_goto_command(z_mm, rpm)
         if sync:
             return self.execute_sync(cmd)
@@ -1013,9 +976,6 @@ class DeviceController:
         if not (0.0 <= x <= 280.0 and 0.0 <= y <= 180.0 and 8 <= rpm <= 220):
             raise ValueError("GOTO coordinates out of bounds")
         return self.execute_sync(f"GOTO={x:.3f},{y:.3f},{int(rpm)}")
-
-    def probe_z_sync(self) -> dict:
-        return self.execute_sync("Z_PROBE")
 
     def begin_hold(self, axis, direction, rpm):
         if (axis == "XY" and direction not in ("U", "D", "L", "R")) or (axis == "Z" and direction not in ("U", "D")):

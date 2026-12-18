@@ -193,11 +193,14 @@ class UiTests(unittest.TestCase):
             self.app.processEvents()
             self.window.refresh()
             self.app.processEvents()
-            # 0) 像素级防重叠几何校验：1024×600 下三张卡片、全部步进器与独立工具条严格零重叠且无裁切
+            # 0) 像素级防重叠几何校验：1024×600 下双栏卡片、全部步进器与独立工具条严格零重叠且无裁切
             self.assertLessEqual(self.window.width(), 1024)
             self.assertLessEqual(self.window.height(), 600)
             panel = self.window.threshold_panel_widget
-            cards = (self.window.xy_cfg_card, self.window.home_cfg_card, self.window.probe_cfg_card)
+            self.assertFalse(hasattr(self.window, "probe_cfg_card"))
+            self.assertFalse(hasattr(self.window, "z_cfg_probe_btn"))
+            self.assertFalse(hasattr(self.window, "probe_z"))
+            cards = (self.window.xy_cfg_card, self.window.home_cfg_card)
             panel_rect = panel.rect()
             for i, c in enumerate(cards):
                 g = c.geometry()
@@ -222,7 +225,7 @@ class UiTests(unittest.TestCase):
             tool_widgets = (self.window.skew_calc_btn, self.window.phase_calib_btn,
                             self.window.motor_pid_btn, self.window.xy_cfg_status_box)
             action_widgets = (self.window.z_cfg_read_btn, self.window.z_cfg_apply_btn,
-                              self.window.z_cfg_home_btn, self.window.z_cfg_probe_btn)
+                              self.window.z_cfg_home_btn)
             for tw in tool_widgets:
                 tg = tw.geometry()
                 self.assertGreaterEqual(tg.height(), 30)
@@ -238,11 +241,9 @@ class UiTests(unittest.TestCase):
             self.assertIn("M1 120 / M2 115 mA", self.window.xy_cfg_cur_label.text())
             # 1) 个位数 ±1 步进微调
             self.window._nudge_z_cfg("HMA", 1, 50, 1000, False)
-            self.window._nudge_z_cfg("PMA", -1, 50, 1000, False)
             self.window._nudge_z_cfg("XYMA", 1, 50, 1000, False)
             self.window._nudge_z_cfg("XYMS", -1, 1, 200, False)
             self.assertEqual(self.window.z_cfg_labels["HMA"][0].text(), "301 mA")
-            self.assertEqual(self.window.z_cfg_labels["PMA"][0].text(), "249 mA")
             self.assertEqual(self.window.z_cfg_labels["XYMA"][0].text(), "901 mA")
             self.assertEqual(self.window.z_cfg_labels["XYMS"][0].text(), "79 ms")
             # 2) 直接输入弹窗：越界拦截 + 个位数字键盘输入 + 快捷微调
@@ -273,11 +274,9 @@ class UiTests(unittest.TestCase):
 
             # 模拟直接输入写入边界与个位数精度并落盘保存
             self.window.z_cfg_values["HMA"] = 687
-            self.window.z_cfg_values["PMA"] = 53
             self.window.z_cfg_values["XYMA"] = 973
             self.window.z_cfg_values["XYMS"] = 17
             self.window.z_cfg_values["HMS"] = 1
-            self.window.z_cfg_values["PMS"] = 199
             self.window._nudge_z_cfg("SHZ", 4.5, 5.0, 30.0, True)
             self.assertEqual(self.window.z_cfg_labels["SHZ"][0].text(), "14.5 Hz")
             self.window._nudge_z_cfg("RLAG", 5.5, 0.0, 25.0, True)
@@ -288,11 +287,9 @@ class UiTests(unittest.TestCase):
             self.assertFalse(self.window.z_cfg_dirty)
             z_cfg = self.controller.snapshot()["z_config"]
             self.assertEqual(z_cfg["HMA"], 687)
-            self.assertEqual(z_cfg["PMA"], 53)
             self.assertEqual(z_cfg["XYMA"], 973)
             self.assertEqual(z_cfg["XYMS"], 17)
             self.assertEqual(z_cfg["HMS"], 1)
-            self.assertEqual(z_cfg["PMS"], 199)
             self.assertAlmostEqual(z_cfg["SHZ"], 14.5, places=1)
             self.assertAlmostEqual(z_cfg["RLAG"], 7.5, places=1)
             saved = device_settings.load(self.window.settings_path)["thresholds"]
@@ -302,15 +299,15 @@ class UiTests(unittest.TestCase):
             self.assertAlmostEqual(saved["SHZ"], 14.5, places=1)
             self.assertAlmostEqual(saved["RLAG"], 7.5, places=1)
             self.window.confirm = lambda *_: True
-            self.assertTrue(self.window.probe_z())
+            self.assertTrue(self.window.home_z())
             self.window.refresh()
-            self.assertIn("-36.4 mm", self.window.z_cfg_probe_label.text())
-            # Z 测高进行中禁用阈值应用与测高按钮
-            self.controller.state["telemetry"]["ZS"] = "PROBE"
+            self.assertIn("-56.0 mm", self.window.z_status_label.text())
+            # Z 回零进行中禁用阈值应用与回零按钮
+            self.controller.state["telemetry"]["ZS"] = "HOME"
             self.window.refresh()
-            self.assertIn("Z 测高中", self.window.badge.text())
+            self.assertIn("Z 回零中", self.window.badge.text())
             self.assertFalse(self.window.z_cfg_apply_btn.isEnabled())
-            self.assertFalse(self.window.z_cfg_probe_btn.isEnabled())
+            self.assertFalse(self.window.z_cfg_home_btn.isEnabled())
 
     def test_sleep_covers_screen_and_wakes_on_touch(self):
         self.window.enter_sleep()
@@ -451,13 +448,14 @@ class UiTests(unittest.TestCase):
         self.assertIn("开", pp.tl_toggle_btn.text())
         self.assertTrue(all(b.isEnabled() for b in pp.tl_iv_buttons.values()))
 
-        # 双模料高弹窗：厚度推算与当前 Z 锁存
+        # 定料高弹窗：厚度推算（默认空台面 -56.0 + 4.0 = -52.0）与当前 Z 锁存，已移除自动接触测高
         hdlg = MaterialHeightDialog(self.controller, self.window.hub.calibration, self.window)
         try:
             self.assertLessEqual(hdlg.width(), 1024)
             self.assertLessEqual(hdlg.height(), 600)
+            self.assertFalse(hasattr(hdlg, "auto_probe_btn"))
             hdlg.apply_thickness(4.0)
-            self.assertAlmostEqual(self.window.hub.calibration.get_height_state()["z_focus_mm"], -51.5, places=1)
+            self.assertAlmostEqual(self.window.hub.calibration.get_height_state()["z_focus_mm"], -52.0, places=1)
             self.controller.state["telemetry"]["ZM"] = "-28.5"
             hdlg.latch_current()
             self.assertAlmostEqual(self.window.hub.calibration.get_height_state()["z_focus_mm"], -28.5, places=1)

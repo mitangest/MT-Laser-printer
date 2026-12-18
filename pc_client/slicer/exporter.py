@@ -37,7 +37,7 @@ def build_segments_from_layers(
     """将多图层轨迹切片为有序 `JobSegment` 列表及汇总工艺元数据。
 
     排序严格遵循：位图/浅雕 → 矢量雕刻 → 折痕半切 → 内孔切割 → 外框切断。
-    多遍切割自动在遍间生成关光 Z 换层段，严格钳位 `Z >= -55.5 mm`。
+    多遍切割自动在遍间生成关光 Z 换层段，严格钳位 `Z >= -56.0 mm`。
     """
     mt_job = ensure_shared_mt_job()
     JobSegment = mt_job.JobSegment

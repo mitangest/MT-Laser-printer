@@ -1,7 +1,7 @@
-"""双模料高标定与 5% 激光矩形/异形多边形围栏标定管理模块。
+"""料高标定（手动直锁 / 按板厚推算）与 5% 激光矩形/异形多边形围栏标定管理模块。
 
 职责：
-  1. 持久化料高参数（auto_probe / manual_direct / manual_thickness、空台面基准、焦距偏置、当前焦面）。
+  1. 持久化料高参数（manual_direct / manual_thickness、空台面基准、焦距偏置、当前焦面）。
   2. 持久化可打印围栏（矩形 2 点 / 3..32 点异形多边形、安全内缩边距与常用治具模板）。
   3. 管理 5% 弱光瞄准采点会话（开光 → 采点/撤销/清空 → 闭合校验 → 5% 沿边巡检 → 关光）。
 """
@@ -49,7 +49,6 @@ def _default_data() -> dict:
             "z_bed_mm": WORK_Z_MIN_MM,
             "focal_offset_mm": 0.0,
             "material_thickness_mm": 3.0,
-            "last_probe_z_mm": None,
             "z_focus_mm": None,
             "calibrated_at": "",
         },
@@ -106,6 +105,9 @@ class CalibrationManager:
                 return
             if isinstance(raw.get("height"), dict):
                 base["height"].update(raw["height"])
+                base["height"].pop("last_probe_z_mm", None)
+                if base["height"].get("mode") not in ("manual_direct", "manual_thickness"):
+                    base["height"]["mode"] = "manual_direct"
             if isinstance(raw.get("region"), dict):
                 base["region"].update(raw["region"])
             # 兜底重算 region_hash 与面积
@@ -164,7 +166,7 @@ class CalibrationManager:
             return polygon_centroid(poly)
         return (WORK_X_MAX_MM * 0.5, WORK_Y_MAX_MM * 0.5)
 
-    # ======================== 料高双模设定 ========================
+    # ======================== 料高与焦面设定 ========================
 
     def set_focal_offset(self, offset_mm: float) -> dict:
         val = float(offset_mm)
@@ -173,9 +175,7 @@ class CalibrationManager:
         with self.lock:
             h = self.data["height"]
             h["focal_offset_mm"] = round(val, 3)
-            if h["mode"] == "auto_probe" and h["last_probe_z_mm"] is not None:
-                h["z_focus_mm"] = _clamp_z(h["last_probe_z_mm"] + val)
-            elif h["mode"] == "manual_thickness":
+            if h["mode"] == "manual_thickness":
                 h["z_focus_mm"] = _clamp_z(h["z_bed_mm"] + h["material_thickness_mm"] + val)
             h["calibrated_at"] = _iso_now()
         self.save()
@@ -230,19 +230,6 @@ class CalibrationManager:
         self.save()
         return self.get_height_state()
 
-    def record_probe_result(self, z_probe_mm: float) -> dict:
-        val = float(z_probe_mm)
-        if not math.isfinite(val) or not (WORK_Z_MIN_MM - 0.01 <= val <= WORK_Z_MAX_MM + 0.01):
-            raise CalibrationError("探针结果 Z 超出行程范围")
-        with self.lock:
-            h = self.data["height"]
-            h["mode"] = "auto_probe"
-            h["last_probe_z_mm"] = _clamp_z(val)
-            h["z_focus_mm"] = _clamp_z(val + h["focal_offset_mm"])
-            h["calibrated_at"] = _iso_now()
-        self.save()
-        return self.get_height_state()
-
     def wait_motion_idle(
         self,
         controller,
@@ -276,71 +263,6 @@ class CalibrationManager:
                 return
             time.sleep(0.03)
         raise CalibrationError("等待设备运动到位超时")
-
-    def run_auto_probe(
-        self,
-        controller,
-        probe_x_mm: float | None = None,
-        probe_y_mm: float | None = None,
-        move_to_focus: bool = True,
-        timeout: float = 45.0,
-    ) -> dict:
-        """执行自动多触测高并按焦距偏置计算工作焦面（可选自动 Z_GOTO 就位）。"""
-        snap = controller.snapshot()
-        tel = snap.get("telemetry") or {}
-        if snap.get("connection") != "ready":
-            raise CalibrationError("设备未连接")
-        if tel.get("ORG") != "1" or tel.get("ZH") != "1":
-            raise CalibrationError("请先执行 XYZ 一键回零校准后再自动定料高")
-
-        cx, cy = self.region_centroid()
-        tx = cx if probe_x_mm is None else float(probe_x_mm)
-        ty = cy if probe_y_mm is None else float(probe_y_mm)
-        if not (0.0 <= tx <= WORK_X_MAX_MM and 0.0 <= ty <= WORK_Y_MAX_MM):
-            raise CalibrationError("测高坐标超出工作台范围")
-
-        # 1. 关光并移动到测高点（强制等待 ACK 后新鲜遥测确认 XY 已停稳，防止 Z_PROBE 报 MOTION_BUSY）
-        controller.aim(False, sync=True)
-        controller.goto_sync(tx, ty, rpm=80)
-        after_goto_ts = controller.snapshot().get("telemetry_at")
-        self.wait_motion_idle(controller, timeout=20.0, after_telemetry_at=after_goto_ts)
-
-        # 2. 订阅事件并启动 Z_PROBE
-        done_evt = threading.Event()
-        result_box = {"ok": False, "z": None, "reason": ""}
-
-        def _on_evt(code, detail, kv):
-            if code == "Z_PROBE_DONE":
-                try:
-                    result_box["z"] = float(kv["Z"])
-                    result_box["ok"] = True
-                except (KeyError, ValueError):
-                    result_box["reason"] = "测高返回格式异常"
-                done_evt.set()
-            elif code in ("Z_PROBE_FAIL", "Z_PROBE_ABORT", "ESTOP"):
-                result_box["reason"] = detail or code
-                done_evt.set()
-
-        controller.add_event_listener(_on_evt)
-        try:
-            controller.probe_z_sync()
-            if not done_evt.wait(timeout=timeout):
-                raise CalibrationError("Z 轴自动测高超时")
-        finally:
-            controller.remove_event_listener(_on_evt)
-
-        if not result_box["ok"] or result_box["z"] is None:
-            raise CalibrationError(f"Z 轴自动测高失败：{result_box['reason'] or '未知原因'}")
-
-        state = self.record_probe_result(result_box["z"])
-        if move_to_focus and state.get("z_focus_mm") is not None:
-            after_probe_ts = controller.snapshot().get("telemetry_at")
-            self.wait_motion_idle(controller, timeout=15.0, after_telemetry_at=after_probe_ts)
-            z_cmd = round(_clamp_z(state["z_focus_mm"]), 2)
-            controller.z_goto(z_cmd, rpm=45, sync=True)
-            after_z_ts = controller.snapshot().get("telemetry_at")
-            self.wait_motion_idle(controller, timeout=15.0, after_telemetry_at=after_z_ts)
-        return state
 
     # ======================== 5% 弱光标点与多边形围栏 ========================
 

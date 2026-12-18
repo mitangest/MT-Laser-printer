@@ -290,7 +290,7 @@ int main(void)
     assert(PrintControl_Begin(&job) == PRINT_RESULT_INTERLOCK);
     assert(g_move_xy_calls == 0U && g_move_curve_calls == 0U && g_laser_permille == 0U);
 
-    /* 2. 参数、行程边界（含 Z < -55.5 mm）与零长/带光 Z/3D 严格拒绝 */
+    /* 2. 参数、行程边界（含 Z < -56.0 mm）与零长/带光 Z/3D 严格拒绝 */
     g_interlock_ok = 1U;
     assert(PrintControl_Begin(&job) == PRINT_RESULT_OK);
     assert(PrintControl_Begin(&job) == PRINT_RESULT_OK);
@@ -303,7 +303,7 @@ int main(void)
     assert(PrintControl_Submit(&bad_y) == PRINT_RESULT_BAD_ARGUMENT);
     PrintSegment_t bad_z_hi = make_seg(1U, 1U, 0, 0, 1, 5000U, 0U, 1U);
     assert(PrintControl_Submit(&bad_z_hi) == PRINT_RESULT_BAD_ARGUMENT);
-    PrintSegment_t bad_z_lo = make_seg(1U, 1U, 0, 0, -55501, 5000U, 0U, 1U);
+    PrintSegment_t bad_z_lo = make_seg(1U, 1U, 0, 0, -56001, 5000U, 0U, 1U);
     assert(PrintControl_Submit(&bad_z_lo) == PRINT_RESULT_BAD_ARGUMENT);
     PrintSegment_t bad_feed = make_seg(1U, 1U, 10000, 0, 0, 499U, 500U, 1U);
     assert(PrintControl_Submit(&bad_feed) == PRINT_RESULT_BAD_ARGUMENT);

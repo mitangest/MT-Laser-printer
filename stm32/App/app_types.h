@@ -142,7 +142,6 @@ typedef enum
     Z_OP_IDLE  = 0, /* Z 轴空闲 */
     Z_OP_JOG   = 1, /* Z 轴远程按住升降 */
     Z_OP_HOME  = 2, /* Z 轴向上碰撞回零（Emm42 内置 0x9A） */
-    Z_OP_PROBE = 3, /* Z 轴向下检测料板高度（STM32 0x27 相电流监测） */
     Z_OP_GOTO  = 4  /* Z 轴精准毫米绝对定位（Z_GOTO / 打印换层） */
 } ZOpMode_t;
 
@@ -156,12 +155,12 @@ typedef struct
     uint32_t home_timeout_ms;   /* 驱动内置回零超时 O_Tmo_Ms (ms) */
     float    home_backoff_mm;   /* 触顶后向下回退释放距离 (mm) */
 
-    /* 向下测料板高度（STM32 0x27 相电流检测）参数 */
-    uint16_t probe_rpm;         /* 向下测高转速 (RPM) */
-    uint16_t probe_ma;          /* 触碰相电流阈值 (mA) */
-    uint16_t probe_ms;          /* 连续超阈值确认时间 (ms) */
-    float    probe_max_mm;      /* 最大下探行程保护 (mm) */
-    float    probe_retract_mm;  /* 触碰后向上回退距离 (mm) */
+    /* 历史 Flash Sector 7 64B 槽兼容保留字段（向下接触测高功能已取消） */
+    uint16_t probe_rpm;
+    uint16_t probe_ma;
+    uint16_t probe_ms;
+    float    probe_max_mm;
+    float    probe_retract_mm;
 } ZCurrentConfig_t;
 
 /* ======================== 统一运动命令与状态快照 ======================== */
@@ -184,8 +183,7 @@ typedef enum
     MOTION_CMD_Z_ZERO,         /* 清零 Z 轴圈数与编码器零点 */
     MOTION_CMD_HOME,           /* param_u8: HomeAxes_t（XY 限位自动回零，不动 Z 轴） */
     MOTION_CMD_Z_HOME,         /* Z 轴向上碰撞回零（Emm42 0x9A 模式 2） */
-    MOTION_CMD_Z_PROBE,        /* Z 轴向下测料板高度（STM32 0x27 电流检测） */
-    MOTION_CMD_Z_GOTO,         /* x=target z_mm (-55.5..0.0), rpm (8..150) */
+    MOTION_CMD_Z_GOTO,         /* x=target z_mm (-56.0..0.0), rpm (8..150) */
     MOTION_CMD_AIM_SET         /* param_u8: 1=开弱光瞄准, 0=关; rpm=permille (5..50) */
 } MotionCmdType_t;
 

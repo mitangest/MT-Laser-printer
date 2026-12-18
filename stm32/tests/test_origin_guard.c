@@ -783,7 +783,7 @@ int main(void)
     assert(fabsf(snap.x_mm) < 0.05f); /* 绝不假走 X 坐标 */
     assert(strstr(evt_log, "HOME_FAIL:M1_NO_ACK;") != NULL);
 
-    /* 11. AIM 5% 弱光瞄准联锁、30 s 静止自动关光与 Z_GOTO 精准定位及底板 -55.5 mm 拦截 */
+    /* 11. AIM 5% 弱光瞄准联锁、30 s 静止自动关光与 Z_GOTO 精准定位及底板 -56.0 mm 拦截 */
     reset_all();
     MotionCmd_t aim_on = { .type = MOTION_CMD_AIM_SET, .param_u8 = 1U, .rpm = 40U, .from_remote = 1U };
     /* 未回零时严禁开启 AIM */
@@ -809,12 +809,17 @@ int main(void)
     assert(sim_laser_permille == 0U);
     assert(strstr(evt_log, "AIM_TIMEOUT:IDLE_30S;") != NULL);
 
-    /* Z_GOTO：-55.6 mm 越界拒绝，-24.0 mm 精准到达并停稳回 IDLE */
-    MotionCmd_t zg_bad = { .type = MOTION_CMD_Z_GOTO, .x = -55.6f, .rpm = 40U, .from_remote = 1U };
+    /* Z_GOTO：-56.1 mm 越界拒绝，-56.0 mm 与 -24.0 mm 连续精准到达并停稳回 IDLE */
+    MotionCmd_t zg_bad = { .type = MOTION_CMD_Z_GOTO, .x = -56.1f, .rpm = 40U, .from_remote = 1U };
     assert(Motion_DispatchCmd(&zg_bad, sim_tick) == HAL_ERROR);
+    MotionCmd_t zg_bed = { .type = MOTION_CMD_Z_GOTO, .x = -56.0f, .rpm = 60U, .from_remote = 1U };
+    assert(Motion_DispatchCmd(&zg_bed, sim_tick) == HAL_OK);
+    step_all(5500U);
+    Motion_GetSnapshot(&snap);
+    assert(snap.z_op_mode == Z_OP_IDLE && fabsf(snap.z_mm - (-56.0f)) < 0.05f);
     MotionCmd_t zg_ok = { .type = MOTION_CMD_Z_GOTO, .x = -24.0f, .rpm = 60U, .from_remote = 1U };
     assert(Motion_DispatchCmd(&zg_ok, sim_tick) == HAL_OK);
-    step_all(2600U);
+    step_all(3500U);
     Motion_GetSnapshot(&snap);
     assert(snap.z_op_mode == Z_OP_IDLE && fabsf(snap.z_mm - (-24.0f)) < 0.05f);
 

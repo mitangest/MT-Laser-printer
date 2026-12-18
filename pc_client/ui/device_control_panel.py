@@ -119,14 +119,15 @@ class DeviceControlPanel(QWidget):
         jog_lay.addLayout(goto_row)
 
         zgoto_row = QHBoxLayout()
-        self.goto_z_spin = QDoubleSpinBox(); self.goto_z_spin.setRange(-55.5, 0.0); self.goto_z_spin.setPrefix("Z "); self.goto_z_spin.setSuffix(" mm"); self.goto_z_spin.setValue(0.0)
+        self.goto_z_spin = QDoubleSpinBox(); self.goto_z_spin.setRange(-56.0, 0.0); self.goto_z_spin.setPrefix("Z "); self.goto_z_spin.setSuffix(" mm"); self.goto_z_spin.setValue(0.0)
         self.goto_z_btn = QPushButton("前往 Z")
         self.goto_z_btn.clicked.connect(self._goto_z)
-        self.auto_probe_btn = QPushButton("自动测高对焦")
-        self.auto_probe_btn.clicked.connect(lambda: self._call_bg(lambda: self.client.calibration_height("auto_probe"), "自动测高对焦完成"))
+        self.set_bed_btn = QPushButton("设为空台面基准")
+        self.set_bed_btn.setToolTip("将当前 Z 坐标保存为按板厚推算焦面的空台面基准")
+        self.set_bed_btn.clicked.connect(lambda: self._call_bg(lambda: self.client.calibration_height("set_bed"), "已将当前 Z 设为空台面基准"))
         zgoto_row.addWidget(self.goto_z_spin)
         zgoto_row.addWidget(self.goto_z_btn)
-        zgoto_row.addWidget(self.auto_probe_btn)
+        zgoto_row.addWidget(self.set_bed_btn)
         jog_lay.addLayout(zgoto_row)
 
         # 回零与外设快捷键

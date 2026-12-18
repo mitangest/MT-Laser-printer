@@ -174,20 +174,6 @@ class PreviewController(DeviceController):
         self._message("预览操作：Z 轴向上回零完成，已设顶部零点（峰值 340 mA）")
         return True
 
-    def probe_z(self):
-        with self.lock:
-            ret_mm = float(self.state["z_config"].get("PRET", 2.0))
-            probe_mm = -36.4
-            cur_mm = probe_mm + ret_mm
-            self.state["telemetry"]["LASER"] = "0"
-            self.state["telemetry"]["ZP"] = f"{probe_mm:.1f}"
-            self.state["telemetry"]["ZM"] = f"{cur_mm:.1f}"
-            self.state["telemetry"]["ZT"] = f"{cur_mm / 12.0:.1f}"
-            self.state["telemetry"]["ZC"] = "190"
-            self._sync_preview_rgb()
-        self._message(f"预览操作：料板高度检测完成：Z={probe_mm:.1f} mm（峰值 290 mA，已回退 {ret_mm:.1f} mm）")
-        return True
-
     def query_z_config(self):
         with self.lock:
             self.state["z_config_seq"] = self.state.get("z_config_seq", 0) + 1
@@ -369,7 +355,7 @@ class PreviewController(DeviceController):
         return {"EN": "1" if enabled else "0", "PWR": str(permille if enabled else 0)} if sync else True
 
     def z_goto(self, z_mm: float, rpm: int = 40, sync: bool = False):
-        clamped = max(-55.5, min(0.0, float(z_mm)))
+        clamped = max(-56.0, min(0.0, float(z_mm)))
         with self.lock:
             self.state["telemetry"]["ZM"] = f"{clamped:.2f}"
             self.state["telemetry"]["ZT"] = f"{clamped / 12.0:.2f}"
@@ -385,11 +371,6 @@ class PreviewController(DeviceController):
     def set_fan_sync(self, enabled: bool):
         self.set_fan(enabled)
         return {"EN": "1" if enabled else "0"}
-
-    def probe_z_sync(self):
-        self.probe_z()
-        self._emit_event("Z_PROBE_DONE", "Z=-36.4,MA=290,RET=2.0", {"Z": "-36.4", "MA": "290", "RET": "2.0"})
-        return {"RPM": "25"}
 
     def print_begin(self, job_id: int, total_segments: int, min_power: int = 0):
         self._p_total = total_segments

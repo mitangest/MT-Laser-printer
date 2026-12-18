@@ -110,8 +110,10 @@ class MtJobAndGeometryTests(unittest.TestCase):
         self.assertTrue(res_ok.ok)
 
     def test_machine_z_limit_and_illegal_segments(self):
-        # Z < -55.5 mm 必须拒绝
-        bad_z = [mt_job.JobSegment(0, 0, -55600, 5000, 0)]
+        # Z = -56.0 mm 合法，Z < -56.0 mm 必须拒绝
+        ok_z = [mt_job.JobSegment(0, 0, -56000, 5000, 0)]
+        self.assertTrue(mt_job.validate_segments_against_region(ok_z).ok)
+        bad_z = [mt_job.JobSegment(0, 0, -56100, 5000, 0)]
         res = mt_job.validate_segments_against_region(bad_z)
         self.assertFalse(res.ok)
 
@@ -127,15 +129,13 @@ class MtJobAndGeometryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "calib.json"
             cal = calibration.CalibrationManager(path=p)
-            # 厚度推算 + 焦距偏置 + Z 钳位
-            cal.set_bed_reference(-55.5)
+            # 厚度推算 + 焦距偏置 + Z 钳位 (-56.0..0.0)
+            cal.set_bed_reference(-56.0)
             cal.set_focal_offset(8.0)
             h = cal.set_manual_thickness(3.0)
-            self.assertAlmostEqual(h["z_focus_mm"], -44.5, places=2)
-
-            # 自动探针记录
-            h2 = cal.record_probe_result(-50.0)
-            self.assertAlmostEqual(h2["z_focus_mm"], -42.0, places=2)
+            self.assertAlmostEqual(h["z_focus_mm"], -45.0, places=2)
+            self.assertFalse(hasattr(cal, "run_auto_probe"))
+            self.assertFalse(hasattr(cal, "record_probe_result"))
 
             # 矩形标定 + 治具模板保存与重新加载
             reg = cal.commit_region(points=[[20, 20], [180, 120]], kind="rect", inset_mm=1.0)
@@ -146,6 +146,15 @@ class MtJobAndGeometryTests(unittest.TestCase):
             cal2 = calibration.CalibrationManager(path=p)
             self.assertEqual(cal2.get_region_hash(), reg["region_hash"])
             self.assertIn("3mm治具", cal2.snapshot()["region"]["presets"])
+
+            # 兼容历史 calibration.json 中的 mode=auto_probe：自动迁移为 manual_direct
+            legacy_p = Path(tmp) / "legacy_calib.json"
+            legacy_p.write_text('{"height": {"mode": "auto_probe", "last_probe_z_mm": -42.0, "z_focus_mm": -42.0}}', encoding="utf-8")
+            cal_legacy = calibration.CalibrationManager(path=legacy_p)
+            lh = cal_legacy.get_height_state()
+            self.assertEqual(lh["mode"], "manual_direct")
+            self.assertNotIn("last_probe_z_mm", lh)
+            self.assertAlmostEqual(lh["z_focus_mm"], -42.0, places=2)
 
     def test_raster_mtjob_pack_tamper_and_concave_oob(self):
         from mt_laser_device import protocol

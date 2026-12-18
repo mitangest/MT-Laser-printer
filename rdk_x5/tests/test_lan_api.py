@@ -197,7 +197,12 @@ class LanApiTests(unittest.TestCase):
                 async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "z_step", "dz_mm": -50.0, "rpm": 35}) as r:
                     self.assertEqual(r.status, 200)
                     zdata = await r.json()
-                    self.assertAlmostEqual(zdata["z_mm"], -55.5, places=2)  # 当前 -20 - 50 必须钳位至 -55.5 mm
+                    self.assertAlmostEqual(zdata["z_mm"], -56.0, places=2)  # 当前 -20 - 50 必须钳位至 -56.0 mm
+                # 自动接触测高已取消：probe_z 与 auto_probe 均返回 400
+                async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "probe_z"}) as r:
+                    self.assertEqual(r.status, 400)
+                async with sess.post(f"{self.base_url}/api/v1/calibration/height", headers=headers, json={"action": "auto_probe"}) as r:
+                    self.assertEqual(r.status, 400)
                 async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "laser", "permille": 50}) as r:
                     self.assertEqual(r.status, 200)
                 async with sess.post(f"{self.base_url}/api/v1/control/jog", headers=headers, json={"action": "laser", "permille": 0}) as r:

@@ -28,7 +28,7 @@ WORK_X_MIN_MM = 0.0
 WORK_X_MAX_MM = 280.0
 WORK_Y_MIN_MM = 0.0
 WORK_Y_MAX_MM = 180.0
-WORK_Z_MIN_MM = -55.5
+WORK_Z_MIN_MM = -56.0
 WORK_Z_MAX_MM = 0.0
 
 FEED_MIN_UM_S = 500
@@ -793,7 +793,7 @@ def validate_segments_against_region(
         if seg.x_um < 0 or seg.x_um > max_x_um or seg.y_um < 0 or seg.y_um > max_y_um:
             machine_errors.append(f"段 #{idx} XY 超出工作台 [0..280]×[0..180] mm")
         if seg.z_um > 0 or seg.z_um < min_z_um:
-            machine_errors.append(f"段 #{idx} Z={seg.z_mm:.2f} mm 超出安全行程 [-55.5..0.0] mm")
+            machine_errors.append(f"段 #{idx} Z={seg.z_mm:.2f} mm 超出安全行程 [{WORK_Z_MIN_MM:.1f}..0.0] mm")
         if seg.feed_um_s < FEED_MIN_UM_S or seg.feed_um_s > FEED_MAX_UM_S:
             machine_errors.append(f"段 #{idx} 速度 {seg.feed_um_s} µm/s 超出范围")
         if seg.laser_permille < 0 or seg.laser_permille > 1000:
@@ -1264,7 +1264,7 @@ def write_mtjob(
         full_meta.setdefault("region_hash", "")
     full_meta.setdefault(
         "z_policy",
-        {"mode": "manual_direct", "probe_x_mm": 140.0, "probe_y_mm": 90.0, "thickness_mm": 3.0, "z_step_mm": 0.0},
+        {"mode": "manual_direct", "thickness_mm": 3.0, "z_step_mm": 0.0},
     )
     tl = dict(full_meta.get("timelapse") or {})
     # 延时摄影严格默认关闭

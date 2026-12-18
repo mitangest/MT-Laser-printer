@@ -780,30 +780,10 @@ static void Cmd_ZHome(uint32_t seq, const char *arg, uint32_t now)
 static void Cmd_ZProbe(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)arg;
-    /* Z 轴向下测料板高度前强制关光，防止带光触碰料板 */
+    (void)now;
+    /* 向下接触测高功能已取消，强制关光并明确拒绝旧命令 */
     (void)BspReservedIO_SetLaserDuty(0U);
-
-    MotionCmd_t cmd = { .type = MOTION_CMD_Z_PROBE };
-    HAL_StatusTypeDef st = DispatchMotion(&cmd, now);
-    if (st == HAL_OK)
-    {
-        ZCurrentConfig_t cfg;
-        Motion_GetZConfig(&cfg);
-        char s_ret[16];
-        FormatFixed(s_ret, sizeof(s_ret), cfg.probe_retract_mm, 1U);
-        char extra[72];
-        (void)snprintf(extra, sizeof(extra), "RPM=%u,MA=%u,MS=%u,RET=%s",
-                       (unsigned)cfg.probe_rpm,
-                       (unsigned)cfg.probe_ma,
-                       (unsigned)cfg.probe_ms,
-                       s_ret);
-        Telemetry_RequestUrgent();
-        HostLink_SendAck(seq, "Z_PROBE", extra);
-    }
-    else
-    {
-        ReplyMotionStatus(seq, "Z_PROBE", st);
-    }
+    HostLink_SendNak(seq, "Z_PROBE", HOST_ERR_REJECTED, "PROBE_DISABLED");
 }
 
 static void Cmd_ZCfg(uint32_t seq, const char *arg, uint32_t now)
@@ -2249,7 +2229,7 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "AIM=",        0U, Cmd_Aim           },
     { "RGB=",        0U, Cmd_Rgb           },
 
-    /* XY 连续/摇杆移动与 Z 轴丝杆（含电流回零/测高、精准定位与在线参数） */
+    /* XY 连续/摇杆移动与 Z 轴丝杆（含向上碰撞回零、精准定位与在线参数） */
     { "HOLD=",       0U, Cmd_Hold          },
     { "Z_HOLD=",     0U, Cmd_ZHold         },
     { "Z_GOTO=",     0U, Cmd_ZGoto         },

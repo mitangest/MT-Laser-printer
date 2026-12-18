@@ -1,4 +1,4 @@
-/* Z 轴混合电流检测（向上 Emm42 0x9A 碰撞回零 + 向下 STM32 0x27 相电流测料板高度）宿主机测试 */
+/* Z 轴向上碰撞回零(0x9A)、精准毫米定位(Z_GOTO 防下溢与 ACK 重试)、手动长按平滑与 -56.0 mm 底板限位宿主机测试 */
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -17,10 +17,11 @@ static uint8_t  rx_ring[512];
 static uint16_t rx_head, rx_tail;
 
 static uint8_t  drv_offline;
-static uint8_t  drv_drop_cur;
 static uint8_t  drv_trig_reject;
 static uint8_t  drv_home_fail;
 static uint8_t  drv_stall_prot;
+static uint8_t  drv_drop_fd_cnt;
+static uint8_t  drv_reject_fd_cnt;
 static uint8_t  drv_homing_active;
 static uint32_t drv_homing_done_tick;
 static uint32_t drv_homing_dur_ms;
@@ -52,18 +53,9 @@ static char     last_evt_code[32];
 static char     last_evt_detail[96];
 static unsigned urgent_calls;
 
-/* 物理料板位置与 1 ms 增量电机仿真状态：当物理 z_mm <= board_z_mm 时触碰料板，相电流跃升 */
+/* 物理 Z 坐标与 1 ms 增量电机仿真状态 */
 static float    phys_z_mm;
 static float    anchor_phys_z_mm;
-static float    board_z_mm;
-static float    board_shift_per_hit_mm;
-static uint8_t  enable_board_contact;
-static uint8_t  snag_once_armed;
-static float    snag_z_mm;
-static uint32_t snag_end_tick;
-static uint16_t board_contact_ma;
-static uint16_t transient_spike_ma;
-static uint32_t spike_start_ms, spike_end_ms;
 static double   drv_pos_p;
 static int32_t  drv_target_p;
 static uint16_t drv_target_rpm;
@@ -174,10 +166,6 @@ static void sim_z_motor_tick_1ms(void)
     drv_pos_p += dp;
     float dmm = (float)((dp / (double)MOTOR_PULSES_PER_REV) * (double)Z_LEAD_MM_PER_REV);
     phys_z_mm += dmm;
-    if (enable_board_contact && (phys_z_mm < board_z_mm))
-    {
-        phys_z_mm = board_z_mm; /* 料板物理阻挡继续下行 */
-    }
 }
 
 static void handle_m3_tx(const uint8_t *buf, uint16_t len)
@@ -240,10 +228,6 @@ static void handle_m3_tx(const uint8_t *buf, uint16_t len)
         drv_target_p = (int32_t)llround(drv_pos_p);
         drv_cur_rpm  = 0.0;
         drv_moving   = 0U;
-        if (board_shift_per_hit_mm != 0.0f)
-        {
-            board_z_mm += board_shift_per_hit_mm;
-        }
         if (!drv_offline)
         {
             uint8_t r[4] = { 0x01U, EMM_CMD_STOP_NOW, EMM_STATUS_OK, 0x6BU };
@@ -296,26 +280,9 @@ static void handle_m3_tx(const uint8_t *buf, uint16_t len)
     {
         cnt_27++;
         z_record_tx(cmd, 0U, 0U, 0);
-        if (!drv_offline && !drv_drop_cur)
+        if (!drv_offline)
         {
             uint16_t ma = drv_cur_ma;
-            if ((transient_spike_ma > 0U) && (sim_tick >= spike_start_ms) && (sim_tick < spike_end_ms))
-            {
-                ma = transient_spike_ma;
-            }
-            if ((snag_once_armed != 0U) && (phys_z_mm <= snag_z_mm))
-            {
-                snag_once_armed = 0U;
-                snag_end_tick   = sim_tick + 120U;
-            }
-            if ((snag_end_tick > 0U) && (sim_tick < snag_end_tick))
-            {
-                ma = board_contact_ma;
-            }
-            if (enable_board_contact && (phys_z_mm <= board_z_mm))
-            {
-                ma = board_contact_ma;
-            }
             uint8_t r[5] = { 0x01U, EMM_CMD_READ_PHASE_CUR, (uint8_t)(ma >> 8), (uint8_t)(ma & 0xFFU), 0x6BU };
             push_rx(r, 5U);
         }
@@ -332,6 +299,22 @@ static void handle_m3_tx(const uint8_t *buf, uint16_t len)
     else if (cmd == EMM_CMD_POS_CTRL)
     {
         cnt_fd++;
+        if (drv_offline)
+        {
+            return;
+        }
+        if (drv_reject_fd_cnt > 0U)
+        {
+            drv_reject_fd_cnt--;
+            uint8_t r[4] = { 0x01U, EMM_CMD_POS_CTRL, EMM_STATUS_COND_NOT_MET, 0x6BU };
+            push_rx(r, 4U);
+            return;
+        }
+        if (drv_drop_fd_cnt > 0U)
+        {
+            drv_drop_fd_cnt--;
+            return; /* 模拟丢帧未执行且无应答 */
+        }
         uint8_t  hw_dir = buf[2];
         uint16_t rpm    = (uint16_t)(((uint16_t)buf[3] << 8) | (uint16_t)buf[4]);
         uint8_t  acc    = buf[5];
@@ -345,11 +328,8 @@ static void handle_m3_tx(const uint8_t *buf, uint16_t len)
         drv_acc        = acc;
         drv_moving     = 1U;
         z_record_tx(cmd, rpm, acc, drv_target_p);
-        if (!drv_offline)
-        {
-            uint8_t r[4] = { 0x01U, EMM_CMD_POS_CTRL, EMM_STATUS_OK, 0x6BU };
-            push_rx(r, 4U);
-        }
+        uint8_t r[4] = { 0x01U, EMM_CMD_POS_CTRL, EMM_STATUS_OK, 0x6BU };
+        push_rx(r, 4U);
     }
     else if (cmd == EMM_CMD_ENABLE_CTRL || cmd == EMM_CMD_CLEAR_STALL)
     {
@@ -420,7 +400,8 @@ static void reset_env(void)
 {
     sim_tick = 100U;
     rx_head = rx_tail = 0U;
-    drv_offline = drv_drop_cur = drv_trig_reject = drv_home_fail = drv_stall_prot = 0U;
+    drv_offline = drv_trig_reject = drv_home_fail = drv_stall_prot = 0U;
+    drv_drop_fd_cnt = drv_reject_fd_cnt = 0U;
     drv_homing_active = 0U;
     drv_homing_done_tick = 0U;
     drv_homing_dur_ms = 300U;
@@ -437,15 +418,6 @@ static void reset_env(void)
     urgent_calls = 0U;
     phys_z_mm = -25.0f;
     anchor_phys_z_mm = -25.0f;
-    board_z_mm = -12.0f;
-    board_shift_per_hit_mm = 0.0f;
-    enable_board_contact = 0U;
-    snag_once_armed = 0U;
-    snag_z_mm = 0.0f;
-    snag_end_tick = 0U;
-    board_contact_ma = 320U;
-    transient_spike_ma = 0U;
-    spike_start_ms = spike_end_ms = 0U;
     drv_pos_p = 0.0;
     drv_target_p = 0;
     drv_target_rpm = 0U;
@@ -544,146 +516,88 @@ int main(void)
     step_sim(1100U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE && strcmp(last_evt_code, "Z_HOME_FAIL") == 0 && strcmp(last_evt_detail, "OFFLINE") == 0);
 
-    /* 5. 向下测料板高度（STM32 主动 0x27 多触轻触确认）：屏蔽窗抗干扰 + 短尖峰滤除 +
-     *    首触微退 2.5mm + 超慢速(10 RPM / 100Hz / <=25ms)复测一致性确认 + 回退 2mm */
+    /* 5. Z_GOTO 核心根因回归：
+     *    (a) 模拟 FreeRTOS 跨任务持锁导致的陈旧时间戳（now < op_start_ms）：严禁无符号下溢误触发 Z_GOTO_TMO；
+     *    (b) 连续多次按板厚变更 Z_GOTO 目标（-47.6 -> -51.6 -> -45.0 -> -56.0 -> -10.0 mm）全部精确到位；
+     *    (c) 超出 -56.0 mm 下限严格拒绝返回 HAL_ERROR */
     reset_env();
-    /* 先回零建立顶部零点，再在 -12.0 mm 放置虚拟料板 */
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
     step_sim(3500U);
     assert(ZAxis_IsHomed() == 1U);
-    phys_z_mm = 0.0f;
-    board_z_mm = -12.0f;
-    enable_board_contact = 1U;
-    board_contact_ma = 320U;
-    drv_cur_ma = 140U;
-    /* 构造一个启动屏蔽窗内尖峰（sim_tick+60..+170）及运行期 25ms 短干扰（<60ms 首触阈值），均不应误触 */
-    transient_spike_ma = 420U;
-    spike_start_ms = sim_tick + 60U;
-    spike_end_ms   = sim_tick + 170U;
-    z_clear_tx_log();
-    unsigned fd_probe_start = cnt_fd;
-    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
-    assert(ZAxis_GetOpMode() == Z_OP_PROBE);
-    step_sim(400U);
-    assert(ZAxis_GetOpMode() == Z_OP_PROBE); /* 屏蔽窗内尖峰没有误触 */
-    transient_spike_ma = 380U;
-    spike_start_ms = sim_tick + 20U;
-    spike_end_ms   = sim_tick + 45U; /* 仅 25 ms < 60 ms */
-    step_sim(120U);
-    assert(ZAxis_GetOpMode() == Z_OP_PROBE); /* 短尖峰被消抖滤除 */
-    /* 继续下行直至首触 -12.0 mm -> 微退 2.5mm -> 10 RPM 复测确认 -> 回退 2.0 mm */
-    step_sim(6500U);
+    phys_z_mm        = 0.0f;
+    anchor_phys_z_mm = 0.0f;
+    assert(ZAxis_GotoMm(-56.1f, 45U, sim_tick) == HAL_ERROR);
+    assert(ZAxis_GotoMm(0.1f, 45U, sim_tick) == HAL_ERROR);
+
+    /* (a) 陈旧时间戳注入：ZAxis_GotoMm 内部产生延时后 op_start_ms 前进，此时注入早于 op_start_ms 的 stale_now */
+    uint32_t stale_now = sim_tick;
+    assert(ZAxis_GotoMm(-47.6f, 45U, sim_tick) == HAL_OK);
+    assert(ZAxis_GetOpMode() == Z_OP_GOTO);
+    ZAxis_SafetyTick(stale_now - 3U);
+    ZAxis_Update(stale_now - 3U);
+    assert(ZAxis_GetOpMode() == Z_OP_GOTO); /* 绝不因无符号时间下溢被秒退 */
+    step_sim(6000U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
-    assert(strcmp(last_evt_code, "Z_PROBE_DONE") == 0);
-    assert(strstr(last_evt_detail, "N=2") != NULL);
-    float probed_mm = 0.0f, probed_turns = 0.0f;
-    assert(ZAxis_GetLastProbeMm(&probed_mm, &probed_turns) == 1U);
-    assert(fabsf(probed_mm - (-12.0f)) < 0.35f);
-    assert(fabsf(probed_turns - (-1.0f)) < 0.03f);
-    /* 确认后应向上回退约 2.0 mm（停在约 -10.0 mm） */
-    assert(fabsf(ZAxis_GetCurrentMm() - (-10.0f)) < 0.40f);
-    assert(fabsf(phys_z_mm - (-10.0f)) < 0.40f);
-    assert(cnt_fe >= 2U);
-    /* 2 触完整流程共 4 帧单次曲线 0xFD：首触下探(25 RPM) + 微退(30 RPM) + 复测轻触(10 RPM) + 最终回退(30 RPM) */
-    assert((cnt_fd - fd_probe_start) == 4U);
+    assert(fabsf(ZAxis_GetCurrentMm() - (-47.6f)) < 0.05f);
+    assert(fabsf(phys_z_mm - (-47.6f)) < 0.05f);
+
+    /* (b) 后续连续调整板厚推算目标：每次都必须真实驱动物理 Z 到位 */
     {
-        uint16_t probe_rpms[4] = { 0 };
-        unsigned idx = 0U;
-        for (unsigned i = 0U; i < z_tx_cnt; i++)
+        const float seq_targets[] = { -51.6f, -45.0f, -56.0f, -10.0f };
+        for (unsigned k = 0U; k < 4U; k++)
         {
-            if (z_tx_log[i].cmd == EMM_CMD_POS_CTRL)
-            {
-                assert(z_tx_log[i].acc == HOME_CURVE_ACC);
-                if (idx < 4U) probe_rpms[idx++] = z_tx_log[i].rpm;
-            }
+            unsigned fd_prev = cnt_fd;
+            uint32_t stale_t = sim_tick;
+            assert(ZAxis_GotoMm(seq_targets[k], 45U, sim_tick) == HAL_OK);
+            ZAxis_Update(stale_t - 2U);
+            assert(ZAxis_GetOpMode() == Z_OP_GOTO);
+            step_sim(6500U);
+            assert(ZAxis_GetOpMode() == Z_OP_IDLE);
+            assert(cnt_fd > fd_prev);
+            assert(fabsf(ZAxis_GetCurrentMm() - seq_targets[k]) < 0.05f);
+            assert(fabsf(phys_z_mm - seq_targets[k]) < 0.05f);
         }
-        assert(idx == 4U);
-        assert(probe_rpms[0] == Z_PROBE_DEFAULT_RPM);
-        assert(probe_rpms[1] == Z_PROBE_RETRACT_RPM);
-        assert(probe_rpms[2] == Z_PROBE_FINE_RPM);
-        assert(probe_rpms[3] == Z_PROBE_RETRACT_RPM);
     }
-    assert_z_min_fd_27_gap(4U);
 
-    /* 5b. 向下测高空中误触自动恢复：在 -4.5 mm 注入一次性丝杆卡滞误触，复测穿过 -4.5 mm 继续下探至真实料板 -12.0 mm 并第 3 触确认 */
-    reset_env();
-    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(3500U);
-    phys_z_mm = 0.0f;
-    board_z_mm = -12.0f;
-    enable_board_contact = 1U;
-    board_contact_ma = 320U;
-    drv_cur_ma = 140U;
-    snag_once_armed = 1U;
-    snag_z_mm = -4.5f;
-    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
-    step_sim(11000U);
+    /* 6. Z_GOTO 0xFD 应答核验与容错：丢帧自动重试 / 0xE2 自动清障重试 / 持续离线报 Z_GOTO_FAIL 绝不假到位 */
+    drv_drop_fd_cnt = 1U;
+    unsigned fd_before_retry = cnt_fd;
+    assert(ZAxis_GotoMm(-20.0f, 45U, sim_tick) == HAL_OK);
+    step_sim(2000U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
-    assert(strcmp(last_evt_code, "Z_PROBE_DONE") == 0);
-    assert(strstr(last_evt_detail, "N=3") != NULL);
-    assert(ZAxis_GetLastProbeMm(&probed_mm, &probed_turns) == 1U);
-    assert(fabsf(probed_mm - (-12.0f)) < 0.45f);
-    assert_z_min_fd_27_gap(4U);
+    assert((cnt_fd - fd_before_retry) == 2U); /* 首帧丢 ACK，60 ms 后自动重发并成功 */
+    assert(fabsf(ZAxis_GetCurrentMm() - (-20.0f)) < 0.05f);
+    assert(fabsf(phys_z_mm - (-20.0f)) < 0.05f);
 
-    /* 5c. 向下测高连续高度不一致保护：每次触碰料板下沉 1.5 mm（超过 0.35 mm 容差），满 5 次安全报错 INCONSISTENT */
-    reset_env();
-    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(3500U);
-    phys_z_mm = 0.0f;
-    board_z_mm = -6.0f;
-    board_shift_per_hit_mm = -1.5f;
-    enable_board_contact = 1U;
-    board_contact_ma = 320U;
-    drv_cur_ma = 140U;
-    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
-    step_sim(15000U);
+    drv_reject_fd_cnt = 1U;
+    fd_before_retry = cnt_fd;
+    assert(ZAxis_GotoMm(-30.0f, 45U, sim_tick) == HAL_OK);
+    step_sim(2000U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
-    assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "INCONSISTENT") == 0);
+    assert((cnt_fd - fd_before_retry) == 2U); /* 收到 0xE2 后清堵转重使能并重发成功 */
+    assert(fabsf(ZAxis_GetCurrentMm() - (-30.0f)) < 0.05f);
+    assert(fabsf(phys_z_mm - (-30.0f)) < 0.05f);
 
-    /* 6. 向下测高异常：启动离线拒绝盲行 / 行进中丢电流超时 / 超过最大下探行程 / 堵转保护 */
-    reset_env();
     drv_offline = 1U;
-    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
-    step_sim(500U);
-    assert(ZAxis_GetOpMode() == Z_OP_IDLE && cnt_fd == 0U); /* 离线期间绝对不能发出下行步进 */
-    assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "OFFLINE") == 0);
-
-    reset_env();
-    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
-    step_sim(100U);
-    assert(ZAxis_GetOpMode() == Z_OP_PROBE);
-    drv_drop_cur = 1U;
-    step_sim(400U);
+    last_evt_code[0] = last_evt_detail[0] = '\0';
+    assert(ZAxis_GotoMm(-40.0f, 45U, sim_tick) == HAL_OK);
+    step_sim(600U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
-    assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "CUR_TIMEOUT") == 0);
-
-    reset_env();
-    ZCurrentConfig_t cfg;
-    ZAxis_GetConfig(&cfg);
-    cfg.probe_max_mm = 8.0f;
-    assert(ZAxis_SetConfig(&cfg) == HAL_OK);
-    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
-    step_sim(3000U);
-    assert(ZAxis_GetOpMode() == Z_OP_IDLE);
-    assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "MAX_TRAVEL") == 0);
+    assert(strcmp(last_evt_code, "Z_GOTO_FAIL") == 0 && strcmp(last_evt_detail, "NO_ACK") == 0);
+    assert(fabsf(ZAxis_GetCurrentMm() - (-30.0f)) < 0.05f); /* 绝不伪造已到达 -40.0 mm */
+    assert(fabsf(phys_z_mm - (-30.0f)) < 0.05f);
+    drv_offline = 0U;
 
     /* 7. 在线配置合法性校验（50..1000 mA、1..200 ms 边界与个位数精度）与空闲相电流上报 */
     reset_env();
-    ZAxis_GetConfig(&cfg);
-    cfg.probe_ma = 49U; /* 低于下限 50 mA */
-    assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
+    ZCurrentConfig_t cfg;
     ZAxis_GetConfig(&cfg);
     cfg.home_sl_ma = 1001U; /* 高于上限 1000 mA */
-    assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
-    ZAxis_GetConfig(&cfg);
-    cfg.probe_ms = 0U; /* 低于下限 1 ms */
     assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
     ZAxis_GetConfig(&cfg);
     cfg.home_sl_ms = 201U; /* 高于上限 200 ms */
     assert(ZAxis_SetConfig(&cfg) == HAL_ERROR);
     ZAxis_GetConfig(&cfg);
-    cfg.probe_ma = 53U;
-    cfg.probe_ms = 1U;
     cfg.home_sl_ma = 997U;
     cfg.home_sl_ms = 199U;
     assert(ZAxis_SetConfig(&cfg) == HAL_OK);
@@ -842,10 +756,9 @@ int main(void)
     step_sim(60U);
     assert(cnt_0a > cnt_0a_before);
 
-    /* 11. Z 轴底板最大行程软限位保护（回零校准后向下严禁超过 -55.5 mm）：
-     *    (a) 手动长按持续向下：前瞻与实际物理目标全程 >= -55.5 mm，触底报 SOFT_LIMIT,Z_MIN 并锁死下行；
-     *    (b) 触底状态下尝试再次下行或启动 Z_PROBE 立即拦截，但向上脱离立即放行；
-     *    (c) 即使配置 PMAX=180 mm，回零后向下测高无料板时也在 -55.5 mm 精准停机报 Z_LIMIT */
+    /* 11. Z 轴底板最大行程软限位保护（回零校准后向下严禁超过 -56.0 mm）：
+     *    (a) 手动长按持续向下：前瞻与实际物理目标全程 >= -56.0 mm，触底报 SOFT_LIMIT,Z_MIN 并锁死下行；
+     *    (b) 触底状态下尝试再次下行立即拦截，向上脱离立即放行 */
     reset_env();
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
     step_sim(3500U);
@@ -872,7 +785,7 @@ int main(void)
     ZAxis_StopRemote();
     step_sim(30U);
 
-    /* (b) 已在 -55.5 mm 触底：继续下行与启动测高均拦截，向上脱离不受阻 */
+    /* (b) 已在 -56.0 mm 触底：继续下行拦截，向上脱离不受阻 */
     unsigned fd_at_bottom = cnt_fd;
     last_evt_code[0] = last_evt_detail[0] = '\0';
     assert(ZAxis_SetRemoteHold(Z_HOLD_DOWN, 60U, sim_tick) == HAL_OK);
@@ -881,41 +794,14 @@ int main(void)
     assert(strcmp(last_evt_code, "SOFT_LIMIT") == 0 && strcmp(last_evt_detail, "Z_MIN") == 0);
     ZAxis_StopRemote();
     step_sim(20U);
-    assert(ZAxis_StartProbe(sim_tick) == HAL_ERROR);
-    assert(cnt_fd == fd_at_bottom);
 
-    /* 向上脱离 -55.5 mm 正常放行 */
+    /* 向上脱离 -56.0 mm 正常放行 */
     assert(ZAxis_SetRemoteHold(Z_HOLD_UP, 60U, sim_tick) == HAL_OK);
     step_sim(250U);
     ZAxis_StopRemote();
     step_sim(40U);
     assert(ZAxis_GetCurrentMm() > -(Z_MAX_DOWN_MM - 1.0f));
 
-    /* (c) 即使配置 PMAX=180 mm，已回零后无料板下探也严格限制在 -55.5 mm，绝不撞穿底板 */
-    reset_env();
-    assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(3500U);
-    phys_z_mm        = 0.0f;
-    anchor_phys_z_mm = 0.0f;
-    ZAxis_GetConfig(&cfg);
-    cfg.probe_max_mm = 180.0f;
-    cfg.probe_rpm    = 60U;
-    assert(ZAxis_SetConfig(&cfg) == HAL_OK);
-    z_clear_tx_log();
-    assert(ZAxis_StartProbe(sim_tick) == HAL_OK);
-    step_sim(8000U);
-    assert(ZAxis_GetOpMode() == Z_OP_IDLE);
-    assert(strcmp(last_evt_code, "Z_PROBE_FAIL") == 0 && strcmp(last_evt_detail, "Z_LIMIT") == 0);
-    assert(ZAxis_GetCurrentMm() >= -(Z_MAX_DOWN_MM + 0.01f));
-    assert(phys_z_mm >= -(Z_MAX_DOWN_MM + 0.05f));
-    for (unsigned i = 0U; i < z_tx_cnt; i++)
-    {
-        if (z_tx_log[i].cmd == EMM_CMD_POS_CTRL)
-        {
-            assert(z_tx_log[i].phys_target_mm >= -(Z_MAX_DOWN_MM + 0.02f));
-        }
-    }
-
-    puts("z_ctrl: Emm42 0x4C/0x9A upward homing, single-0xFD 0x27 downward probe, smooth Z manual hold, -55.5mm bottom limit & runaway prevention passed");
+    puts("z_ctrl: Emm42 0x4C/0x9A upward homing, reliable Z_GOTO (anti-underflow + ACK retry), smooth Z manual hold, -56.0mm bottom limit & runaway prevention passed");
     return 0;
 }

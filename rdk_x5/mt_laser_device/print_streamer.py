@@ -269,40 +269,73 @@ class PrintStreamer:
                 self._paused_evt_seen = True
             elif code == "PRINT_PAUSED":
                 self._paused_evt_seen = True
+            elif code == "Z_GOTO_FAIL":
+                self._z_goto_fail_reason = detail or "Z_GOTO_FAIL"
             elif code in ("PRINT_FAULT", "OVER_TEMP", "HARD_LIMIT", "OVERCURRENT", "ESTOP", "LINK_TIMEOUT"):
                 self._fault_reason = f"{code}:{detail}" if detail else code
                 self._done_evt.set()
 
+    def _move_z_and_verify(self, z_cmd: float) -> None:
+        """下发 Z_GOTO 并通过新鲜遥测 ZM 闭环核验到达目标焦面，若首帧未到位则自动重试一次。"""
+        last_zm = None
+        for attempt in range(2):
+            if self._abort_req:
+                raise Interrupted("打印在料高就位阶段被中止")
+            with self._events_lock:
+                self._z_goto_fail_reason = ""
+            suffix = "（自动重试）" if attempt > 0 else ""
+            self._set_state(message=f"正在移动 Z 轴至工作焦面 {z_cmd:.2f} mm{suffix}…")
+            before_ts = self.controller.snapshot().get("telemetry_at")
+            self.controller.z_goto(z_cmd, rpm=45, sync=True)
+            after_ts = self.controller.snapshot().get("telemetry_at")
+            wait_after = (
+                max(before_ts, after_ts)
+                if isinstance(before_ts, (int, float)) and isinstance(after_ts, (int, float))
+                else after_ts
+            )
+            self.calibration.wait_motion_idle(self.controller, timeout=20.0, after_telemetry_at=wait_after)
+            with self._events_lock:
+                z_fail = getattr(self, "_z_goto_fail_reason", "")
+            tel = self.controller.snapshot().get("telemetry") or {}
+            last_zm = None
+            if "ZM" in tel or "ZT" in tel:
+                try:
+                    last_zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
+                except (TypeError, ValueError):
+                    last_zm = None
+            reached = (not z_fail) and (last_zm is None or abs(last_zm - z_cmd) <= 0.35)
+            if reached:
+                return
+            if attempt == 0:
+                self.sleep_fn(0.15)
+                continue
+            detail_msg = f"当前实测 {last_zm:.2f} mm" if last_zm is not None else "实测坐标未知"
+            if z_fail:
+                detail_msg += f"，原因 {z_fail}"
+            raise RuntimeError(f"Z 轴未能到达目标焦面 {z_cmd:.2f} mm（{detail_msg}），已中止打印以防失焦")
+
     def _prepare_z_height(self, z_policy: dict) -> int:
-        """按定料高策略移动 Z 轴至焦面，等待新鲜遥测确认停稳，并返回精确焦面坐标 (µm)。"""
+        """按定料高策略移动 Z 轴至焦面，等待新鲜遥测闭环核验停稳，并返回精确焦面坐标 (µm)。"""
         mode = str(z_policy.get("mode", "manual_direct"))
+        if mode == "auto_probe":
+            # 自动接触测高已取消：历史作业兼容回退至按板厚推算或沿用手动焦面
+            mode = "manual_thickness" if z_policy.get("thickness_mm") is not None else "manual_direct"
         if self.calibration is not None:
-            if mode == "auto_probe":
-                self._set_state(message="正在执行自动多触测高与焦面就位…")
-                h_state = self.calibration.run_auto_probe(
-                    self.controller,
-                    probe_x_mm=z_policy.get("probe_x_mm"),
-                    probe_y_mm=z_policy.get("probe_y_mm"),
-                    move_to_focus=True,
-                )
-                zf = h_state.get("z_focus_mm")
-                if zf is not None:
-                    z_cmd = round(max(WORK_Z_MIN_MM, min(0.0, float(zf))), 2)
-                    return int(round(z_cmd * 1000.0))
+            if mode == "manual_thickness":
+                if z_policy.get("thickness_mm") is not None:
+                    h = self.calibration.set_manual_thickness(float(z_policy["thickness_mm"]))
+                else:
+                    h = self.calibration.get_height_state()
+                target_z = h.get("z_focus_mm")
             else:
-                if mode == "manual_thickness" and z_policy.get("thickness_mm") is not None:
-                    self.calibration.set_manual_thickness(float(z_policy["thickness_mm"]))
                 h = self.calibration.get_height_state()
                 target_z = z_policy.get("z_focus_mm")
                 if target_z is None:
                     target_z = h.get("z_focus_mm")
-                if target_z is not None:
-                    z_cmd = round(max(WORK_Z_MIN_MM, min(0.0, float(target_z))), 2)
-                    self._set_state(message=f"正在移动 Z 轴至工作焦面 {z_cmd:.2f} mm…")
-                    self.controller.z_goto(z_cmd, rpm=45, sync=True)
-                    after_z_ts = self.controller.snapshot().get("telemetry_at")
-                    self.calibration.wait_motion_idle(self.controller, timeout=20.0, after_telemetry_at=after_z_ts)
-                    return int(round(z_cmd * 1000.0))
+            if target_z is not None:
+                z_cmd = round(max(WORK_Z_MIN_MM, min(0.0, float(target_z))), 2)
+                self._move_z_and_verify(z_cmd)
+                return int(round(z_cmd * 1000.0))
 
         tel = self.controller.snapshot().get("telemetry") or {}
         try:
@@ -311,9 +344,7 @@ class PrintStreamer:
             cur_z = 0.0
         z_cmd = round(cur_z, 2)
         if abs(z_cmd) > 0.001 and self.calibration is not None:
-            self.controller.z_goto(z_cmd, rpm=45, sync=True)
-            after_z_ts = self.controller.snapshot().get("telemetry_at")
-            self.calibration.wait_motion_idle(self.controller, timeout=15.0, after_telemetry_at=after_z_ts)
+            self._move_z_and_verify(z_cmd)
         return int(round(z_cmd * 1000.0))
 
     @staticmethod

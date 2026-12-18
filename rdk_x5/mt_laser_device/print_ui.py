@@ -1,4 +1,4 @@
-"""RDK X5 1024×600 触控屏「打印」页、5% 激光围栏标定向导与双模料高弹窗。"""
+"""RDK X5 1024×600 触控屏「打印」页、5% 激光围栏标定向导与定料高焦面弹窗。"""
 from __future__ import annotations
 
 import math
@@ -466,16 +466,14 @@ class RegionCalibDialog(QDialog):
 
 
 class MaterialHeightDialog(QDialog):
-    """自动 / 手动双模定料高弹窗（支持自动多触测高、手动直锁焦面与料厚推算）。"""
-
-    _probe_done = Signal(bool, str)
+    """定料高与工作焦面弹窗（支持手动调焦直锁与按料板厚度推算）。"""
 
     def __init__(self, controller, calibration, parent=None):
         super().__init__(parent)
         self.controller = controller
         self.calibration = calibration
-        self.setWindowTitle("双模定料高与焦面设置")
-        self.setFixedSize(860, 500)
+        self.setWindowTitle("定料高与工作焦面设置")
+        self.setFixedSize(780, 440)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 12)
@@ -486,7 +484,7 @@ class MaterialHeightDialog(QDialog):
         hdr_row = QHBoxLayout()
         self.live_z_lbl = _label("当前 Z：— mm", "value")
         self.focus_lbl = _label("工作焦面：未设定", "zCurPill")
-        self.bed_lbl = _label("空台面基准：-55.5 mm", "muted")
+        self.bed_lbl = _label(f"空台面基准：{WORK_Z_MIN_MM:.1f} mm", "muted")
         self.offset_lbl = _label("焦距偏置：0.0 mm", "muted")
         hdr_row.addWidget(self.live_z_lbl)
         hdr_row.addStretch()
@@ -498,22 +496,13 @@ class MaterialHeightDialog(QDialog):
         hdr_lay.addLayout(hdr_row)
         root.addWidget(hdr_card)
 
-        # 中部三块：A 自动测高 | B1 手动直锁 | B2 料厚推算 + 焦距偏置
+        # 中部双栏：手动直锁 | 按料板厚度推算 + 焦距偏置
         grid = QHBoxLayout()
-        grid.setSpacing(10)
+        grid.setSpacing(12)
 
-        # 模式 A
-        card_a, lay_a = _card()
-        lay_a.addWidget(_label("模式 A：自动多触测高对焦", "cardTitle"))
-        lay_a.addWidget(_label("移至围栏中心执行多触轻测 Z_PROBE，叠加焦距偏置自动算出焦面并就位。", "muted", True))
-        self.auto_probe_btn = _btn("执行自动测高对焦", self.run_auto_probe, "primary", 52)
-        lay_a.addWidget(self.auto_probe_btn)
-        lay_a.addStretch()
-        grid.addWidget(card_a, 1)
-
-        # 模式 B1
+        # 模式 1：手动调焦直锁
         card_b1, lay_b1 = _card()
-        lay_b1.addWidget(_label("模式 B1：手动调焦直锁", "cardTitle"))
+        lay_b1.addWidget(_label("模式 1：手动调焦直锁", "cardTitle"))
         lay_b1.addWidget(_label("微调 Z 轴到最小光斑或定焦柱贴合后，直接锁存当前 Z 为焦面。", "muted", True))
         z_row = QHBoxLayout()
         z_row.addWidget(_btn("Z +1mm", lambda: self._nudge_z(1.0), min_h=44))
@@ -527,10 +516,10 @@ class MaterialHeightDialog(QDialog):
         lay_b1.addWidget(self.latch_btn)
         grid.addWidget(card_b1, 1)
 
-        # 模式 B2 + 焦距偏置
+        # 模式 2：按料板厚度推算 + 焦距偏置
         card_b2, lay_b2 = _card()
-        lay_b2.addWidget(_label("模式 B2：输入料板厚度推算", "cardTitle"))
-        lay_b2.addWidget(_label("焦面 = 钳位(空台面基准 + 料厚 + 焦距偏置, -55.5..0.0)", "muted", True))
+        lay_b2.addWidget(_label("模式 2：按料板厚度推算", "cardTitle"))
+        lay_b2.addWidget(_label(f"焦面 = 钳位(空台面基准 + 料厚 + 焦距偏置, {WORK_Z_MIN_MM:.1f}..0.0)", "muted", True))
         th_row = QHBoxLayout()
         for t_mm in (1.5, 2.0, 3.0, 5.0):
             th_row.addWidget(_btn(f"{t_mm:g}mm", lambda _=False, v=t_mm: self.apply_thickness(v), min_h=40))
@@ -540,7 +529,7 @@ class MaterialHeightDialog(QDialog):
         off_row.addWidget(_btn("-0.5", lambda: self._nudge_offset(-0.5), min_h=36))
         off_row.addWidget(_btn("+0.5", lambda: self._nudge_offset(0.5), min_h=36))
         lay_b2.addLayout(off_row)
-        self.set_bed_btn = _btn("将当前 Z 设为空台面基准", self.set_current_as_bed, min_h=40)
+        self.set_bed_btn = _btn("将当前 Z 设为空台面基准", self.set_current_as_bed, min_h=42)
         lay_b2.addWidget(self.set_bed_btn)
         grid.addWidget(card_b2, 1)
 
@@ -548,12 +537,11 @@ class MaterialHeightDialog(QDialog):
 
         # 底栏
         bot = QHBoxLayout()
-        self.msg_lbl = _label("提示：所有 Z 目标严格保护在 [-55.5, 0.0] mm 内", "muted", True)
+        self.msg_lbl = _label(f"提示：所有 Z 目标严格保护在 [{WORK_Z_MIN_MM:.1f}, 0.0] mm 内", "muted", True)
         bot.addWidget(self.msg_lbl, 1)
         bot.addWidget(_btn("完成关闭", self.accept, min_h=44))
         root.addLayout(bot)
 
-        self._probe_done.connect(self._on_probe_done)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
         self._timer.start(150)
@@ -613,24 +601,6 @@ class MaterialHeightDialog(QDialog):
             self.msg_lbl.setText(f"已将空台面基准设为 {h['z_bed_mm']:.2f} mm")
         except CalibrationError as exc:
             self.msg_lbl.setText(str(exc))
-        self._refresh()
-
-    def run_auto_probe(self) -> None:
-        self.auto_probe_btn.setEnabled(False)
-        self.msg_lbl.setText("正在移至围栏中心执行多触轻测料板高度…")
-
-        def _work():
-            try:
-                h = self.calibration.run_auto_probe(self.controller, move_to_focus=True)
-                self._probe_done.emit(True, f"自动测高完成：工作焦面 Z={h['z_focus_mm']:.2f} mm")
-            except Exception as exc:
-                self._probe_done.emit(False, f"自动测高失败：{exc}")
-
-        threading.Thread(target=_work, daemon=True, name="height-probe").start()
-
-    def _on_probe_done(self, ok: bool, msg: str) -> None:
-        self.auto_probe_btn.setEnabled(True)
-        self.msg_lbl.setText(msg)
         self._refresh()
 
     def _refresh(self) -> None:
@@ -994,7 +964,7 @@ class PrintPageWidget(QWidget):
         # 刷新料高与围栏摘要
         cal = self.hub.calibration.snapshot()
         h = cal.get("height") or {}
-        mode_names = {"auto_probe": "自动测高", "manual_direct": "手动直锁", "manual_thickness": "料厚推算"}
+        mode_names = {"manual_direct": "手动直锁", "manual_thickness": "料厚推算"}
         zf = h.get("z_focus_mm")
         self.height_summary_lbl.setText(
             f"{mode_names.get(h.get('mode', ''), '手动')} · 焦面 {zf:.2f} mm" if zf is not None else "焦面未设定 · 点击配置"

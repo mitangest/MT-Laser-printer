@@ -366,7 +366,7 @@ class SlicerTests(unittest.TestCase):
         self.assertLess(first_ras, first_vec)
         self.assertLess(first_vec, first_cut)
 
-        # 2. 多遍切割 Z 下沉：在 z_focus=-55.0 下沉 2.0 mm，必须生成关光 SEG_FLAG_Z_ONLY 段且严格钳位 >= -55.5 mm
+        # 2. 多遍切割 Z 下沉：在 z_focus=-55.0 下沉 2.0 mm，必须生成关光 SEG_FLAG_Z_ONLY 段且严格钳位 >= -56.0 mm
         mp_layer = SliceLayerSpec(
             layer_id="cut_mp",
             content_type="through_cut",
@@ -378,8 +378,8 @@ class SlicerTests(unittest.TestCase):
         z_only = [s for s in mp_segs if s.flags & mt_job.SEG_FLAG_Z_ONLY]
         self.assertEqual(len(z_only), 1)
         self.assertEqual(z_only[0].laser_permille, 0)
-        self.assertEqual(z_only[0].z_um, -55500)
-        self.assertTrue(all(s.z_um >= -55500 for s in mp_segs))
+        self.assertEqual(z_only[0].z_um, -56000)
+        self.assertTrue(all(s.z_um >= -56000 for s in mp_segs))
 
         # 3. 凹 L 型围栏越界严格拒绝导出 + 合法图稿完整往返且默认延时摄影关闭
         l_poly = [[10, 10], [110, 10], [110, 50], [50, 50], [50, 110], [10, 110]]

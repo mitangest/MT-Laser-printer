@@ -1159,8 +1159,18 @@ void Motion_Init(const MotionHooks_t *hooks)
 void Motion_SafetyTick(uint32_t now)
 {
     AppOs_LockMotion();
+#if defined(__arm__) || defined(__thumb__)
+    {
+        /* 防止等待互斥锁期间 HAL_GetTick() 前进导致陈旧 now 触发状态机无符号时间下溢 */
+        uint32_t fresh_now = HAL_GetTick();
+        if ((int32_t)(fresh_now - now) > 0)
+        {
+            now = fresh_now;
+        }
+    }
+#endif
 
-    /* 1 ms 高频采样 PB1(X)/PB0(Y) 限位开关并监控 Z 下探相电流与 XY 过流防撞 */
+    /* 1 ms 高频采样 PB1(X)/PB0(Y) 限位开关并监控 Z 轴与 XY 过流防撞 */
     Homing_SafetyTick(now);
     ZAxis_SafetyTick(now);
     EvaluateXYOvercurrent(now);
@@ -1311,6 +1321,16 @@ void Motion_SafetyTick(uint32_t now)
 void Motion_ControlTick(uint32_t now)
 {
     AppOs_LockMotion();
+#if defined(__arm__) || defined(__thumb__)
+    {
+        /* 获锁后刷新实时时间戳，彻底消除跨任务持锁造成 Z_GOTO / 回零状态机陈旧 now 下溢 */
+        uint32_t fresh_now = HAL_GetTick();
+        if ((int32_t)(fresh_now - now) > 0)
+        {
+            now = fresh_now;
+        }
+    }
+#endif
     s_mgr.last_ctrl_tick_ms = now;
 
     /* 每个 10 ms 周期运动状态机必执行（0x27 轮询已迁至 5 ms 串口空闲中点，运动 0 丢拍） */
@@ -1733,18 +1753,6 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
         CancelAimLocked(1U);
         return ZAxis_StartHome(now);
 
-    case MOTION_CMD_Z_PROBE:
-        if ((AnyPrintActive() != 0U) ||
-            (MotionTraj_IsGotoActive() != 0U) ||
-            (Homing_IsActive() != 0U) ||
-            (s_mgr.hold_dir != COORD_HOLD_NONE) ||
-            (ZAxis_IsActive() != 0U))
-        {
-            return HAL_BUSY;
-        }
-        CancelAimLocked(1U);
-        return ZAxis_StartProbe(now);
-
     case MOTION_CMD_Z_GOTO:
         if ((AnyPrintActive() != 0U) ||
             (MotionTraj_IsGotoActive() != 0U) ||
@@ -1796,6 +1804,15 @@ static HAL_StatusTypeDef DispatchCmdLocked(const MotionCmd_t *cmd, uint32_t now)
 HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now)
 {
     AppOs_LockMotion();
+#if defined(__arm__) || defined(__thumb__)
+    {
+        uint32_t fresh_now = HAL_GetTick();
+        if ((int32_t)(fresh_now - now) > 0)
+        {
+            now = fresh_now;
+        }
+    }
+#endif
     HAL_StatusTypeDef ret = DispatchCmdLocked(cmd, now);
     AppOs_UnlockMotion();
     return ret;
@@ -1870,7 +1887,7 @@ void Motion_GetSnapshot(MotionSnapshot_t *out)
     out->z_current_ma    = 0U;
     out->z_current_valid = ZAxis_GetLiveCurrentMa(now, &out->z_current_ma);
     out->z_probe_mm       = 0.0f;
-    out->z_probe_valid    = ZAxis_GetLastProbeMm(&out->z_probe_mm, NULL);
+    out->z_probe_valid    = 0U;
     out->m1_current_ma    = 0U;
     out->m1_current_valid = GetMotorLiveCurrentMa(MOTOR_1, now, &out->m1_current_ma);
     out->m2_current_ma    = 0U;
