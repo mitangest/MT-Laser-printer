@@ -1,10 +1,10 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219g';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219g';
-import { bindImageConvertModal } from './image_convert.js?v=20261219g';
-import { renderQrSvg } from './qr_svg.js?v=20261219g';
+import { DeviceAPI } from './api.js?v=20261219i';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219i';
+import { bindImageConvertModal } from './image_convert.js?v=20261219i';
+import { renderQrSvg } from './qr_svg.js?v=20261219i';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -512,9 +512,11 @@ function syncSelectedInspector() {
 /* ==================== 状态渲染（顶栏 / HUD / 左下任务 / 右上 2×3 / 队列 / 诊断） ==================== */
 
 function formatDeviceOptionLabel(d) {
-  const dot = d.online ? '●' : '○';
-  const fw = d.fw_version ? ` · v${d.fw_version}` : '';
-  return d.online ? `${dot} ${d.device_id}${fw}` : `${dot} ${d.device_id} [离线]`;
+  const fStatus = d.fleet_status || (d.online ? 'normal' : 'offline');
+  const dot = fStatus === 'maintenance' ? '▲' : (d.online ? '●' : '○');
+  const kind = d.simulated ? '模拟' : '实机';
+  const label = d.fleet_label || (fStatus === 'maintenance' ? '异常待维修' : (d.online ? '正常' : '离线'));
+  return `${dot} ${d.device_id} [${kind}·${label}]`;
 }
 
 function renderDeviceSelector(devices, defaultId = '') {
@@ -542,6 +544,12 @@ async function refreshDevices() {
     const res = await api.listDevices();
     if (res?.ok) {
       appState.devices = res.devices || [];
+      appState.demoFleetEnabled = Boolean(res.demo_fleet_enabled);
+      const demoBtn = $('btnAdminDemoFleet');
+      if (demoBtn) {
+        demoBtn.textContent = appState.demoFleetEnabled ? '演示集群:开' : '演示集群:关';
+        demoBtn.classList.toggle('demo-on', appState.demoFleetEnabled);
+      }
       renderDeviceSelector(appState.devices, res.default_device_id || '');
     }
   } catch {}
@@ -564,6 +572,20 @@ function renderConnectionBadge(status) {
     dot.classList.add('online');
     badge.classList.add('online');
     badge.textContent = `实机在线${tempTxt}`;
+  } else if (status?.source === 'demo_fleet') {
+    if (status.fleetStatus === 'maintenance') {
+      dot.classList.add('offline');
+      badge.classList.add('error');
+      badge.textContent = `异常待维修${tempTxt}`;
+    } else if (status.fleetStatus === 'offline') {
+      dot.classList.add('offline');
+      badge.classList.add('error');
+      badge.textContent = '模拟 · 已离线';
+    } else {
+      dot.classList.add('online');
+      badge.classList.add('online');
+      badge.textContent = `模拟 · ${status.fleetLabel || '正常'}${tempTxt}`;
+    }
   } else if (status?.source === 'cloud_sim') {
     dot.classList.add('mock');
     badge.classList.add('warn');
@@ -1406,6 +1428,20 @@ function bindEvents() {
     await refreshStatusOnce();
   });
   $('btnOpenApiConfig').addEventListener('click', openApiConfigModal);
+  $('btnAdminDemoFleet').addEventListener('click', async () => {
+    const next = !appState.demoFleetEnabled;
+    try {
+      await api.setDemoFleet(next);
+      showToast(next ? '已开启 4 台模拟机台（2 正常 / 1 异常待维修 / 1 离线）' : '已关闭演示模拟集群');
+      if (!next && String(api.selectedDeviceId || '').startsWith('mt-laser-lab-')) {
+        api.setSelectedDeviceId('');
+      }
+      await refreshDevices();
+      await refreshStatusOnce();
+    } catch (err) {
+      showToast(`切换演示集群失败：${err.serverMessage || err.message}`, 'error');
+    }
+  });
   $('btnOpenQrModal').addEventListener('click', openDeviceQrModal);
   $('btnOpenFotaModal').addEventListener('click', openFotaModal);
   $('btnDiagOpenFota').addEventListener('click', openFotaModal);

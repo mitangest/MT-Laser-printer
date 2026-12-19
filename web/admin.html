@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219h" />
+  <link rel="stylesheet" href="css/style.css?v=20261219j" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -54,6 +54,7 @@
 
       <span class="role-pill admin" id="adminIdentityPill">管理员 · --</span>
       <a class="topbar-link accent" id="linkIotDashboard" href="/dashboard.html" title="打开 AIoT 数字孪生运维大屏">物联大屏</a>
+      <button class="topbar-link" id="btnAdminDemoFleet" title="一键开启/关闭 4 台虚拟演示机台（2 正常 / 1 异常待维修 / 1 离线）">演示集群</button>
       <button class="topbar-link" id="btnOpenQrModal" title="生成当前机台的一机一码扫码下单二维码">机台二维码</button>
       <button class="topbar-link" id="btnOpenFotaModal" title="云端固件仓库与远程 FOTA 安全升级 (STM32)">固件 FOTA</button>
       <a class="topbar-link" id="linkUserView" href="/user.html" title="切换到普通用户下单视角">用户视角</a>
@@ -1181,7 +1182,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219g"></script>
-  <script type="module" src="js/app.js?v=20261219g"></script>
+  <script src="js/config.js?v=20261219i"></script>
+  <script type="module" src="js/app.js?v=20261219i"></script>
 </body>
 </html>

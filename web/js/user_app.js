@@ -2,9 +2,9 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261219g';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219g';
-import { bindImageConvertModal } from './image_convert.js?v=20261219g';
+import { DeviceAPI } from './api.js?v=20261219i';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219i';
+import { bindImageConvertModal } from './image_convert.js?v=20261219i';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -313,9 +313,61 @@ function syncSelectedInspector() {
 /* ==================== 实时只读设备状态渲染 ==================== */
 
 function formatDeviceOptionLabel(d) {
-  const dot = d.online ? '●' : '○';
-  const fw = d.fw_version ? ` · v${d.fw_version}` : '';
-  return d.online ? `${dot} ${d.device_id}${fw}` : `${dot} ${d.device_id} [离线]`;
+  const fStatus = d.fleet_status || (d.online ? 'normal' : 'offline');
+  const dot = fStatus === 'maintenance' ? '▲' : (d.online ? '●' : '○');
+  const kind = d.simulated ? '模拟' : '实机';
+  const label = d.fleet_label || (fStatus === 'maintenance' ? '异常待维修' : (d.online ? '正常' : '离线'));
+  return `${dot} ${d.device_id} [${kind}·${label}]`;
+}
+
+function getSelectedDeviceMeta() {
+  const did = api.selectedDeviceId || $('selDeviceId')?.value || '';
+  return (userState.devices || []).find((d) => d.device_id === did) || null;
+}
+
+function getOrderBlockInfo() {
+  const dev = getSelectedDeviceMeta();
+  const st = userState.status;
+  if (dev && dev.orderable === false) {
+    return {
+      blocked: true,
+      kind: dev.fleet_status || (dev.online ? 'maintenance' : 'offline'),
+      reason: dev.order_block_reason || (dev.fleet_status === 'maintenance' ? '该机台异常待维修，暂停接单' : '该机台已离线，暂无法接单'),
+    };
+  }
+  if (st && st.orderable === false) {
+    return {
+      blocked: true,
+      kind: st.fleetStatus || 'offline',
+      reason: st.orderBlockReason || '当前机台不可接单，请切换其他正常机台',
+    };
+  }
+  return { blocked: false, kind: 'normal', reason: '' };
+}
+
+function syncSubmitOrderGuard() {
+  const btn = $('btnSubmitOrder');
+  const banner = $('userDeviceBlockBanner');
+  const textEl = $('userDeviceBlockText');
+  const okCanvas = Boolean(canvas && canvas.lastValidation?.ok);
+  const block = getOrderBlockInfo();
+  if (banner && textEl) {
+    if (block.blocked) {
+      banner.className = `device-block-banner ${block.kind === 'maintenance' ? 'maintenance' : 'offline'}`;
+      textEl.textContent = block.reason;
+    } else {
+      banner.className = 'device-block-banner hidden';
+    }
+  }
+  if (btn) {
+    if (block.blocked) {
+      btn.disabled = true;
+      btn.textContent = block.kind === 'maintenance' ? '当前机台异常待维修，暂停下单' : '当前机台已离线，暂停下单';
+    } else {
+      btn.disabled = !okCanvas;
+      btn.textContent = '提交打印订单（等待管理员审核）';
+    }
+  }
 }
 
 function renderDeviceSelector(devices, defaultId = '') {
@@ -344,6 +396,7 @@ function renderDeviceSelector(devices, defaultId = '') {
     `<option value="${escapeHtml(d.device_id)}">${escapeHtml(formatDeviceOptionLabel(d))}</option>`
   )).join('');
   sel.value = target;
+  syncSubmitOrderGuard();
 }
 
 async function refreshDevices() {
@@ -374,6 +427,20 @@ function renderConnectionBadge(status) {
     dot.classList.add('online');
     badge.classList.add('online');
     badge.textContent = `实机在线${tempTxt}`;
+  } else if (status?.source === 'demo_fleet') {
+    if (status.fleetStatus === 'maintenance') {
+      dot.classList.add('offline');
+      badge.classList.add('error');
+      badge.textContent = `异常待维修${tempTxt}`;
+    } else if (status.fleetStatus === 'offline') {
+      dot.classList.add('offline');
+      badge.classList.add('error');
+      badge.textContent = '机台已离线';
+    } else {
+      dot.classList.add('online');
+      badge.classList.add('online');
+      badge.textContent = `模拟 · ${status.fleetLabel || '正常'}${tempTxt}`;
+    }
   } else if (status?.source === 'cloud_sim') {
     dot.classList.add('mock');
     badge.classList.add('warn');
@@ -404,6 +471,7 @@ function renderStatus(st) {
     }
   }
   renderConnectionBadge(st);
+  syncSubmitOrderGuard();
 
   const xStr = m.x.toFixed(1);
   const yStr = m.y.toFixed(1);
@@ -646,6 +714,7 @@ function buildUserOrderPayload() {
 
   const wantTl = Boolean($('chkUserTimelapse')?.checked);
   return {
+    device_id: api.selectedDeviceId || $('selDeviceId')?.value || '',
     title,
     material: mat,
     thickness_mm: th,
@@ -681,6 +750,11 @@ function exportProjectJson() {
 }
 
 async function submitPrintOrder() {
+  const block = getOrderBlockInfo();
+  if (block.blocked) {
+    showToast(block.reason, 'error');
+    return;
+  }
   if (!canvas.objects.length) {
     showToast('请先在画布添加至少一个图形或位图', 'warn');
     return;
@@ -708,8 +782,7 @@ async function submitPrintOrder() {
   } catch (err) {
     showToast(`提交订单失败：${err.serverMessage || err.message}`, 'error');
   } finally {
-    btn.disabled = !canvas.lastValidation.ok;
-    btn.textContent = '提交打印订单（等待管理员审核）';
+    syncSubmitOrderGuard();
   }
 }
 
@@ -873,9 +946,27 @@ function bindEvents() {
   $('selDeviceId').addEventListener('change', async () => {
     const nextId = $('selDeviceId').value;
     api.setSelectedDeviceId(nextId);
+    syncSubmitOrderGuard();
     await refreshStatusOnce();
     if (userState.streamOn) reloadCameraStream();
     showToast(`已切换查看机台：${nextId || cfg.machine.deviceId}`);
+  });
+
+  $('btnSwitchAvailDevice').addEventListener('click', async () => {
+    const avail = (userState.devices || []).find((d) => d.orderable && d.online);
+    if (!avail) {
+      showToast('当前暂无可用的在线正常机台', 'warn');
+      return;
+    }
+    userState.qrLockedDeviceId = '';
+    const qb = $('qrBindBadge');
+    if (qb) qb.classList.add('hidden');
+    api.setSelectedDeviceId(avail.device_id);
+    const sel = $('selDeviceId');
+    if (sel) sel.value = avail.device_id;
+    syncSubmitOrderGuard();
+    await refreshStatusOnce();
+    showToast(`已切换至可用机台：${avail.name || avail.device_id}`);
   });
 
   $('btnHomeRefresh').addEventListener('click', async () => {
@@ -1276,7 +1367,7 @@ async function bootstrap() {
       banner.textContent = ok ? `√ ${res.summary}` : (n ? `× ${res.summary}（越界路径已标红，提交订单已锁定）` : res.summary);
       banner.className = `oob-banner ${ok ? 'ok' : (n ? 'err' : '')}`;
       $('btnExportProject').disabled = !ok;
-      $('btnSubmitOrder').disabled = !ok;
+      syncSubmitOrderGuard();
       $('valCardSlice').textContent = n ? `${n} 对象 · ${ok ? '可下单' : '越界拦截'}` : '0 对象 · 空台面';
     },
   });

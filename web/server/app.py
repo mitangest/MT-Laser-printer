@@ -31,6 +31,7 @@ from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import WebDatabase
+from demo_fleet import DemoFleetManager
 from mqtt_hub import MqttIoTHub
 from notifier import AlertNotifier
 import web_slicer
@@ -432,6 +433,7 @@ class CloudWebServer:
         self.timelapse_dir.mkdir(parents=True, exist_ok=True)
         self.db = WebDatabase(db_path)
         self.notifier = AlertNotifier(self.db)
+        self.demo_fleet = DemoFleetManager(self.db)
         self.vdev = CloudVirtualDevice(self.db)
         self._login_attempts: dict[str, list[float]] = {}
         # (ws, user, device_id)
@@ -1058,6 +1060,8 @@ class CloudWebServer:
 
     async def _fetch_live_status(self, device_id: str | None = None) -> dict[str, Any]:
         did = self._resolve_device_id(explicit=device_id)
+        if did and self.demo_fleet.is_demo_device(did):
+            return self.demo_fleet.build_live_status(did)
         if did and self.mqtt_hub is not None and self.mqtt_hub.is_device_online(did):
             m_snap = self.mqtt_hub.get_device_status(did)
             if isinstance(m_snap, dict):
@@ -1114,6 +1118,8 @@ class CloudWebServer:
         if mode not in ("live", "hd"):
             mode = "live"
         req_did = self._resolve_device_id(request)
+        if req_did and self.demo_fleet.is_demo_device(req_did):
+            return web.json_response({"ok": False, "error": "演示模拟机台无实机摄像头，切回真实机台可观看实时画面"}, status=503)
         sess = self._get_wss_session(req_did or None)
 
         # 优先使用目标机台的专属 WSS 按需视频流通道（控制面 MQTT 与视频面 WSS 解耦）
@@ -1195,6 +1201,8 @@ class CloudWebServer:
     async def handle_camera_snapshot(self, request: web.Request) -> web.StreamResponse:
         self._require_user(request)
         req_did = self._resolve_device_id(request)
+        if req_did and self.demo_fleet.is_demo_device(req_did):
+            return web.json_response({"ok": False, "error": "演示模拟机台无实机抓拍画面，切回真实机台可抓拍"}, status=503)
         sess = self._get_wss_session(req_did or None)
         if sess is not None:
             now = time.monotonic()
@@ -1248,8 +1256,12 @@ class CloudWebServer:
             online = m_on or w_on
             proto = self._device_protocol(did)
             sess = self._get_wss_session(did)
-            if sess and sess.get("meta", {}).get("lan_ip"):
-                base["lan_ip"] = sess["meta"]["lan_ip"]
+            live_snap = None
+            if sess:
+                if sess.get("meta", {}).get("lan_ip"):
+                    base["lan_ip"] = sess["meta"]["lan_ip"]
+                if isinstance(sess.get("status"), dict):
+                    live_snap = sess["status"]
             if self.mqtt_hub is not None and did in self.mqtt_hub.devices:
                 m_meta = self.mqtt_hub.devices[did].get("meta") or {}
                 if m_meta.get("lan_ip"):
@@ -1258,6 +1270,31 @@ class CloudWebServer:
                     base["fw_version"] = m_meta["fw_version"]
                 if self.mqtt_hub.devices[did].get("last_seen_wall"):
                     base["last_seen"] = self.mqtt_hub.devices[did]["last_seen_wall"]
+                if m_on:
+                    live_snap = self.mqtt_hub.get_device_status(did) or live_snap
+
+            tel = ((live_snap or {}).get("device") or {}).get("telemetry") or {}
+            rstate = (live_snap or {}).get("rules_state") or {}
+            st_code = str(tel.get("STATE") or tel.get("ST") or ("IDLE" if online else "OFFLINE")).upper()
+            h_score = int((live_snap or {}).get("health_score") or rstate.get("health_score") or (100 if online else 0))
+            temp_c = self._parse_opt_float(tel.get("TEMP")) if online else None
+            rh_pct = self._parse_opt_float(tel.get("RH") if tel.get("RH") is not None else rstate.get("rh_pct")) if online else None
+
+            if not online:
+                f_status, f_label, orderable = "offline", "离线", False
+                block_reason = f"机台 {did} 当前已【离线】，暂无法接单，请选择其他正常在线机台"
+                fault_summary = "设备当前处于离线状态"
+            elif st_code == "ESTOP" or h_score < 60 or rstate.get("temp_estop_active"):
+                f_status, f_label, orderable = "maintenance", "异常待维修", False
+                block_reason = f"机台 {did} 当前处于【异常待维修/急停】状态，暂停接单"
+                fault_summary = "触发急停或严重保护告警，请先排查复位"
+            else:
+                f_status = "normal"
+                f_label = "加工中" if st_code in ("PRINT", "RUN") else "正常"
+                orderable = True
+                block_reason = ""
+                fault_summary = ""
+
             base.update(
                 {
                     "online": online,
@@ -1265,24 +1302,88 @@ class CloudWebServer:
                     "wss_online": w_on,
                     "protocol": proto,
                     "camera_ready": w_on or m_on,
+                    "simulated": False,
+                    "location": base.get("location") or "主实机工位（RDK X5 + STM32）",
+                    "fleet_status": f_status,
+                    "fleet_label": f_label,
+                    "orderable": orderable,
+                    "order_block_reason": block_reason,
+                    "fault_summary": fault_summary,
+                    "health_score": h_score,
+                    "state": st_code,
+                    "temp_c": temp_c,
+                    "rh_pct": rh_pct,
                 }
             )
             devices.append(base)
 
-        devices.sort(key=lambda d: (not d["online"], -float(d.get("last_seen") or 0.0), d["device_id"]))
+        existing_ids = {d["device_id"] for d in devices}
+        for sim_dev in self.demo_fleet.list_device_entries():
+            if sim_dev["device_id"] not in existing_ids:
+                devices.append(sim_dev)
+
+        status_rank = {"normal": 0, "maintenance": 1, "offline": 2}
+        devices.sort(
+            key=lambda d: (
+                bool(d.get("simulated", False)),
+                status_rank.get(str(d.get("fleet_status") or "offline"), 2),
+                not bool(d.get("online")),
+                -float(d.get("last_seen") or 0.0),
+                d["device_id"],
+            )
+        )
+        fleet_counts = {
+            "total": len(devices),
+            "online": sum(1 for d in devices if d.get("online")),
+            "normal": sum(1 for d in devices if d.get("fleet_status") == "normal"),
+            "maintenance": sum(1 for d in devices if d.get("fleet_status") == "maintenance"),
+            "offline": sum(1 for d in devices if d.get("fleet_status") == "offline"),
+        }
         default_id = self._resolve_device_id() or (devices[0]["device_id"] if devices else "")
         return web.json_response(
             {
                 "ok": True,
                 "devices": devices,
                 "default_device_id": default_id,
+                "demo_fleet_enabled": self.demo_fleet.is_enabled(),
+                "fleet_counts": fleet_counts,
                 "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
+            }
+        )
+
+    async def handle_admin_demo_fleet_get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        return web.json_response(
+            {
+                "ok": True,
+                "enabled": self.demo_fleet.is_enabled(),
+                "simulated_count": 4,
+                "summary": "2 台正常 / 1 台异常待维修 / 1 台离线",
+            }
+        )
+
+    async def handle_admin_demo_fleet_put(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "请求必须是合法 JSON"}, status=400)
+        enabled = bool((body or {}).get("enabled", False))
+        self.demo_fleet.set_enabled(enabled)
+        self.db.append_log("INFO", admin["username"], f"{'开启' if enabled else '关闭'}多机台演示模拟集群（4 台虚拟机台）")
+        return web.json_response(
+            {
+                "ok": True,
+                "enabled": enabled,
+                "simulated_count": 4 if enabled else 0,
             }
         )
 
     async def handle_device_shadow_get(self, request: web.Request) -> web.Response:
         self._require_user(request)
         did = request.match_info["device_id"].strip()
+        if self.demo_fleet.is_demo_device(did):
+            return web.json_response({"ok": True, "shadow": self.demo_fleet.get_shadow(did)})
         shadow = self.db.get_device_shadow(did)
         shadow["online"] = self._bridge_is_online(did)
         shadow["protocol"] = self._device_protocol(did)
@@ -1299,6 +1400,9 @@ class CloudWebServer:
             return web.json_response({"ok": False, "error": "期望影子必须是对象"}, status=400)
         patch = body.get("desired") if isinstance(body.get("desired"), dict) else body
         merge = bool(body.get("merge", True))
+        if self.demo_fleet.is_demo_device(did):
+            shadow = self.demo_fleet.update_shadow_desired(did, patch, merge=merge)
+            return web.json_response({"ok": True, "shadow": shadow})
         if self.mqtt_hub is not None:
             shadow = self.mqtt_hub.publish_shadow_desired(did, patch, merge=merge)
         else:
@@ -1333,12 +1437,21 @@ class CloudWebServer:
             limit = int(request.query.get("limit", "60") or 60)
         except ValueError:
             limit = 60
+        if did and self.demo_fleet.is_demo_device(did):
+            events = self.demo_fleet.build_events(device_id=did, severity=sev, unacked_only=unacked_only)[:limit]
+            unacked = len(self.demo_fleet.build_events(device_id=did, unacked_only=True))
+            return web.json_response({"ok": True, "events": events, "unacked_count": unacked})
         events = self.db.list_device_events(device_id=did, severity=sev, unacked_only=unacked_only, limit=limit)
+        unacked = self.db.count_unacked_events(device_id=did)
+        if not did and self.demo_fleet.is_enabled():
+            demo_evs = self.demo_fleet.build_events(severity=sev, unacked_only=unacked_only)
+            events = sorted(events + demo_evs, key=lambda e: float(e.get("ts") or 0.0), reverse=True)[:limit]
+            unacked += len(self.demo_fleet.build_events(unacked_only=True))
         return web.json_response(
             {
                 "ok": True,
                 "events": events,
-                "unacked_count": self.db.count_unacked_events(device_id=did),
+                "unacked_count": unacked,
             }
         )
 
@@ -1348,6 +1461,10 @@ class CloudWebServer:
             ev_id = int(request.match_info["event_id"])
         except ValueError:
             return web.json_response({"ok": False, "error": "无效的事件 ID"}, status=400)
+        demo_ev = self.demo_fleet.ack_event(ev_id)
+        if demo_ev is not None:
+            unacked = self.db.count_unacked_events() + len(self.demo_fleet.build_events(unacked_only=True))
+            return web.json_response({"ok": True, "event": demo_ev, "unacked_count": unacked})
         ev = self.db.ack_device_event(ev_id)
         if not ev:
             return web.json_response({"ok": False, "error": "告警事件不存在"}, status=404)
@@ -1418,18 +1535,34 @@ class CloudWebServer:
         devs_payload = json.loads(devs_resp.text or "{}")
         devices = devs_payload.get("devices") or []
         online_count = sum(1 for d in devices if d.get("online"))
+        fleet_counts = devs_payload.get("fleet_counts") or {
+            "total": len(devices),
+            "online": online_count,
+            "normal": online_count,
+            "maintenance": 0,
+            "offline": max(0, len(devices) - online_count),
+        }
 
-        summary = self.db.query_iot_summary(device_id=eff_did or None)
-        # 若 RDK 实时上报了更高的激光工时/能耗则与数据库取最大值
-        eng_live = (live_status.get("rules_state") or {}).get("energy") or {}
-        if float(eng_live.get("total_laser_sec") or 0.0) > float(summary.get("total_laser_sec") or 0.0):
-            summary["total_laser_sec"] = round(float(eng_live["total_laser_sec"]), 1)
-            summary["total_laser_hours"] = round(float(eng_live["total_laser_sec"]) / 3600.0, 3)
-            summary["total_energy_wh"] = round(float(eng_live.get("total_energy_wh") or 0.0), 2)
+        if eff_did and self.demo_fleet.is_demo_device(eff_did):
+            summary = self.demo_fleet.build_summary(eff_did)
+            shadow = self.demo_fleet.get_shadow(eff_did)
+        else:
+            summary = self.db.query_iot_summary(device_id=eff_did or None)
+            # 若 RDK 实时上报了更高的激光工时/能耗则与数据库取最大值
+            eng_live = (live_status.get("rules_state") or {}).get("energy") or {}
+            if float(eng_live.get("total_laser_sec") or 0.0) > float(summary.get("total_laser_sec") or 0.0):
+                summary["total_laser_sec"] = round(float(eng_live["total_laser_sec"]), 1)
+                summary["total_laser_hours"] = round(float(eng_live["total_laser_sec"]) / 3600.0, 3)
+                summary["total_energy_wh"] = round(float(eng_live.get("total_energy_wh") or 0.0), 2)
 
-        shadow = self.db.get_device_shadow(eff_did) if eff_did else {"desired": {}, "reported": {}, "delta": {}}
-        shadow["online"] = self._bridge_is_online(eff_did) if eff_did else False
-        shadow["protocol"] = self._device_protocol(eff_did) if eff_did else "offline"
+            shadow = self.db.get_device_shadow(eff_did) if eff_did else {"desired": {}, "reported": {}, "delta": {}}
+            shadow["online"] = self._bridge_is_online(eff_did) if eff_did else False
+            shadow["protocol"] = self._device_protocol(eff_did) if eff_did else "offline"
+
+        h_raw = live_status.get("health_score")
+        if h_raw is None:
+            h_raw = (live_status.get("rules_state") or {}).get("health_score")
+        h_score = 100 if h_raw is None else int(h_raw)
 
         return web.json_response(
             {
@@ -1437,9 +1570,11 @@ class CloudWebServer:
                 "device_id": eff_did,
                 "online_devices": online_count,
                 "total_devices": len(devices),
+                "demo_fleet_enabled": self.demo_fleet.is_enabled(),
+                "fleet_counts": fleet_counts,
                 "devices": devices,
                 "status": live_status,
-                "health_score": int(live_status.get("health_score") or (live_status.get("rules_state") or {}).get("health_score") or 100),
+                "health_score": h_score,
                 "summary": summary,
                 "shadow": shadow,
                 "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
@@ -1464,7 +1599,10 @@ class CloudWebServer:
             max_pts = int(request.query.get("max_points", "180") or 180)
         except ValueError:
             max_pts = 180
-        points = self.db.query_timeseries(did, since_ts, max_points=max_pts)
+        if did and self.demo_fleet.is_demo_device(did):
+            points = self.demo_fleet.build_timeseries(did, window=window, max_points=max_pts)
+        else:
+            points = self.db.query_timeseries(did, since_ts, max_points=max_pts)
 
         # 提取当前生效阈值线供前端图表叠加虚线参考
         live_status = await self._fetch_live_status(did or None)
@@ -1663,6 +1801,8 @@ class CloudWebServer:
             return web.json_response({"ok": False, "error": "云端固件完整性校验失败，已中止升级"}, status=500)
 
         did = self._resolve_device_id(request, explicit=str(body.get("device_id") or ""))
+        if did and self.demo_fleet.is_demo_device(did):
+            return web.json_response({"ok": False, "error": "演示模拟机台不支持真实 FOTA 刷写，请切换至真实机台"}, status=409)
         if not did or not self._bridge_is_online(did):
             return web.json_response({"ok": False, "error": "目标设备未在线，无法下发远程 FOTA"}, status=503)
         if self.db.has_active_ota_task(did):
@@ -1966,7 +2106,19 @@ class CloudWebServer:
         if obj_cnt <= 0 and not body.get("attachment_name"):
             return web.json_response({"ok": False, "error": "请先在画布排版或添加至少一个对象再下单"}, status=400)
 
-        target_did = str(body.get("device_id") or request.query.get("device_id") or self._resolve_device_id()).strip()
+        explicit_did = str(body.get("device_id") or request.query.get("device_id") or "").strip()
+        target_did = explicit_did or self._resolve_device_id()
+        demo_prof = self.demo_fleet.get_profile(target_did)
+        if demo_prof is not None and not demo_prof.get("orderable", True):
+            return web.json_response(
+                {"ok": False, "error": demo_prof.get("order_block_reason") or "所选机台当前不可下单"},
+                status=409,
+            )
+        if explicit_did and demo_prof is None and self.db.get_device(explicit_did) is not None and not self._bridge_is_online(explicit_did):
+            return web.json_response(
+                {"ok": False, "error": f"机台 {explicit_did} 当前已【离线】，暂无法接单，请选择其他正常在线机台"},
+                status=409,
+            )
         order = self.db.create_order(
             username=user["username"],
             title=title,
@@ -2028,7 +2180,20 @@ class CloudWebServer:
         summary = proj.get("summary") or {}
         job_name = f"[{order['username']}] {order['title']}"
         target_did = self._resolve_device_id(request, explicit=str(body.get("device_id") or order.get("device_id") or ""))
-        if self._bridge_is_online(target_did or None):
+        demo_prof = self.demo_fleet.get_profile(target_did)
+        if demo_prof is not None:
+            if not demo_prof.get("orderable", True):
+                return web.json_response(
+                    {"ok": False, "error": demo_prof.get("order_block_reason") or "目标机台异常待维修或已离线，无法派单"},
+                    status=409,
+                )
+            job_res = self.demo_fleet.enqueue_simulated_job(
+                target_did,
+                name=job_name,
+                order_id=oid,
+                auto_start=auto_start,
+            )
+        elif self._bridge_is_online(target_did or None):
             loop = asyncio.get_running_loop()
             reg_poly = self._get_live_region_polygon(target_did or None)
             try:
@@ -2247,6 +2412,11 @@ class CloudWebServer:
         device_id: str | None = None,
     ):
         did = self._resolve_device_id(explicit=device_id)
+        if did and self.demo_fleet.is_demo_device(did):
+            return web.json_response(
+                {"ok": False, "error": f"机台 {did} 为演示模拟节点，远程硬件控制仅对真实机台开放"},
+                status=409,
+            )
         if self._bridge_is_online(did or None):
             rpc_res = await self._bridge_rpc(method, payload, device_id=did or None)
             if rpc_res is None:
@@ -2735,6 +2905,8 @@ class CloudWebServer:
         app.router.add_put("/api/v1/admin/upstream", self.handle_admin_upstream_put)
         app.router.add_get("/api/v1/admin/bridge", self.handle_admin_bridge_get)
         app.router.add_post("/api/v1/admin/bridge/rotate", self.handle_admin_bridge_rotate)
+        app.router.add_get("/api/v1/admin/demo_fleet", self.handle_admin_demo_fleet_get)
+        app.router.add_put("/api/v1/admin/demo_fleet", self.handle_admin_demo_fleet_put)
 
         # 静态资源（仅放行 css 与 js，绝不暴露 server/ 或 tests/）
         app.router.add_static("/css", self.web_root / "css", show_index=False)

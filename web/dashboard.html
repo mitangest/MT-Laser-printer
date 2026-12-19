@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AIoT 数字孪生运维大屏 — MT Laser printer</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219h" />
-  <link rel="stylesheet" href="css/dashboard.css?v=20261219g" />
+  <link rel="stylesheet" href="css/style.css?v=20261219j" />
+  <link rel="stylesheet" href="css/dashboard.css?v=20261219j" />
 </head>
 <body class="dash-body">
   <!-- ======================== 大屏顶部导航栏 ======================== -->
@@ -34,6 +34,7 @@
         <button class="seg-mini-btn" data-window="1h">1 小时</button>
         <button class="seg-mini-btn" data-window="24h">24 小时</button>
       </div>
+      <button class="btn-ghost-sm dash-toggle-btn" id="btnToggleDemoFleet" title="一键开启/关闭 4 台虚拟演示机台（2 正常 / 1 异常待维修 / 1 离线）">演示集群：关</button>
       <button class="btn-ghost-sm" id="btnDashRefresh" title="立即刷新全量遥测与曲线">刷新</button>
       <a class="topbar-link" href="/admin.html">返回控制台</a>
       <span class="role-pill admin" id="dashAdminPill">管理员</span>
@@ -89,6 +90,19 @@
         <div class="kpi-value" id="kpiUnackedAlarms">0</div>
         <div class="kpi-sub" id="kpiAlarmSub">近 24 小时触发 0 次告警</div>
       </article>
+    </section>
+
+    <!-- 多机台集群实时监控墙（实机 + 4 台演示模拟机台：正常 / 异常待维修 / 离线） -->
+    <section class="dash-fleet-wall" id="dashFleetWall" aria-label="多机台集群监控墙">
+      <div class="fleet-wall-head">
+        <div class="dash-card-title">多机台集群状态墙 <span class="fleet-wall-hint">点击任意机台卡片切换下方实时波形、告警与设备影子</span></div>
+        <div class="fleet-counts-bar" id="fleetCountsBar">
+          <span class="badge-xs ok" id="fleetCountNormal">正常 0</span>
+          <span class="badge-xs err" id="fleetCountMaint">异常待维修 0</span>
+          <span class="badge-xs" id="fleetCountOffline">离线 0</span>
+        </div>
+      </div>
+      <div class="fleet-grid" id="dashFleetGrid"></div>
     </section>
 
     <!-- 双栏主体：左侧 3 组原生 Canvas 实时曲线 + 右侧 MQTT 报文 / 告警时间线 / 设备影子 -->
@@ -216,7 +230,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219g"></script>
-  <script type="module" src="js/dashboard.js?v=20261219g"></script>
+  <script src="js/config.js?v=20261219i"></script>
+  <script type="module" src="js/dashboard.js?v=20261219i"></script>
 </body>
 </html>

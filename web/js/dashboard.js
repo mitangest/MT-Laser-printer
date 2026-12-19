@@ -5,7 +5,7 @@
  * 2. 左侧三组原生矢量图表：SHT4x 温湿度双轴曲线、CoreXY+Z 三轴电流波形、激光功率+近7日订单柱图；
  * 3. 右侧实时协同：MQTT 标准物模型报文监视流、边缘告警抓拍时间线、设备影子对比与规则在线下发。
  */
-import { DeviceAPI } from './api.js?v=20261219g';
+import { DeviceAPI } from './api.js?v=20261219i';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -407,15 +407,28 @@ function renderOverviewUI(ov) {
     dashState.deviceId = target;
     api.setSelectedDeviceId(target);
     sel.innerHTML = devices.map((d) => {
-      const dot = d.online ? '●' : '○';
-      const fw = d.fw_version ? ` · v${d.fw_version}` : '';
-      const txt = d.online ? `${dot} ${d.device_id}${fw}` : `${dot} ${d.device_id} [离线]`;
+      const fStatus = d.fleet_status || (d.online ? 'normal' : 'offline');
+      const dot = fStatus === 'maintenance' ? '▲' : (d.online ? '●' : '○');
+      const kind = d.simulated ? '模拟' : '实机';
+      const label = d.fleet_label || (fStatus === 'maintenance' ? '异常待维修' : (d.online ? '正常' : '离线'));
+      const txt = `${dot} ${d.device_id} [${kind}·${label}]`;
       return `<option value="${escapeHtml(d.device_id)}">${escapeHtml(txt)}</option>`;
     }).join('');
     sel.value = target;
   } else {
     sel.innerHTML = `<option value="">${escapeHtml(ov.device_id || cfg.machine.deviceId)}</option>`;
   }
+
+  // 演示集群一键开关按钮状态
+  const demoOn = Boolean(ov.demo_fleet_enabled);
+  const demoBtn = $('btnToggleDemoFleet');
+  if (demoBtn) {
+    demoBtn.textContent = demoOn ? '演示集群：开 (4台)' : '演示集群：关';
+    demoBtn.classList.toggle('on', demoOn);
+  }
+
+  // 渲染多机台集群状态墙
+  renderFleetWall(devices, dashState.deviceId, ov.fleet_counts || null);
 
   const st = ov.status || {};
   const tel = st.device?.telemetry || {};
@@ -433,6 +446,20 @@ function renderOverviewUI(ov) {
     dot.classList.add('online');
     pBadge.classList.add('online');
     pBadge.textContent = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : (proto === 'mqtt' ? 'MQTT 在线' : 'WSS 在线');
+  } else if (st.source === 'demo_fleet') {
+    if (st.fleet_status === 'maintenance') {
+      dot.classList.add('offline');
+      pBadge.classList.add('error');
+      pBadge.textContent = '模拟 · 异常待维修';
+    } else if (st.fleet_status === 'offline') {
+      dot.classList.add('offline');
+      pBadge.classList.add('error');
+      pBadge.textContent = '模拟 · 已离线';
+    } else {
+      dot.classList.add('online');
+      pBadge.classList.add('online');
+      pBadge.textContent = `模拟 · ${st.fleet_label || '正常在线'}`;
+    }
   } else {
     dot.classList.add('mock');
     pBadge.classList.add('warn');
@@ -440,11 +467,16 @@ function renderOverviewUI(ov) {
   }
 
   // KPI 1: 在线机台与 MQTT Broker
+  const fc = ov.fleet_counts || {
+    normal: ov.online_devices ?? 0,
+    maintenance: 0,
+    offline: Math.max(0, (ov.total_devices ?? 0) - (ov.online_devices ?? 0)),
+  };
   $('kpiOnlineDevices').textContent = `${ov.online_devices ?? 0} / ${ov.total_devices ?? 0}`;
   const bBadge = $('kpiBrokerBadge');
   bBadge.textContent = mq.connected ? 'Broker 在线' : (mq.enabled ? '重连中' : '未启用');
   bBadge.className = `badge-xs ${mq.connected ? 'ok' : 'warn'}`;
-  $('kpiOnlineSub').textContent = `24h 采样在线率 ${Number(sum.online_rate_24h_pct ?? 0).toFixed(1)}% · 点数 ${sum.series_points_24h ?? 0}`;
+  $('kpiOnlineSub').textContent = `正常 ${fc.normal} · 待维修 ${fc.maintenance} · 离线 ${fc.offline} · 在线率 ${Number(sum.online_rate_24h_pct ?? 0).toFixed(0)}%`;
 
   // KPI 2: 健康度评分
   const score = Number(ov.health_score ?? 100);
@@ -501,6 +533,58 @@ function renderOverviewUI(ov) {
 
   // 渲染设备影子对比与规则输入框（用户未编辑时同步最新设备值）
   renderShadowPanel(ov.shadow || {}, st.rules_config || {});
+}
+
+function renderFleetWall(devices, activeId, fleetCounts) {
+  const grid = $('dashFleetGrid');
+  if (!grid) return;
+  const list = Array.isArray(devices) ? devices : [];
+  const fc = fleetCounts || {
+    normal: list.filter((d) => (d.fleet_status || (d.online ? 'normal' : 'offline')) === 'normal').length,
+    maintenance: list.filter((d) => d.fleet_status === 'maintenance').length,
+    offline: list.filter((d) => (d.fleet_status || (d.online ? 'normal' : 'offline')) === 'offline').length,
+  };
+  $('fleetCountNormal').textContent = `正常 ${fc.normal}`;
+  $('fleetCountMaint').textContent = `异常待维修 ${fc.maintenance}`;
+  $('fleetCountOffline').textContent = `离线 ${fc.offline}`;
+
+  if (!list.length) {
+    grid.innerHTML = '<div class="tree-empty">暂无已接入机台，可点击右上角「演示集群」开启 4 台虚拟机台</div>';
+    return;
+  }
+
+  grid.innerHTML = list.map((d) => {
+    const fStatus = d.fleet_status || (d.online ? 'normal' : 'offline');
+    const badgeCls = fStatus === 'maintenance' ? 'err' : (fStatus === 'normal' ? 'ok' : '');
+    const label = d.fleet_label || (fStatus === 'maintenance' ? '异常待维修' : (fStatus === 'normal' ? '正常' : '离线'));
+    const tempTxt = (d.temp_c !== null && d.temp_c !== undefined) ? `${Number(d.temp_c).toFixed(1)}°C` : '--°C';
+    const rhTxt = (d.rh_pct !== null && d.rh_pct !== undefined) ? `${Math.round(Number(d.rh_pct))}%RH` : '--';
+    const score = Number(d.health_score ?? (d.online ? 100 : 0));
+    const scoreCls = fStatus === 'offline' ? '' : (score < 70 ? 'text-red' : (score < 90 ? 'text-amber' : 'text-green'));
+    const subTxt = d.fault_summary
+      ? `<div class="fleet-card-fault" title="${escapeHtml(d.fault_summary)}">${escapeHtml(d.fault_summary)}</div>`
+      : `<div class="fleet-card-id"><span>${escapeHtml(d.location || '共享制造工位')}</span><span>${escapeHtml(d.state || (d.online ? 'IDLE' : 'OFFLINE'))}</span></div>`;
+    const tagHtml = d.simulated
+      ? '<span class="fleet-tag-sim">模拟</span>'
+      : '<span class="fleet-tag-real">实机</span>';
+    return `
+      <button type="button" class="fleet-card ${escapeHtml(fStatus)} ${d.device_id === activeId ? 'active' : ''}" data-fleet-did="${escapeHtml(d.device_id)}">
+        <div class="fleet-card-top">
+          <span class="fleet-card-name" title="${escapeHtml(d.name || d.device_id)}">${escapeHtml(d.name || d.device_id)}</span>
+          <span class="badge-xs ${badgeCls}">${escapeHtml(label)}</span>
+        </div>
+        <div class="fleet-card-id">
+          <span>${escapeHtml(d.device_id)}</span>
+          ${tagHtml}
+        </div>
+        <div class="fleet-card-metrics">
+          <span>${tempTxt} · ${rhTxt}</span>
+          <span class="${scoreCls}">健康 ${fStatus === 'offline' ? '--' : `${score}`}</span>
+        </div>
+        ${subTxt}
+      </button>
+    `;
+  }).join('');
 }
 
 function renderShadowPanel(shadow, rulesCfg = {}) {
@@ -634,6 +718,34 @@ function bindEvents() {
   $('btnDashRefresh').addEventListener('click', async () => {
     await refreshDashboardAll();
     showToast('已刷新大屏全量遥测与曲线');
+  });
+
+  $('btnToggleDemoFleet').addEventListener('click', async () => {
+    const cur = Boolean(dashState.overview?.demo_fleet_enabled);
+    const next = !cur;
+    try {
+      await api.setDemoFleet(next);
+      showToast(next ? '已开启 4 台模拟机台（2 正常 / 1 异常待维修 / 1 离线）' : '已关闭演示模拟集群，恢复仅显示真实机台');
+      if (!next && String(dashState.deviceId || '').startsWith('mt-laser-lab-')) {
+        dashState.deviceId = '';
+        api.setSelectedDeviceId('');
+      }
+      await refreshDashboardAll();
+    } catch (err) {
+      showToast(`切换演示集群失败：${err.serverMessage || err.message}`, 'error');
+    }
+  });
+
+  $('dashFleetGrid').addEventListener('click', async (ev) => {
+    const card = ev.target.closest('[data-fleet-did]');
+    if (!card) return;
+    const nextId = card.dataset.fleetDid;
+    if (!nextId || nextId === dashState.deviceId) return;
+    dashState.deviceId = nextId;
+    dashState.rulesDirty = false;
+    api.setSelectedDeviceId(nextId);
+    await refreshDashboardAll();
+    showToast(`已切换大屏监控机台：${nextId}`);
   });
 
   $('btnDashLogout').addEventListener('click', async () => {

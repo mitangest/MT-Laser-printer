@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 用户下单与实时监控工作台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219h" />
+  <link rel="stylesheet" href="css/style.css?v=20261219j" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（普通用户只读 + 排版下单） ======================== -->
@@ -514,6 +514,10 @@
 
             <!-- 底部常驻下单提交栏 -->
             <div class="process-footer">
+              <div class="device-block-banner hidden" id="userDeviceBlockBanner" role="alert">
+                <span class="device-block-text" id="userDeviceBlockText">当前所选机台不可下单</span>
+                <button type="button" class="btn-ghost-sm" id="btnSwitchAvailDevice">切回可用机台</button>
+              </div>
               <div class="order-submit-fields">
                 <input type="text" id="inpOrderTitle" maxlength="60" placeholder="订单名称（留空默认取首个对象名，如：毕业纪念木牌）" />
                 <input type="text" id="inpOrderNotes" maxlength="240" placeholder="给管理员的加工备注（可选，如：需先核对 3mm 椴木板位置）" />
@@ -696,7 +700,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219g"></script>
-  <script type="module" src="js/user_app.js?v=20261219g"></script>
+  <script src="js/config.js?v=20261219i"></script>
+  <script type="module" src="js/user_app.js?v=20261219i"></script>
 </body>
 </html>

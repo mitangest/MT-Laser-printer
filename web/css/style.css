@@ -1015,6 +1015,8 @@ body {
 /* 底部常驻下发栏 */
 .process-footer {
   flex-shrink: 0;
+  position: relative;
+  z-index: 2;
   border-top: 1px solid var(--border-subtle);
   padding: 8px 10px;
   background: var(--bg-panel);
@@ -1942,6 +1944,35 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   background: #000;
   border: 1px solid var(--border-strong);
 }
+.topbar-link.demo-on {
+  color: #7DD3FC;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+}
+.device-block-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.device-block-banner.maintenance {
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #FCA5A5;
+}
+.device-block-banner.offline {
+  background: rgba(107, 114, 128, 0.16);
+  border: 1px solid rgba(156, 163, 175, 0.4);
+  color: #D1D5DB;
+}
+.device-block-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 
 /* ======================== 手机 / 平板竖屏扫码下单响应式优化 (M6) ======================== */
 @media (max-width: 960px) {
@@ -1994,8 +2025,13 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   .card-right-tabs {
     height: auto;
     min-height: 0;
+    flex: 0 0 auto;
   }
-  .tab-pane.active, .process-scroll, .tab-scroll {
+  .tab-body,
+  .tab-pane.active,
+  .process-scroll,
+  .tab-scroll {
+    flex: 0 0 auto;
     height: auto;
     max-height: none;
     overflow: visible;

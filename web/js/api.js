@@ -68,6 +68,13 @@ function normalizeStatusPayload(raw, machineCfg) {
       cameraConfigured: Boolean(raw.camera_configured),
       connection: String(dev.connection || 'ready'),
       deviceId: String(raw.device_id || dev.device_id || machineCfg.deviceId),
+      deviceName: String(raw.device_name || raw.device_id || dev.device_id || machineCfg.deviceId),
+      simulated: Boolean(raw.simulated),
+      fleetStatus: String(raw.fleet_status || (String(dev.connection || 'ready') === 'offline' ? 'offline' : 'normal')),
+      fleetLabel: String(raw.fleet_label || ''),
+      orderable: raw.orderable === undefined ? true : Boolean(raw.orderable),
+      orderBlockReason: String(raw.order_block_reason || ''),
+      faultSummary: String(raw.fault_summary || ''),
       healthScore: Number(raw.health_score ?? rulesState.health_score ?? 100),
       rulesState,
       rulesConfig,
@@ -724,6 +731,14 @@ export class DeviceAPI {
 
   listDevices() {
     return this.request('GET', this.baseConfig.endpoints.devices || '/api/v1/devices');
+  }
+
+  getDemoFleet() {
+    return this.request('GET', '/api/v1/admin/demo_fleet');
+  }
+
+  setDemoFleet(enabled) {
+    return this.request('PUT', '/api/v1/admin/demo_fleet', { enabled: Boolean(enabled) });
   }
 
   getDeviceShadow(deviceId) {
