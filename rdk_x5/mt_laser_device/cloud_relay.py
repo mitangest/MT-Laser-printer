@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+import urllib.request
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType
 
@@ -129,6 +130,53 @@ def save_cloud_relay_config(cfg: dict[str, Any], path: str | Path | None = None)
         return True
     except OSError:
         return False
+
+
+def upload_timelapse_to_cloud(
+    server_url: str,
+    bridge_token: str,
+    target_id: str,
+    mp4_path: str | Path,
+    *,
+    timeout_s: float = 45.0,
+) -> dict[str, Any]:
+    """将 RDK 合成的延时摄影 MP4 主动回传至云端画廊（限 25 MB，带桥接令牌鉴权与重试）。"""
+    base = str(server_url or "").strip().rstrip("/")
+    tok = str(bridge_token or "").strip()
+    tid = str(target_id or "").strip()
+    path = Path(mp4_path)
+    if not base or not tok or not tid:
+        return {"ok": False, "error": "缺少云端地址、桥接令牌或目标订单/作业 ID"}
+    if not path.is_file():
+        return {"ok": False, "error": "延时摄影 MP4 文件不存在"}
+    raw = path.read_bytes()
+    if len(raw) > 25 * 1024 * 1024:
+        return {"ok": False, "error": "延时摄影 MP4 超过 25 MB 上限"}
+    url = f"{base}/api/v1/bridge/media/timelapse/{quote(tid, safe='')}"
+    last_err = ""
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=raw,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "video/mp4",
+                    "User-Agent": "MT-Laser-RDK-Timelapse/1.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                txt = resp.read().decode("utf-8", errors="replace")
+                try:
+                    data = json.loads(txt)
+                except ValueError:
+                    data = {"ok": resp.status in (200, 201)}
+                return data
+        except Exception as exc:
+            last_err = str(exc)
+            time.sleep(1.0)
+    return {"ok": False, "error": last_err or "延时摄影上传失败"}
 
 
 def derive_bridge_ws_url(server_url: str) -> str:
@@ -401,6 +449,7 @@ def execute_hub_rpc(hub: DeviceHubService, method: str, payload: dict[str, Any])
             validate_region=True,
             timelapse_enabled=payload.get("timelapse_enabled"),
             timelapse_interval_s=payload.get("timelapse_interval_s"),
+            order_id=str(payload.get("order_id") or ""),
         )
         return entry
     if method == "job_submit_project":

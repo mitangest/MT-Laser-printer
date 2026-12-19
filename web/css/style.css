@@ -1027,6 +1027,15 @@ body {
   grid-template-columns: 1fr 1fr 1.4fr;
   gap: 6px;
 }
+.order-submit-fields + .footer-btn-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+.order-submit-fields + .footer-btn-row .flex-1 {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 
 /* ======================== Tab 2：XYZ 与围栏 ======================== */
 .telem-pos { font-family: var(--font-mono); font-size: 13px; font-weight: 700; color: var(--accent-green); }
@@ -1888,6 +1897,131 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 }
 .fota-prog-fill.err {
   background: linear-gradient(90deg, #EF4444, #F59E0B);
+}
+
+/* ======================== 一机一码二维码与延时摄影画廊 (M6) ======================== */
+.qr-modal-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+.qr-device-tag {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: #6EE7B7;
+}
+.qr-svg-frame {
+  padding: 12px;
+  border-radius: 12px;
+  background: #FFFFFF;
+  border: 2px solid rgba(34, 197, 94, 0.55);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.qr-url-box {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #93C5FD;
+  word-break: break-all;
+  user-select: all;
+}
+.timelapse-video-el {
+  width: 100%;
+  max-height: 56vh;
+  border-radius: 8px;
+  background: #000;
+  border: 1px solid var(--border-strong);
+}
+
+/* ======================== 手机 / 平板竖屏扫码下单响应式优化 (M6) ======================== */
+@media (max-width: 960px) {
+  body {
+    height: auto;
+    min-height: 100vh;
+    overflow-y: auto;
+  }
+  .topbar {
+    height: auto;
+    min-height: 46px;
+    padding: 8px 10px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .topbar-left, .topbar-right {
+    flex-wrap: wrap;
+    gap: 6px;
+    width: 100%;
+  }
+  .device-tab {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    width: 100%;
+  }
+  .device-select {
+    min-width: 140px;
+    max-width: 100%;
+    flex: 1 1 140px;
+  }
+  .quick-telemetry-strip {
+    display: none;
+  }
+  .workspace-grid {
+    grid-template-columns: 1fr;
+    height: auto;
+    overflow: visible;
+    padding: 8px;
+  }
+  .col-left, .col-right {
+    height: auto;
+    min-height: 0;
+  }
+  .card-viewport {
+    min-height: 420px;
+  }
+  .viewport-stage {
+    min-height: 260px;
+  }
+  .card-right-tabs {
+    height: auto;
+    min-height: 0;
+  }
+  .tab-pane.active, .process-scroll, .tab-scroll {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+  .footer-btn-row,
+  .order-submit-fields + .footer-btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .footer-btn-row .btn-primary,
+  .order-submit-fields + .footer-btn-row .btn-primary {
+    flex: 1 1 200px;
+    height: auto;
+    min-height: 36px;
+    padding: 8px 12px;
+    white-space: normal;
+    line-height: 1.3;
+  }
+  .footer-bar {
+    height: auto;
+    min-height: 24px;
+    padding: 6px 10px;
+    white-space: normal;
+    line-height: 1.4;
+  }
 }
 
 

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219f" />
+  <link rel="stylesheet" href="css/style.css?v=20261219h" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -54,6 +54,7 @@
 
       <span class="role-pill admin" id="adminIdentityPill">管理员 · --</span>
       <a class="topbar-link accent" id="linkIotDashboard" href="/dashboard.html" title="打开 AIoT 数字孪生运维大屏">物联大屏</a>
+      <button class="topbar-link" id="btnOpenQrModal" title="生成当前机台的一机一码扫码下单二维码">机台二维码</button>
       <button class="topbar-link" id="btnOpenFotaModal" title="云端固件仓库与远程 FOTA 安全升级 (STM32)">固件 FOTA</button>
       <a class="topbar-link" id="linkUserView" href="/user.html" title="切换到普通用户下单视角">用户视角</a>
       <button class="topbar-link" id="btnOpenApiConfig" title="配置云端上游 RDK 桥接、PIN 配对与通信模式">接口配置</button>
@@ -1156,9 +1157,31 @@
     </div>
   </div>
 
+  <!-- ======================== 弹窗 7：一机一码扫码下单二维码 (M6) ======================== -->
+  <div class="modal-backdrop hidden" id="deviceQrModal" role="dialog" aria-modal="true" aria-labelledby="deviceQrTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="deviceQrTitle">一机一码 · 机身扫码直达下单</h3>
+        <button class="modal-close" data-close-modal="deviceQrModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body qr-modal-body">
+        <div class="qr-device-tag" id="qrDeviceLabel">机台：--</div>
+        <div class="qr-svg-frame" id="qrSvgContainer"></div>
+        <div class="qr-url-box" id="qrTargetUrl">--</div>
+        <div class="hint-muted">
+          纯本地 SVG 矢量生成（零外网依赖）。手机/平板扫描机身贴纸二维码即可直接锁定该机台，查看实时摄像头、在线排版下单并在加工完成后观看延时摄影 MP4。
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="btnCopyQrUrl">复制直达链接</button>
+        <button class="btn-primary" id="btnDownloadQrSvg">下载贴纸 SVG</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219f"></script>
-  <script type="module" src="js/app.js?v=20261219f"></script>
+  <script src="js/config.js?v=20261219g"></script>
+  <script type="module" src="js/app.js?v=20261219g"></script>
 </body>
 </html>

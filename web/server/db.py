@@ -197,10 +197,12 @@ class WebDatabase:
                 CREATE INDEX IF NOT EXISTS idx_ota_tasks_dev_ts ON ota_tasks(device_id, created_at DESC);
                 """
             )
-            # 兼容既有数据库，平滑补齐 orders.device_id 字段
+            # 兼容既有数据库，平滑补齐 orders.device_id 与 orders.timelapse_path 字段
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
             if "device_id" not in cols:
                 conn.execute("ALTER TABLE orders ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+            if "timelapse_path" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN timelapse_path TEXT NOT NULL DEFAULT ''")
             conn.commit()
 
     # ==================== 用户与会话 ====================
@@ -353,6 +355,7 @@ class WebDatabase:
         return self.get_order(oid) or {}
 
     def _row_to_order(self, row: sqlite3.Row, include_project: bool = False) -> dict[str, Any]:
+        tl_path = row["timelapse_path"] if "timelapse_path" in row.keys() else ""
         d = {
             "order_id": row["order_id"],
             "username": row["username"],
@@ -371,6 +374,9 @@ class WebDatabase:
             "preview_data_url": row["preview_data_url"],
             "attachment_name": row["attachment_name"],
             "device_id": row["device_id"] if "device_id" in row.keys() else "",
+            "timelapse_path": tl_path,
+            "has_timelapse": bool(tl_path),
+            "timelapse_url": f"/api/v1/orders/{row['order_id']}/timelapse" if tl_path else "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -385,6 +391,52 @@ class WebDatabase:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
         return self._row_to_order(row, include_project=include_project) if row else None
+
+    def get_order_by_job_id(self, job_id: str, include_project: bool = False) -> dict[str, Any] | None:
+        jid = str(job_id or "").strip()
+        if not jid:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM orders WHERE job_id = ? ORDER BY created_at DESC LIMIT 1",
+                (jid,),
+            ).fetchone()
+        return self._row_to_order(row, include_project=include_project) if row else None
+
+    def update_order_timelapse(self, order_id: str, timelapse_filename: str, *, mark_completed_if_printing: bool = True) -> dict[str, Any] | None:
+        oid = str(order_id or "").strip()
+        if not oid:
+            return None
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("SELECT status FROM orders WHERE order_id = ?", (oid,)).fetchone()
+            if not cur:
+                return None
+            next_status = "completed" if (mark_completed_if_printing and cur["status"] in ("printing", "approved")) else cur["status"]
+            conn.execute(
+                "UPDATE orders SET timelapse_path = ?, status = ?, updated_at = ? WHERE order_id = ?",
+                (str(timelapse_filename or "").strip()[:260], next_status, now, oid),
+            )
+            conn.commit()
+        return self.get_order(oid, include_project=False)
+
+    def sync_completed_job_orders(self, finished_job_ids: list[str]) -> int:
+        """当设备上报历史队列中存在已完成 job_id 时，自动将对应 printing 订单置为 completed。"""
+        clean = [str(j).strip() for j in (finished_job_ids or []) if str(j).strip()]
+        if not clean:
+            return 0
+        now = time.time()
+        updated = 0
+        with self._lock, self._connect() as conn:
+            for jid in clean:
+                cur = conn.execute(
+                    "UPDATE orders SET status = 'completed', updated_at = ? WHERE job_id = ? AND status IN ('printing', 'approved')",
+                    (now, jid),
+                )
+                updated += int(cur.rowcount or 0)
+            if updated:
+                conn.commit()
+        return updated
 
     def list_orders(self, *, username: str | None = None, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         clauses = []

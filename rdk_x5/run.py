@@ -99,7 +99,7 @@ def main(argv=None):
     hub = None
     if not args.preview and args.lan_port > 0:
         from mt_laser_device.calibration import CalibrationManager
-        from mt_laser_device.cloud_relay import CloudRelayAdapter, load_cloud_relay_config
+        from mt_laser_device.cloud_relay import CloudRelayAdapter, load_cloud_relay_config, upload_timelapse_to_cloud
         from mt_laser_device.edge_rules import EdgeRulesEngine
         from mt_laser_device.edge_vision import EdgeVisionSentinel
         from mt_laser_device.fota_manager import FotaManager
@@ -195,6 +195,19 @@ def main(argv=None):
                     event_emitter=_emit_fota_event,
                 )
                 hub.set_fota_manager(fota_manager)
+
+                if timelapse is not None and cloud_cfg.get("server_url") and cloud_cfg.get("bridge_token"):
+                    def _upload_tl_cb(job_id: str, order_id: str, mp4_path: Path) -> None:
+                        target_id = str(order_id or job_id or "").strip()
+                        if target_id:
+                            upload_timelapse_to_cloud(
+                                str(cloud_cfg.get("server_url") or ""),
+                                str(cloud_cfg.get("bridge_token") or ""),
+                                target_id,
+                                mp4_path,
+                            )
+
+                    timelapse.set_on_video_ready(_upload_tl_cb)
             except Exception as exc:
                 print(f"云端主动桥接启动告警（不影响本地运行）：{exc}", file=sys.stderr)
                 cloud_relay = None

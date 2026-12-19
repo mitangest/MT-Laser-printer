@@ -1,9 +1,10 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219f';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219f';
-import { bindImageConvertModal } from './image_convert.js?v=20261219f';
+import { DeviceAPI } from './api.js?v=20261219g';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219g';
+import { bindImageConvertModal } from './image_convert.js?v=20261219g';
+import { renderQrSvg } from './qr_svg.js?v=20261219g';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -1308,6 +1309,30 @@ async function openFotaModal() {
   }, 1500);
 }
 
+/* ==================== 一机一码扫码下单二维码弹窗 (M6) ==================== */
+
+let currentQrSvgText = '';
+let currentQrTargetUrl = '';
+
+function openDeviceQrModal() {
+  const did = api.selectedDeviceId || appState.status?.deviceId || cfg.machine.deviceId;
+  const origin = (window.location.origin && window.location.origin.startsWith('http'))
+    ? window.location.origin
+    : 'https://mitangest.work';
+  const url = `${origin}/user.html?device_id=${encodeURIComponent(did)}`;
+  currentQrTargetUrl = url;
+  $('qrDeviceLabel').textContent = `共享云制造终端：${did}`;
+  $('qrTargetUrl').textContent = url;
+  try {
+    currentQrSvgText = renderQrSvg(url, { size: 236, margin: 4, title: `MT-Laser ${did}` });
+    $('qrSvgContainer').innerHTML = currentQrSvgText;
+  } catch (err) {
+    currentQrSvgText = '';
+    $('qrSvgContainer').textContent = `二维码生成失败：${err.message}`;
+  }
+  openModal('deviceQrModal');
+}
+
 /* ==================== 轮询与事件绑定 ==================== */
 
 async function refreshStatusOnce() {
@@ -1381,10 +1406,32 @@ function bindEvents() {
     await refreshStatusOnce();
   });
   $('btnOpenApiConfig').addEventListener('click', openApiConfigModal);
+  $('btnOpenQrModal').addEventListener('click', openDeviceQrModal);
   $('btnOpenFotaModal').addEventListener('click', openFotaModal);
   $('btnDiagOpenFota').addEventListener('click', openFotaModal);
   $('btnConfigCameraQuick').addEventListener('click', openApiConfigModal);
   $('btnOpenDeviceInfo').addEventListener('click', openDeviceInfoModal);
+
+  $('btnCopyQrUrl').addEventListener('click', async () => {
+    if (!currentQrTargetUrl) return;
+    try {
+      await navigator.clipboard.writeText(currentQrTargetUrl);
+      showToast('已复制机台扫码直达链接');
+    } catch {
+      showToast('复制失败，请手动选中链接复制', 'warn');
+    }
+  });
+  $('btnDownloadQrSvg').addEventListener('click', () => {
+    if (!currentQrSvgText) return;
+    const did = api.selectedDeviceId || appState.status?.deviceId || 'mt-laser';
+    const blob = new Blob([currentQrSvgText], { type: 'image/svg+xml;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `mt-laser-qr-${did}.svg`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showToast(`已下载机身二维码贴纸：mt-laser-qr-${did}.svg`);
+  });
 
   // 固件 FOTA 弹窗交互
   $('btnRefreshFota').addEventListener('click', async () => {

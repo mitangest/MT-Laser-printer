@@ -25,6 +25,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
@@ -427,6 +428,8 @@ class CloudWebServer:
         self.firmware_dir.mkdir(parents=True, exist_ok=True)
         self.snapshots_dir = self.uploads_dir / "event_snapshots"
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        self.timelapse_dir = self.uploads_dir / "timelapse"
+        self.timelapse_dir.mkdir(parents=True, exist_ok=True)
         self.db = WebDatabase(db_path)
         self.notifier = AlertNotifier(self.db)
         self.vdev = CloudVirtualDevice(self.db)
@@ -790,6 +793,15 @@ class CloudWebServer:
         if (m_now - self._series_last_prune_mono) >= 3600.0:
             self._series_last_prune_mono = m_now
             self.db.prune_telemetry_series(retention_days=7.0, now_ts=now_wall)
+        # 同步实机已完成作业到关联用户订单，确保用户端「我的订单」自动进入已完成态
+        q_obj = status_data.get("queue") if isinstance(status_data.get("queue"), dict) else {}
+        hist = q_obj.get("history") if isinstance(q_obj.get("history"), list) else []
+        done_ids = [str(j.get("job_id") or "") for j in hist[:12] if isinstance(j, dict) and j.get("status") == "completed" and j.get("job_id")]
+        if done_ids:
+            try:
+                self.db.sync_completed_job_orders(done_ids)
+            except Exception:
+                pass
         return True
 
     def _on_mqtt_property_threadsafe(self, device_id: str, data: dict[str, Any]) -> None:
@@ -955,6 +967,10 @@ class CloudWebServer:
     async def handle_user_page(self, request: web.Request) -> web.StreamResponse:
         user = self._current_user(request)
         if not user:
+            qs = request.query_string
+            if qs:
+                nxt = quote(f"/user.html?{qs}", safe="")
+                raise web.HTTPFound(f"/?next={nxt}")
             raise web.HTTPFound("/")
         return web.FileResponse(self.web_root / "user.html")
 
@@ -2037,6 +2053,7 @@ class CloudWebServer:
                 {
                     "data_b64": base64.b64encode(mtjob_bytes).decode("ascii"),
                     "auto_start": auto_start,
+                    "order_id": oid,
                     "timelapse_enabled": bool(proj.get("timelapse_enabled", False)),
                     "timelapse_interval_s": int(proj.get("timelapse_interval_s", 5)),
                 },
@@ -2139,6 +2156,83 @@ class CloudWebServer:
             return web.json_response({"ok": False, "error": "订单不存在"}, status=404)
         self.db.append_log("INFO", admin["username"], f"删除订单记录 {oid}")
         return web.json_response({"ok": True, "order_id": oid})
+
+    # ==================== 加工延时摄影 MP4 自动回传与云画廊 (M6) ====================
+
+    async def handle_bridge_timelapse_upload(self, request: web.Request) -> web.Response:
+        """供 RDK X5 在合成延时摄影 MP4 后主动上传至云端画廊（严格校验桥接令牌、25MB 上限与 MP4 魔数）。"""
+        tok = None
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            tok = auth[7:].strip()
+        if not tok:
+            tok = request.query.get("token", "").strip()
+        expected = self._get_bridge_token()
+        if not tok or not secrets.compare_digest(tok, expected):
+            return web.json_response({"ok": False, "error": "设备桥接令牌无效"}, status=401)
+
+        target_key = request.match_info["order_id"].strip()
+        order = self.db.get_order(target_key, include_project=False)
+        if order is None:
+            order = self.db.get_order_by_job_id(target_key, include_project=False)
+        if order is None:
+            return web.json_response({"ok": False, "error": f"未找到匹配的订单或作业：{target_key}"}, status=404)
+
+        buf = bytearray()
+        async for chunk in request.content.iter_chunked(65536):
+            buf.extend(chunk)
+            if len(buf) > MAX_UPLOAD_BYTES:
+                return web.json_response({"ok": False, "error": "延时摄影文件超过 25 MB 限制"}, status=413)
+        raw = bytes(buf)
+        if len(raw) < 16 or raw[4:8] != b"ftyp":
+            return web.json_response({"ok": False, "error": "无效的 MP4 视频文件（缺少 ISO BMFF ftyp 头）"}, status=400)
+
+        oid = order["order_id"]
+        safe_oid = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in oid)[:48]
+        fname = f"tl_{safe_oid}_{int(time.time())}.mp4"
+        out_path = self.timelapse_dir / fname
+        out_path.write_bytes(raw)
+
+        # 清理该订单旧延时文件（如有）
+        old_name = str(order.get("timelapse_path") or "").strip()
+        if old_name and old_name != fname:
+            try:
+                (self.timelapse_dir / Path(old_name).name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        updated = self.db.update_order_timelapse(oid, fname, mark_completed_if_printing=True)
+        self.db.append_log("INFO", "rdk-media", f"已接收订单 {oid} 延时摄影 MP4 ({len(raw) / 1024:.1f} KB)")
+        return web.json_response(
+            {
+                "ok": True,
+                "order_id": oid,
+                "size_bytes": len(raw),
+                "timelapse_url": f"/api/v1/orders/{oid}/timelapse",
+                "order": updated,
+            },
+            status=201,
+        )
+
+    async def handle_order_timelapse_get(self, request: web.Request) -> web.StreamResponse:
+        """订单延时摄影在线播放与下载（支持 Range 拖拽播放，严格校验订单归属防越权）。"""
+        user = self._require_user(request)
+        oid = request.match_info["order_id"].strip()
+        order = self.db.get_order(oid, include_project=False)
+        if not order:
+            return web.json_response({"ok": False, "error": "订单不存在"}, status=404)
+        if user["role"] != "admin" and order["username"] != user["username"]:
+            return web.json_response({"ok": False, "error": "无权观看他人订单的延时摄影视频"}, status=403)
+        tl_name = str(order.get("timelapse_path") or "").strip()
+        if not tl_name:
+            return web.json_response({"ok": False, "error": "该订单尚未生成延时摄影视频"}, status=404)
+        fpath = self.timelapse_dir / Path(tl_name).name
+        if not fpath.is_file():
+            return web.json_response({"ok": False, "error": "延时摄影视频文件不存在"}, status=404)
+        headers = {"Content-Type": "video/mp4"}
+        if request.query.get("download", "").lower() in ("1", "true", "yes"):
+            headers["Content-Disposition"] = f'attachment; filename="{oid}_timelapse.mp4"'
+        return web.FileResponse(fpath, headers=headers)
 
     # ==================== 管理员专属设备控制与配置接口（普通用户一律 403） ====================
 
@@ -2580,6 +2674,7 @@ class CloudWebServer:
         app.router.add_get("/api/v1/orders", self.handle_orders_list)
         app.router.add_post("/api/v1/orders", self.handle_order_create)
         app.router.add_get("/api/v1/orders/{order_id}", self.handle_order_detail)
+        app.router.add_get("/api/v1/orders/{order_id}/timelapse", self.handle_order_timelapse_get)
         app.router.add_post("/api/v1/orders/{order_id}/cancel", self.handle_order_cancel)
         app.router.add_post("/api/v1/orders/{order_id}/approve", self.handle_order_approve)
         app.router.add_post("/api/v1/orders/{order_id}/reject", self.handle_order_reject)
@@ -2622,8 +2717,9 @@ class CloudWebServer:
         app.router.add_put("/api/v1/admin/vision/config", self.handle_admin_vision_config)
         app.router.add_post("/api/v1/admin/vision/test_frame", self.handle_admin_vision_test_frame)
 
-        # RDK X5 主动反向接入桥接 WSS
+        # RDK X5 主动反向接入桥接 WSS 与媒体回传
         app.router.add_get("/api/v1/bridge/ws", self.handle_bridge_ws)
+        app.router.add_post("/api/v1/bridge/media/timelapse/{order_id}", self.handle_bridge_timelapse_upload)
 
         # 管理员专属设备控制与后台管理接口
         app.router.add_post("/api/v1/control/jog", self.handle_jog)

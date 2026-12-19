@@ -171,6 +171,7 @@ class JobQueueManager:
         validate_region: bool = True,
         timelapse_enabled: bool | None = None,
         timelapse_interval_s: int | None = None,
+        order_id: str = "",
     ) -> dict:
         """接收并校验 `.mtjob` 入队；满足条件且 `auto_start=True` 时自动启动打印。"""
         self.root.mkdir(parents=True, exist_ok=True)
@@ -216,6 +217,7 @@ class JobQueueManager:
 
             entry = {
                 "job_id": job_id,
+                "order_id": str(order_id or meta.get("order_id", "")),
                 "name": str(meta.get("name", "未命名任务")),
                 "status": "queued",
                 "source": str(source),
@@ -315,6 +317,7 @@ class JobQueueManager:
             self.streamer.start(
                 file_path,
                 job_uuid=job_id,
+                order_id=str(item.get("order_id") or ""),
                 z_policy_override=z_policy_override,
                 timelapse_enabled=use_tl,
                 timelapse_interval_s=use_iv,

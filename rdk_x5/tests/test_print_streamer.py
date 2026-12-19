@@ -873,12 +873,13 @@ class PrintStreamerTests(unittest.TestCase):
                 strm.join(timeout=8.0)
                 self.assertEqual(strm.snapshot()["status"], "completed", strm.snapshot().get("error"))
                 self.assertEqual(ctrl.timeline.count("JOB_START"), 1)
-                self.assertEqual(ctrl.timeline.count("HOME_XYZ"), 1)
+                self.assertEqual(ctrl.timeline.count("HOME_XYZ"), 2)
                 self.assertEqual(ctrl.timeline.count("ENG_BEGIN"), 2)
                 self.assertEqual(ctrl.timeline.count("PRINT_START"), 1)
                 self.assertEqual(ctrl.timeline.count("JOB_END"), 1)
                 self.assertEqual(ctrl.timeline[0], "JOB_START")
                 self.assertEqual(ctrl.timeline[1], "HOME_XYZ")
+                self.assertEqual(ctrl.timeline[-2], "HOME_XYZ")
                 self.assertEqual(ctrl.timeline[-1], "JOB_END")
         finally:
             ctrl.close()
@@ -899,6 +900,26 @@ class PrintStreamerTests(unittest.TestCase):
                 self.assertNotIn("ENG_BEGIN", ctrl_fail.timeline)
         finally:
             ctrl_fail.close()
+
+        # 3. 任务打印中途被中止：仅执行打印前 1 次回零，绝不触发打印后自动回零
+        ctrl_abort = JobLifecycleController(fail_home=False)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                strm = print_streamer.PrintStreamer(ctrl_abort, sleep_fn=lambda _: time.sleep(0.005))
+                pkg = make_job_file(Path(tmp) / "mid_abort.mtjob", count=90)
+                strm.start(pkg, skip_cooldown_for_test=True)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and "PRINT_START" not in ctrl_abort.timeline:
+                    time.sleep(0.01)
+                self.assertIn("PRINT_START", ctrl_abort.timeline)
+                strm.abort(emergency=False)
+                strm.join(timeout=8.0)
+                self.assertEqual(strm.snapshot()["status"], "aborted")
+                self.assertEqual(ctrl_abort.timeline.count("HOME_XYZ"), 1)
+                self.assertIn("JOB_ABORT", ctrl_abort.timeline)
+                self.assertNotIn("JOB_END", ctrl_abort.timeline)
+        finally:
+            ctrl_abort.close()
 
 
 if __name__ == "__main__":

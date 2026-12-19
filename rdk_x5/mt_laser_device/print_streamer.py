@@ -133,6 +133,7 @@ class PrintStreamer:
         self,
         mtjob_path: str | Path,
         job_uuid: str | None = None,
+        order_id: str | None = None,
         z_policy_override: dict | None = None,
         timelapse_enabled: bool | None = None,
         timelapse_interval_s: int | None = None,
@@ -209,6 +210,7 @@ class PrintStreamer:
             self.state.update(
                 status="preparing",
                 job_uuid=str(job_uuid or meta.get("job_uuid", "")),
+                order_id=str(order_id or meta.get("order_id", "")),
                 job_name=str(meta.get("name", path.stem)),
                 stm_job_id=stm_job_id,
                 total_segments=total_raster_rows + total_vector_segs,
@@ -305,43 +307,55 @@ class PrintStreamer:
                 self._done_evt.set()
                 self._home_done_evt.set()
 
-    def _home_all_before_job(self) -> None:
-        """每个打印任务开始前自动执行一次 XYZ 一键回零校准，确保工作原点与防撞限位精准有效。"""
+    def _execute_home_all(
+        self,
+        *,
+        phase_label: str,
+        status_str: str,
+        strict_fail: bool = True,
+    ) -> bool:
+        """执行一次 XYZ 一键回零校准并闭环等待停稳到位。"""
         snap0 = self.controller.snapshot()
         info = snap0.get("info") or {}
         if info.get("LIM") != "1" or info.get("Z_CUR") != "1":
-            return
+            return True
         if not (hasattr(self.controller, "home_all_sync") or hasattr(self.controller, "home_all")):
-            return
+            return True
         if self._abort_req:
-            raise Interrupted("打印在自动回零阶段被中止")
+            raise Interrupted(f"{phase_label}自动回零被中止")
 
         with self._events_lock:
             self._home_done_evt.clear()
             self._home_fail_reason = ""
-        self._set_state(status="preparing", message="正在执行打印前自动回零校准 (XYZ)…")
+        self._set_state(status=status_str, message=f"正在执行{phase_label}自动回零 (XYZ)…")
         before_ts = snap0.get("telemetry_at")
 
         if hasattr(self.controller, "home_all_sync"):
             self.controller.home_all_sync()
         else:
             if not self.controller.home_all():
-                raise RuntimeError("无法发起打印前自动回零校准")
+                if strict_fail:
+                    raise RuntimeError(f"无法发起{phase_label}自动回零校准")
+                return False
 
         deadline = self.clock() + 90.0
         saw_motion = False
         while self.clock() < deadline:
             if self._abort_req:
-                raise Interrupted("打印在自动回零阶段被中止")
+                raise Interrupted(f"{phase_label}自动回零被中止")
             with self._events_lock:
                 if self._fault_reason:
                     raise RuntimeError(self._fault_reason)
                 if self._home_fail_reason:
-                    raise RuntimeError(f"打印前自动回零失败：{self._home_fail_reason}")
+                    if strict_fail:
+                        raise RuntimeError(f"{phase_label}自动回零失败：{self._home_fail_reason}")
+                    return False
                 evt_done = self._home_done_evt.is_set()
             c_snap = self.controller.snapshot()
             if c_snap.get("connection") != "ready":
-                raise RuntimeError("打印前自动回零期间设备断开连接")
+                if strict_fail:
+                    raise RuntimeError(f"{phase_label}自动回零期间设备断开连接")
+                return False
             tel = c_snap.get("telemetry") or {}
             st = tel.get("STATE", "IDLE")
             zs = tel.get("ZS", "IDLE")
@@ -356,17 +370,31 @@ class PrintStreamer:
             homed_ok = tel.get("XH") == "1" and tel.get("YH") == "1" and tel.get("ZH") == "1"
             if evt_done and st == "IDLE" and zs == "IDLE":
                 if not homed_ok:
-                    raise RuntimeError("打印前自动回零完成但原点标志未置位，已禁止出光")
-                return
+                    if strict_fail:
+                        raise RuntimeError(f"{phase_label}自动回零完成但原点标志未置位，已禁止出光")
+                    return False
+                return True
             if saw_motion and fresh_after and st == "IDLE" and zs == "IDLE":
                 if not homed_ok:
-                    raise RuntimeError("打印前自动回零异常退出（未建立 XYZ 原点），已禁止出光")
-                return
+                    if strict_fail:
+                        raise RuntimeError(f"{phase_label}自动回零异常退出（未建立 XYZ 原点），已禁止出光")
+                    return False
+                return True
             # 兼容同步立即完成但不发异步事件的测试桩
             if (not isinstance(tel_at, (int, float))) and st == "IDLE" and zs == "IDLE" and homed_ok:
-                return
+                return True
             self.sleep_fn(0.03)
-        raise RuntimeError("打印前自动回零校准超时（90 s），已中止打印")
+        if strict_fail:
+            raise RuntimeError(f"{phase_label}自动回零校准超时（90 s），已中止打印")
+        return False
+
+    def _home_all_before_job(self) -> None:
+        """每个打印任务开始前自动执行一次 XYZ 一键回零校准，确保工作原点与防撞限位精准有效。"""
+        self._execute_home_all(phase_label="打印前", status_str="preparing", strict_fail=True)
+
+    def _home_all_after_job(self) -> bool:
+        """每个打印任务正常完成后自动执行一次 XYZ 回零归位，移开激光头方便安全取料。"""
+        return self._execute_home_all(phase_label="打印完成后", status_str="cooldown", strict_fail=False)
 
     def _move_z_and_verify(self, z_cmd: float) -> None:
         """下发 Z_GOTO 并通过新鲜遥测 ZM 闭环核验到达目标焦面，若首帧未到位则自动重试一次。"""
@@ -1039,7 +1067,11 @@ class PrintStreamer:
             if use_tl:
                 cam_ready = (self.camera is not None and self.camera.latest_full() is not None)
                 if self.timelapse is not None and cam_ready:
-                    tl_started = bool(self.timelapse.start(use_tl_interval, job_id=job_uuid))
+                    tl_order_id = str(self.state.get("order_id") or "")
+                    try:
+                        tl_started = bool(self.timelapse.start(use_tl_interval, job_id=job_uuid, order_id=tl_order_id))
+                    except TypeError:
+                        tl_started = bool(self.timelapse.start(use_tl_interval, job_id=job_uuid))
                     if not tl_started:
                         self._set_state(timelapse_warning="延时摄影启动失败，已继续打印")
                 else:
@@ -1067,8 +1099,11 @@ class PrintStreamer:
             if done_units == 0:
                 raise RuntimeError("作业不包含任何有效可执行光栅行或矢量段")
 
-            # 7. 打印完成：结束延时摄影 + 延时排烟冷却 + 关闭风扇
+            # 7. 打印完成：自动回零归位 (XYZ) -> 结束延时摄影 -> 延时排烟冷却 -> 关闭风扇
             self._set_state(total_segments=done_units, completed_segments=done_units, progress_pct=100.0)
+            post_homed = True
+            if not self._abort_req:
+                post_homed = self._home_all_after_job()
             self._stop_timelapse_safe(tl_started)
             tl_started = False
 
@@ -1079,7 +1114,7 @@ class PrintStreamer:
                     self._set_state(
                         status="cooldown",
                         fan_cooldown_remaining_s=rem,
-                        message=f"打印完成，延时排烟冷却中（剩余 {rem} s）…",
+                        message=f"打印完成并已回零，延时排烟冷却中（剩余 {rem} s）…",
                     )
                     self.sleep_fn(0.25)
 
@@ -1101,7 +1136,7 @@ class PrintStreamer:
             self._set_state(
                 status="completed",
                 fan_cooldown_remaining_s=0,
-                message="打印任务已完成",
+                message="打印任务已完成并自动回零" if post_homed else "打印任务已完成（自动回零未确认，请手动检查）",
                 error="",
             )
 

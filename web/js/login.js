@@ -1,11 +1,20 @@
 /**
  * MT Laser printer 统一登录入口脚本
  */
-import { DeviceAPI } from './api.js?v=20261219c';
+import { DeviceAPI } from './api.js?v=20261219g';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
 const $ = (id) => document.getElementById(id);
+
+function getSafeNextPath() {
+  const raw = new URLSearchParams(window.location.search).get('next') || '';
+  // 严格仅允许站内相对路径（禁止 // 或外站 URL 防开放重定向）
+  if (raw.startsWith('/') && !raw.startsWith('//') && !raw.includes('://')) {
+    return raw;
+  }
+  return '';
+}
 
 function showError(msg) {
   const el = $('loginError');
@@ -22,7 +31,8 @@ async function checkExistingSession() {
   try {
     const me = await api.getMe();
     if (me?.ok && me?.user) {
-      window.location.replace(me.user.role === 'admin' ? '/admin.html' : '/user.html');
+      const nxt = getSafeNextPath();
+      window.location.replace(nxt || (me.user.role === 'admin' ? '/admin.html' : '/user.html'));
       return true;
     }
   } catch {
@@ -69,8 +79,9 @@ function bindEvents() {
     try {
       const res = await api.login(username, password);
       if (res?.ok) {
-        const target = res.redirect || (res.user?.role === 'admin' ? '/admin.html' : '/user.html');
-        window.location.replace(target);
+        const nxt = getSafeNextPath();
+        const fallback = res.redirect || (res.user?.role === 'admin' ? '/admin.html' : '/user.html');
+        window.location.replace(nxt || fallback);
         return;
       }
       showError(res?.error || '登录失败，请重试');

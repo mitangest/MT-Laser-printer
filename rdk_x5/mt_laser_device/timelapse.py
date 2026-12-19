@@ -14,25 +14,30 @@ INTERVALS = (5, 15, 30, 60, 300)
 class TimelapseController:
     """Frames are pulled from the camera's full-resolution stream."""
 
-    def __init__(self, camera, root=None, binary=None, gallery=None, clock=time.monotonic):
+    def __init__(self, camera, root=None, binary=None, gallery=None, clock=time.monotonic, on_video_ready=None):
         self.camera = camera
         self.root = Path(root) if root else Path.home() / "Pictures" / "mt-laser-camera" / "timelapse"
         self.binary = binary
         self.gallery = gallery
         self.clock = clock
+        self.on_video_ready = on_video_ready
         self.lock = threading.RLock()
         self.session = None
         self.thread = None
         self.quit = threading.Event()
         self._job_videos = {}
         self.state = dict(active=False, paused=False, interval=0, frames=0,
-                          session="", job_id="", message="", video="")
+                          session="", job_id="", order_id="", message="", video="")
+
+    def set_on_video_ready(self, callback):
+        with self.lock:
+            self.on_video_ready = callback
 
     def snapshot(self):
         with self.lock:
             return dict(self.state)
 
-    def start(self, interval, job_id=""):
+    def start(self, interval, job_id="", order_id=""):
         if interval not in INTERVALS:
             return False
         with self.lock:
@@ -49,10 +54,10 @@ class TimelapseController:
             except OSError as exc:
                 self.state["message"] = f"无法创建延时摄影目录：{exc}"
                 return False
-            self.session = {"id": session, "job_id": str(job_id or ""), "folder": folder,
-                            "interval": interval, "frames": 0, "last": None, "paused": False}
+            self.session = {"id": session, "job_id": str(job_id or ""), "order_id": str(order_id or ""),
+                            "folder": folder, "interval": interval, "frames": 0, "last": None, "paused": False}
             self.state.update(active=True, paused=False, interval=interval, frames=0,
-                              session=session, job_id=str(job_id or ""),
+                              session=session, job_id=str(job_id or ""), order_id=str(order_id or ""),
                               message="延时摄影进行中", video="")
         self.quit.clear()
         self.thread = threading.Thread(target=self._run, daemon=True, name="timelapse")
@@ -175,11 +180,23 @@ class TimelapseController:
             video = str(target) if target and target.exists() else ""
         if video:
             job_id = session.get("job_id", "")
+            order_id = session.get("order_id", "")
             if job_id:
                 with self.lock:
                     self._job_videos[job_id] = video
             if self.gallery is not None:
                 self.gallery.add(video, kind="timelapse", tag=job_id or session["id"])
+            cb = self.on_video_ready
+            if cb is not None and (order_id or job_id):
+                try:
+                    threading.Thread(
+                        target=cb,
+                        args=(job_id, order_id, Path(video)),
+                        daemon=True,
+                        name="timelapse-cloud-upload",
+                    ).start()
+                except Exception:
+                    pass
         with self.lock:
             self.state.update(active=False, paused=False, frames=frames, video=video,
                               message="延时摄影已停止" if video else "延时摄影已停止（合成失败）")

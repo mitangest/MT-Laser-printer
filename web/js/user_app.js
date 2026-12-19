@@ -2,9 +2,9 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261219c';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219c';
-import { bindImageConvertModal } from './image_convert.js?v=20261219c';
+import { DeviceAPI } from './api.js?v=20261219g';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219g';
+import { bindImageConvertModal } from './image_convert.js?v=20261219g';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -30,6 +30,7 @@ const userState = {
   orderFilter: 'all',
   orders: [],
   devices: [],
+  qrLockedDeviceId: '',
   lastDevicesFetchMs: 0,
   checkedObjectIds: new Set(),
   pollTimer: null,
@@ -76,7 +77,17 @@ function setStatusMsg(msg) {
 }
 
 function openModal(id) { $(id)?.classList.remove('hidden'); }
-function closeModal(id) { $(id)?.classList.add('hidden'); }
+function closeModal(id) {
+  $(id)?.classList.add('hidden');
+  if (id === 'timelapsePlayerModal') {
+    const v = $('timelapseVideoEl');
+    if (v) {
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    }
+  }
+}
 
 function getCurrentMaterialPreset() {
   const name = $('selMaterial').value || Object.keys(cfg.materialPresets)[0];
@@ -315,8 +326,17 @@ function renderDeviceSelector(devices, defaultId = '') {
     sel.innerHTML = `<option value="">${escapeHtml(fallbackId)}</option>`;
     return;
   }
-  let target = api.selectedDeviceId;
+  let target = userState.qrLockedDeviceId || api.selectedDeviceId;
   if (!target || !devices.some((d) => d.device_id === target)) {
+    if (userState.qrLockedDeviceId) {
+      target = userState.qrLockedDeviceId;
+      api.setSelectedDeviceId(target);
+      sel.innerHTML = `<option value="${escapeHtml(target)}">◎ ${escapeHtml(target)} [扫码目标]</option>` + devices.map((d) => (
+        `<option value="${escapeHtml(d.device_id)}">${escapeHtml(formatDeviceOptionLabel(d))}</option>`
+      )).join('');
+      sel.value = target;
+      return;
+    }
     target = defaultId && devices.some((d) => d.device_id === defaultId) ? defaultId : devices[0].device_id;
     api.setSelectedDeviceId(target);
   }
@@ -624,6 +644,7 @@ function buildUserOrderPayload() {
   if (rasCnt) summaryParts.push(`位图×${rasCnt}`);
   if (vecCnt) summaryParts.push(`矢量×${vecCnt}`);
 
+  const wantTl = Boolean($('chkUserTimelapse')?.checked);
   return {
     title,
     material: mat,
@@ -631,11 +652,13 @@ function buildUserOrderPayload() {
     z_mode: zMode,
     notes,
     object_count: objects.length,
-    summary_text: `${summaryParts.join(' + ') || `${objects.length}个对象`} · ${mat} (${th.toFixed(1)}mm)`,
+    summary_text: `${summaryParts.join(' + ') || `${objects.length}个对象`} · ${mat} (${th.toFixed(1)}mm)${wantTl ? ' · 含延时摄影' : ''}`,
     preview_data_url: canvas.exportPreviewDataUrl(640),
     project: {
       name: `${title}.mtjob`,
       material: mat,
+      timelapse_enabled: wantTl,
+      timelapse_interval_s: 5,
       z_policy: { mode: zMode, thickness_mm: th, z_bed_mm: -56.0 },
       summary: {
         rasterCount: rasCnt * 160,
@@ -712,12 +735,16 @@ function renderMyOrders() {
       ? `<div class="order-review-line ${o.status === 'rejected' ? 'rejected' : 'approved'}">审核意见（${escapeHtml(o.reviewed_by || '系统')}）：${escapeHtml(o.review_note)}</div>`
       : '';
     const notesHtml = o.notes ? `<div class="order-note-line">备注：${escapeHtml(o.notes)}</div>` : '';
+    const tlBtnHtml = o.has_timelapse
+      ? `<button class="btn-primary-sm" data-watch-timelapse="${escapeHtml(o.order_id)}">观看延时 MP4</button>`
+      : '';
     const actionsHtml = o.status === 'pending'
       ? `<div class="order-actions">
            <button class="btn-ghost-sm" data-preview-order="${escapeHtml(o.order_id)}">查看详情</button>
            <button class="btn-danger-sm" data-cancel-order="${escapeHtml(o.order_id)}">撤回订单</button>
          </div>`
       : `<div class="order-actions">
+           ${tlBtnHtml}
            <button class="btn-ghost-sm" data-preview-order="${escapeHtml(o.order_id)}">查看详情</button>
          </div>`;
 
@@ -752,6 +779,22 @@ async function refreshMyOrders() {
   } catch (err) {
     if (err?.status === 401) return;
   }
+}
+
+function openOrderTimelapse(orderId) {
+  const o = userState.orders.find((x) => x.order_id === orderId);
+  if (!o || !o.has_timelapse) {
+    showToast('该订单暂未上传延时摄影视频', 'warn');
+    return;
+  }
+  const url = o.timelapse_url || `/api/v1/orders/${encodeURIComponent(orderId)}/timelapse`;
+  $('timelapsePlayerTitle').textContent = `作品加工延时摄影 — ${o.title}`;
+  $('timelapsePlayerMeta').textContent = `订单号 ${o.order_id} · ${o.material} (${Number(o.thickness_mm || 0).toFixed(1)} mm) · 云端画廊自动回传`;
+  $('btnDownloadOrderTl').href = `${url}?download=1`;
+  const v = $('timelapseVideoEl');
+  v.src = url;
+  openModal('timelapsePlayerModal');
+  v.play?.().catch(() => {});
 }
 
 function openOrderPreview(orderId) {
@@ -1168,6 +1211,8 @@ function bindEvents() {
   });
   $('btnRefreshMyOrders').addEventListener('click', refreshMyOrders);
   $('myOrdersList').addEventListener('click', async (ev) => {
+    const tlBtn = ev.target.closest('[data-watch-timelapse]');
+    if (tlBtn) { openOrderTimelapse(tlBtn.dataset.watchTimelapse); return; }
     const prevBtn = ev.target.closest('[data-preview-order]');
     if (prevBtn) { openOrderPreview(prevBtn.dataset.previewOrder); return; }
     const cancelBtn = ev.target.closest('[data-cancel-order]');
@@ -1235,6 +1280,19 @@ async function bootstrap() {
       $('valCardSlice').textContent = n ? `${n} 对象 · ${ok ? '可下单' : '越界拦截'}` : '0 对象 · 空台面';
     },
   });
+
+  // 识别「一机一码」URL 参数 ?device_id=... 并自动锁定对应机台
+  const qrDid = new URLSearchParams(window.location.search).get('device_id')?.trim() || '';
+  if (qrDid) {
+    userState.qrLockedDeviceId = qrDid;
+    api.setSelectedDeviceId(qrDid);
+    const qb = $('qrBindBadge');
+    if (qb) {
+      qb.textContent = `扫码锁定 · ${qrDid}`;
+      qb.classList.remove('hidden');
+    }
+    showToast(`已通过机身二维码自动绑定机台：${qrDid}`);
+  }
 
   bindEvents();
   api.onTelemetryPush((norm) => renderStatus(norm));
