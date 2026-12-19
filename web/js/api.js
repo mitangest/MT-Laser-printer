@@ -820,6 +820,29 @@ export class DeviceAPI {
     return this.request('GET', `${base}?${q.toString()}`);
   }
 
+  /* ==================== 端侧视觉 AI 安全哨兵与安全演练 (M5) ==================== */
+
+  getAdminVisionStatus(deviceId = '') {
+    const base = this.baseConfig.endpoints.adminVisionStatus || '/api/v1/admin/vision/status';
+    return this.request('GET', this._appendDeviceQuery(base, deviceId || null));
+  }
+
+  saveAdminVisionConfig(patch, deviceId = '') {
+    const base = this.baseConfig.endpoints.adminVisionConfig || '/api/v1/admin/vision/config';
+    return this.request('PUT', base, { ...patch, device_id: deviceId || this.selectedDeviceId || '' });
+  }
+
+  triggerVisionTestFrame({ scenario = 'flame_drill', drillOnly = true, deviceId = '', imageB64 = '' } = {}) {
+    const base = this.baseConfig.endpoints.adminVisionTestFrame || '/api/v1/admin/vision/test_frame';
+    const body = {
+      device_id: deviceId || this.selectedDeviceId || '',
+      scenario,
+      drill_only: Boolean(drillOnly),
+    };
+    if (imageB64) body.image_b64 = imageB64;
+    return this.request('POST', base, body, null, { timeoutMs: 20000 });
+  }
+
   async pairWithPin(pin) {
     const res = await this.request('POST', this.baseConfig.endpoints.pair, {
       pin: String(pin || '').trim(),

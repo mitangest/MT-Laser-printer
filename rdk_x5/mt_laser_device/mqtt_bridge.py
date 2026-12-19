@@ -501,6 +501,8 @@ class MqttRelayAdapter(TransportAdapter):
             ver = self._shadow_version
         if self.hub.edge_rules is not None:
             reported["rules"] = self.hub.edge_rules.get_config()
+        if getattr(self.hub, "edge_vision", None) is not None:
+            reported["vision"] = self.hub.edge_vision.get_config()
         reported["_meta"] = {
             "device_id": self.device_id,
             "fw_version": _extract_fw_version(data),
@@ -536,6 +538,8 @@ class MqttRelayAdapter(TransportAdapter):
         # 与本地边缘自治规则引擎同步 rules 配置（仅安全更新阈值并持久化，绝不驱动硬件）
         if isinstance(desired.get("rules"), dict) and self.hub.edge_rules is not None:
             self.hub.edge_rules.update_config(desired["rules"], persist=True)
+        if isinstance(desired.get("vision"), dict) and getattr(self.hub, "edge_vision", None) is not None:
+            self.hub.edge_vision.update_config(desired["vision"], persist=True)
         # 安全合并持久化后立即回写 shadow/reported，使云端 delta 归零（绝不自动触发物理运动或激光）
         self._publish_shadow_reported()
 

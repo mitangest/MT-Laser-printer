@@ -207,6 +207,18 @@ class CloudVirtualDevice:
                 "energy": {"total_laser_sec": 0.0, "total_laser_hours": 0.0, "active_emission_sec": 0.0, "total_energy_wh": 0.0},
                 "health_score": 65 if self.state == "ESTOP" else 100,
             },
+            "vision_state": {
+                "enabled": False,
+                "ai_backend": "multi_feature_cv",
+                "bpu_runtime_available": False,
+                "frames_processed": 0,
+                "infer_ms": 0.0,
+                "fire_score": 0.0,
+                "smoke_score": 0.0,
+                "fire_alert_active": False,
+                "smoke_alert_active": False,
+                "auto_estop_count": 0,
+            },
             "health_score": 65 if self.state == "ESTOP" else 100,
             "calibration": {
                 "height": dict(self.height_state),
@@ -814,6 +826,7 @@ class CloudWebServer:
         title: str,
         detail: str = "",
         capture_snapshot: bool = False,
+        snapshot_bytes: bytes | None = None,
         category: str = "alarm",
         cooldown_key: str | None = None,
     ) -> dict[str, Any]:
@@ -824,9 +837,9 @@ class CloudWebServer:
             title=title,
             detail=detail,
         )
-        if capture_snapshot and ev.get("id"):
+        if (snapshot_bytes or capture_snapshot) and ev.get("id"):
             try:
-                jpeg = await self._capture_snapshot_bytes(device_id)
+                jpeg = snapshot_bytes if snapshot_bytes else await self._capture_snapshot_bytes(device_id)
                 if jpeg:
                     fname = f"evt_{ev['id']}_{int(time.time())}.jpg"
                     (self.snapshots_dir / fname).write_bytes(jpeg)
@@ -900,7 +913,17 @@ class CloudWebServer:
                 cooldown_key=f"ota:{task_id}:{ota_status}",
             )
 
-        need_snap = sev == "critical" or ev_type in ("estop", "over_temp", "fire_smoke", "motor_load_warn")
+        inline_snap: bytes | None = None
+        snap_b64 = fields.get("snapshot_b64")
+        if isinstance(snap_b64, str) and snap_b64 and len(snap_b64) <= 700_000:
+            try:
+                decoded = base64.b64decode(snap_b64)
+                if decoded[:2] == b"\xff\xd8" and len(decoded) <= 512_000:
+                    inline_snap = decoded
+            except Exception:
+                inline_snap = None
+
+        need_snap = sev == "critical" or ev_type in ("estop", "over_temp", "fire_smoke", "smoke_warn", "motor_load_warn")
         category = "order" if ev_type in ("job_done", "print_done") else "alarm"
         return await self._record_and_notify_event(
             device_id=device_id,
@@ -909,6 +932,7 @@ class CloudWebServer:
             title=title,
             detail=detail,
             capture_snapshot=need_snap,
+            snapshot_bytes=inline_snap,
             category=category,
         )
 
@@ -1683,6 +1707,77 @@ class CloudWebServer:
         except ValueError:
             limit = 40
         return web.json_response({"ok": True, "tasks": self.db.list_ota_tasks(device_id=did, limit=limit)})
+
+    # ==================== 端侧视觉 AI 安全哨兵与安全演练接口 (M5) ====================
+
+    async def handle_admin_vision_status(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        did = self._resolve_device_id(request)
+        st = await self._fetch_live_status(did or None)
+        return web.json_response(
+            {
+                "ok": True,
+                "device_id": did or st.get("device_id", ""),
+                "online": self._bridge_is_online(did or None),
+                "vision_state": st.get("vision_state") or {"enabled": False},
+                "vision_config": st.get("vision_config") or {},
+            }
+        )
+
+    async def handle_admin_vision_config(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "无效的 JSON 请求"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "配置必须是 JSON 对象"}, status=400)
+        did = self._resolve_device_id(request, explicit=str(body.get("device_id") or ""))
+        patch = {k: v for k, v in body.items() if k != "device_id"}
+        if did and self.mqtt_hub is not None:
+            shadow = self.mqtt_hub.publish_shadow_desired(did, {"vision": patch}, merge=True)
+            self.db.append_log("INFO", admin["username"], f"更新端侧 AI 视觉哨兵配置 ({did})")
+            return web.json_response({"ok": True, "device_id": did, "shadow": shadow})
+        if did and self._bridge_is_online(did):
+            res = await self._bridge_rpc("vision_config", patch, timeout_s=10.0, device_id=did)
+            if not res or not res.get("ok"):
+                return web.json_response({"ok": False, "error": (res or {}).get("error") or "更新视觉配置失败"}, status=400)
+            return web.json_response(res.get("data") or {"ok": True})
+        return web.json_response({"ok": False, "error": "目标设备未在线，无法更新端侧视觉配置"}, status=503)
+
+    async def handle_admin_vision_test_frame(self, request: web.Request) -> web.Response:
+        """竞赛现场零风险安全演示接口：将预置或自定义测试帧注入 RDK 真实视觉安全流水线。"""
+        admin = self._require_admin(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        did = self._resolve_device_id(request, explicit=str(body.get("device_id") or ""))
+        scenario = str(body.get("scenario") or "flame_drill").strip().lower()
+        # 默认严格演练模式（drill_only=True，不触发物理急停）
+        drill_only = bool(body.get("drill_only", True))
+        image_b64 = body.get("image_b64")
+        if not did or not self._bridge_is_online(did):
+            return web.json_response({"ok": False, "error": "目标 RDK 设备未在线，无法执行端侧视觉演练"}, status=503)
+
+        rpc_payload = {"scenario": scenario, "drill_only": drill_only}
+        if isinstance(image_b64, str) and image_b64:
+            rpc_payload["image_b64"] = image_b64
+        rpc_res = await self._bridge_rpc("vision_test_frame", rpc_payload, timeout_s=15.0, device_id=did)
+        if not rpc_res or not rpc_res.get("ok"):
+            return web.json_response(
+                {"ok": False, "error": (rpc_res or {}).get("error") or "端侧视觉演练执行失败"},
+                status=int((rpc_res or {}).get("_status", 400)),
+            )
+        result = rpc_res.get("data") or {}
+        self.db.append_log(
+            "INFO",
+            admin["username"],
+            f"触发端侧 AI 视觉安全演练 ({did}, {scenario}, drill_only={drill_only}) -> {result.get('summary', '完成')}",
+        )
+        return web.json_response({"ok": True, "device_id": did, "result": result})
 
     # ==================== RDK X5 主动反向桥接 WSS 通道（按需视频流 + 兼容控制） ====================
 
@@ -2521,6 +2616,11 @@ class CloudWebServer:
         app.router.add_get("/api/v1/bridge/firmware/{fw_id}", self.handle_bridge_firmware_download)
         app.router.add_post("/api/v1/admin/ota/start", self.handle_admin_ota_start)
         app.router.add_get("/api/v1/admin/ota/tasks", self.handle_admin_ota_tasks)
+
+        # 端侧视觉 AI 安全哨兵与安全演练（M5）
+        app.router.add_get("/api/v1/admin/vision/status", self.handle_admin_vision_status)
+        app.router.add_put("/api/v1/admin/vision/config", self.handle_admin_vision_config)
+        app.router.add_post("/api/v1/admin/vision/test_frame", self.handle_admin_vision_test_frame)
 
         # RDK X5 主动反向接入桥接 WSS
         app.router.add_get("/api/v1/bridge/ws", self.handle_bridge_ws)

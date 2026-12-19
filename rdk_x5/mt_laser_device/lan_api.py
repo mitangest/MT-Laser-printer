@@ -170,6 +170,7 @@ class DeviceHubService:
         self.cloud_relay = None
         self.mqtt_relay = None
         self.edge_rules = None
+        self.edge_vision = None
         self.fota_manager = None
 
     def set_lan_port(self, port: int) -> None:
@@ -183,6 +184,9 @@ class DeviceHubService:
 
     def set_edge_rules(self, engine) -> None:
         self.edge_rules = engine
+
+    def set_edge_vision(self, sentinel) -> None:
+        self.edge_vision = sentinel
 
     def set_fota_manager(self, manager) -> None:
         self.fota_manager = manager
@@ -198,7 +202,13 @@ class DeviceHubService:
         jq = self.job_queue.snapshot() if self.job_queue is not None else {}
         rules_state = self.edge_rules.snapshot() if self.edge_rules is not None else {}
         rules_cfg = self.edge_rules.get_config() if self.edge_rules is not None else {}
+        vision_state = self.edge_vision.snapshot() if self.edge_vision is not None else {"enabled": False}
+        vision_cfg = self.edge_vision.get_config() if self.edge_vision is not None else {}
         health_score = int(rules_state.get("health_score", 100)) if rules_state else (100 if dev.get("connection") == "ready" else 60)
+        if vision_state.get("fire_alert_active"):
+            health_score = min(health_score, 25)
+        elif vision_state.get("smoke_alert_active"):
+            health_score = min(health_score, 65)
         return {
             "device": dev,
             "calibration": cal,
@@ -216,6 +226,8 @@ class DeviceHubService:
             "mqtt": self.mqtt_relay.snapshot() if self.mqtt_relay is not None else {"enabled": False, "connected": False},
             "rules_state": rules_state,
             "rules_config": rules_cfg,
+            "vision_state": vision_state,
+            "vision_config": vision_cfg,
             "health_score": health_score,
             "fota": self.fota_manager.snapshot() if self.fota_manager is not None else {"active": False, "task": None},
         }

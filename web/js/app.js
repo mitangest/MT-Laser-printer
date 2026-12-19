@@ -1,9 +1,9 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219e';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219e';
-import { bindImageConvertModal } from './image_convert.js?v=20261219e';
+import { DeviceAPI } from './api.js?v=20261219f';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219f';
+import { bindImageConvertModal } from './image_convert.js?v=20261219f';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -710,6 +710,28 @@ function renderStatus(st) {
   $('diagCoordVal').textContent = `X ${xStr} / Y ${yStr} / Z ${zStr} mm`;
   if (m.rawFrame) $('rawTelemetryLine').textContent = m.rawFrame;
   renderMotorsLive(m, st.rulesState?.motors || {});
+
+  // 端侧 AI 视觉安全哨兵实时状态刷新 (M5)
+  const vs = st.raw?.vision_state || {};
+  const vBadge = $('visionStateBadge');
+  if (vBadge) {
+    if (vs.fire_alert_active) {
+      vBadge.textContent = '明火告警!';
+      vBadge.className = 'badge-xs err';
+    } else if (vs.smoke_alert_active) {
+      vBadge.textContent = '浓烟预警';
+      vBadge.className = 'badge-xs warn';
+    } else if (vs.enabled) {
+      vBadge.textContent = vs.bpu_model_ready ? 'BPU 哨兵运行' : '端侧哨兵运行';
+      vBadge.className = 'badge-xs ok';
+    } else {
+      vBadge.textContent = '未启用/离线';
+      vBadge.className = 'badge-xs';
+    }
+    const bpuTag = vs.bpu_runtime_available ? ' (BPU 运行时就绪)' : '';
+    $('visionBackendVal').textContent = `${vs.ai_backend || 'multi_feature_cv'} · ${Number(vs.infer_ms || 0).toFixed(1)} ms${bpuTag}`;
+    $('visionStatsVal').textContent = `${vs.frames_processed || 0} 帧 · 明火 ${vs.fire_trigger_count || 0} / 浓烟 ${vs.smoke_trigger_count || 0} / 自治急停 ${vs.auto_estop_count || 0}`;
+  }
 
   if (typeof st.unackedEvents === 'number') {
     const bEv = $('badgeUnackedEvents');
@@ -2130,6 +2152,28 @@ function bindEvents() {
     await refreshStatusOnce();
   });
   $('btnStopDemo').addEventListener('click', async () => { await api.sendRawCommand('DEMO=STOP'); await refreshStatusOnce(); });
+
+  // Tab 5：端侧 AI 视觉安全演练（严格默认 drillOnly=true，零物理风险）
+  const runVisionDrill = async (scenario, label) => {
+    const out = $('visionDemoResult');
+    out.textContent = `正在向 RDK X5 端侧视觉哨兵注入「${label}」测试帧序列…`;
+    try {
+      const res = await api.triggerVisionTestFrame({ scenario, drillOnly: true });
+      const r = res?.result || {};
+      const boxTxt = Array.isArray(r.bbox) ? ` · 检测框 [${r.bbox.map((x) => Number(x).toFixed(2)).join(', ')}]` : '';
+      out.textContent =
+        `[演练完成] ${r.summary || label} · 后端 ${r.ai_backend || 'multi_feature_cv'} (${Number(r.infer_ms || 0).toFixed(1)} ms) · ` +
+        `明火分 ${(Number(r.fire_score || 0) * 100).toFixed(0)}% · 浓烟分 ${(Number(r.smoke_score || 0) * 100).toFixed(0)}%${boxTxt}`;
+      showToast(r.summary || `${label}完成`);
+      setTimeout(() => refreshIotEvents(), 450);
+    } catch (err) {
+      out.textContent = `演练失败：${err.serverMessage || err.message}`;
+      showToast(`视觉演练失败：${err.serverMessage || err.message}`, 'error');
+    }
+  };
+  $('btnVisionDemoFlame').addEventListener('click', () => runVisionDrill('flame_drill', '明火识别演练'));
+  $('btnVisionDemoBlue').addEventListener('click', () => runVisionDrill('blue_laser_safe', '450nm 蓝光抗误报验证'));
+  $('btnVisionDemoSmoke').addEventListener('click', () => runVisionDrill('smoke_drill', '浓烟雾化预警演练'));
 
   // Tab 5：日志与终端
   $('btnClearLogs').addEventListener('click', async () => {

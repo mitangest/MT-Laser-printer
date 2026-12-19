@@ -5,7 +5,7 @@
  * 2. 左侧三组原生矢量图表：SHT4x 温湿度双轴曲线、CoreXY+Z 三轴电流波形、激光功率+近7日订单柱图；
  * 3. 右侧实时协同：MQTT 标准物模型报文监视流、边缘告警抓拍时间线、设备影子对比与规则在线下发。
  */
-import { DeviceAPI } from './api.js?v=20261219e';
+import { DeviceAPI } from './api.js?v=20261219f';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -455,12 +455,16 @@ function renderOverviewUI(ov) {
   const stBadge = $('kpiStateBadge');
   stBadge.textContent = stCode;
   stBadge.className = `badge-xs ${stCode === 'ESTOP' ? 'err' : (stCode === 'IDLE' ? 'ok' : 'warn')}`;
+  const vstate = st.vision_state || {};
   const warnParts = [];
+  if (vstate.fire_alert_active) warnParts.push('AI 明火告警');
+  else if (vstate.smoke_alert_active) warnParts.push('AI 浓烟预警');
   if (rstate.temp_estop_active) warnParts.push('严重过温');
   else if (rstate.temp_warn_active) warnParts.push('温度偏高');
   if (rstate.humidity_warn) warnParts.push('湿度偏高');
   if ((rstate.motor_warn_axes || []).length) warnParts.push(`电机过载(${rstate.motor_warn_axes.join(',')})`);
-  $('kpiHealthSub').textContent = warnParts.length ? `异常项：${warnParts.join(' · ')}` : '温湿度与三轴闭环电机运行正常';
+  const aiBrief = vstate.enabled ? ` · AI哨兵 ${Number(vstate.infer_ms || 0).toFixed(1)}ms` : '';
+  $('kpiHealthSub').textContent = warnParts.length ? `异常项：${warnParts.join(' · ')}` : `温湿度与闭环电机正常${aiBrief}`;
 
   // KPI 3: 激光工时与耗电
   const laserRaw = Number(tel.LASER ?? 0) || 0;

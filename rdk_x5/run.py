@@ -95,11 +95,13 @@ def main(argv=None):
     cloud_relay = None
     mqtt_relay = None
     edge_rules = None
+    edge_vision = None
     hub = None
     if not args.preview and args.lan_port > 0:
         from mt_laser_device.calibration import CalibrationManager
         from mt_laser_device.cloud_relay import CloudRelayAdapter, load_cloud_relay_config
         from mt_laser_device.edge_rules import EdgeRulesEngine
+        from mt_laser_device.edge_vision import EdgeVisionSentinel
         from mt_laser_device.fota_manager import FotaManager
         from mt_laser_device.job_queue import JobQueueManager
         from mt_laser_device.lan_api import DeviceHubService, LanApiServer
@@ -120,6 +122,13 @@ def main(argv=None):
         except Exception as exc:
             print(f"边缘自治规则引擎启动告警（不影响本地运行）：{exc}", file=sys.stderr)
             edge_rules = None
+        try:
+            edge_vision = EdgeVisionSentinel(camera, controller=controller, job_queue=job_queue)
+            hub.set_edge_vision(edge_vision)
+            edge_vision.start()
+        except Exception as exc:
+            print(f"端侧视觉安全哨兵启动告警（不影响本地运行）：{exc}", file=sys.stderr)
+            edge_vision = None
         try:
             lan_server = LanApiServer(hub, port=args.lan_port, enable_mdns=True)
             lan_server.start()
@@ -150,6 +159,8 @@ def main(argv=None):
                         hub.set_mqtt_relay(mqtt_relay)
                         if edge_rules is not None:
                             edge_rules.add_event_listener(mqtt_relay.publish_rule_event)
+                        if edge_vision is not None:
+                            edge_vision.add_event_listener(mqtt_relay.publish_rule_event)
                         mqtt_relay.start()
                     except Exception as exc:
                         print(f"MQTT 物联客户端启动告警（自动回退 WSS）：{exc}", file=sys.stderr)
@@ -168,6 +179,8 @@ def main(argv=None):
                     )
                     hub.set_cloud_relay(cloud_relay)
                     cloud_relay.start()
+                    if edge_vision is not None and mqtt_relay is None:
+                        edge_vision.add_event_listener(cloud_relay.publish_event)
 
                 def _emit_fota_event(ev: dict) -> None:
                     if mqtt_relay is not None:
@@ -217,6 +230,8 @@ def main(argv=None):
         shutdown.restore()
         if edge_rules is not None:
             edge_rules.stop()
+        if edge_vision is not None:
+            edge_vision.stop()
         if mqtt_relay is not None:
             mqtt_relay.stop()
         if cloud_relay is not None:

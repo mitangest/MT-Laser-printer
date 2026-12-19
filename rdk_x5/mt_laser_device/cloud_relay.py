@@ -449,6 +449,22 @@ def execute_hub_rpc(hub: DeviceHubService, method: str, payload: dict[str, Any])
         if getattr(hub, "fota_manager", None) is None:
             raise ValueError("当前设备未启用远程 FOTA 执行器")
         return hub.fota_manager.start_upgrade(payload)
+    if method == "vision_test_frame":
+        if getattr(hub, "edge_vision", None) is None:
+            raise ValueError("当前设备未挂载端侧视觉安全哨兵")
+        drill_only = bool(payload.get("drill_only", True))
+        if not drill_only:
+            hub._require_remote_allowed()
+        return hub.edge_vision.inject_demo_scenario(
+            scenario=str(payload.get("scenario") or "flame_drill"),
+            drill_only=drill_only,
+            image_b64=payload.get("image_b64"),
+        )
+    if method == "vision_config":
+        if getattr(hub, "edge_vision", None) is None:
+            raise ValueError("当前设备未挂载端侧视觉安全哨兵")
+        cfg = hub.edge_vision.update_config(payload, persist=True)
+        return {"ok": True, "vision_config": cfg}
     raise ValueError(f"未知的云端桥接 RPC 方法：{method}")
 
 

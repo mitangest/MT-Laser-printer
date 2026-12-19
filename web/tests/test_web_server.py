@@ -140,6 +140,9 @@ class TestWebServerRBACAndOrders(unittest.IsolatedAsyncioTestCase):
             ("DELETE", "/api/v1/admin/firmware/1", None),
             ("POST", "/api/v1/admin/ota/start", {"firmware_id": 1}),
             ("GET", "/api/v1/admin/ota/tasks", None),
+            ("GET", "/api/v1/admin/vision/status", None),
+            ("PUT", "/api/v1/admin/vision/config", {"confirm_frames": 4}),
+            ("POST", "/api/v1/admin/vision/test_frame", {"scenario": "flame_drill", "drill_only": True}),
         ]
         for method, path, payload in forbidden_calls:
             resp = await self.alice.request(method, path, json=payload)
