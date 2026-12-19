@@ -29,7 +29,7 @@
   1. 自动通过本机无线网卡开启移动热点（默认 SSID：**`MT-Laser-LAN`**，密码见 `D:\MT-Laser-Local-Runtime\config\local_secrets.json`，默认 `mtlaser2026`）；
      - **完全无外网也能开**：脚本通过 Windows 原生 WinRT API 自动借用本机 `vEthernet (WSL)` 离线点亮移动热点，最多支持 8 台设备同时接入；
   2. 首次运行时弹出 1 次 UAC 确认，临时放行 `MT-Laser-LAN-Temp-Web8085` 与 `MT-Laser-LAN-Temp-Mqtt1883` 防火墙端口；
-  3. 单进程拉起内置 MQTT v3.1.1 Broker（`:1883`）与全功能 Web 平台（`:8085`），自动在浏览器打开 `http://192.168.137.1:8085/admin.html`。
+  3. 单进程拉起内置 MQTT v3.1.1 Broker（`:1883`）与全功能 Web 平台（`:8085`），**默认自动同步开启 4 台虚拟演示设备**（2 台正常空闲、1 台温湿度+XY 电机故障待维修、1 台离线，与公网展示完全一致），并自动在浏览器打开局域网管理员后台。
 
 ### 第 2 步：接入 RDK X5 与演示手机/平板
 - **演示手机 / 评委手机 / 队友电脑**：连接 Wi-Fi **`MT-Laser-LAN`** → 打开相机直接扫主屏「机台二维码」（自动编码为 `http://192.168.137.1:8085/user.html?device_id=mt-laser-ubuntu`），全程体验与公网完全一致！

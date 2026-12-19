@@ -144,6 +144,51 @@ class TestEmbeddedMqttAndLocalLanKit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lan_cfg["mqtt"]["url"], "mqtt://192.168.137.1:1883")
         self.assertEqual(lan_cfg["mqtt"]["keepalive_s"], 10)
 
+    async def test_local_hub_defaults_demo_fleet_enabled_with_four_virtual_devices(self) -> None:
+        """验证本地方案首次启动默认开启 4 台虚拟设备（2 正常 / 1 异常待维修 / 1 离线）且保留管理员手动开关。"""
+        # 1. 全新隔离库默认自动启用 4 台虚拟设备
+        enabled = run_local_hub.ensure_demo_fleet_default(self.srv, mode="auto")
+        self.assertTrue(enabled)
+        self.assertTrue(self.srv.demo_fleet.is_enabled())
+
+        # 登录管理员查询设备列表与大屏概览
+        r_login = await self.admin.post("/api/v1/auth/login", json={"username": "adm_lan", "password": "AdmLan!99"})
+        self.assertEqual(r_login.status, 200)
+
+        r_devs = await self.admin.get("/api/v1/devices")
+        self.assertEqual(r_devs.status, 200)
+        devs_data = await r_devs.json()
+        self.assertTrue(devs_data.get("demo_fleet_enabled"))
+        sim_devs = [d for d in devs_data.get("devices", []) if d.get("simulated")]
+        self.assertEqual(len(sim_devs), 4)
+        status_map = {d["device_id"]: d["fleet_status"] for d in sim_devs}
+        self.assertEqual(
+            status_map,
+            {
+                "mt-laser-lab-01": "normal",
+                "mt-laser-lab-02": "normal",
+                "mt-laser-lab-03": "maintenance",
+                "mt-laser-lab-04": "offline",
+            },
+        )
+
+        r_ov = await self.admin.get("/api/v1/iot/overview")
+        self.assertEqual(r_ov.status, 200)
+        ov = await r_ov.json()
+        self.assertTrue(ov.get("demo_fleet_enabled"))
+        counts = ov.get("fleet_counts", {})
+        self.assertEqual(counts.get("normal"), 2)
+        self.assertEqual(counts.get("maintenance"), 1)
+        self.assertEqual(counts.get("offline"), 1)
+
+        # 2. 若管理员在页面上手动关闭，再次以 auto 模式启动应尊重关闭设置
+        r_off = await self.admin.put("/api/v1/admin/demo_fleet", json={"enabled": False})
+        self.assertEqual(r_off.status, 200)
+        self.assertFalse(run_local_hub.ensure_demo_fleet_default(self.srv, mode="auto"))
+
+        # 3. 传 mode="on" 可强制重新开启
+        self.assertTrue(run_local_hub.ensure_demo_fleet_default(self.srv, mode="on"))
+
 
 if __name__ == "__main__":
     unittest.main()

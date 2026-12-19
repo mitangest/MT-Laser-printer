@@ -139,6 +139,23 @@ def sync_accounts_if_present(srv: CloudWebServer, runtime_dir: Path) -> int:
     return len(srv.db.list_users())
 
 
+def ensure_demo_fleet_default(srv: CloudWebServer, *, mode: str = "auto") -> bool:
+    """确保本地方案默认同步开启 4 台虚拟演示设备（2 台正常空闲 / 1 台异常待维修 / 1 台离线）。
+
+    - mode="auto"（默认）：首次初始化隔离库时自动开启；若管理员后续在页面手动开关，则尊重已保存状态；
+    - mode="on"：强制开启；
+    - mode="off"：强制关闭。
+    """
+    if mode == "on":
+        return srv.demo_fleet.set_enabled(True)
+    if mode == "off":
+        return srv.demo_fleet.set_enabled(False)
+    cur = srv.db.get_kv("demo_fleet_enabled", None)
+    if cur is None:
+        return srv.demo_fleet.set_enabled(True)
+    return srv.demo_fleet.is_enabled()
+
+
 def seed_local_firmware_if_needed(srv: CloudWebServer) -> str | None:
     """若本地 FOTA 仓库为空且本机存在已编译 stm32.bin，则自动校验并预入库，断网也能完整演示 FOTA。"""
     existing = srv.db.list_firmware_releases()
@@ -214,6 +231,7 @@ async def run_all(args: argparse.Namespace) -> None:
     # 锁定隔离目录内 bridge_token，方便 RDK 切换脚本零手工抄写自动读取
     srv.db.set_kv("bridge_token", sec["bridge_token"])
     user_cnt = sync_accounts_if_present(srv, runtime_dir)
+    demo_enabled = ensure_demo_fleet_default(srv, mode=getattr(args, "demo_fleet", "auto"))
     fw_ver = seed_local_firmware_if_needed(srv)
 
     app = srv.build_app()
@@ -237,6 +255,7 @@ async def run_all(args: argparse.Namespace) -> None:
         "user_url": f"http://{primary_ip}:{args.port}/user.html?device_id=mt-laser-ubuntu",
         "mqtt_url": f"mqtt://{primary_ip}:{actual_mqtt_port}",
         "users_count": user_cnt,
+        "demo_fleet_enabled": demo_enabled,
         "firmware_seeded": fw_ver or "",
     }
     state_path = runtime_dir / "runtime_state.json"
@@ -252,6 +271,8 @@ async def run_all(args: argparse.Namespace) -> None:
     print(f"  手机扫码端   : {state_info['user_url']}", flush=True)
     print(f"  本地 MQTT    : {state_info['mqtt_url']}  (内置 MQTT v3.1.1 Broker 运行中)", flush=True)
     print(f"  已载入账户数 : {user_cnt} 个   |   FOTA 预置固件: {fw_ver or '未检测到 stm32.bin'}", flush=True)
+    demo_desc = "已开启（4 台：2 正常空闲 / 1 温湿度+XY故障待维修 / 1 离线）" if demo_enabled else "已关闭（可在后台随时一键开启）"
+    print(f"  虚拟演示集群 : {demo_desc}", flush=True)
     print("-" * 72, flush=True)
     print("  提示：请用上面的局域网 IP 网址打开管理员后台，生成的二维码手机连热点即可直接扫码！", flush=True)
     print("  按 Ctrl+C 或运行「4_停止并一键清理恢复电脑.bat」即可安全退出。", flush=True)
@@ -298,6 +319,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8085)
     parser.add_argument("--mqtt-port", type=int, default=1883)
+    parser.add_argument(
+        "--demo-fleet",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="4 台虚拟演示设备默认开关（auto=新库默认开启并保留管理员手动切换；on/off=强制开启/关闭）",
+    )
     args = parser.parse_args(argv)
     try:
         asyncio.run(run_all(args))
