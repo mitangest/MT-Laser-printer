@@ -86,6 +86,7 @@ class MqttIoTHub:
         password: str = "",
         client_id: str | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        on_property: Callable[[str, dict[str, Any]], None] | None = None,
         stale_timeout_s: float = 20.0,
     ):
         self.db = db
@@ -95,6 +96,7 @@ class MqttIoTHub:
         self.password = str(password or "")
         self.client_id = client_id or f"mt-cloud-{secrets.token_hex(4)}"
         self.on_event = on_event
+        self.on_property = on_property
         self.stale_timeout_s = max(5.0, float(stale_timeout_s))
 
         self._lock = threading.RLock()
@@ -381,6 +383,11 @@ class MqttIoTHub:
                 online=True,
                 last_seen=now_wall,
             )
+        if self.on_property is not None:
+            try:
+                self.on_property(device_id, data)
+            except Exception:
+                pass
 
     def _handle_event_post(self, device_id: str, pkt: dict[str, Any]) -> None:
         ev_type = str(pkt.get("event_type") or pkt.get("code") or "event")

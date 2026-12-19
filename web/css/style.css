@@ -230,6 +230,17 @@ body {
   margin-top: 2px;
 }
 
+.topbar-link.accent {
+  color: #86EFAC;
+  border-color: rgba(34, 197, 94, 0.42);
+  background: rgba(34, 197, 94, 0.12);
+  font-weight: 600;
+}
+.topbar-link.accent:hover {
+  background: rgba(34, 197, 94, 0.22);
+  color: #fff;
+}
+
 .device-tab-badge {
   font-family: var(--font-sans);
   font-size: 11px;

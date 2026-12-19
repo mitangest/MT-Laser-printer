@@ -244,6 +244,7 @@ class TestWebFrontendIntegrity(unittest.TestCase):
             ("user.html", "js/image_convert.js"),
             ("admin.html", "js/app.js"),
             ("admin.html", "js/image_convert.js"),
+            ("dashboard.html", "js/dashboard.js"),
         ]
         for html_rel, js_rel in pairs:
             html_ids = self._extract_html_ids(WEB_ROOT / html_rel)

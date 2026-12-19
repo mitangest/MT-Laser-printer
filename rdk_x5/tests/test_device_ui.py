@@ -189,10 +189,13 @@ class UiTests(unittest.TestCase):
         self.app.processEvents()
         self.window.refresh()
         self.assertEqual(self.window.temp_badge.text(), "24.6°C")
+        self.assertEqual(self.window.rh_badge.text(), "48%RH")
         self.assertEqual(self.window.temp_badge.height(), 34)
+        self.assertEqual(self.window.rh_badge.height(), 34)
         self.assertEqual(self.window.rgb_pill.height(), 34)
         self.assertEqual(self.window.badge.height(), 34)
-        self.assertLess(self.window.temp_badge.geometry().right(), self.window.rgb_pill.geometry().left())
+        self.assertLess(self.window.temp_badge.geometry().right(), self.window.rh_badge.geometry().left())
+        self.assertLess(self.window.rh_badge.geometry().right(), self.window.rgb_pill.geometry().left())
         # 负温、高温与传感器未接入回退
         self.controller.state["telemetry"]["TEMP"] = "-5.2"
         self.window.refresh()
@@ -203,6 +206,17 @@ class UiTests(unittest.TestCase):
         self.controller.state["telemetry"]["TEMP"] = "NA"
         self.window.refresh()
         self.assertEqual(self.window.temp_badge.text(), "--.-°C")
+        # 湿度：细微抖动防闪变、高湿预警着色与 NA 回退
+        self.controller.state["telemetry"]["RH"] = "48.8"
+        self.window.refresh()
+        self.assertEqual(self.window.rh_badge.text(), "48%RH")
+        self.controller.state["telemetry"]["RH"] = "74.2"
+        self.window.refresh()
+        self.assertEqual(self.window.rh_badge.text(), "74%RH")
+        self.assertIn("#fff1db", self.window.rh_badge.styleSheet())
+        self.controller.state["telemetry"]["RH"] = "NA"
+        self.window.refresh()
+        self.assertEqual(self.window.rh_badge.text(), "--%RH")
 
     def test_device_page_one_click_xyz_homing_and_origin_guard(self):
         self.window.change_page(2)

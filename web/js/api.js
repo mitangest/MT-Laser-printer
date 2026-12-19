@@ -766,6 +766,24 @@ export class DeviceAPI {
     return this.request('POST', `${this.baseConfig.endpoints.adminWebhook || '/api/v1/admin/webhook'}/test`, {});
   }
 
+  getIotOverview(deviceId = '') {
+    const base = this.baseConfig.endpoints.iotOverview || '/api/v1/iot/overview';
+    return this.request('GET', this._appendDeviceQuery(base, deviceId || null));
+  }
+
+  getIotTimeseries({ deviceId = '', window = '15m', maxPoints = 180 } = {}) {
+    const base = this.baseConfig.endpoints.iotTimeseries || '/api/v1/iot/timeseries';
+    const q = new URLSearchParams({ window, max_points: String(maxPoints) });
+    const did = deviceId || this.selectedDeviceId;
+    if (did) q.set('device_id', did);
+    return this.request('GET', `${base}?${q.toString()}`);
+  }
+
+  getIotMqttTrace(limit = 60) {
+    const base = this.baseConfig.endpoints.iotMqttTrace || '/api/v1/iot/mqtt_trace';
+    return this.request('GET', `${base}?limit=${encodeURIComponent(limit)}`);
+  }
+
   async pairWithPin(pin) {
     const res = await this.request('POST', this.baseConfig.endpoints.pair, {
       pin: String(pin || '').trim(),

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219c" />
+  <link rel="stylesheet" href="css/style.css?v=20261219d" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -53,6 +53,7 @@
       <button class="btn-estop" id="btnGlobalEstop" title="立即急停所有电机并关闭激光 (ESTOP)">ESTOP 急停</button>
 
       <span class="role-pill admin" id="adminIdentityPill">管理员 · --</span>
+      <a class="topbar-link accent" id="linkIotDashboard" href="/dashboard.html" title="打开 AIoT 数字孪生运维大屏">物联大屏</a>
       <a class="topbar-link" id="linkUserView" href="/user.html" title="切换到普通用户下单视角">用户视角</a>
       <button class="topbar-link" id="btnOpenApiConfig" title="配置云端上游 RDK 桥接、PIN 配对与通信模式">接口配置</button>
       <button class="topbar-link" id="btnOpenDeviceInfo" title="查看硬件参数、焦面基准与实时状态快照">设备信息</button>
@@ -1081,7 +1082,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219c"></script>
-  <script type="module" src="js/app.js?v=20261219c"></script>
+  <script src="js/config.js?v=20261219d"></script>
+  <script type="module" src="js/app.js?v=20261219d"></script>
 </body>
 </html>

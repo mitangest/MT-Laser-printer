@@ -149,6 +149,21 @@ class WebDatabase:
                     acked INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_device_events_dev_ts ON device_events(device_id, ts DESC);
+
+                CREATE TABLE IF NOT EXISTS telemetry_series (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    temp_c REAL,
+                    rh_pct REAL,
+                    m1_ma REAL,
+                    m2_ma REAL,
+                    z_ma REAL,
+                    laser_pct REAL NOT NULL DEFAULT 0,
+                    fan_on INTEGER NOT NULL DEFAULT 0,
+                    state TEXT NOT NULL DEFAULT 'IDLE'
+                );
+                CREATE INDEX IF NOT EXISTS idx_telemetry_series_dev_ts ON telemetry_series(device_id, ts DESC);
                 """
             )
             # 兼容既有数据库，平滑补齐 orders.device_id 字段
@@ -738,6 +753,260 @@ class WebDatabase:
                     "SELECT COUNT(1) AS cnt FROM device_events WHERE acked = 0 AND severity IN ('warn', 'critical')"
                 ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    # ==================== 时序遥测存储与统计聚合 (M3) ====================
+
+    def update_device_energy(self, device_id: str, total_laser_sec: float) -> None:
+        did = str(device_id or "").strip()
+        if not did:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE devices SET total_laser_sec = MAX(total_laser_sec, ?) WHERE device_id = ?",
+                (max(0.0, float(total_laser_sec)), did),
+            )
+            conn.commit()
+
+    def insert_telemetry_point(
+        self,
+        *,
+        device_id: str,
+        temp_c: float | None = None,
+        rh_pct: float | None = None,
+        m1_ma: float | None = None,
+        m2_ma: float | None = None,
+        z_ma: float | None = None,
+        laser_pct: float = 0.0,
+        fan_on: bool = False,
+        state: str = "IDLE",
+        ts: float | None = None,
+    ) -> int:
+        did = str(device_id or "").strip()
+        if not did:
+            return 0
+        now = float(ts if ts is not None else time.time())
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO telemetry_series(device_id, ts, temp_c, rh_pct, m1_ma, m2_ma, z_ma, laser_pct, fan_on, state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did[:64],
+                    now,
+                    None if temp_c is None else round(float(temp_c), 2),
+                    None if rh_pct is None else round(float(rh_pct), 2),
+                    None if m1_ma is None else round(float(m1_ma), 1),
+                    None if m2_ma is None else round(float(m2_ma), 1),
+                    None if z_ma is None else round(float(z_ma), 1),
+                    round(max(0.0, min(100.0, float(laser_pct))), 1),
+                    1 if fan_on else 0,
+                    str(state or "IDLE").upper()[:24],
+                ),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+
+    def prune_telemetry_series(self, retention_days: float = 7.0, *, now_ts: float | None = None) -> int:
+        now = float(now_ts if now_ts is not None else time.time())
+        cutoff = now - max(0.01, float(retention_days)) * 86400.0
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM telemetry_series WHERE ts < ?", (cutoff,))
+            conn.commit()
+            return int(cur.rowcount)
+
+    def query_timeseries(
+        self,
+        device_id: str,
+        since_ts: float,
+        *,
+        max_points: int = 180,
+    ) -> list[dict[str, Any]]:
+        did = str(device_id or "").strip()
+        cap = max(10, min(600, int(max_points or 180)))
+        with self._lock, self._connect() as conn:
+            if did:
+                rows = conn.execute(
+                    """
+                    SELECT ts, temp_c, rh_pct, m1_ma, m2_ma, z_ma, laser_pct, fan_on, state
+                    FROM telemetry_series
+                    WHERE device_id = ? AND ts >= ?
+                    ORDER BY ts ASC
+                    """,
+                    (did, float(since_ts)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ts, temp_c, rh_pct, m1_ma, m2_ma, z_ma, laser_pct, fan_on, state
+                    FROM telemetry_series
+                    WHERE ts >= ?
+                    ORDER BY ts ASC
+                    """,
+                    (float(since_ts),),
+                ).fetchall()
+
+        if not rows:
+            return []
+
+        def _row_dict(r: sqlite3.Row) -> dict[str, Any]:
+            return {
+                "ts": round(float(r["ts"]), 2),
+                "time_str": time.strftime("%H:%M:%S", time.localtime(r["ts"])),
+                "temp_c": r["temp_c"],
+                "rh_pct": r["rh_pct"],
+                "m1_ma": r["m1_ma"],
+                "m2_ma": r["m2_ma"],
+                "z_ma": r["z_ma"],
+                "laser_pct": float(r["laser_pct"] or 0.0),
+                "fan_on": bool(r["fan_on"]),
+                "state": r["state"],
+            }
+
+        n = len(rows)
+        if n <= cap:
+            return [_row_dict(r) for r in rows]
+
+        # 按等宽索引分桶降采样，温度/湿度取均值，电机电流与激光取峰值避免抹平尖峰
+        out: list[dict[str, Any]] = []
+        step = n / float(cap)
+        for i in range(cap):
+            lo = int(i * step)
+            hi = int((i + 1) * step)
+            if hi <= lo:
+                hi = min(n, lo + 1)
+            chunk = rows[lo:hi]
+            if not chunk:
+                continue
+
+            def _avg(key: str) -> float | None:
+                vals = [float(x[key]) for x in chunk if x[key] is not None]
+                return round(sum(vals) / len(vals), 2) if vals else None
+
+            def _max(key: str) -> float | None:
+                vals = [float(x[key]) for x in chunk if x[key] is not None]
+                return round(max(vals), 1) if vals else None
+
+            ts_mid = sum(float(x["ts"]) for x in chunk) / len(chunk)
+            out.append(
+                {
+                    "ts": round(ts_mid, 2),
+                    "time_str": time.strftime("%H:%M:%S", time.localtime(ts_mid)),
+                    "temp_c": _avg("temp_c"),
+                    "rh_pct": _avg("rh_pct"),
+                    "m1_ma": _max("m1_ma"),
+                    "m2_ma": _max("m2_ma"),
+                    "z_ma": _max("z_ma"),
+                    "laser_pct": round(max(float(x["laser_pct"] or 0.0) for x in chunk), 1),
+                    "fan_on": any(bool(x["fan_on"]) for x in chunk),
+                    "state": chunk[-1]["state"],
+                }
+            )
+        return out
+
+    def query_iot_summary(self, device_id: str | None = None, *, now_ts: float | None = None) -> dict[str, Any]:
+        now = float(now_ts if now_ts is not None else time.time())
+        lt = time.localtime(now)
+        day_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+        week_start = day_start - 6 * 86400.0
+        since_24h = now - 86400.0
+        did = str(device_id or "").strip()
+
+        with self._lock, self._connect() as conn:
+            # 1. 今日与近 7 天订单统计
+            ord_clause = " WHERE device_id = ?" if did else ""
+            ord_params: list[Any] = [did] if did else []
+            all_orders = conn.execute(
+                f"SELECT status, created_at FROM orders{ord_clause}",
+                ord_params,
+            ).fetchall()
+
+            today_total = 0
+            today_completed = 0
+            week_total = 0
+            week_completed = 0
+            week_finished = 0
+            # 近 7 天每日统计（日期字符串 -> {date, total, completed}）
+            day_buckets: dict[str, dict[str, Any]] = {}
+            day_keys: list[str] = []
+            for d_off in range(6, -1, -1):
+                ds = time.strftime("%m-%d", time.localtime(day_start - d_off * 86400.0))
+                day_keys.append(ds)
+                day_buckets[ds] = {"date": ds, "total": 0, "completed": 0, "approved": 0}
+
+            for r in all_orders:
+                cts = float(r["created_at"] or 0.0)
+                st = str(r["status"] or "")
+                if cts >= day_start:
+                    today_total += 1
+                    if st == "completed":
+                        today_completed += 1
+                if cts >= week_start:
+                    week_total += 1
+                    if st == "completed":
+                        week_completed += 1
+                    if st in ("completed", "approved", "printing", "rejected", "aborted"):
+                        week_finished += 1
+                    dk = time.strftime("%m-%d", time.localtime(cts))
+                    if dk in day_buckets:
+                        day_buckets[dk]["total"] += 1
+                        if st == "completed":
+                            day_buckets[dk]["completed"] += 1
+                        if st in ("approved", "printing", "completed"):
+                            day_buckets[dk]["approved"] += 1
+
+            completion_rate = round((week_completed / week_total) * 100.0, 1) if week_total > 0 else 100.0
+
+            # 2. 告警事件统计（近 24 小时与未确认数）
+            ev_clause = " AND device_id = ?" if did else ""
+            ev_params: list[Any] = [since_24h] + ([did] if did else [])
+            ev_24h = conn.execute(
+                f"SELECT COUNT(1) AS cnt FROM device_events WHERE ts >= ? AND severity IN ('warn', 'critical'){ev_clause}",
+                ev_params,
+            ).fetchone()
+            alarm_24h = int(ev_24h["cnt"]) if ev_24h else 0
+            unacked = self.count_unacked_events(device_id=did or None)
+
+            # 3. 累计激光工时与时序覆盖估算在线率（基于 24h 活跃分钟桶）
+            if did:
+                dev_row = conn.execute("SELECT total_laser_sec, online FROM devices WHERE device_id = ?", (did,)).fetchone()
+                total_laser_sec = float(dev_row["total_laser_sec"]) if dev_row else 0.0
+                ts_rows = conn.execute(
+                    "SELECT ts FROM telemetry_series WHERE device_id = ? AND ts >= ? ORDER BY ts ASC",
+                    (did, since_24h),
+                ).fetchall()
+            else:
+                dev_row = conn.execute("SELECT SUM(total_laser_sec) AS s FROM devices").fetchone()
+                total_laser_sec = float(dev_row["s"] or 0.0) if dev_row else 0.0
+                ts_rows = conn.execute(
+                    "SELECT ts FROM telemetry_series WHERE ts >= ? ORDER BY ts ASC",
+                    (since_24h,),
+                ).fetchall()
+
+            if ts_rows:
+                first_ts = float(ts_rows[0]["ts"])
+                span_min = max(1.0, (now - first_ts) / 60.0)
+                active_mins = len({int(float(r["ts"]) // 60) for r in ts_rows})
+                online_rate_24h = round(min(100.0, (active_mins / span_min) * 100.0), 1)
+            else:
+                online_rate_24h = 0.0
+
+        return {
+            "device_id": did,
+            "today_orders": today_total,
+            "today_completed": today_completed,
+            "week_orders": week_total,
+            "week_completed": week_completed,
+            "completion_rate_pct": completion_rate,
+            "daily_orders": [day_buckets[k] for k in day_keys],
+            "alarm_24h": alarm_24h,
+            "unacked_events": unacked,
+            "total_laser_sec": round(total_laser_sec, 1),
+            "total_laser_hours": round(total_laser_sec / 3600.0, 3),
+            "total_energy_wh": round((total_laser_sec / 3600.0) * 40.0, 2),
+            "online_rate_24h_pct": online_rate_24h,
+            "series_points_24h": len(ts_rows),
+        }
 
     # ==================== KV 配置与审计日志 ====================
 

@@ -402,6 +402,9 @@ class CloudWebServer:
         self._http_client: ClientSession | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task] = set()
+        self._series_last_write_mono: dict[str, float] = {}
+        self._series_last_prune_mono: float = 0.0
+        self.series_sample_interval_s: float = 5.0
 
         # 多设备 WSS 视频/兼容桥接注册表（device_id -> session dict）
         self._bridge_sessions: dict[str, dict[str, Any]] = {}
@@ -428,6 +431,7 @@ class CloudWebServer:
                 username=m_user,
                 password=m_pass,
                 on_event=self._on_mqtt_event_threadsafe,
+                on_property=self._on_mqtt_property_threadsafe,
             )
             if use_mqtt
             else None
@@ -683,6 +687,83 @@ class CloudWebServer:
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _parse_opt_float(val: Any) -> float | None:
+        if val is None:
+            return None
+        s = str(val).strip().upper()
+        if not s or s in ("NA", "NAN", "NONE", "--"):
+            return None
+        try:
+            v = float(s)
+            return None if v != v else v
+        except (TypeError, ValueError):
+            return None
+
+    def record_telemetry_sample(
+        self,
+        device_id: str,
+        status_data: dict[str, Any],
+        *,
+        now_mono: float | None = None,
+        now_wall: float | None = None,
+        force: bool = False,
+    ) -> bool:
+        """按 5 秒节流将设备遥测属性写入时序库，并按小时滚动清理 7 天前历史。"""
+        did = str(device_id or "").strip()
+        if not did or not isinstance(status_data, dict):
+            return False
+        m_now = float(time.monotonic() if now_mono is None else now_mono)
+        prev = self._series_last_write_mono.get(did)
+        if (not force) and (prev is not None) and ((m_now - prev) < self.series_sample_interval_s):
+            return False
+        self._series_last_write_mono[did] = m_now
+
+        dev = status_data.get("device") if isinstance(status_data.get("device"), dict) else {}
+        tel = dev.get("telemetry") if isinstance(dev.get("telemetry"), dict) else {}
+        rstate = status_data.get("rules_state") if isinstance(status_data.get("rules_state"), dict) else {}
+
+        temp_c = self._parse_opt_float(tel.get("TEMP"))
+        rh_pct = self._parse_opt_float(tel.get("RH"))
+        if rh_pct is None and rstate.get("rh_pct") is not None:
+            rh_pct = self._parse_opt_float(rstate.get("rh_pct"))
+        m1_ma = self._parse_opt_float(tel.get("M1C"))
+        m2_ma = self._parse_opt_float(tel.get("M2C"))
+        z_ma = self._parse_opt_float(tel.get("ZC"))
+        laser_raw = self._parse_opt_float(tel.get("LASER")) or 0.0
+        laser_pct = round(laser_raw / 10.0, 1) if laser_raw > 100.0 else round(laser_raw, 1)
+        fan_on = str(tel.get("FAN") or "0") == "1"
+        state = str(tel.get("STATE") or tel.get("ST") or "IDLE").upper()
+
+        self.db.insert_telemetry_point(
+            device_id=did,
+            temp_c=temp_c,
+            rh_pct=rh_pct,
+            m1_ma=m1_ma,
+            m2_ma=m2_ma,
+            z_ma=z_ma,
+            laser_pct=laser_pct,
+            fan_on=fan_on,
+            state=state,
+            ts=now_wall,
+        )
+        eng = rstate.get("energy") if isinstance(rstate.get("energy"), dict) else {}
+        if eng.get("total_laser_sec") is not None:
+            try:
+                self.db.update_device_energy(did, float(eng["total_laser_sec"]))
+            except (TypeError, ValueError):
+                pass
+        if (m_now - self._series_last_prune_mono) >= 3600.0:
+            self._series_last_prune_mono = m_now
+            self.db.prune_telemetry_series(retention_days=7.0, now_ts=now_wall)
+        return True
+
+    def _on_mqtt_property_threadsafe(self, device_id: str, data: dict[str, Any]) -> None:
+        try:
+            self.record_telemetry_sample(device_id, data)
+        except Exception:
+            pass
+
     async def _capture_snapshot_bytes(self, device_id: str | None) -> bytes | None:
         did = self._resolve_device_id(explicit=device_id)
         sess = self._get_wss_session(did or None)
@@ -778,6 +859,14 @@ class CloudWebServer:
         if not user:
             raise web.HTTPFound("/")
         return web.FileResponse(self.web_root / "user.html")
+
+    async def handle_dashboard_page(self, request: web.Request) -> web.StreamResponse:
+        user = self._current_user(request)
+        if not user:
+            raise web.HTTPFound("/")
+        if user["role"] != "admin":
+            raise web.HTTPFound("/user.html")
+        return web.FileResponse(self.web_root / "dashboard.html")
 
     # ==================== 认证接口 ====================
 
@@ -1106,7 +1195,10 @@ class CloudWebServer:
 
     async def handle_admin_mqtt_trace(self, request: web.Request) -> web.Response:
         self._require_admin(request)
-        limit = int(request.query.get("limit", "60") or 60)
+        try:
+            limit = int(request.query.get("limit", "60") or 60)
+        except ValueError:
+            limit = 60
         trace = self.mqtt_hub.get_trace(limit=limit) if self.mqtt_hub is not None else []
         return web.json_response(
             {
@@ -1123,7 +1215,10 @@ class CloudWebServer:
         did = request.query.get("device_id", "").strip() or None
         sev = request.query.get("severity", "all").strip().lower()
         unacked_only = request.query.get("unacked_only", "false").lower() in ("1", "true", "yes")
-        limit = int(request.query.get("limit", "60") or 60)
+        try:
+            limit = int(request.query.get("limit", "60") or 60)
+        except ValueError:
+            limit = 60
         events = self.db.list_device_events(device_id=did, severity=sev, unacked_only=unacked_only, limit=limit)
         return web.json_response(
             {
@@ -1194,6 +1289,92 @@ class CloudWebServer:
         }
         res = await self.notifier.notify(test_ev, category="alarm", force=True, http_client=self._http_client)
         return web.json_response({"ok": bool(res.get("sent")), "result": res})
+
+    # ==================== 数字孪生运维大屏时序与统计 API (M3) ====================
+
+    async def handle_iot_overview(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        req_did = request.query.get("device_id", "").strip()
+        did = self._resolve_device_id(request, explicit=req_did)
+        live_status = await self._fetch_live_status(did or None)
+        eff_did = str(did or live_status.get("device_id") or "")
+
+        # 汇总集群在线数与设备列表
+        devs_resp = await self.handle_devices_list(request)
+        devs_payload = json.loads(devs_resp.text or "{}")
+        devices = devs_payload.get("devices") or []
+        online_count = sum(1 for d in devices if d.get("online"))
+
+        summary = self.db.query_iot_summary(device_id=eff_did or None)
+        # 若 RDK 实时上报了更高的激光工时/能耗则与数据库取最大值
+        eng_live = (live_status.get("rules_state") or {}).get("energy") or {}
+        if float(eng_live.get("total_laser_sec") or 0.0) > float(summary.get("total_laser_sec") or 0.0):
+            summary["total_laser_sec"] = round(float(eng_live["total_laser_sec"]), 1)
+            summary["total_laser_hours"] = round(float(eng_live["total_laser_sec"]) / 3600.0, 3)
+            summary["total_energy_wh"] = round(float(eng_live.get("total_energy_wh") or 0.0), 2)
+
+        shadow = self.db.get_device_shadow(eff_did) if eff_did else {"desired": {}, "reported": {}, "delta": {}}
+        shadow["online"] = self._bridge_is_online(eff_did) if eff_did else False
+        shadow["protocol"] = self._device_protocol(eff_did) if eff_did else "offline"
+
+        return web.json_response(
+            {
+                "ok": True,
+                "device_id": eff_did,
+                "online_devices": online_count,
+                "total_devices": len(devices),
+                "devices": devices,
+                "status": live_status,
+                "health_score": int(live_status.get("health_score") or (live_status.get("rules_state") or {}).get("health_score") or 100),
+                "summary": summary,
+                "shadow": shadow,
+                "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
+            }
+        )
+
+    async def handle_iot_timeseries(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        req_did = request.query.get("device_id", "").strip()
+        did = self._resolve_device_id(request, explicit=req_did)
+        window = request.query.get("window", "15m").strip().lower()
+        win_map = {"15m": 900.0, "1h": 3600.0, "6h": 21600.0, "24h": 86400.0, "7d": 7 * 86400.0}
+        now = time.time()
+        if request.query.get("since_ts"):
+            try:
+                since_ts = float(request.query["since_ts"])
+            except ValueError:
+                since_ts = now - 900.0
+        else:
+            since_ts = now - win_map.get(window, 900.0)
+        try:
+            max_pts = int(request.query.get("max_points", "180") or 180)
+        except ValueError:
+            max_pts = 180
+        points = self.db.query_timeseries(did, since_ts, max_points=max_pts)
+
+        # 提取当前生效阈值线供前端图表叠加虚线参考
+        live_status = await self._fetch_live_status(did or None)
+        rcfg = live_status.get("rules_config") if isinstance(live_status.get("rules_config"), dict) else {}
+        thresholds = {
+            "temp_fan_on_c": float(rcfg.get("temp_fan_on_c", 42.0)),
+            "temp_estop_c": float(rcfg.get("temp_estop_c", 55.0)),
+            "rh_warn_pct": float(rcfg.get("rh_warn_pct", 70.0)),
+            "motor_warn_ma": float(rcfg.get("motor_warn_ma", 650.0)),
+        }
+        return web.json_response(
+            {
+                "ok": True,
+                "device_id": did,
+                "window": window,
+                "since_ts": since_ts,
+                "count": len(points),
+                "points": points,
+                "thresholds": thresholds,
+            }
+        )
+
+    async def handle_iot_mqtt_trace(self, request: web.Request) -> web.Response:
+        return await self.handle_admin_mqtt_trace(request)
 
     # ==================== RDK X5 主动反向桥接 WSS 通道（按需视频流 + 兼容控制） ====================
 
@@ -1287,6 +1468,7 @@ class CloudWebServer:
                     elif ptype == "status" and isinstance(pkt.get("data"), dict):
                         sess["status"] = pkt["data"]
                         self._bridge_status = pkt["data"]
+                        self.record_telemetry_sample(did, pkt["data"])
                     elif ptype == "rpc_resp":
                         rid = str(pkt.get("id") or "")
                         fut = self._bridge_rpcs.get(rid)
@@ -1974,6 +2156,7 @@ class CloudWebServer:
         app.router.add_get("/index.html", self.handle_root)
         app.router.add_get("/admin.html", self.handle_admin_page)
         app.router.add_get("/user.html", self.handle_user_page)
+        app.router.add_get("/dashboard.html", self.handle_dashboard_page)
 
         # 认证与健康检查
         app.router.add_get("/api/v1/health", self.handle_health)
@@ -2015,6 +2198,11 @@ class CloudWebServer:
         app.router.add_get("/api/v1/admin/webhook", self.handle_admin_webhook_get)
         app.router.add_put("/api/v1/admin/webhook", self.handle_admin_webhook_put)
         app.router.add_post("/api/v1/admin/webhook/test", self.handle_admin_webhook_test)
+
+        # 时序遥测与数字孪生运维大屏（M3）
+        app.router.add_get("/api/v1/iot/overview", self.handle_iot_overview)
+        app.router.add_get("/api/v1/iot/timeseries", self.handle_iot_timeseries)
+        app.router.add_get("/api/v1/iot/mqtt_trace", self.handle_iot_mqtt_trace)
 
         # RDK X5 主动反向接入桥接 WSS
         app.router.add_get("/api/v1/bridge/ws", self.handle_bridge_ws)

@@ -93,8 +93,8 @@ QPushButton#laserApply { background: #c75b1a; color: white; border: none; font-w
 QPushButton#laserApply:disabled { background: #d6c3b6; color: #f6f2ef; }
 QPushButton#fanToggle:checked { color: white; background: #247c69; border: none; font-weight: 600; }
 QLineEdit#compactInput { padding: 4px 6px; font-size: 17px; }
-#tempBadge { background: #f4f8f9; color: #223640; border: 1px solid #c9d9dc;
-             border-radius: 12px; padding: 0px 11px; font-size: 13px; font-weight: 600; }
+#tempBadge, #rhBadge { background: #f4f8f9; color: #223640; border: 1px solid #c9d9dc;
+             border-radius: 12px; padding: 0px 10px; font-size: 13px; font-weight: 600; }
 QPushButton#rgbPill { background: #f4f8f9; color: #223640; border: 1px solid #c9d9dc;
                       border-radius: 12px; padding: 0px 12px; min-height: 32px; max-height: 32px; font-size: 13px; font-weight: 600; }
 QPushButton#rgbPill:hover { background: #e5f0f2; }
@@ -1450,10 +1450,13 @@ class MainWindow(QMainWindow):
         self.hide_cursor = bool(hide_cursor)
         self.camera = camera
         self.lan_server = lan_server
-        # 顶部三颗状态胶囊防闪变缓存
+        # 顶部状态胶囊防闪变缓存
         self._temp_disp_val = None
         self._temp_disp_at = -math.inf
         self._temp_pill_key = None
+        self._rh_disp_val = None
+        self._rh_disp_at = -math.inf
+        self._rh_pill_key = None
         self._rgb_pill_key = None
         self._badge_pill_key = None
         if hub is not None:
@@ -1572,9 +1575,15 @@ class MainWindow(QMainWindow):
         h.addStretch()
         self.temp_badge = label("--.-°C", "tempBadge")
         self.temp_badge.setFixedHeight(34)
-        self.temp_badge.setMinimumWidth(82)
+        self.temp_badge.setMinimumWidth(78)
         self.temp_badge.setAlignment(Qt.AlignCenter)
         h.addWidget(self.temp_badge, 0, Qt.AlignVCenter)
+        h.addSpacing(6)
+        self.rh_badge = label("--%RH", "rhBadge")
+        self.rh_badge.setFixedHeight(34)
+        self.rh_badge.setMinimumWidth(68)
+        self.rh_badge.setAlignment(Qt.AlignCenter)
+        h.addWidget(self.rh_badge, 0, Qt.AlignVCenter)
         h.addSpacing(8)
         self.rgb_pill = button("灯光 · 未连接", self.open_rgb_dialog, "rgbPill")
         self.rgb_pill.setIcon(color_dot_icon("#B7C4C7", 14))
@@ -2735,6 +2744,52 @@ class MainWindow(QMainWindow):
             self._temp_pill_key = temp_key
             self.temp_badge.setText(temp_text)
             self.temp_badge.setStyleSheet(temp_css)
+
+        # 1b) 顶部湿度胶囊（位于温度胶囊旁，带防抖与高湿受潮预警着色）
+        raw_rh = tel.get("RH", "")
+        rh_val = None
+        if ready and raw_rh and raw_rh != "NA":
+            try:
+                parsed_rh = float(raw_rh)
+                if parsed_rh == parsed_rh and 0.0 <= parsed_rh <= 100.0:
+                    rh_val = round(parsed_rh, 1)
+            except ValueError:
+                rh_val = None
+        if rh_val is None:
+            self._rh_disp_val = None
+            self._rh_disp_at = now_mono
+            rh_text = "--%RH"
+            rh_css = "background: #f2f4f4; color: #8c9ca1; border: 1px solid #e3e9ea;"
+            rh_zone = "na"
+        else:
+            rh_warn_lim = 70.0
+            if self.hub is not None and getattr(self.hub, "edge_rules", None) is not None:
+                try:
+                    rh_warn_lim = float(self.hub.edge_rules.get_config().get("rh_warn_pct", 70.0))
+                except Exception:
+                    rh_warn_lim = 70.0
+            rh_zone_of = lambda v: "high" if v >= rh_warn_lim else "ok"
+            rh_need_update = (
+                self._rh_disp_val is None
+                or abs(rh_val - self._rh_disp_val) >= 0.5
+                or rh_zone_of(rh_val) != rh_zone_of(self._rh_disp_val)
+                or (now_mono - self._rh_disp_at) >= 2.0
+            )
+            if rh_need_update:
+                self._rh_disp_val = rh_val
+                self._rh_disp_at = now_mono
+            disp_rh = self._rh_disp_val
+            rh_text = f"{disp_rh:.0f}%RH"
+            rh_zone = rh_zone_of(disp_rh)
+            if rh_zone == "high":
+                rh_css = "background: #fff1db; color: #86521e; border: 1px solid #edd0a0; font-weight: 700;"
+            else:
+                rh_css = ""
+        rh_key = (rh_text, rh_zone)
+        if rh_key != self._rh_pill_key:
+            self._rh_pill_key = rh_key
+            self.rh_badge.setText(rh_text)
+            self.rh_badge.setStyleSheet(rh_css)
 
         # 2) 顶部灯光胶囊（打印作业期全程稳定显示「作业状态」，绝不随瞬时激光开关闪烁）
         rgb_state = parse_rgb_telemetry(tel.get("RGB", ""))

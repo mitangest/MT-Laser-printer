@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIoT 数字孪生运维大屏 — MT Laser printer</title>
+  <link rel="stylesheet" href="css/style.css?v=20261219d" />
+  <link rel="stylesheet" href="css/dashboard.css?v=20261219d" />
+</head>
+<body class="dash-body">
+  <!-- ======================== 大屏顶部导航栏 ======================== -->
+  <header class="dash-topbar">
+    <div class="dash-brand">
+      <svg viewBox="0 0 64 64" width="26" height="26" fill="none" aria-hidden="true">
+        <path d="M32 6L56 19v26L32 58 8 45V19L32 6z" fill="#22C55E" fill-opacity="0.16" stroke="#22C55E" stroke-width="2.5"></path>
+        <path d="M32 18L46 26v16L32 50 18 42V26l14-8z" stroke="#38BDF8" stroke-width="2"></path>
+        <circle cx="32" cy="32" r="4" fill="#22C55E"></circle>
+      </svg>
+      <span class="dash-brand-title">MT-Laser AIoT 数字孪生运维大屏</span>
+      <span class="dash-brand-sub">端-边-云协同 · 零外网依赖</span>
+
+      <div class="device-tab" id="dashDeviceTab">
+        <span class="status-dot idle" id="dashConnDot"></span>
+        <select class="device-select" id="dashSelDevice" title="切换监控机台" aria-label="选择监控机台">
+          <option value="">加载设备中…</option>
+        </select>
+        <span class="device-tab-badge" id="dashProtoBadge">探测中</span>
+      </div>
+    </div>
+
+    <div class="dash-actions">
+      <div class="segmented-mini" id="dashWindowBar" role="tablist">
+        <button class="seg-mini-btn active" data-window="15m">15 分钟</button>
+        <button class="seg-mini-btn" data-window="1h">1 小时</button>
+        <button class="seg-mini-btn" data-window="24h">24 小时</button>
+      </div>
+      <button class="btn-ghost-sm" id="btnDashRefresh" title="立即刷新全量遥测与曲线">刷新</button>
+      <a class="topbar-link" href="/admin.html">返回控制台</a>
+      <span class="role-pill admin" id="dashAdminPill">管理员</span>
+      <button class="topbar-link danger-hover" id="btnDashLogout">退出</button>
+    </div>
+  </header>
+
+  <!-- ======================== 大屏主体内容 ======================== -->
+  <main class="dash-main">
+    <!-- 顶部 5 列 KPI 概览条 -->
+    <section class="dash-kpi-grid" aria-label="核心运维指标">
+      <article class="kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-label">在线机台 / MQTT 中枢</span>
+          <span class="badge-xs ok" id="kpiBrokerBadge">连接中</span>
+        </div>
+        <div class="kpi-value" id="kpiOnlineDevices">0 / 0</div>
+        <div class="kpi-sub" id="kpiOnlineSub">24h 在线率 --% · 等待采样</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-label">设备健康度评分</span>
+          <span class="badge-xs ok" id="kpiStateBadge">IDLE</span>
+        </div>
+        <div class="kpi-value text-green" id="kpiHealthScore">100 / 100</div>
+        <div class="kpi-sub" id="kpiHealthSub">温湿度与闭环电流正常</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-label">累计激光工时 &amp; 耗电</span>
+          <span class="badge-xs" id="kpiLaserNowBadge">激光 0%</span>
+        </div>
+        <div class="kpi-value" id="kpiLaserHours">0.00 h</div>
+        <div class="kpi-sub" id="kpiEnergySub">估算耗电 0.0 Wh · 排烟待机</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-label">今日 / 7日制造订单</span>
+          <span class="badge-xs ok" id="kpiOrderRateBadge">完成率 100%</span>
+        </div>
+        <div class="kpi-value" id="kpiTodayOrders">0 / 0</div>
+        <div class="kpi-sub" id="kpiOrdersSub">近 7 天累计 0 单 · 今日已完成 0 单</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-head">
+          <span class="kpi-label">未确认安全告警</span>
+          <span class="badge-xs ok" id="kpiAlarmBadge">安全</span>
+        </div>
+        <div class="kpi-value" id="kpiUnackedAlarms">0</div>
+        <div class="kpi-sub" id="kpiAlarmSub">近 24 小时触发 0 次告警</div>
+      </article>
+    </section>
+
+    <!-- 双栏主体：左侧 3 组原生 Canvas 实时曲线 + 右侧 MQTT 报文 / 告警时间线 / 设备影子 -->
+    <section class="dash-content-grid">
+      <div class="dash-col-charts">
+        <!-- 图表 1：SHT4x 温湿度双轴曲线 -->
+        <article class="dash-card">
+          <div class="dash-card-head">
+            <div class="dash-card-title">1. SHT4x 舱内温湿度实时 / 历史双轴曲线</div>
+            <div class="dash-legend" id="legendEnv">
+              <span class="legend-item"><i class="legend-dot" style="background:#22C55E"></i>温度 <strong id="curTempVal">--°C</strong></span>
+              <span class="legend-item"><i class="legend-dot" style="background:#38BDF8"></i>湿度 <strong id="curRhVal">--%RH</strong></span>
+              <span class="legend-item"><i class="legend-dot" style="background:#F59E0B"></i>排烟线 <span id="lblFanThr">42°C</span></span>
+              <span class="legend-item"><i class="legend-dot" style="background:#EF4444"></i>急停线 <span id="lblEstopThr">55°C</span></span>
+            </div>
+          </div>
+          <div class="dash-canvas-wrap">
+            <canvas id="chartEnv"></canvas>
+          </div>
+        </article>
+
+        <!-- 图表 2：CoreXY + Z 三轴相电流实时波形 -->
+        <article class="dash-card">
+          <div class="dash-card-head">
+            <div class="dash-card-title">2. CoreXY + Z 三轴闭环电机相电流波形 (mA)</div>
+            <div class="dash-legend">
+              <span class="legend-item"><i class="legend-dot" style="background:#22C55E"></i>M1 <strong id="curM1Val">--</strong></span>
+              <span class="legend-item"><i class="legend-dot" style="background:#38BDF8"></i>M2 <strong id="curM2Val">--</strong></span>
+              <span class="legend-item"><i class="legend-dot" style="background:#A78BFA"></i>Z <strong id="curZVal">--</strong></span>
+              <span class="legend-item"><i class="legend-dot" style="background:#EF4444"></i>预警 <span id="lblMotorThr">650 mA</span></span>
+            </div>
+          </div>
+          <div class="dash-canvas-wrap">
+            <canvas id="chartCurrents"></canvas>
+          </div>
+        </article>
+
+        <!-- 图表 3：激光输出功率波形 & 近 7 日订单统计 -->
+        <article class="dash-card">
+          <div class="dash-card-head">
+            <div class="dash-card-title">3. 激光输出功率时序 (%) &amp; 近 7 日订单加工量统计</div>
+            <div class="dash-legend">
+              <span class="legend-item"><i class="legend-dot" style="background:#F59E0B"></i>激光功率</span>
+              <span class="legend-item"><i class="legend-dot" style="background:#60A5FA"></i>日总订单</span>
+              <span class="legend-item"><i class="legend-dot" style="background:#22C55E"></i>日已完成</span>
+            </div>
+          </div>
+          <div class="dash-canvas-wrap">
+            <canvas id="chartLaserOrders"></canvas>
+          </div>
+        </article>
+      </div>
+
+      <!-- 右侧协同区 -->
+      <div class="dash-col-collab">
+        <!-- 卡片 A：MQTT 标准物模型报文实时监视窗 -->
+        <article class="dash-card card-mqtt">
+          <div class="dash-card-head">
+            <div class="dash-card-title">MQTT 标准物模型报文实时监视</div>
+            <div class="row-flex" style="gap:6px;">
+              <span class="badge-xs" id="mqttTraceCount">0 条</span>
+              <button class="btn-ghost-sm" id="btnToggleTracePause">暂停滚动</button>
+            </div>
+          </div>
+          <div class="mqtt-trace-list" id="mqttTraceList">
+            <div class="tree-empty">正在监听标准 MQTT Topic 报文流…</div>
+          </div>
+        </article>
+
+        <!-- 卡片 B：边缘安全告警与抓拍时间线 -->
+        <article class="dash-card card-alerts">
+          <div class="dash-card-head">
+            <div class="dash-card-title">告警与边缘规则事件时间线</div>
+            <button class="btn-ghost-sm" id="btnDashRefreshEvents">刷新</button>
+          </div>
+          <div class="dash-alerts-list" id="dashAlertsList">
+            <div class="tree-empty">暂无设备告警记录</div>
+          </div>
+        </article>
+
+        <!-- 卡片 C：设备影子 Desired vs Reported 对比与在线调参 -->
+        <article class="dash-card card-shadow">
+          <div class="dash-card-head">
+            <div class="dash-card-title">设备影子对比 &amp; 边缘规则在线下发</div>
+            <span class="badge-xs ok" id="shadowSyncBadge">已同步</span>
+          </div>
+          <div class="shadow-panel-body">
+            <div class="shadow-meta-row">
+              <span id="shadowVersionText">Desired v0 · Reported v0</span>
+              <span id="shadowDeltaText">delta: 无差异</span>
+            </div>
+            <div class="shadow-rules-grid">
+              <label class="spin-chip"><span>排烟温</span><input type="number" id="inpRuleFanC" min="25" max="80" step="0.5" value="42.0" /><small>°C</small></label>
+              <label class="spin-chip"><span>急停温</span><input type="number" id="inpRuleEstopC" min="35" max="95" step="0.5" value="55.0" /><small>°C</small></label>
+              <label class="spin-chip"><span>受潮湿</span><input type="number" id="inpRuleRhPct" min="30" max="98" step="1" value="70" /><small>%</small></label>
+              <label class="spin-chip"><span>过载流</span><input type="number" id="inpRuleMotorMa" min="200" max="1800" step="20" value="650" /><small>mA</small></label>
+            </div>
+            <div class="row-flex" style="justify-content: flex-end; gap: 6px;">
+              <button class="btn-ghost-sm" id="btnLoadShadowRules">从设备读取</button>
+              <button class="btn-primary-sm" id="btnPushShadowRules">下发至设备影子 (MQTT)</button>
+            </div>
+            <div class="shadow-diff-box" id="shadowJsonBox">等待读取设备影子…</div>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <!-- 告警现场抓拍预览放大弹窗 -->
+  <div class="modal-backdrop hidden" id="dashSnapModal" role="dialog" aria-modal="true" aria-labelledby="dashSnapTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="dashSnapTitle">告警现场抓拍存证</h3>
+        <button class="modal-close" id="btnCloseSnapModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <img id="dashSnapImg" class="preview-full-img" alt="告警瞬间现场抓拍" />
+        <div class="hint-muted" id="dashSnapMeta"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-primary" id="btnCloseSnapFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="js/config.js?v=20261219d"></script>
+  <script type="module" src="js/dashboard.js?v=20261219d"></script>
+</body>
+</html>
