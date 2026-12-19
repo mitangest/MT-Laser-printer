@@ -87,7 +87,8 @@ class MqttIoTHub:
         client_id: str | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_property: Callable[[str, dict[str, Any]], None] | None = None,
-        stale_timeout_s: float = 20.0,
+        on_offline: Callable[[str, str], None] | None = None,
+        stale_timeout_s: float = 8.0,
     ):
         self.db = db
         self.host = str(host or "127.0.0.1").strip()
@@ -97,7 +98,8 @@ class MqttIoTHub:
         self.client_id = client_id or f"mt-cloud-{secrets.token_hex(4)}"
         self.on_event = on_event
         self.on_property = on_property
-        self.stale_timeout_s = max(5.0, float(stale_timeout_s))
+        self.on_offline = on_offline
+        self.stale_timeout_s = max(3.0, float(stale_timeout_s))
 
         self._lock = threading.RLock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -344,6 +346,11 @@ class MqttIoTHub:
             self.db.mark_device_offline(device_id, last_seen=now_wall)
             if prev_online or reason:
                 self.db.append_log("WARN", f"mqtt:{device_id}", f"设备已离线（LWT：{reason or 'disconnect'}）")
+            if self.on_offline is not None:
+                try:
+                    self.on_offline(device_id, reason or "lwt")
+                except Exception:
+                    pass
 
     def _handle_property_post(self, device_id: str, pkt: dict[str, Any]) -> None:
         data = pkt.get("properties") if isinstance(pkt.get("properties"), dict) else pkt.get("data")
@@ -427,17 +434,47 @@ class MqttIoTHub:
             entry = self.devices.get(device_id)
             if not entry or not entry.get("online"):
                 return False
-            # 若近期收到过 LWT online=True 或属性上报即视为在线
-            return (time.monotonic() - float(entry.get("last_seen_mono", 0.0))) < max(self.stale_timeout_s, 60.0) or self._connected
+            # 严格以遥测/LWT 活跃时间戳判定在线，绝不以 Broker 自身连接状态掩盖设备失联
+            return (time.monotonic() - float(entry.get("last_seen_mono", 0.0))) < self.stale_timeout_s
+
+    def reap_stale_devices(self) -> list[str]:
+        """巡检并标记遥测心跳超时的设备离线（无需干等 45s Broker LWT）。"""
+        now_mono = time.monotonic()
+        expired: list[tuple[str, float]] = []
+        to_cancel: list[tuple[str, asyncio.Future]] = []
+        with self._lock:
+            for did, entry in list(self.devices.items()):
+                if entry.get("online") and (now_mono - float(entry.get("last_seen_mono", 0.0))) >= self.stale_timeout_s:
+                    entry["online"] = False
+                    expired.append((did, float(entry.get("last_seen_wall") or time.time())))
+                    for rid, (r_did, fut) in list(self._pending_rpcs.items()):
+                        if r_did == did:
+                            self._pending_rpcs.pop(rid, None)
+                            to_cancel.append((did, fut))
+        for did, fut in to_cancel:
+            self._resolve_future_threadsafe(fut, {"ok": False, "error": f"设备 {did} 心跳超时已离线", "_status": 503})
+        out_ids: list[str] = []
+        for did, last_wall in expired:
+            out_ids.append(did)
+            self.db.mark_device_offline(did, last_seen=last_wall)
+            self.db.append_log("WARN", f"mqtt:{did}", f"设备遥测心跳超时（{self.stale_timeout_s:.0f}s 未收到上报），已判定离线")
+            if self.on_offline is not None:
+                try:
+                    self.on_offline(did, "heartbeat_timeout")
+                except Exception:
+                    pass
+        return out_ids
 
     def list_online_device_ids(self) -> list[str]:
         with self._lock:
             return [did for did in list(self.devices.keys()) if self.is_device_online(did)]
 
     def get_device_status(self, device_id: str) -> dict[str, Any] | None:
+        if not self.is_device_online(device_id):
+            return None
         with self._lock:
             entry = self.devices.get(device_id)
-            if not entry or not entry.get("online") or not isinstance(entry.get("status"), dict):
+            if not entry or not isinstance(entry.get("status"), dict):
                 return None
             return json.loads(json.dumps(entry["status"]))
 

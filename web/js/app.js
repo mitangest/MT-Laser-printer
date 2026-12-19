@@ -1,11 +1,11 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219n';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219n';
-import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219n';
-import { bindImageConvertModal } from './image_convert.js?v=20261219n';
-import { renderQrSvg } from './qr_svg.js?v=20261219n';
+import { DeviceAPI } from './api.js?v=20261219o';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219o';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219o';
+import { bindImageConvertModal } from './image_convert.js?v=20261219o';
+import { renderQrSvg } from './qr_svg.js?v=20261219o';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -128,8 +128,8 @@ function renderBridgeSummaryUI(b) {
   const mqttEl = $('mqttStatusBadge');
   const protoEl = $('bridgeProtocolSummary');
   if (stEl) {
-    stEl.textContent = b.online ? '● RDK 实机主动在线' : '○ 等待 RDK 接入（当前仿真兜底）';
-    stEl.className = b.online ? 'text-green' : 'text-amber';
+    stEl.textContent = b.online ? '● RDK 实机主动在线' : '○ RDK 实机已离线';
+    stEl.className = b.online ? 'text-green' : 'text-red';
   }
   if (metaEl) {
     metaEl.textContent = b.online
@@ -153,7 +153,7 @@ function renderBridgeSummaryUI(b) {
     const p = String(b.protocol || '').toLowerCase();
     protoEl.textContent = p === 'mqtt+wss'
       ? 'MQTT+WSS（控制/遥测走 MQTT，按需视频走 WSS）'
-      : (p === 'mqtt' ? 'MQTT（物模型 + Shadow + LWT）' : (p === 'wss' ? 'WSS 反向桥接' : '离线 / 云端仿真'));
+      : (p === 'mqtt' ? 'MQTT（物模型 + Shadow + LWT）' : (p === 'wss' ? 'WSS 反向桥接' : '已离线'));
   }
   if ($('cfgBridgeToken') && b.bridge_token) {
     $('cfgBridgeToken').value = b.bridge_token;
@@ -563,7 +563,11 @@ function renderConnectionBadge(status) {
   const proto = String(status?.protocol || '').toLowerCase();
   dot.className = 'status-dot';
   badge.className = 'device-tab-badge';
-  if (status?.source === 'rdk_bridge') {
+  if (status?.source === 'rdk_offline' || status?.connection === 'offline' || proto === 'offline') {
+    dot.classList.add('offline');
+    badge.classList.add('error');
+    badge.textContent = '已离线';
+  } else if (status?.source === 'rdk_bridge') {
     dot.classList.add('online');
     badge.classList.add('online');
     const tag = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : (proto === 'mqtt' ? 'MQTT 在线' : (proto === 'wss' ? 'WSS 在线' : 'RDK 实机在线'));
@@ -612,11 +616,21 @@ function renderConnectionBadge(status) {
 
 function renderStatus(st) {
   if (!st) return;
+  const prevSource = appState.status?.source;
+  const prevConn = appState.status?.connection;
   appState.status = st;
   const m = st.motion;
   const s = st.settings;
   const j = st.job;
   const reg = st.calibration?.region || {};
+
+  // 一旦在线/离线状态发生跳变，立即同步刷新顶部机台下拉列表，无需等待 5 秒轮询间隔
+  if (prevSource && (prevSource !== st.source || prevConn !== st.connection)) {
+    refreshDevices();
+    if ((st.source === 'rdk_offline' || st.connection === 'offline') && appState.streamOn) {
+      reloadCameraStream();
+    }
+  }
 
   if (!appState.devices.length) {
     const sel = $('selDeviceId');
@@ -919,6 +933,12 @@ function reloadCameraStream() {
     ph.classList.remove('hidden');
     $('cameraStatusText').textContent = appState.streamOn ? '仿真模式下无实机视频流' : '摄像头实况流已暂停';
     $('cameraStatusLine').textContent = appState.streamOn ? '当前处于仿真模式，配置 RDK 地址后可接入真实视频流' : '摄像头流未启动 · 点击「开启实况流」观看实时画面';
+    return;
+  }
+  if (appState.status?.source === 'rdk_offline' || appState.status?.connection === 'offline') {
+    ph.classList.remove('hidden');
+    $('cameraStatusText').textContent = '当前真实机台已离线';
+    $('cameraStatusLine').textContent = '设备已离线，待设备重新上线后可恢复实况流';
     return;
   }
 

@@ -194,6 +194,83 @@ class TestH264CameraRelayAndMjpegMultiViewer(unittest.IsolatedAsyncioTestCase):
                 r1.close()
                 r2.close()
 
+    async def test_real_device_offline_never_falls_back_to_sim_and_pushes_immediately(self) -> None:
+        """回归验证：真机离线后返回 rdk_offline 而非 cloud_sim，控制接口 503 拒绝对仿真执行，且 WS 立即推送离线。"""
+        tok = self.srv._get_bridge_token()
+        did = "mt-real-offline-test"
+
+        async with self.user.ws_connect(f"/api/v1/ws?device_id={did}") as status_ws:
+            # 首次未上线时显式请求真实设备即应返回离线态而非 cloud_sim
+            init_pkt = await asyncio.wait_for(status_ws.receive_json(), timeout=2.0)
+            self.assertEqual(init_pkt["data"]["source"], "rdk_offline")
+            self.assertEqual(init_pkt["data"]["protocol"], "offline")
+
+            # 真机经 WSS 上线
+            async with self.anon.ws_connect(f"/api/v1/bridge/ws?device_id={did}&token={tok}") as bridge_ws:
+                await bridge_ws.send_json({"type": "hello", "device_id": did})
+                await bridge_ws.send_json({
+                    "type": "status",
+                    "data": {"device": {"connection": "ready", "telemetry": {"X": "12.0", "Y": "8.0", "TEMP": "23.5", "STATE": "IDLE"}}},
+                })
+                await asyncio.sleep(0.1)
+                st_on = await (await self.user.get(f"/api/v1/device/status?device_id={did}")).json()
+                self.assertEqual(st_on["source"], "rdk_bridge")
+
+            # 离开 with 后真机断开：1.5s 内状态 WS 应立即主动推来 rdk_offline
+            got_off = None
+            deadline = asyncio.get_running_loop().time() + 1.5
+            while asyncio.get_running_loop().time() < deadline:
+                rem = max(0.05, deadline - asyncio.get_running_loop().time())
+                pkt = await asyncio.wait_for(status_ws.receive_json(), timeout=rem)
+                if pkt.get("type") == "status" and pkt.get("data", {}).get("source") == "rdk_offline":
+                    got_off = pkt["data"]
+                    break
+            self.assertIsNotNone(got_off, "真机断开后状态 WS 未立即推送 rdk_offline")
+            self.assertEqual(got_off["protocol"], "offline")
+            self.assertEqual(got_off["device"]["connection"], "offline")
+            self.assertEqual(got_off["device"]["telemetry"]["STATE"], "OFFLINE")
+            self.assertFalse(got_off["orderable"])
+
+        # 不带 device_id 查默认状态也绝不能切到 cloud_sim
+        st_default = await (await self.user.get("/api/v1/device/status")).json()
+        self.assertEqual(st_default["source"], "rdk_offline")
+        self.assertEqual(st_default["device_id"], did)
+
+        # 离线真机的管理员控制/指令/任务下发均应返回 503，绝不落入 vdev 仿真
+        r_jog = await self.admin.post("/api/v1/control/jog", json={"action": "home_all", "device_id": did})
+        self.assertEqual(r_jog.status, 503)
+        r_cmd = await self.admin.post("/api/v1/command", json={"command": "STOP", "device_id": did})
+        self.assertEqual(r_cmd.status, 503)
+        r_job = await self.admin.post("/api/v1/jobs", json={"name": "offline.mtjob", "device_id": did})
+        self.assertEqual(r_job.status, 503)
+
+    async def test_mqtt_stale_heartbeat_marks_offline_even_when_broker_connected(self) -> None:
+        """回归验证：MQTT Broker 连接正常时，设备遥测超时仍必须严格判离线并同步写库（修复 or self._connected 漏洞）。"""
+        import time
+        from mqtt_hub import MqttIoTHub
+
+        hub = MqttIoTHub(self.srv.db, stale_timeout_s=3.0)
+        hub._connected = True  # 模拟云端与 localhost Mosquitto 始终保持连接
+        did = "mt-stale-test"
+        hub.devices[did] = {
+            "online": True,
+            "last_seen_mono": time.monotonic(),
+            "last_seen_wall": time.time(),
+            "status": {"device": {"connection": "ready", "telemetry": {"STATE": "IDLE"}}},
+            "meta": {},
+        }
+        self.srv.db.upsert_device(did, name=did, protocol="mqtt", online=True)
+        self.assertTrue(hub.is_device_online(did))
+        self.assertIsNotNone(hub.get_device_status(did))
+
+        # 模拟设备断电 4 秒未发遥测（早于 45s Broker LWT）
+        hub.devices[did]["last_seen_mono"] = time.monotonic() - 4.0
+        self.assertFalse(hub.is_device_online(did))
+        self.assertIsNone(hub.get_device_status(did))
+        expired = hub.reap_stale_devices()
+        self.assertEqual(expired, [did])
+        self.assertFalse(bool(self.srv.db.get_device(did)["online"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -648,7 +648,9 @@ export class DeviceAPI {
       if (err && typeof err.status === 'number') {
         throw err;
       }
-      if (this.runtime.transportMode === 'auto') {
+      // 仅在纯本地 file:// 静态预览时允许自动降级前端本地仿真；已部署的云端/RDK 网页遇网络异常一律展示离线态，绝不偷切仿真
+      const isLocalFilePreview = (typeof window !== 'undefined' && window.location?.protocol === 'file:' && !this.runtime.apiBaseUrl);
+      if (this.runtime.transportMode === 'auto' && isLocalFilePreview) {
         this.activeSource = 'mock';
         return mockCall();
       }

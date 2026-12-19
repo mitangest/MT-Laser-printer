@@ -2,10 +2,10 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261219n';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219n';
-import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219n';
-import { bindImageConvertModal } from './image_convert.js?v=20261219n';
+import { DeviceAPI } from './api.js?v=20261219o';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219o';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219o';
+import { bindImageConvertModal } from './image_convert.js?v=20261219o';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -418,7 +418,11 @@ function renderConnectionBadge(status) {
   const proto = String(status?.protocol || '').toLowerCase();
   dot.className = 'status-dot';
   badge.className = 'device-tab-badge';
-  if (status?.source === 'rdk_bridge') {
+  if (status?.source === 'rdk_offline' || status?.connection === 'offline' || proto === 'offline') {
+    dot.classList.add('offline');
+    badge.classList.add('error');
+    badge.textContent = '机台已离线';
+  } else if (status?.source === 'rdk_bridge') {
     dot.classList.add('online');
     badge.classList.add('online');
     const tag = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : (proto === 'mqtt' ? 'MQTT 在线' : (proto === 'wss' ? 'WSS 在线' : 'RDK 实机在线'));
@@ -459,11 +463,21 @@ function renderConnectionBadge(status) {
 
 function renderStatus(st) {
   if (!st) return;
+  const prevSource = userState.status?.source;
+  const prevConn = userState.status?.connection;
   userState.status = st;
   const m = st.motion;
   const s = st.settings;
   const j = st.job;
   const reg = st.calibration?.region || {};
+
+  // 一旦在线/离线状态发生跳变，立即同步刷新机台下拉列表与下单状态
+  if (prevSource && (prevSource !== st.source || prevConn !== st.connection)) {
+    refreshDevices();
+    if ((st.source === 'rdk_offline' || st.connection === 'offline') && userState.streamOn) {
+      reloadCameraStream();
+    }
+  }
 
   if (!userState.devices.length) {
     const sel = $('selDeviceId');
@@ -617,6 +631,13 @@ function reloadCameraStream() {
     $('cameraStatusText').textContent = '摄像头实况流已暂停';
     $('cameraSubText').textContent = '点击左上「开启实况流」实时查看加工台面画面（普通用户仅支持只读观看）';
     line.textContent = '摄像头流未启动 · 只读实时监控通道';
+    return;
+  }
+  if (userState.status?.source === 'rdk_offline' || userState.status?.connection === 'offline') {
+    ph.classList.remove('hidden');
+    $('cameraStatusText').textContent = '当前真实机台已离线';
+    $('cameraSubText').textContent = '设备已断开连接，上线后可重新开启实况监控';
+    line.textContent = '设备已离线，视频流暂不可用';
     return;
   }
 

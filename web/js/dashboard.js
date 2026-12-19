@@ -5,7 +5,7 @@
  * 2. 左侧三组原生矢量图表：SHT4x 温湿度双轴曲线、CoreXY+Z 三轴电流波形、激光功率+近7日订单柱图；
  * 3. 右侧实时协同：MQTT 标准物模型报文监视流、边缘告警抓拍时间线、设备影子对比与规则在线下发。
  */
-import { DeviceAPI } from './api.js?v=20261219k';
+import { DeviceAPI } from './api.js?v=20261219o';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -441,7 +441,11 @@ function renderOverviewUI(ov) {
   const pBadge = $('dashProtoBadge');
   dot.className = 'status-dot';
   pBadge.className = 'device-tab-badge';
-  if (st.source === 'rdk_bridge') {
+  if (st.source === 'rdk_offline' || st.fleet_status === 'offline' || proto === 'offline') {
+    dot.classList.add('offline');
+    pBadge.classList.add('error');
+    pBadge.textContent = '已离线';
+  } else if (st.source === 'rdk_bridge') {
     dot.classList.add('online');
     pBadge.classList.add('online');
     pBadge.textContent = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : (proto === 'mqtt' ? 'MQTT 在线' : 'WSS 在线');

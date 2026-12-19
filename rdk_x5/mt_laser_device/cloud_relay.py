@@ -957,7 +957,8 @@ class CloudRelayAdapter(TransportAdapter):
         assert self._status_wake is not None
         while not self._stopping and not ws.closed:
             self._status_wake.clear()
-            timeout = 8.0 if self.video_only else self.status_interval_s
+            # video_only 模式下每 3s 发轻量 JSON ping，确保云端可在 10s 内快速感知真机断电/断网
+            timeout = 3.0 if self.video_only else self.status_interval_s
             try:
                 await asyncio.wait_for(self._status_wake.wait(), timeout=timeout)
             except asyncio.TimeoutError:

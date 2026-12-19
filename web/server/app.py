@@ -471,6 +471,8 @@ class CloudWebServer:
                 password=m_pass,
                 on_event=self._on_mqtt_event_threadsafe,
                 on_property=self._on_mqtt_property_threadsafe,
+                on_offline=self._on_mqtt_offline_threadsafe,
+                stale_timeout_s=8.0,
             )
             if use_mqtt
             else None
@@ -488,13 +490,15 @@ class CloudWebServer:
 
     def _get_wss_session(self, device_id: str | None = None) -> dict[str, Any] | None:
         now = time.monotonic()
+        # RDK 每 3s 发送保活帧，10s 无任何上下行即判为离线（既容忍 Cloudflare 抖动又秒级感知掉线）
+        wss_stale_s = 10.0
         if device_id:
             sess = self._bridge_sessions.get(device_id)
-            if sess and sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < 35.0:
+            if sess and sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < wss_stale_s:
                 return sess
             return None
         for sess in self._bridge_sessions.values():
-            if sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < 35.0:
+            if sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < wss_stale_s:
                 return sess
         return None
 
@@ -524,7 +528,112 @@ class CloudWebServer:
         sess = self._get_wss_session(None)
         if sess is not None:
             return str(sess.get("device_id") or "")
+        # 若所有真机当前离线，仍返回最近活跃的已注册真机 ID，绝不隐式滑落到云端仿真
+        for row in self.db.list_devices():
+            r_did = str(row.get("device_id") or "").strip()
+            if r_did and not self.demo_fleet.is_demo_device(r_did):
+                return r_did
         return ""
+
+    def _is_known_real_device(self, device_id: str | None) -> bool:
+        did = str(device_id or "").strip()
+        if not did or self.demo_fleet.is_demo_device(did):
+            return False
+        if did in self._bridge_sessions:
+            return True
+        if self.mqtt_hub is not None and did in self.mqtt_hub.devices:
+            return True
+        return self.db.get_device(did) is not None
+
+    def _build_offline_real_status(self, device_id: str) -> dict[str, Any]:
+        """构建真实机台离线时的标准状态快照（明确展示离线态，绝不回退云端仿真）。"""
+        did = str(device_id or "mt-laser-device").strip()
+        row = self.db.get_device(did) or {}
+        fw = str(row.get("fw_version") or "")
+        lan_ip = str(row.get("lan_ip") or "")
+        if self.mqtt_hub is not None and did in self.mqtt_hub.devices:
+            meta = self.mqtt_hub.devices[did].get("meta") or {}
+            fw = fw or str(meta.get("fw_version") or "")
+            lan_ip = lan_ip or str(meta.get("lan_ip") or "")
+        return {
+            "ok": True,
+            "source": "rdk_offline",
+            "simulated": False,
+            "protocol": "offline",
+            "device_id": did,
+            "device_name": str(row.get("name") or did),
+            "location": str(row.get("location") or "主实机工位（RDK X5 + STM32）"),
+            "fleet_status": "offline",
+            "fleet_label": "离线",
+            "orderable": False,
+            "order_block_reason": f"机台 {did} 当前已【离线】，暂无法接单或控制",
+            "fault_summary": "真实设备已断开连接，请检查 RDK 电源或网络",
+            "health_score": 0,
+            "device": {
+                "connection": "offline",
+                "device_id": did,
+                "inhibited": True,
+                "info": {
+                    "VER": fw,
+                    "DEV": did,
+                },
+                "telemetry": {
+                    "X": "0.00",
+                    "Y": "0.00",
+                    "ZM": "0.00",
+                    "SPD": "0.0",
+                    "TEMP": "NA",
+                    "RH": "NA",
+                    "M1C": "NA",
+                    "M2C": "NA",
+                    "ZC": "NA",
+                    "LASER": "0",
+                    "FAN": "0",
+                    "AIM": "0",
+                    "STATE": "OFFLINE",
+                    "ST": "OFFLINE",
+                    "ORG": "0",
+                    "XH": "0",
+                    "YH": "0",
+                    "ZH": "0",
+                },
+            },
+            "rules_state": {
+                "enabled": False,
+                "temp_c": None,
+                "rh_pct": None,
+                "temp_warn_active": False,
+                "temp_estop_active": False,
+                "humidity_warn": False,
+                "motor_warn_axes": [],
+                "health_score": 0,
+            },
+            "vision_state": {
+                "enabled": False,
+                "fire_alert_active": False,
+                "smoke_alert_active": False,
+            },
+            "calibration": {
+                "height": {"mode": "manual_thickness", "z_bed_mm": -56.0, "focal_offset_mm": 0.0, "z_focus_mm": None},
+                "region": {"enabled": False, "polygon": None},
+            },
+            "camera": {"status": "offline", "message": "设备已离线"},
+            "lan": {"ip": lan_ip},
+            "queue": {
+                "active": None,
+                "streamer": {
+                    "status": "idle",
+                    "job_name": "",
+                    "progress_pct": 0.0,
+                    "completed_segments": 0,
+                    "total_segments": 0,
+                    "elapsed_s": 0.0,
+                    "eta_s": 0.0,
+                },
+                "queued": [],
+                "history": [],
+            },
+        }
 
     def _get_live_region_polygon(self, device_id: str | None = None) -> list[list[float]] | None:
         did = self._resolve_device_id(explicit=device_id)
@@ -741,7 +850,13 @@ class CloudWebServer:
     def _sanitize_status_for_user(self, st: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
         out = json.loads(json.dumps(st))
         up = self._get_upstream_cfg()
-        bridge_on = self._bridge_is_online()
+        st_did = str(out.get("device_id") or "").strip()
+        if out.get("source") == "rdk_offline":
+            bridge_on = False
+        elif out.get("source") == "demo_fleet":
+            bridge_on = False
+        else:
+            bridge_on = self._bridge_is_online(st_did or None)
         out["pending_orders"] = self.db.count_pending_orders() if user["role"] == "admin" else 0
         out["unacked_events"] = self.db.count_unacked_events()
         out["role"] = user["role"]
@@ -854,6 +969,14 @@ class CloudWebServer:
             self.record_telemetry_sample(device_id, data)
         except Exception:
             pass
+
+    def _on_mqtt_offline_threadsafe(self, _device_id: str, _reason: str) -> None:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(lambda: self._spawn_bg(self._broadcast_status_once()))
+            except RuntimeError:
+                pass
 
     async def _capture_snapshot_bytes(self, device_id: str | None) -> bytes | None:
         did = self._resolve_device_id(explicit=device_id)
@@ -1126,6 +1249,9 @@ class CloudWebServer:
                 up["source"] = "rdk_upstream"
                 up["protocol"] = "http"
                 return up
+        # 真机（已注册或显式请求的非演示机台）离线时直接返回离线态，绝不切换为云端仿真
+        if did and not self.demo_fleet.is_demo_device(did) and (self._is_known_real_device(did) or bool(device_id)):
+            return self._build_offline_real_status(did)
         sim = self.vdev.snapshot()
         sim["protocol"] = "sim"
         if device_id:
@@ -2312,6 +2438,7 @@ class CloudWebServer:
                     if not fut.done():
                         fut.set_result({"ok": False, "error": "RDK 桥接连接已断开", "_status": 503})
             self.db.append_log("WARN", "rdk-bridge", f"RDK 实机 WSS 视频桥接已断开 ({did})")
+            self._spawn_bg(self._broadcast_status_once())
         return ws
 
     # ==================== 打印订单与管理员审核 ====================
@@ -2492,6 +2619,11 @@ class CloudWebServer:
                 "scan_axis": (full_meta.get("raster_cfg") or {}).get("scan_axis", ""),
             }
         else:
+            if target_did and self._is_known_real_device(target_did):
+                return web.json_response(
+                    {"ok": False, "error": f"真实机台 {target_did} 当前已离线，无法派发打印任务"},
+                    status=503,
+                )
             up_res = await self._upstream_json(
                 "POST",
                 "/api/v1/jobs",
@@ -2678,6 +2810,8 @@ class CloudWebServer:
             if not rpc_res.get("ok"):
                 return web.json_response({"ok": False, "error": rpc_res.get("error", "RDK 执行失败")}, status=int(rpc_res.get("_status", 400)))
             return web.json_response(rpc_res.get("data") or {"ok": True})
+        if did and self._is_known_real_device(did):
+            return web.json_response({"ok": False, "error": f"真实机台 {did} 当前已离线，无法执行远程控制"}, status=503)
         up = await self._upstream_json(up_method, up_path, payload)
         res = up if up is not None else fallback_fn()
         return web.json_response(res)
@@ -2720,6 +2854,8 @@ class CloudWebServer:
         up = await self._upstream_json("GET", "/api/v1/calibration/region")
         if up is not None:
             return web.json_response(up)
+        if did and self._is_known_real_device(did):
+            return web.json_response({"ok": True, "region": {"enabled": False, "polygon": None}, "offline": True})
         return web.json_response(
             {"ok": True, "region": {"enabled": bool(self.vdev.region_polygon), "polygon": self.vdev.region_polygon}}
         )
@@ -2800,6 +2936,8 @@ class CloudWebServer:
                     "scan_axis": (full_meta.get("raster_cfg") or {}).get("scan_axis", ""),
                 }
             else:
+                if did and self._is_known_real_device(did):
+                    return web.json_response({"ok": False, "error": f"真实机台 {did} 当前已离线，无法提交打印任务"}, status=503)
                 summary = body.get("summary") or {}
                 res = self.vdev.enqueue_job(
                     name=str(body.get("name") or "admin_job.mtjob"),
@@ -2826,6 +2964,8 @@ class CloudWebServer:
                     return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "RDK 接收 .mtjob 失败"}, status=int((rpc_res or {}).get("_status", 422)))
                 res = rpc_res.get("data") or {"ok": True}
             else:
+                if did and self._is_known_real_device(did):
+                    return web.json_response({"ok": False, "error": f"真实机台 {did} 当前已离线，无法上传 .mtjob 任务"}, status=503)
                 fname = f"upload_{int(time.time())}.mtjob"
                 (self.uploads_dir / fname).write_bytes(raw)
                 res = self.vdev.enqueue_job(name=fname, raster_rows=120, vector_segs=48, auto_start=auto_start)
@@ -2859,6 +2999,8 @@ class CloudWebServer:
             if not rpc_res or not rpc_res.get("ok"):
                 return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "指令发送失败"}, status=int((rpc_res or {}).get("_status", 400)))
             return web.json_response(rpc_res.get("data") or {"ok": True, "command": cmd})
+        if did and self._is_known_real_device(did):
+            return web.json_response({"ok": False, "error": f"真实机台 {did} 当前已离线，无法透传指令"}, status=503)
         if cmd == "ESTOP":
             res = self.vdev.jog("estop", {})
         elif cmd == "STOP":
@@ -3049,25 +3191,49 @@ class CloudWebServer:
         if self._http_client is not None:
             await self._http_client.close()
 
+    def _reap_stale_connections(self) -> bool:
+        """定期巡检并标记超时失联的 MQTT 与 WSS 设备离线，避免长时间虚假显示在线。"""
+        changed = False
+        if self.mqtt_hub is not None:
+            if self.mqtt_hub.reap_stale_devices():
+                changed = True
+        now = time.monotonic()
+        for did, sess in list(self._bridge_sessions.items()):
+            ws = sess.get("ws")
+            if ws is None or ws.closed or (now - float(sess.get("last_seen", 0.0))) >= 10.0:
+                if not sess.get("_stale_marked"):
+                    sess["_stale_marked"] = True
+                    changed = True
+                    if not self._mqtt_is_online(did):
+                        self.db.mark_device_offline(did)
+                        self.db.append_log("WARN", "rdk-bridge", f"RDK 实机 WSS 心跳超时（10s 无响应），已判定离线 ({did})")
+            else:
+                sess["_stale_marked"] = False
+        return changed
+
+    async def _broadcast_status_once(self) -> None:
+        if not self._ws_clients:
+            return
+        try:
+            cache: dict[str, dict[str, Any]] = {}
+            for ws, (user, req_did) in list(self._ws_clients.items()):
+                if ws.closed:
+                    self._ws_clients.pop(ws, None)
+                    continue
+                if req_did not in cache:
+                    cache[req_did] = await self._fetch_live_status(req_did or None)
+                try:
+                    await ws.send_json({"type": "status", "data": self._sanitize_status_for_user(cache[req_did], user)})
+                except Exception:
+                    self._ws_clients.pop(ws, None)
+        except Exception:
+            pass
+
     async def _ws_broadcast_loop(self) -> None:
         while True:
             await asyncio.sleep(0.5 if self._bridge_is_online() else 1.0)
-            if not self._ws_clients:
-                continue
-            try:
-                cache: dict[str, dict[str, Any]] = {}
-                for ws, (user, req_did) in list(self._ws_clients.items()):
-                    if ws.closed:
-                        self._ws_clients.pop(ws, None)
-                        continue
-                    if req_did not in cache:
-                        cache[req_did] = await self._fetch_live_status(req_did or None)
-                    try:
-                        await ws.send_json({"type": "status", "data": self._sanitize_status_for_user(cache[req_did], user)})
-                    except Exception:
-                        self._ws_clients.pop(ws, None)
-            except Exception:
-                pass
+            self._reap_stale_connections()
+            await self._broadcast_status_once()
 
     def build_app(self) -> web.Application:
         app = web.Application(client_max_size=MAX_UPLOAD_BYTES)
