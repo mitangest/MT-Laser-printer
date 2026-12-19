@@ -169,6 +169,7 @@ class DeviceHubService:
         self._lan_port = DEFAULT_LAN_PORT
         self.cloud_relay = None
         self.mqtt_relay = None
+        self.edge_rules = None
 
     def set_lan_port(self, port: int) -> None:
         self._lan_port = int(port)
@@ -179,6 +180,9 @@ class DeviceHubService:
     def set_mqtt_relay(self, relay) -> None:
         self.mqtt_relay = relay
 
+    def set_edge_rules(self, engine) -> None:
+        self.edge_rules = engine
+
     def status_payload(self) -> dict:
         dev = self.controller.snapshot() if self.controller is not None else {}
         # 日志仅保留最近 40 条以控制 WS 10 Hz 负载
@@ -188,6 +192,9 @@ class DeviceHubService:
         tl = self.timelapse.snapshot() if self.timelapse is not None else {"active": False, "paused": False}
         cal = self.calibration.snapshot() if self.calibration is not None else {}
         jq = self.job_queue.snapshot() if self.job_queue is not None else {}
+        rules_state = self.edge_rules.snapshot() if self.edge_rules is not None else {}
+        rules_cfg = self.edge_rules.get_config() if self.edge_rules is not None else {}
+        health_score = int(rules_state.get("health_score", 100)) if rules_state else (100 if dev.get("connection") == "ready" else 60)
         return {
             "device": dev,
             "calibration": cal,
@@ -203,6 +210,9 @@ class DeviceHubService:
             },
             "cloud": self.cloud_relay.snapshot() if self.cloud_relay is not None else {"enabled": False, "connected": False},
             "mqtt": self.mqtt_relay.snapshot() if self.mqtt_relay is not None else {"enabled": False, "connected": False},
+            "rules_state": rules_state,
+            "rules_config": rules_cfg,
+            "health_score": health_score,
         }
 
     def _require_remote_allowed(self, allow_when_locked: bool = False) -> None:

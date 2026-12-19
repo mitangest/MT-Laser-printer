@@ -154,6 +154,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
     BspSht4xReading_t sht;
     BspSht4x_GetReading(&sht);
     char stemp[16];
+    char srh[16];
     if (sht.valid != 0U)
     {
         if (sht.temp_deci_c < 0)
@@ -166,10 +167,22 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
             (void)snprintf(stemp, sizeof(stemp), "%ld.%ld",
                            (long)(sht.temp_deci_c / 10), (long)(sht.temp_deci_c % 10));
         }
+
+        int32_t rh10 = (int32_t)sht.rh_deci_pct;
+        if (rh10 < 0)
+        {
+            rh10 = 0;
+        }
+        else if (rh10 > 1000)
+        {
+            rh10 = 1000;
+        }
+        (void)snprintf(srh, sizeof(srh), "%ld.%ld", (long)(rh10 / 10), (long)(rh10 % 10));
     }
     else
     {
         (void)snprintf(stemp, sizeof(stemp), "NA");
+        (void)snprintf(srh, sizeof(srh), "NA");
     }
 
     const char *pr_str = PrintControl_StateName((PrintState_t)snap->print_state);
@@ -198,7 +211,7 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
 
     int blen = snprintf(
         s_body_buf, sizeof(s_body_buf),
-        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZM=%s,ZS=%s,ZH=%u,ZC=%s,ZP=%s,M1C=%s,M2C=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s,%s",
+        "TEL,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,XL=%u,YL=%u,STATE=%s,ZT=%s,ZM=%s,ZS=%s,ZH=%u,ZC=%s,ZP=%s,M1C=%s,M2C=%s,LASER=%u,FAN=%u,RGB=%s-%02X%02X%02X-%u-%s,TEMP=%s,%s,RH=%s",
         sx, sy, svx, svy, sspd,
         (unsigned)out_rpm,
         (unsigned)snap->locked,
@@ -225,7 +238,8 @@ static uint8_t SendTelemetrySnapshot(const MotionSnapshot_t *snap, uint32_t now)
         (unsigned)rgb.brightness,
         AppRgb_OverrideName(rgb.override_state),
         stemp,
-        sprint
+        sprint,
+        srh
     );
 
     uint8_t sent = 0U;

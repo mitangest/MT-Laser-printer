@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 用户下单与实时监控工作台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219b" />
+  <link rel="stylesheet" href="css/style.css?v=20261219c" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（普通用户只读 + 排版下单） ======================== -->
@@ -279,12 +279,12 @@
 
           <div class="subcard">
             <div class="subcard-head">
-              <span class="subcard-title">舱内温度</span>
+              <span class="subcard-title">舱内温湿度</span>
               <span class="subcard-mono" id="valCardZ">Z -53.0mm</span>
             </div>
             <div class="subcard-foot">
               <span class="metric-value" id="valLaserTemp">23.4 °C</span>
-              <span class="subcard-muted">SHT4x</span>
+              <span class="subcard-muted" id="valHealthBadge">SHT4x · 健康 100</span>
             </div>
           </div>
 
@@ -363,6 +363,7 @@
                 </div>
                 <div class="hint-green" id="lblZFocusPreview">推算焦面：空台面 -56.0 + 板厚 3.0 = Z -53.00 mm</div>
                 <div class="hint-muted" id="lblMatRef"></div>
+                <div class="humidity-warn-banner hidden" id="humidityWarnBanner"></div>
               </div>
 
               <div class="group-card">
@@ -675,7 +676,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219b"></script>
-  <script type="module" src="js/user_app.js?v=20261219b"></script>
+  <script src="js/config.js?v=20261219c"></script>
+  <script type="module" src="js/user_app.js?v=20261219c"></script>
 </body>
 </html>

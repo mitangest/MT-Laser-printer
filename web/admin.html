@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219b" />
+  <link rel="stylesheet" href="css/style.css?v=20261219c" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -305,12 +305,12 @@
 
           <div class="subcard">
             <div class="subcard-head">
-              <span class="subcard-title">舱内温度</span>
+              <span class="subcard-title">舱内温湿度</span>
               <span class="subcard-mono" id="valCardZ">Z -53.0mm</span>
             </div>
             <div class="subcard-foot">
               <span class="metric-value" id="valLaserTemp">23.4 °C</span>
-              <span class="subcard-muted">SHT4x</span>
+              <span class="subcard-muted" id="valHealthBadge">SHT4x · 健康 100</span>
             </div>
           </div>
 
@@ -371,7 +371,10 @@
           </button>
           <button class="tab-btn" data-tab="xyz">XYZ 与围栏</button>
           <button class="tab-btn" data-tab="queue">队列与历史</button>
-          <button class="tab-btn" data-tab="diag">硬件诊断</button>
+          <button class="tab-btn" data-tab="diag">
+            硬件与告警
+            <span class="tab-badge zero" id="badgeUnackedEvents">0</span>
+          </button>
         </nav>
 
         <div class="tab-body">
@@ -395,6 +398,7 @@
                 </div>
                 <div class="hint-green" id="lblZFocusPreview">推算焦面：空台面 -56.0 + 板厚 3.0 = Z -53.00 mm（打印前自动就位）</div>
                 <div class="hint-muted" id="lblMatRef"></div>
+                <div class="humidity-warn-banner hidden" id="humidityWarnBanner"></div>
               </div>
 
               <div class="group-card">
@@ -754,6 +758,16 @@
 
               <div class="diag-motors-grid" id="diagMotorsGrid"></div>
 
+              <div class="group-card">
+                <div class="log-box-head">
+                  <span>边缘安全告警与物模型事件（自动抓拍存证）</span>
+                  <button class="btn-ghost-sm" id="btnRefreshEvents">刷新告警</button>
+                </div>
+                <div class="iot-events-list" id="iotEventsList">
+                  <div class="tree-empty">暂无设备告警或安全事件</div>
+                </div>
+              </div>
+
               <div class="log-box-section">
                 <div class="log-box-head">
                   <span>系统审计与操作日志</span>
@@ -812,7 +826,40 @@
           </label>
         </div>
 
-        <div class="upstream-divider">二、可选：云端反向拉取上游 RDK 地址（仅在 RDK 有公网直连地址时使用）</div>
+        <div class="upstream-divider">二、外部 Webhook 告警与审核通知（企业微信 / 钉钉 / 飞书 / 通用 JSON）</div>
+        <div class="form-grid">
+          <label class="form-field">
+            <span>通知渠道</span>
+            <select id="cfgWebhookProvider">
+              <option value="wecom">企业微信群机器人</option>
+              <option value="dingtalk">钉钉自定义机器人</option>
+              <option value="feishu">飞书自定义机器人</option>
+              <option value="generic">通用 JSON Webhook</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>同类告警冷却 (秒)</span>
+            <input type="number" id="cfgWebhookCooldown" min="5" max="3600" step="5" value="60" />
+          </label>
+          <label class="form-field full">
+            <span>Webhook 地址（服务端脱敏保存，留空保持原地址不覆盖）</span>
+            <input type="password" id="cfgWebhookUrl" placeholder="输入新的 https://... Webhook 地址" />
+          </label>
+          <div class="form-field full">
+            <div class="row-flex" style="justify-content: space-between; flex-wrap: wrap;">
+              <label class="mini-check"><input type="checkbox" id="cfgWebhookEnabled" /><span>启用外部 Webhook 推送</span></label>
+              <label class="mini-check"><input type="checkbox" id="cfgWebhookAlarm" checked /><span>安全告警（急停/过温/电流）</span></label>
+              <label class="mini-check"><input type="checkbox" id="cfgWebhookOrder" checked /><span>订单提交与审核通知</span></label>
+            </div>
+            <div class="hint-muted" id="cfgWebhookMaskedHint">当前尚未配置 Webhook 地址</div>
+          </div>
+        </div>
+        <div class="row-flex" style="justify-content: flex-end; gap: 8px;">
+          <button class="btn-ghost-sm" id="btnTestWebhook" type="button">发送测试通知</button>
+          <button class="btn-primary-sm" id="btnSaveWebhookCfg" type="button">保存 Webhook 配置</button>
+        </div>
+
+        <div class="upstream-divider">三、可选：云端反向拉取上游 RDK 地址（仅在 RDK 有公网直连地址时使用）</div>
         <div class="form-grid">
           <label class="form-field full">
             <span>上游 RDK X5 服务地址（如通过隧道/公网映射的 http://x.x.x.x:8090，留空则使用云端仿真状态机）</span>
@@ -831,7 +878,7 @@
           <button class="btn-primary-sm" id="btnSaveUpstreamCfg" type="button">保存云端桥接配置</button>
         </div>
 
-        <div class="upstream-divider">三、浏览器本地高级通信参数（一般保持同源默认即可）</div>
+        <div class="upstream-divider">四、浏览器本地高级通信参数（一般保持同源默认即可）</div>
         <div class="form-grid">
           <label class="form-field">
             <span>数据通信模式</span>
@@ -1034,7 +1081,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219b"></script>
-  <script type="module" src="js/app.js?v=20261219b"></script>
+  <script src="js/config.js?v=20261219c"></script>
+  <script type="module" src="js/app.js?v=20261219c"></script>
 </body>
 </html>

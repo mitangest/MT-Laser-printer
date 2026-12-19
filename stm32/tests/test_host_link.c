@@ -5,12 +5,14 @@
 #include <string.h>
 #include "crc_util.h"
 #include "bsp_buzzer.h"
+#include "bsp_sht4x.h"
 #include "bsp_ws2812.h"
 #include "app_buzzer.h"
 #include "app_rgb.h"
 #include "print_control.h"
 #include "raster_engine.h"
 #include "../App/comm/host_link.c"
+#include "../App/comm/telemetry.c"
 
 static unsigned bz_boot_beeps, bz_off_calls;
 static uint16_t bz_last_freq;
@@ -33,10 +35,12 @@ HAL_StatusTypeDef BspWs2812_Show(void) { return HAL_OK; }
 static uint32_t tick;
 static unsigned moves, stops;
 static MotionCmd_t last_motion;
-static uint8_t connect_event, disconnect_event, overflow_event, telemetry_enabled;
+static uint8_t connect_event, disconnect_event, overflow_event;
 static uint8_t  fan_state, reserved_io_ready = 1;
 static uint16_t laser_duty;
-static unsigned all_off_calls, urgent_telem_calls, nvm_save_calls;
+static unsigned all_off_calls, nvm_save_calls;
+static BspSht4xReading_t sim_sht;
+static MotionSnapshot_t  sim_snap;
 static unsigned print_abort_calls, aim_clear_calls, ota_reset_calls;
 static uint8_t  nvm_valid_flag, sim_over_temp, allow_ota_reset;
 static jmp_buf  ota_jmp;
@@ -98,6 +102,9 @@ uint8_t BspUsbCdc_SendAsync(const uint8_t *data, uint16_t len) {
 }
 uint8_t BspUsbCdc_FlushTx(uint32_t ms) { (void)ms; return 1; }
 void BspUsbCdc_DeInitForReset(uint32_t ms) { (void)ms; }
+uint8_t BspUsbCdc_IsTxReady(void) { return 1U; }
+void BspSht4x_GetReading(BspSht4xReading_t *out) { if (out) *out = sim_sht; }
+int32_t CoreXYKin_RoundToInt32(float val) { return (val >= 0.0f) ? (int32_t)(val + 0.5f) : (int32_t)(val - 0.5f); }
 HAL_StatusTypeDef Motion_DispatchCmd(const MotionCmd_t *cmd, uint32_t now) {
     (void)now;
     last_motion = *cmd;
@@ -154,7 +161,7 @@ void Motion_TouchAimActivity(uint32_t now) { (void)now; }
 void Motion_UpdateTemperature(int16_t t, uint8_t v, uint32_t now) { (void)t; (void)v; (void)now; }
 uint8_t Motion_IsOverTemp(void) { return sim_over_temp; }
 void Motion_MarkUserInteracted(void) {}
-void Motion_GetSnapshot(MotionSnapshot_t *out) { memset(out,0,sizeof(*out)); }
+void Motion_GetSnapshot(MotionSnapshot_t *out) { if (out) *out = sim_snap; }
 uint8_t Motion_IsAllEnabled(void) { return 0; }
 void Motion_GetZConfig(ZCurrentConfig_t *out_cfg) { if (out_cfg) *out_cfg = z_cfg; }
 HAL_StatusTypeDef Motion_SetZConfig(const ZCurrentConfig_t *cfg) {
@@ -247,9 +254,6 @@ uint8_t AppNvm_SaveThresholds(const ZCurrentConfig_t *z, const XYOvercurrentConf
     nvm_valid_flag = 1U;
     return 1U;
 }
-void Telemetry_SetEnabled(uint8_t value) { telemetry_enabled=value; }
-void Telemetry_RequestUrgent(void) { urgent_telem_calls++; }
-void Telemetry_ForceSendNow(void) {}
 
 static void feed(const char *data, size_t n) {
     assert(n <= sizeof(input)); memcpy(input,data,n); input_pos=0; input_len=n;
@@ -283,13 +287,13 @@ int main(void) {
     char garbage[400]; memset(garbage,'X',sizeof(garbage)); feed(garbage,sizeof(garbage));
     send_command(9,"STEP=1,2"); assert(moves==2); /* Entire suffix discarded. */
     send_command(9,"STEP=1,2"); assert(moves==3);
-    tick=1251; HostLink_ProcessRx(tick); assert(stops && !s_session_ready && !telemetry_enabled);
+    tick=1251; HostLink_ProcessRx(tick); assert(stops && !s_session_ready && !Telemetry_IsEnabled());
     send_command(9,"STEP=1,2"); assert(moves==3);
     send_command(10,"HELLO"); send_command(11,"STEP=1,2"); assert(moves==4);
     unsigned before=stops; disconnect_event=1; HostLink_ProcessRx(tick); assert(stops>before && !s_session_ready);
     connect_event=1; HostLink_ProcessRx(tick); send_command(1,"HELLO");
-    send_command(2,"TEL=ON"); assert(telemetry_enabled);
-    overflow_event=1; HostLink_ProcessRx(tick); assert(!s_session_ready && !telemetry_enabled);
+    send_command(2,"TEL=ON"); assert(Telemetry_IsEnabled());
+    overflow_event=1; HostLink_ProcessRx(tick); assert(!s_session_ready && !Telemetry_IsEnabled());
     feed("\n",1); send_command(3,"HELLO"); assert(s_session_ready);
     /* Sequence overflow, embedded NUL, and malformed CRC never dispatch. */
     n=HostProto_Encode(frame,sizeof(frame),"CMD,4294967296,STEP=1,2"); feed(frame,n); assert(moves==4);
@@ -620,6 +624,63 @@ int main(void) {
     assert(strstr(output,"ACK,86,JOB,ST=ABORT") && HostLink_IsJobSessionActive() == 0U && AppRgb_IsJobActive() == 0U);
     AppBuzzer_Tick(7025U); assert(AppBuzzer_IsSounding() == 0U);
 
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*/JOB/MDRV/SHZ/RLAG/RBL & OTA abort passed");
+    /* 阶段 M2：遥测帧 SHT4x 相对湿度 RH 字段格式、边界钳位、故障 NA 与极限帧长验证 */
+    Telemetry_Init();
+    memset(&sim_snap, 0, sizeof(sim_snap));
+    sim_snap.state_code = "IDLE";
+    /* 1. 传感器有效读数（24.6°C / 48.5%RH） */
+    sim_sht.valid = 1U;
+    sim_sht.temp_deci_c = 246;
+    sim_sht.rh_deci_pct = 485;
+    clear_output();
+    Telemetry_ForceSendNow();
+    assert(strstr(output, "TEL,") && strstr(output, ",TEMP=24.6,") && strstr(output, ",RH=48.5*") && strlen(output) < HOST_FRAME_CAPACITY);
+
+    /* 2. 边界值：0.0%、100.0% 及异常越界自动钳位到 [0.0, 100.0] */
+    sim_sht.temp_deci_c = -52;
+    sim_sht.rh_deci_pct = -15;
+    clear_output();
+    Telemetry_ForceSendNow();
+    assert(strstr(output, ",TEMP=-5.2,") && strstr(output, ",RH=0.0*") && strlen(output) < HOST_FRAME_CAPACITY);
+
+    sim_sht.rh_deci_pct = 1234;
+    clear_output();
+    Telemetry_ForceSendNow();
+    assert(strstr(output, ",RH=100.0*") && strlen(output) < HOST_FRAME_CAPACITY);
+
+    /* 3. 传感器故障/未连接：TEMP=NA, RH=NA */
+    sim_sht.valid = 0U;
+    clear_output();
+    Telemetry_ForceSendNow();
+    assert(strstr(output, ",TEMP=NA,") && strstr(output, ",RH=NA*") && strlen(output) < HOST_FRAME_CAPACITY);
+
+    /* 4. 极限打印运行态超长字段校验：保证整帧严格 < HOST_FRAME_CAPACITY (320 B) */
+    sim_sht.valid = 1U;
+    sim_sht.temp_deci_c = -400;
+    sim_sht.rh_deci_pct = 1000;
+    sim_snap.x_mm = 280.0f;
+    sim_snap.y_mm = 180.0f;
+    sim_snap.z_turns = -4.7f;
+    sim_snap.z_mm = -56.0f;
+    sim_snap.z_current_valid = 1U;
+    sim_snap.z_current_ma = 1000U;
+    sim_snap.z_probe_valid = 1U;
+    sim_snap.z_probe_mm = -56.0f;
+    sim_snap.m1_current_valid = 1U;
+    sim_snap.m1_current_ma = 1000U;
+    sim_snap.m2_current_valid = 1U;
+    sim_snap.m2_current_ma = 1000U;
+    sim_snap.state_code = "PRINT_RUN";
+    sim_snap.print_state = (uint8_t)PRINT_STATE_RUNNING;
+    sim_snap.print_job_id = 999999UL;
+    sim_snap.print_accepted = 999999UL;
+    sim_snap.print_completed = 999999UL;
+    sim_snap.print_queue_free = 64UL;
+    sim_snap.aim_active = 1U;
+    clear_output();
+    Telemetry_ForceSendNow();
+    assert(strstr(output, "PR=RUN,PJ=999999,PA=999999,PC=999999,PF=64,AIM=1,RH=100.0*") && strlen(output) < HOST_FRAME_CAPACITY);
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*/JOB/MDRV/SHZ/RLAG/RBL, telemetry RH & OTA abort passed");
     return 0;
 }

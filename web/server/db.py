@@ -136,6 +136,19 @@ class WebDatabase:
                     actor TEXT NOT NULL,
                     message TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS device_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL DEFAULT '',
+                    ts REAL NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'info' CHECK(severity IN ('info', 'warn', 'critical')),
+                    event_type TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    snapshot_path TEXT NOT NULL DEFAULT '',
+                    acked INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_device_events_dev_ts ON device_events(device_id, ts DESC);
                 """
             )
             # 兼容既有数据库，平滑补齐 orders.device_id 字段
@@ -609,6 +622,122 @@ class WebDatabase:
                 )
             conn.commit()
         return self.get_device_shadow(did)
+
+    # ==================== 设备告警与物模型事件 (M2) ====================
+
+    def create_device_event(
+        self,
+        *,
+        device_id: str,
+        severity: str,
+        event_type: str,
+        title: str,
+        detail: str = "",
+        snapshot_path: str = "",
+        ts: float | None = None,
+    ) -> dict[str, Any]:
+        sev = str(severity or "info").lower().strip()
+        if sev not in ("info", "warn", "critical"):
+            sev = "warn" if sev in ("warning",) else ("critical" if sev in ("error", "fatal") else "info")
+        now = float(ts if ts is not None else time.time())
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO device_events(device_id, ts, severity, event_type, title, detail, snapshot_path, acked)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    str(device_id or "").strip()[:64],
+                    now,
+                    sev,
+                    str(event_type or "event").strip()[:64],
+                    str(title or event_type or "设备事件").strip()[:160],
+                    str(detail or "").strip()[:600],
+                    str(snapshot_path or "").strip()[:260],
+                ),
+            )
+            ev_id = int(cur.lastrowid)
+            conn.execute(
+                "DELETE FROM device_events WHERE id NOT IN (SELECT id FROM device_events ORDER BY id DESC LIMIT 500)"
+            )
+            conn.commit()
+        return self.get_device_event(ev_id) or {}
+
+    def _row_to_event(self, row: sqlite3.Row) -> dict[str, Any]:
+        snap = str(row["snapshot_path"] or "")
+        return {
+            "id": int(row["id"]),
+            "device_id": row["device_id"],
+            "ts": float(row["ts"]),
+            "time_str": time.strftime("%m-%d %H:%M:%S", time.localtime(row["ts"])),
+            "severity": row["severity"],
+            "event_type": row["event_type"],
+            "title": row["title"],
+            "detail": row["detail"],
+            "snapshot_path": snap,
+            "has_snapshot": bool(snap),
+            "snapshot_url": f"/api/v1/iot/events/{int(row['id'])}/snapshot" if snap else "",
+            "acked": bool(row["acked"]),
+        }
+
+    def update_device_event_snapshot(self, event_id: int, snapshot_path: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE device_events SET snapshot_path = ? WHERE id = ?",
+                (str(snapshot_path or "")[:260], int(event_id)),
+            )
+            conn.commit()
+
+    def get_device_event(self, event_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM device_events WHERE id = ?", (int(event_id),)).fetchone()
+        return self._row_to_event(row) if row else None
+
+    def list_device_events(
+        self,
+        *,
+        device_id: str | None = None,
+        severity: str | None = None,
+        unacked_only: bool = False,
+        limit: int = 60,
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if device_id:
+            clauses.append("device_id = ?")
+            params.append(device_id.strip())
+        if severity and severity != "all":
+            clauses.append("severity = ?")
+            params.append(severity.lower().strip())
+        if unacked_only:
+            clauses.append("acked = 0")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"SELECT * FROM device_events{where} ORDER BY ts DESC, id DESC LIMIT ?"
+        params.append(max(1, min(200, int(limit))))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def ack_device_event(self, event_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("UPDATE device_events SET acked = 1 WHERE id = ?", (int(event_id),))
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_device_event(event_id)
+
+    def count_unacked_events(self, device_id: str | None = None) -> int:
+        with self._lock, self._connect() as conn:
+            if device_id:
+                row = conn.execute(
+                    "SELECT COUNT(1) AS cnt FROM device_events WHERE acked = 0 AND severity IN ('warn', 'critical') AND device_id = ?",
+                    (device_id.strip(),),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(1) AS cnt FROM device_events WHERE acked = 0 AND severity IN ('warn', 'critical')"
+                ).fetchone()
+        return int(row["cnt"]) if row else 0
 
     # ==================== KV 配置与审计日志 ====================
 

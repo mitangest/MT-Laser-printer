@@ -43,6 +43,8 @@ window.APP_CONFIG = {
     adminBridge:     '/api/v1/admin/bridge',
     adminBridgeRotate: '/api/v1/admin/bridge/rotate',
     adminMqttTrace:  '/api/v1/admin/mqtt/trace',
+    adminWebhook:    '/api/v1/admin/webhook',
+    iotEvents:       '/api/v1/iot/events',
     devices:         '/api/v1/devices',
     pair:            '/api/v1/pair',
     deviceInfo:      '/api/v1/device/info',

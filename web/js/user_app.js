@@ -2,9 +2,9 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261219b';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219b';
-import { bindImageConvertModal } from './image_convert.js?v=20261219b';
+import { DeviceAPI } from './api.js?v=20261219c';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219c';
+import { bindImageConvertModal } from './image_convert.js?v=20261219c';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -389,6 +389,9 @@ function renderStatus(st) {
   const yStr = m.y.toFixed(1);
   const zStr = m.zMm.toFixed(1);
   const tempStr = (s.tempC !== null && s.tempC !== undefined) ? s.tempC.toFixed(1) : '--';
+  const hasRh = (s.rhPct !== null && s.rhPct !== undefined);
+  const envDisplay = hasRh ? `${tempStr}°C · ${Math.round(s.rhPct)}%RH` : `${tempStr} °C`;
+  const healthScore = Number(st.healthScore ?? 100);
 
   $('stripX').textContent = xStr;
   $('stripY').textContent = yStr;
@@ -398,7 +401,7 @@ function renderStatus(st) {
   stEl.className = m.state === 'ESTOP' ? 'text-red' : (m.state === 'IDLE' ? 'text-green' : 'text-amber');
 
   $('hudXyz').textContent = `X ${xStr} | Y ${yStr} | Z ${zStr} mm`;
-  $('hudPwrTemp').textContent = `激光 ${s.laserPower}% | 温度 ${tempStr}°C`;
+  $('hudPwrTemp').textContent = `激光 ${s.laserPower}% | ${envDisplay}`;
 
   $('valLaserPower').textContent = `${s.laserPower} %`;
   $('valDeviceStateTxt').textContent = m.state;
@@ -406,8 +409,20 @@ function renderStatus(st) {
   bAim.textContent = s.laserWeakLight ? '5%弱光开' : '弱光关';
   bAim.className = `badge-xs ${s.laserWeakLight ? 'warn' : ''}`;
 
-  $('valLaserTemp').textContent = `${tempStr} °C`;
+  $('valLaserTemp').textContent = envDisplay;
   $('valCardZ').textContent = `Z ${zStr}mm`;
+  const hb = $('valHealthBadge');
+  hb.textContent = `SHT4x · 健康 ${healthScore}`;
+  hb.className = `subcard-muted ${healthScore < 70 ? 'text-red' : (healthScore < 90 ? 'text-amber' : '')}`;
+
+  const humBanner = $('humidityWarnBanner');
+  const humWarn = Boolean(st.rulesState?.humidity_warn) || (hasRh && s.rhPct >= 70.0);
+  if (humWarn && hasRh) {
+    humBanner.textContent = `⚠ 当前湿度偏高 (${s.rhPct.toFixed(1)}%RH)，料板可能受潮，建议适当微调雕刻功率/速度`;
+    humBanner.classList.remove('hidden');
+  } else {
+    humBanner.classList.add('hidden');
+  }
 
   const bFan = $('badgeUserFan');
   bFan.textContent = s.fanOn ? '运行中' : '待机';
@@ -768,14 +783,16 @@ function openDeviceInfoModal() {
   const m = st?.motion || {};
   const s = st?.settings || {};
   const reg = st?.calibration?.region || {};
+  const rhTxt = (s.rhPct !== null && s.rhPct !== undefined) ? ` · 湿度 ${s.rhPct.toFixed(1)}%RH` : '';
   const items = [
     ['当前账号', `${userState.me?.display_name || userState.me?.username || '--'} (${userState.me?.role === 'admin' ? '管理员' : '普通用户'})`],
     ['设备标识', st?.deviceId || cfg.machine.deviceId],
     ['通信协议', (st?.protocol || api.activeSource || 'auto').toUpperCase()],
+    ['健康评分', `${Number(st?.healthScore ?? 100)} / 100`],
     ['运行状态', m.state || 'IDLE'],
     ['实时坐标', `X ${(m.x ?? 0).toFixed(1)} · Y ${(m.y ?? 0).toFixed(1)} · Z ${(m.zMm ?? -53).toFixed(1)} mm`],
     ['回零状态', `XH=${m.xHomed ? 1 : 0} · YH=${m.yHomed ? 1 : 0} · ZH=${m.zHomed ? 1 : 0}`],
-    ['舱内温度', `${s.tempC !== null && s.tempC !== undefined ? s.tempC : '--'} °C`],
+    ['舱内环境', `${s.tempC !== null && s.tempC !== undefined ? s.tempC.toFixed(1) : '--'} °C${rhTxt}`],
     ['空台面基准', '-56.0 mm（固定物理基准）'],
     ['安全围栏', reg.enabled ? `已启用 (${reg.polygon?.length || 4} 顶点)` : '全幅面 280×180 mm'],
   ];

@@ -29,6 +29,7 @@ from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import WebDatabase
 from mqtt_hub import MqttIoTHub
+from notifier import AlertNotifier
 import web_slicer
 
 SESSION_COOKIE_NAME = "mt_laser_session"
@@ -159,6 +160,10 @@ class CloudVirtualDevice:
                     "ZM": f"{self.z_mm:.2f}",
                     "SPD": f"{self.speed:.1f}",
                     "TEMP": f"{self.temp_c:.1f}",
+                    "RH": "48.5",
+                    "M1C": "118",
+                    "M2C": "114",
+                    "ZC": "42",
                     "LASER": str(self.laser_pm),
                     "FAN": "1" if self.fan_on else "0",
                     "AIM": "1" if self.aim_on else "0",
@@ -167,9 +172,23 @@ class CloudVirtualDevice:
                     "ZH": "1" if self.zh else "0",
                     "LX": "1" if self.x <= 0.05 else "0",
                     "LY": "1" if self.y <= 0.05 else "0",
+                    "XL": "1" if self.x <= 0.05 else "0",
+                    "YL": "1" if self.y <= 0.05 else "0",
                     "ST": self.state,
                 },
             },
+            "rules_state": {
+                "enabled": True,
+                "temp_c": self.temp_c,
+                "rh_pct": 48.5,
+                "temp_warn_active": False,
+                "temp_estop_active": False,
+                "humidity_warn": False,
+                "motor_warn_axes": [],
+                "energy": {"total_laser_sec": 0.0, "total_laser_hours": 0.0, "active_emission_sec": 0.0, "total_energy_wh": 0.0},
+                "health_score": 65 if self.state == "ESTOP" else 100,
+            },
+            "health_score": 65 if self.state == "ESTOP" else 100,
             "calibration": {
                 "height": dict(self.height_state),
                 "region": {
@@ -372,12 +391,17 @@ class CloudWebServer:
         self.web_root = Path(web_root)
         self.uploads_dir = Path(uploads_dir)
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshots_dir = self.uploads_dir / "event_snapshots"
+        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
         self.db = WebDatabase(db_path)
+        self.notifier = AlertNotifier(self.db)
         self.vdev = CloudVirtualDevice(self.db)
         self._login_attempts: dict[str, list[float]] = {}
         # (ws, user, device_id)
         self._ws_clients: set[tuple[web.WebSocketResponse, dict[str, Any], str]] = set()
         self._http_client: ClientSession | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
 
         # 多设备 WSS 视频/兼容桥接注册表（device_id -> session dict）
         self._bridge_sessions: dict[str, dict[str, Any]] = {}
@@ -403,6 +427,7 @@ class CloudWebServer:
                 port=m_port,
                 username=m_user,
                 password=m_pass,
+                on_event=self._on_mqtt_event_threadsafe,
             )
             if use_mqtt
             else None
@@ -632,10 +657,105 @@ class CloudWebServer:
         up = self._get_upstream_cfg()
         bridge_on = self._bridge_is_online()
         out["pending_orders"] = self.db.count_pending_orders() if user["role"] == "admin" else 0
+        out["unacked_events"] = self.db.count_unacked_events()
         out["role"] = user["role"]
         out["bridge_online"] = bridge_on
         out["camera_configured"] = bridge_on or bool(up["camera_url"] or up["base_url"])
         return out
+
+    # ==================== 告警事件入库、自动现场抓拍与 Webhook 通知 (M2) ====================
+
+    def _spawn_bg(self, coro) -> asyncio.Task | None:
+        try:
+            task = asyncio.create_task(coro)
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+            return task
+        except RuntimeError:
+            return None
+
+    def _on_mqtt_event_threadsafe(self, device_id: str, pkt: dict[str, Any]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(lambda: self._spawn_bg(self._ingest_device_event(device_id, pkt)))
+        except RuntimeError:
+            pass
+
+    async def _capture_snapshot_bytes(self, device_id: str | None) -> bytes | None:
+        did = self._resolve_device_id(explicit=device_id)
+        sess = self._get_wss_session(did or None)
+        if sess is not None:
+            now = time.monotonic()
+            for key in ("hd", "live"):
+                fi = sess["camera_frames"].get(key)
+                if fi is not None and (now - fi[2]) < 5.0 and fi[0]:
+                    return bytes(fi[0])
+        if self._bridge_is_online(did or None):
+            res = await self._bridge_rpc("camera_snapshot", {}, timeout_s=4.0, device_id=did or None)
+            payload = (res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else res) or {}
+            if isinstance(res, dict) and res.get("ok") and payload.get("jpeg_b64"):
+                try:
+                    return base64.b64decode(payload["jpeg_b64"])
+                except Exception:
+                    return None
+        return None
+
+    async def _record_and_notify_event(
+        self,
+        *,
+        device_id: str,
+        severity: str,
+        event_type: str,
+        title: str,
+        detail: str = "",
+        capture_snapshot: bool = False,
+        category: str = "alarm",
+        cooldown_key: str | None = None,
+    ) -> dict[str, Any]:
+        ev = self.db.create_device_event(
+            device_id=device_id,
+            severity=severity,
+            event_type=event_type,
+            title=title,
+            detail=detail,
+        )
+        if capture_snapshot and ev.get("id"):
+            try:
+                jpeg = await self._capture_snapshot_bytes(device_id)
+                if jpeg:
+                    fname = f"evt_{ev['id']}_{int(time.time())}.jpg"
+                    (self.snapshots_dir / fname).write_bytes(jpeg)
+                    self.db.update_device_event_snapshot(ev["id"], fname)
+                    ev = self.db.get_device_event(ev["id"]) or ev
+            except Exception:
+                pass
+        await self.notifier.notify(
+            ev,
+            category=category,
+            cooldown_key=cooldown_key,
+            http_client=self._http_client,
+        )
+        return ev
+
+    async def _ingest_device_event(self, device_id: str, pkt: dict[str, Any]) -> dict[str, Any]:
+        ev_type = str(pkt.get("event_type") or pkt.get("code") or "event").strip().lower()
+        raw_sev = str(pkt.get("severity") or "info").strip().lower()
+        sev = "critical" if raw_sev in ("critical", "error", "fatal") else ("warn" if raw_sev in ("warn", "warning") else "info")
+        title = str(pkt.get("title") or f"设备事件：{ev_type}").strip()
+        detail = str(pkt.get("detail") or pkt.get("message") or "").strip()
+        need_snap = sev == "critical" or ev_type in ("estop", "over_temp", "fire_smoke", "motor_load_warn")
+        category = "order" if ev_type in ("job_done", "print_done") else "alarm"
+        return await self._record_and_notify_event(
+            device_id=device_id,
+            severity=sev,
+            event_type=ev_type,
+            title=title,
+            detail=detail,
+            capture_snapshot=need_snap,
+            category=category,
+        )
 
     # ==================== 页面路由（带服务端角色门禁） ====================
 
@@ -996,6 +1116,85 @@ class CloudWebServer:
             }
         )
 
+    # ==================== 告警事件中心与 Webhook 管理 API (M2) ====================
+
+    async def handle_iot_events_list(self, request: web.Request) -> web.Response:
+        self._require_user(request)
+        did = request.query.get("device_id", "").strip() or None
+        sev = request.query.get("severity", "all").strip().lower()
+        unacked_only = request.query.get("unacked_only", "false").lower() in ("1", "true", "yes")
+        limit = int(request.query.get("limit", "60") or 60)
+        events = self.db.list_device_events(device_id=did, severity=sev, unacked_only=unacked_only, limit=limit)
+        return web.json_response(
+            {
+                "ok": True,
+                "events": events,
+                "unacked_count": self.db.count_unacked_events(device_id=did),
+            }
+        )
+
+    async def handle_iot_event_ack(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            ev_id = int(request.match_info["event_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的事件 ID"}, status=400)
+        ev = self.db.ack_device_event(ev_id)
+        if not ev:
+            return web.json_response({"ok": False, "error": "告警事件不存在"}, status=404)
+        self.db.append_log("INFO", admin["username"], f"已确认告警事件 #{ev_id} ({ev['event_type']})")
+        return web.json_response({"ok": True, "event": ev, "unacked_count": self.db.count_unacked_events()})
+
+    async def handle_iot_event_snapshot(self, request: web.Request) -> web.StreamResponse:
+        self._require_user(request)
+        try:
+            ev_id = int(request.match_info["event_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的事件 ID"}, status=400)
+        ev = self.db.get_device_event(ev_id)
+        if not ev or not ev.get("snapshot_path"):
+            return web.json_response({"ok": False, "error": "该事件无现场抓拍图"}, status=404)
+        fname = Path(ev["snapshot_path"]).name
+        fpath = self.snapshots_dir / fname
+        if not fpath.is_file():
+            return web.json_response({"ok": False, "error": "现场抓拍文件已不存在"}, status=404)
+        return web.Response(body=fpath.read_bytes(), content_type="image/jpeg")
+
+    async def handle_admin_webhook_get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        return web.json_response({"ok": True, "webhook": self.notifier.get_public_config()})
+
+    async def handle_admin_webhook_put(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Webhook 配置必须是合法 JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Webhook 配置必须是对象"}, status=400)
+        try:
+            pub = self.notifier.save_config(body)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        self.db.append_log("INFO", admin["username"], f"更新 Webhook 告警通知配置（渠道：{pub['provider']}，启用：{pub['enabled']}）")
+        return web.json_response({"ok": True, "webhook": pub})
+
+    async def handle_admin_webhook_test(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        test_ev = {
+            "id": 0,
+            "device_id": self._resolve_device_id() or "mt-laser-cloud",
+            "severity": "info",
+            "event_type": "webhook_test",
+            "title": "MT-Laser Webhook 连通性测试",
+            "detail": f"由管理员 {admin['username']} 发起的测试通知，收到本消息表示告警推送通道已打通。",
+            "time_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "ts": time.time(),
+            "has_snapshot": False,
+        }
+        res = await self.notifier.notify(test_ev, category="alarm", force=True, http_client=self._http_client)
+        return web.json_response({"ok": bool(res.get("sent")), "result": res})
+
     # ==================== RDK X5 主动反向桥接 WSS 通道（按需视频流 + 兼容控制） ====================
 
     async def handle_bridge_ws(self, request: web.Request) -> web.StreamResponse:
@@ -1180,6 +1379,17 @@ class CloudWebServer:
             device_id=target_did,
         )
         self.db.append_log("INFO", user["username"], f"提交打印订单 {order['order_id']}：{order['title']}（待管理员审核）")
+        self._spawn_bg(
+            self._record_and_notify_event(
+                device_id=target_did,
+                severity="info",
+                event_type="order_created",
+                title=f"新打印订单待审核：{order['title']}",
+                detail=f"提交人：{user['username']} · {order['summary_text']}",
+                category="order",
+                cooldown_key=f"order:{order['order_id']}",
+            )
+        )
         return web.json_response({"ok": True, "order": order}, status=201)
 
     async def handle_order_cancel(self, request: web.Request) -> web.Response:
@@ -1288,6 +1498,17 @@ class CloudWebServer:
             admin["username"],
             f"审核通过订单 {oid}（用户 {order['username']}）-> {'已开始打印' if job_res.get('auto_started') else '已入队'}",
         )
+        self._spawn_bg(
+            self._record_and_notify_event(
+                device_id=target_did,
+                severity="info",
+                event_type="order_approved",
+                title=f"订单审核通过：{order['title']}",
+                detail=f"审核人：{admin['username']} · 用户：{order['username']} · {'已自动开始打印' if job_res.get('auto_started') else '已进入打印队列'}",
+                category="order",
+                cooldown_key=f"order_ok:{oid}",
+            )
+        )
         return web.json_response({"ok": True, "order": updated, "job": job_res})
 
     async def handle_order_reject(self, request: web.Request) -> web.Response:
@@ -1310,6 +1531,17 @@ class CloudWebServer:
             review_note=reason,
         )
         self.db.append_log("WARN", admin["username"], f"驳回订单 {oid}（用户 {order['username']}）：{reason}")
+        self._spawn_bg(
+            self._record_and_notify_event(
+                device_id=str(order.get("device_id") or ""),
+                severity="warn",
+                event_type="order_rejected",
+                title=f"订单已驳回：{order['title']}",
+                detail=f"审核人：{admin['username']} · 原因：{reason}",
+                category="order",
+                cooldown_key=f"order_rej:{oid}",
+            )
+        )
         return web.json_response({"ok": True, "order": updated})
 
     async def handle_order_delete(self, request: web.Request) -> web.Response:
@@ -1352,6 +1584,18 @@ class CloudWebServer:
         did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
         lv = "ERROR" if action == "estop" else "INFO"
         self.db.append_log(lv, admin["username"], f"设备控制：{action}")
+        if action == "estop":
+            self._spawn_bg(
+                self._record_and_notify_event(
+                    device_id=did or self._resolve_device_id(),
+                    severity="critical",
+                    event_type="estop",
+                    title="远程急停 (ESTOP) 已触发",
+                    detail=f"管理员 {admin['username']} 触发急停，已切断激光并中止运动",
+                    capture_snapshot=True,
+                    category="alarm",
+                )
+            )
         return await self._dispatch_admin_rpc("jog", body, "POST", "/api/v1/control/jog", lambda: self.vdev.jog(action, body), device_id=did)
 
     async def handle_cal_height(self, request: web.Request) -> web.Response:
@@ -1674,14 +1918,19 @@ class CloudWebServer:
     # ==================== 应用生命周期与路由装配 ====================
 
     async def _on_startup(self, _app: web.Application) -> None:
+        self._loop = asyncio.get_running_loop()
         self._http_client = ClientSession()
         if self.mqtt_hub is not None:
-            self.mqtt_hub.start(asyncio.get_running_loop())
+            self.mqtt_hub.start(self._loop)
         self._broadcast_task = asyncio.create_task(self._ws_broadcast_loop())
 
     async def _on_cleanup(self, _app: web.Application) -> None:
         if hasattr(self, "_broadcast_task"):
             self._broadcast_task.cancel()
+        for t in list(self._bg_tasks):
+            t.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
         if self.mqtt_hub is not None:
             self.mqtt_hub.stop()
         for sess in list(self._bridge_sessions.values()):
@@ -1758,6 +2007,14 @@ class CloudWebServer:
         app.router.add_get("/api/v1/devices/{device_id}/shadow", self.handle_device_shadow_get)
         app.router.add_put("/api/v1/devices/{device_id}/shadow/desired", self.handle_device_shadow_desired_put)
         app.router.add_get("/api/v1/admin/mqtt/trace", self.handle_admin_mqtt_trace)
+
+        # 告警中心与外部 Webhook 通知（M2）
+        app.router.add_get("/api/v1/iot/events", self.handle_iot_events_list)
+        app.router.add_post("/api/v1/iot/events/{event_id}/ack", self.handle_iot_event_ack)
+        app.router.add_get("/api/v1/iot/events/{event_id}/snapshot", self.handle_iot_event_snapshot)
+        app.router.add_get("/api/v1/admin/webhook", self.handle_admin_webhook_get)
+        app.router.add_put("/api/v1/admin/webhook", self.handle_admin_webhook_put)
+        app.router.add_post("/api/v1/admin/webhook/test", self.handle_admin_webhook_test)
 
         # RDK X5 主动反向接入桥接 WSS
         app.router.add_get("/api/v1/bridge/ws", self.handle_bridge_ws)

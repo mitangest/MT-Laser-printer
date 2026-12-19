@@ -169,6 +169,67 @@ body {
   .quick-telemetry-strip { display: none; }
 }
 
+.humidity-warn-banner {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.48);
+  background: var(--accent-amber-dim);
+  color: #FCD34D;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.iot-events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 185px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.iot-event-item {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-blue);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.iot-event-item.warn { border-left-color: var(--accent-amber); }
+.iot-event-item.critical { border-left-color: var(--accent-red); background: rgba(239, 68, 68, 0.08); }
+.iot-event-item.acked { opacity: 0.65; }
+
+.iot-event-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.iot-event-title {
+  font-weight: 600;
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+.iot-event-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+.iot-event-detail {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.iot-event-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
 .device-tab-badge {
   font-family: var(--font-sans);
   font-size: 11px;

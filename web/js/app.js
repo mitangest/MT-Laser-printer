@@ -1,9 +1,9 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219b';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219b';
-import { bindImageConvertModal } from './image_convert.js?v=20261219b';
+import { DeviceAPI } from './api.js?v=20261219c';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219c';
+import { bindImageConvertModal } from './image_convert.js?v=20261219c';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -37,6 +37,8 @@ const appState = {
   rejectOrderId: null,
   checkedObjectIds: new Set(),
   logs: [],
+  iotEvents: [],
+  lastUnackedEvents: -1,
   devices: [],
   lastDevicesFetchMs: 0,
   pollTimer: null,
@@ -163,6 +165,10 @@ async function openApiConfigModal() {
   if ($('cfgUpstreamBaseUrl')) {
     $('cfgUpstreamToken').value = '';
     try {
+      const wh = await api.getAdminWebhook();
+      if (wh?.ok && wh.webhook) renderWebhookConfigUI(wh.webhook);
+    } catch {}
+    try {
       const up = await api.getAdminUpstream();
       if (up?.ok && up.upstream) {
         $('cfgUpstreamBaseUrl').value = up.upstream.base_url || '';
@@ -174,20 +180,87 @@ async function openApiConfigModal() {
   openModal('apiConfigModal');
 }
 
+function renderWebhookConfigUI(w) {
+  if (!w) return;
+  $('cfgWebhookProvider').value = w.provider || 'wecom';
+  $('cfgWebhookCooldown').value = Number(w.cooldown_s ?? 60);
+  $('cfgWebhookEnabled').checked = Boolean(w.enabled);
+  $('cfgWebhookOrder').checked = Boolean(w.notify_order ?? true);
+  $('cfgWebhookAlarm').checked = Boolean(w.notify_alarm ?? true);
+  $('cfgWebhookUrl').value = '';
+  $('cfgWebhookUrl').placeholder = w.has_url
+    ? `已保存（${w.url_masked || '已脱敏'}），留空保持不变`
+    : '输入新的 https://... Webhook 地址';
+  $('cfgWebhookMaskedHint').textContent = w.has_url
+    ? `当前地址（脱敏）：${w.url_masked} · 状态：${w.enabled ? '已启用' : '未启用'}`
+    : '当前尚未配置 Webhook 地址';
+}
+
+function renderIotEvents() {
+  const box = $('iotEventsList');
+  if (!box) return;
+  const list = appState.iotEvents || [];
+  if (!list.length) {
+    box.innerHTML = '<div class="tree-empty">暂无设备告警或安全事件</div>';
+    return;
+  }
+  box.innerHTML = list.map((ev) => {
+    const sevLabel = ev.severity === 'critical' ? '严重' : (ev.severity === 'warn' ? '预警' : '通知');
+    const sevCls = ev.severity === 'critical' ? 'err' : (ev.severity === 'warn' ? 'warn' : 'ok');
+    const snapBtn = ev.has_snapshot
+      ? `<button class="btn-ghost-sm" data-view-ev-snap="${ev.id}" data-ev-title="${escapeHtml(ev.title)}">查看抓拍</button>`
+      : '';
+    const ackBtn = ev.acked
+      ? '<span class="badge-xs ok">已确认</span>'
+      : `<button class="btn-secondary-sm" data-ack-ev="${ev.id}">确认告警</button>`;
+    return `
+      <div class="iot-event-item ${escapeHtml(ev.severity)} ${ev.acked ? 'acked' : ''}">
+        <div class="iot-event-head">
+          <span class="iot-event-title">[${sevLabel}] ${escapeHtml(ev.title)}</span>
+          <span class="badge-xs ${sevCls}">${escapeHtml(ev.event_type)}</span>
+        </div>
+        <div class="iot-event-meta">${escapeHtml(ev.time_str || '')} · ${escapeHtml(ev.device_id || '云端')}</div>
+        ${ev.detail ? `<div class="iot-event-detail">${escapeHtml(ev.detail)}</div>` : ''}
+        <div class="iot-event-actions">${snapBtn}${ackBtn}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function refreshIotEvents() {
+  try {
+    const res = await api.listIotEvents({ limit: 40 });
+    if (res?.ok) {
+      appState.iotEvents = res.events || [];
+      renderIotEvents();
+      const b = $('badgeUnackedEvents');
+      if (b && typeof res.unacked_count === 'number') {
+        b.textContent = String(res.unacked_count);
+        b.classList.toggle('zero', res.unacked_count === 0);
+      }
+    }
+  } catch {}
+}
+
 function openDeviceInfoModal() {
   const st = appState.status;
   const rt = api.getRuntimeConfig();
   const m = st?.motion || {};
   const s = st?.settings || {};
   const reg = st?.calibration?.region || {};
+  const eng = st?.rulesState?.energy || {};
+  const rhTxt = (s.rhPct !== null && s.rhPct !== undefined) ? ` · 湿度 ${s.rhPct.toFixed(1)}%RH` : '';
   const items = [
     ['设备标识', st?.deviceId || cfg.machine.deviceId],
     ['通信协议', (st?.protocol || api.activeSource || 'auto').toUpperCase()],
+    ['健康评分', `${Number(st?.healthScore ?? 100)} / 100`],
     ['后端端点', rt.apiBaseUrl || '同源 / 本地仿真'],
     ['链路模式', api.activeSource.toUpperCase()],
     ['实时坐标', `X ${(m.x ?? 0).toFixed(1)} · Y ${(m.y ?? 0).toFixed(1)} · Z ${(m.zMm ?? -53).toFixed(1)} mm`],
     ['回零状态', `XH=${m.xHomed ? 1 : 0} · YH=${m.yHomed ? 1 : 0} · ZH=${m.zHomed ? 1 : 0}`],
-    ['舱内温度', `${s.tempC !== null && s.tempC !== undefined ? s.tempC : '--'} °C`],
+    ['舱内环境', `${s.tempC !== null && s.tempC !== undefined ? s.tempC.toFixed(1) : '--'} °C${rhTxt}`],
+    ['三轴电流', `M1=${m.m1Ma ?? '--'} / M2=${m.m2Ma ?? '--'} / Z=${m.zMa ?? '--'} mA`],
+    ['累计激光', `${Number(eng.total_laser_hours ?? 0).toFixed(2)} h · ${Number(eng.total_energy_wh ?? 0).toFixed(1)} Wh`],
     ['空台面基准', '-56.0 mm（固定物理基准）'],
     ['安全围栏', reg.enabled ? `已启用 (${reg.polygon?.length || 4} 顶点)` : '全幅面 280×180 mm'],
   ];
@@ -524,6 +597,10 @@ function renderStatus(st) {
   const yStr = m.y.toFixed(1);
   const zStr = m.zMm.toFixed(1);
   const tempStr = (s.tempC !== null && s.tempC !== undefined) ? s.tempC.toFixed(1) : '--';
+  const hasRh = (s.rhPct !== null && s.rhPct !== undefined);
+  const rhStr = hasRh ? `${Math.round(s.rhPct)}%RH` : '';
+  const envDisplay = hasRh ? `${tempStr}°C · ${rhStr}` : `${tempStr} °C`;
+  const healthScore = Number(st.healthScore ?? 100);
 
   // 顶栏遥测条 + 画布 HUD
   $('stripX').textContent = xStr;
@@ -534,15 +611,27 @@ function renderStatus(st) {
   stEl.className = m.state === 'ESTOP' ? 'text-red' : (m.state === 'IDLE' ? 'text-green' : 'text-amber');
 
   $('hudXyz').textContent = `X ${xStr} | Y ${yStr} | Z ${zStr} mm`;
-  $('hudPwrTemp').textContent = `激光 ${s.laserPower}% | 温度 ${tempStr}°C`;
+  $('hudPwrTemp').textContent = `激光 ${s.laserPower}% | ${envDisplay}`;
 
   // 右上 2×3 实时子卡片
   $('valLaserPower').textContent = `${s.laserPower} %`;
   $('chkWeakLight').checked = s.laserWeakLight;
   $('valWeakLightTxt').textContent = s.laserWeakLight ? '5%弱光 开' : '5%弱光 关';
 
-  $('valLaserTemp').textContent = `${tempStr} °C`;
+  $('valLaserTemp').textContent = envDisplay;
   $('valCardZ').textContent = `Z ${zStr}mm`;
+  const hb = $('valHealthBadge');
+  hb.textContent = `SHT4x · 健康 ${healthScore}`;
+  hb.className = `subcard-muted ${healthScore < 70 ? 'text-red' : (healthScore < 90 ? 'text-amber' : '')}`;
+
+  const humBanner = $('humidityWarnBanner');
+  const humWarn = Boolean(st.rulesState?.humidity_warn) || (hasRh && s.rhPct >= 70.0);
+  if (humWarn && hasRh) {
+    humBanner.textContent = `⚠ 当前舱内湿度偏高 (${s.rhPct.toFixed(1)}%RH)，木板/纸板易受潮，建议适当提高功率或微调雕刻速度`;
+    humBanner.classList.remove('hidden');
+  } else {
+    humBanner.classList.add('hidden');
+  }
 
   $('chkFan').checked = s.fanOn;
   $('valFanText').textContent = s.fanOn ? '排烟运行中' : '排烟待机关闭';
@@ -604,13 +693,26 @@ function renderStatus(st) {
   // Tab 3 队列与历史
   renderQueueList(st.queue);
 
-  // Tab 4 硬件诊断摘要
-  $('diagConnVal').textContent = `${st.connection} (${m.state})`;
+  // Tab 4 硬件诊断摘要与实时三轴电流
+  $('diagConnVal').textContent = `${st.connection} (${m.state}) · 健康 ${healthScore}`;
   $('diagEndpointVal').textContent = st.source === 'rdk_bridge'
     ? 'RDK 主动出站桥接 (实机在线)'
     : (st.source === 'rdk_upstream' ? '云端桥接 RDK 实机' : (api.getRuntimeConfig().apiBaseUrl || '云端服务 / 仿真兜底'));
   $('diagCoordVal').textContent = `X ${xStr} / Y ${yStr} / Z ${zStr} mm`;
   if (m.rawFrame) $('rawTelemetryLine').textContent = m.rawFrame;
+  renderMotorsLive(m, st.rulesState?.motors || {});
+
+  if (typeof st.unackedEvents === 'number') {
+    const bEv = $('badgeUnackedEvents');
+    if (bEv) {
+      bEv.textContent = String(st.unackedEvents);
+      bEv.classList.toggle('zero', st.unackedEvents === 0);
+    }
+    if (st.unackedEvents !== appState.lastUnackedEvents) {
+      appState.lastUnackedEvents = st.unackedEvents;
+      refreshIotEvents();
+    }
+  }
 
   // 同步待审核订单角标
   if (typeof st.pendingOrders === 'number') {
@@ -651,15 +753,26 @@ function renderQueueList(queue) {
   }).join('');
 }
 
+function renderMotorsLive(motion, rulesMotors = {}) {
+  const specs = [
+    { id: 'M1', role: 'CoreXY A', uart: 'USART1', ma: motion?.m1Ma, stat: rulesMotors?.M1 },
+    { id: 'M2', role: 'CoreXY B', uart: 'USART3', ma: motion?.m2Ma, stat: rulesMotors?.M2 },
+    { id: 'Z',  role: 'Z 轴丝杆', uart: 'USART6', ma: motion?.zMa,  stat: rulesMotors?.Z },
+  ];
+  $('diagMotorsGrid').innerHTML = specs.map((mt) => {
+    const curTxt = (mt.ma !== null && mt.ma !== undefined) ? `${mt.ma} mA` : '-- mA';
+    const peakTxt = mt.stat?.peak_ma ? `峰值 ${mt.stat.peak_ma} mA` : 'FOC 闭环';
+    const warn = Boolean(mt.stat?.warn);
+    return `<div class="diag-motor-card">
+      <div class="diag-motor-head"><span>${mt.id} · ${mt.role}</span><span class="badge-xs ${warn ? 'warn' : 'ok'}">${warn ? '高负载' : '在线'}</span></div>
+      <div class="diag-motor-meta">${mt.uart} · 电流 ${curTxt}</div>
+      <div class="diag-motor-meta">${peakTxt}</div>
+    </div>`;
+  }).join('');
+}
+
 function renderMotorsAndDemo() {
-  const motors = api.getMotorsSnapshot();
-  $('diagMotorsGrid').innerHTML = motors.map((mt) => (
-    `<div class="diag-motor-card">
-      <div class="diag-motor-head"><span>${mt.id} · ${mt.role}</span><span class="badge-xs ok">在线</span></div>
-      <div class="diag-motor-meta">${mt.uart} · ${mt.microsteps} 细分</div>
-      <div class="diag-motor-meta">${mt.mode}</div>
-    </div>`
-  )).join('');
+  renderMotorsLive(null, {});
 
   $('demoShapesGrid').innerHTML = cfg.machine.demoShapes.map((s) => (
     `<button class="shape-btn" data-shape-id="${s.id}" title="${escapeHtml(s.desc)}">${s.id + 1}. ${escapeHtml(s.name)}</button>`
@@ -1398,6 +1511,64 @@ function bindEvents() {
     }
   });
 
+  $('btnSaveWebhookCfg')?.addEventListener('click', async () => {
+    const payload = {
+      enabled: $('cfgWebhookEnabled').checked,
+      provider: $('cfgWebhookProvider').value,
+      cooldown_s: Math.max(5, Number($('cfgWebhookCooldown').value) || 60),
+      notify_order: $('cfgWebhookOrder').checked,
+      notify_alarm: $('cfgWebhookAlarm').checked,
+    };
+    const urlVal = $('cfgWebhookUrl').value.trim();
+    if (urlVal) payload.url = urlVal;
+    try {
+      const res = await api.saveAdminWebhook(payload);
+      if (res?.ok && res.webhook) renderWebhookConfigUI(res.webhook);
+      showToast('Webhook 告警通知配置已保存');
+    } catch (err) {
+      showToast(`保存 Webhook 失败：${err.serverMessage || err.message}`, 'error');
+    }
+  });
+
+  $('btnTestWebhook')?.addEventListener('click', async () => {
+    try {
+      const res = await api.testAdminWebhook();
+      if (res?.ok) showToast('测试通知已发送，请检查群机器人消息');
+      else showToast(`测试推送未送达：${res?.result?.skipped || res?.result?.error || '请检查 Webhook 地址'}`, 'warn');
+    } catch (err) {
+      showToast(`测试通知失败：${err.serverMessage || err.message}`, 'error');
+    }
+  });
+
+  $('btnRefreshEvents')?.addEventListener('click', async () => {
+    await refreshIotEvents();
+    showToast('告警事件列表已刷新');
+  });
+
+  $('iotEventsList')?.addEventListener('click', async (ev) => {
+    const ackBtn = ev.target.closest('[data-ack-ev]');
+    if (ackBtn) {
+      const id = ackBtn.dataset.ackEv;
+      try {
+        await api.ackIotEvent(id);
+        showToast(`已确认告警 #${id}`);
+        await refreshIotEvents();
+      } catch (err) {
+        showToast(`确认失败：${err.serverMessage || err.message}`, 'error');
+      }
+      return;
+    }
+    const snapBtn = ev.target.closest('[data-view-ev-snap]');
+    if (snapBtn) {
+      const id = snapBtn.dataset.viewEvSnap;
+      $('orderPreviewTitle').textContent = `告警现场抓拍 — ${snapBtn.dataset.evTitle || `#${id}`}`;
+      $('orderPreviewImg').src = `/api/v1/iot/events/${encodeURIComponent(id)}/snapshot?t=${Date.now()}`;
+      $('orderPreviewImg').classList.remove('hidden');
+      $('orderPreviewMeta').innerHTML = `<div class="info-item"><span>事件编号</span><strong>#${escapeHtml(id)}</strong></div>`;
+      openModal('orderPreviewModal');
+    }
+  });
+
   $('btnSaveUpstreamCfg')?.addEventListener('click', async () => {
     const baseUrl = $('cfgUpstreamBaseUrl').value.trim();
     const cameraUrl = $('cfgUpstreamCameraUrl').value.trim();
@@ -1902,7 +2073,7 @@ async function bootstrap() {
   api.onTelemetryPush((norm) => renderStatus(norm));
   await refreshDevices();
   api.connectWebSocket();
-  await Promise.all([refreshStatusOnce(), refreshAdminOrders(), refreshAdminUsers(), refreshServerLogs()]);
+  await Promise.all([refreshStatusOnce(), refreshAdminOrders(), refreshAdminUsers(), refreshServerLogs(), refreshIotEvents()]);
   restartPolling();
 }
 

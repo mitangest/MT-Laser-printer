@@ -84,7 +84,7 @@ class PreviewController(DeviceController):
                                 "ZH": "0", "ZC": "185", "ZP": "NA",
                                 "M1C": "120", "M2C": "115",
                                 "LASER": "0", "FAN": "0", "RGB": "AUTO-1E9E6E-90-NONE",
-                                "TEMP": "24.6", "PR": "IDLE", "AIM": "0"},
+                                "TEMP": "24.6", "RH": "48.5", "PR": "IDLE", "AIM": "0"},
                      z_config={**DEFAULT_Z_CONFIG, "NVM": 1}, z_config_seq=1,
                      motor_pid={**DEFAULT_MOTOR_PID, "M1V": 1, "M2V": 1}, motor_pid_seq=1,
                      motor_drv={**DEFAULT_MOTOR_DRV, "M1CV": 1, "M2CV": 1,

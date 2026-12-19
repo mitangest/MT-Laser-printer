@@ -499,6 +499,8 @@ class MqttRelayAdapter(TransportAdapter):
         with self._lock:
             reported = json.loads(json.dumps(self._shadow_config))
             ver = self._shadow_version
+        if self.hub.edge_rules is not None:
+            reported["rules"] = self.hub.edge_rules.get_config()
         reported["_meta"] = {
             "device_id": self.device_id,
             "fw_version": _extract_fw_version(data),
@@ -531,8 +533,30 @@ class MqttRelayAdapter(TransportAdapter):
             else:
                 self._shadow_version += 1
         self._save_shadow()
+        # 与本地边缘自治规则引擎同步 rules 配置（仅安全更新阈值并持久化，绝不驱动硬件）
+        if isinstance(desired.get("rules"), dict) and self.hub.edge_rules is not None:
+            self.hub.edge_rules.update_config(desired["rules"], persist=True)
         # 安全合并持久化后立即回写 shadow/reported，使云端 delta 归零（绝不自动触发物理运动或激光）
         self._publish_shadow_reported()
+
+    def publish_rule_event(self, event: dict[str, Any]) -> None:
+        """将边缘自治规则引擎触发的告警/提醒事件经 QoS 1 立即上报云端。"""
+        if not isinstance(event, dict):
+            return
+        pkt = {
+            "msg_id": secrets.token_hex(6),
+            "ts": round(time.time(), 3),
+            "device_id": self.device_id,
+            "event_type": str(event.get("event_type") or "rule_event"),
+            "severity": str(event.get("severity") or "WARN").upper(),
+            "title": str(event.get("title") or ""),
+            "detail": str(event.get("detail") or ""),
+            "fields": event.get("fields") if isinstance(event.get("fields"), dict) else {},
+        }
+        if self._publish_json(topic_event_post(self.device_id), pkt, qos=1, retain=False):
+            with self._lock:
+                self._tx_events += 1
+        self._wake_event.set()
 
     def _handle_service_invoke(self, pkt: dict[str, Any]) -> None:
         req_id = str(pkt.get("req_id") or pkt.get("id") or "")

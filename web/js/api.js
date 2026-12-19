@@ -26,6 +26,14 @@ export function buildCommandFrame(cmdText) {
   return `$${body}*${calcNmeaXor(body)}`;
 }
 
+function parseOptNumber(v) {
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim().toUpperCase();
+  if (!s || s === 'NA' || s === 'NAN' || s === 'NONE' || s === '--') return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
 /** 将 RDK X5 `/api/v1/device/status` 或通用后端返回结构规整为统一快照 */
 function normalizeStatusPayload(raw, machineCfg) {
   if (!raw || typeof raw !== 'object') return null;
@@ -39,11 +47,13 @@ function normalizeStatusPayload(raw, machineCfg) {
     const reg = cal.region || {};
     const jq = raw.queue || {};
     const strm = jq.streamer || {};
+    const rulesState = (raw.rules_state && typeof raw.rules_state === 'object') ? raw.rules_state : {};
+    const rulesConfig = (raw.rules_config && typeof raw.rules_config === 'object') ? raw.rules_config : {};
 
     const laserRaw = Number(tel.LASER ?? 0) || 0;
     const laserPct = laserRaw > 100 ? Math.round(laserRaw / 10) : Math.round(laserRaw);
     const zMm = Number(tel.ZM ?? tel.Z ?? -53.0);
-    const state = String(tel.ST ?? tel.STATE ?? 'IDLE').toUpperCase();
+    const state = String(tel.STATE ?? tel.ST ?? 'IDLE').toUpperCase();
     const strmStatus = String(strm.status || 'idle');
     const jobActive = ['preparing', 'prefilling', 'running', 'pausing', 'paused', 'cooldown'].includes(strmStatus);
 
@@ -53,10 +63,14 @@ function normalizeStatusPayload(raw, machineCfg) {
       protocol: String(raw.protocol || ''),
       role: String(raw.role || ''),
       pendingOrders: Number(raw.pending_orders ?? 0),
+      unackedEvents: Number(raw.unacked_events ?? 0),
       bridgeOnline: Boolean(raw.bridge_online),
       cameraConfigured: Boolean(raw.camera_configured),
       connection: String(dev.connection || 'ready'),
       deviceId: String(raw.device_id || dev.device_id || machineCfg.deviceId),
+      healthScore: Number(raw.health_score ?? rulesState.health_score ?? 100),
+      rulesState,
+      rulesConfig,
       motion: {
         x: Number(tel.X ?? 0),
         y: Number(tel.Y ?? 0),
@@ -66,15 +80,19 @@ function normalizeStatusPayload(raw, machineCfg) {
         xHomed: String(tel.XH ?? '0') === '1',
         yHomed: String(tel.YH ?? '0') === '1',
         zHomed: String(tel.ZH ?? '0') === '1',
-        originValid: String(tel.XH ?? '0') === '1' && String(tel.YH ?? '0') === '1' && String(tel.ZH ?? '0') === '1',
-        limitX: String(tel.LX ?? '0') === '1',
-        limitY: String(tel.LY ?? '0') === '1',
+        originValid: String(tel.ORG ?? '') === '1' || (String(tel.XH ?? '0') === '1' && String(tel.YH ?? '0') === '1' && String(tel.ZH ?? '0') === '1'),
+        limitX: String(tel.XL ?? tel.LX ?? '0') === '1',
+        limitY: String(tel.YL ?? tel.LY ?? '0') === '1',
+        m1Ma: parseOptNumber(tel.M1C),
+        m2Ma: parseOptNumber(tel.M2C),
+        zMa: parseOptNumber(tel.ZC),
         rawFrame: String(tel.RAW || `$CXY,X=${tel.X ?? 0},Y=${tel.Y ?? 0},ZM=${zMm.toFixed(1)},ST=${state}*00`),
       },
       settings: {
         laserPower: laserPct,
         laserWeakLight: String(tel.AIM ?? '0') === '1',
-        tempC: tel.TEMP !== undefined ? Number(tel.TEMP) : null,
+        tempC: parseOptNumber(tel.TEMP),
+        rhPct: parseOptNumber(tel.RH ?? rulesState.rh_pct),
         fanOn: String(tel.FAN ?? '0') === '1',
       },
       calibration: {
@@ -133,8 +151,13 @@ function normalizeStatusPayload(raw, machineCfg) {
       laserPower: Number(s.laserPower ?? 0),
       laserWeakLight: Boolean(s.laserWeakLight),
       tempC: Number(s.tempC ?? s.laserTemp ?? 23.4),
+      rhPct: parseOptNumber(s.rhPct ?? 48.5),
       fanOn: Boolean(s.fanOn),
     },
+    healthScore: Number(raw.healthScore ?? 100),
+    rulesState: raw.rulesState || {},
+    rulesConfig: raw.rulesConfig || {},
+    unackedEvents: Number(raw.unackedEvents ?? 0),
     calibration: raw.calibration || {
       height: { mode: 'manual_thickness', z_bed_mm: -56.0, focal_offset_mm: 0.0, z_focus_mm: -53.0 },
       region: { enabled: true, polygon: [[15, 15], [245, 15], [245, 165], [15, 165]] },
@@ -716,6 +739,31 @@ export class DeviceAPI {
   getAdminMqttTrace(limit = 60) {
     const base = this.baseConfig.endpoints.adminMqttTrace || '/api/v1/admin/mqtt/trace';
     return this.request('GET', `${base}?limit=${encodeURIComponent(limit)}`);
+  }
+
+  listIotEvents({ deviceId = '', severity = 'all', unackedOnly = false, limit = 40 } = {}) {
+    const q = new URLSearchParams({ severity, limit: String(limit) });
+    const did = deviceId || this.selectedDeviceId;
+    if (did) q.set('device_id', did);
+    if (unackedOnly) q.set('unacked_only', 'true');
+    return this.request('GET', `${this.baseConfig.endpoints.iotEvents || '/api/v1/iot/events'}?${q.toString()}`);
+  }
+
+  ackIotEvent(eventId) {
+    const base = this.baseConfig.endpoints.iotEvents || '/api/v1/iot/events';
+    return this.request('POST', `${base}/${encodeURIComponent(eventId)}/ack`, {});
+  }
+
+  getAdminWebhook() {
+    return this.request('GET', this.baseConfig.endpoints.adminWebhook || '/api/v1/admin/webhook');
+  }
+
+  saveAdminWebhook(payload) {
+    return this.request('PUT', this.baseConfig.endpoints.adminWebhook || '/api/v1/admin/webhook', payload);
+  }
+
+  testAdminWebhook() {
+    return this.request('POST', `${this.baseConfig.endpoints.adminWebhook || '/api/v1/admin/webhook'}/test`, {});
   }
 
   async pairWithPin(pin) {
