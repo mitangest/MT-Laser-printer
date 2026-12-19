@@ -68,8 +68,8 @@ def load_cloud_relay_config(path: str | Path | None = None) -> dict[str, Any]:
             "username": "",
             "password": "",
             "device_id": "",
-            "keepalive_s": 10,
-            "property_interval_s": 0.5,
+            "keepalive_s": 30,
+            "property_interval_s": 1.0,
         },
     }
     try:
@@ -89,8 +89,8 @@ def load_cloud_relay_config(path: str | Path | None = None) -> dict[str, Any]:
                 cfg["mqtt"]["username"] = str(raw_mqtt.get("username") or "").strip()
                 cfg["mqtt"]["password"] = str(raw_mqtt.get("password") or "")
                 cfg["mqtt"]["device_id"] = str(raw_mqtt.get("device_id") or "").strip()
-                cfg["mqtt"]["keepalive_s"] = max(3, min(120, int(raw_mqtt.get("keepalive_s", 10))))
-                cfg["mqtt"]["property_interval_s"] = max(0.2, min(10.0, float(raw_mqtt.get("property_interval_s", 0.5))))
+                cfg["mqtt"]["keepalive_s"] = max(3, min(120, int(raw_mqtt.get("keepalive_s", 30))))
+                cfg["mqtt"]["property_interval_s"] = max(0.2, min(10.0, float(raw_mqtt.get("property_interval_s", 1.0))))
     except (OSError, ValueError, TypeError):
         pass
 
@@ -572,7 +572,13 @@ class CloudRelayAdapter(TransportAdapter):
         self._want_mjpeg = False
         self._camera_mode = "live"
         self._cam_auto_woken = False
-        self._h264_encoder = H264StreamEncoder(hub, live_fps=10, hd_fps=4)
+        self._h264_encoder = H264StreamEncoder(
+            hub,
+            live_fps=8,
+            hd_fps=4,
+            live_bitrate_kbps=280,
+            hd_bitrate_kbps=550,
+        )
 
         self._stopping = False
         self._thread: threading.Thread | None = None
@@ -582,6 +588,24 @@ class CloudRelayAdapter(TransportAdapter):
         self._status_wake: asyncio.Event | None = None
         self._cam_wake: asyncio.Event | None = None
         self._h264_queue: asyncio.Queue | None = None
+        self._ws_send_lock: asyncio.Lock | None = None
+        self._last_rx_mono: float = 0.0
+
+    async def _safe_send_json(self, ws, obj: dict[str, Any]) -> None:
+        lock = self._ws_send_lock
+        if lock is not None:
+            async with lock:
+                await ws.send_json(obj)
+        else:
+            await ws.send_json(obj)
+
+    async def _safe_send_bytes(self, ws, data: bytes) -> None:
+        lock = self._ws_send_lock
+        if lock is not None:
+            async with lock:
+                await ws.send_bytes(data)
+        else:
+            await ws.send_bytes(data)
 
     def publish_event(self, event: dict[str, Any]) -> bool:
         """经 WSS 桥接上报设备事件（供无 MQTT 仅 WSS 场景下上报 FOTA 进度与告警）。"""
@@ -590,7 +614,7 @@ class CloudRelayAdapter(TransportAdapter):
         if loop is None or not loop.is_running() or ws is None or ws.closed:
             return False
         try:
-            asyncio.run_coroutine_threadsafe(ws.send_json({"type": "event", "data": event}), loop)
+            asyncio.run_coroutine_threadsafe(self._safe_send_json(ws, {"type": "event", "data": event}), loop)
             return True
         except Exception:
             return False
@@ -702,12 +726,16 @@ class CloudRelayAdapter(TransportAdapter):
         did = self.hub.pairing.device_id
         sep = "&" if "?" in self.ws_url else "?"
         connect_url = f"{self.ws_url}{sep}device_id={quote(did)}"
+        # 经 Cloudflare Tunnel 代理时关闭脆弱的 RFC6455 控制帧 heartbeat（避免 38s 假断联），
+        # 改由应用层 8s JSON ping/pong + 35s 收包超时与独立发送锁保活。
         async with session.ws_connect(
             connect_url,
             headers=headers,
-            heartbeat=20.0,
+            heartbeat=None,
             max_msg_size=25 * 1024 * 1024,
         ) as ws:
+            self._ws_send_lock = asyncio.Lock()
+            self._last_rx_mono = time.monotonic()
             with self._lock:
                 self._connected = True
                 self._last_error = ""
@@ -715,9 +743,11 @@ class CloudRelayAdapter(TransportAdapter):
                 self._want_h264 = False
                 self._want_mjpeg = False
                 self._active_ws = ws
-                self._h264_queue = asyncio.Queue(maxsize=24)
+                # 浅队列（4 帧）防止公网隧道下积压数十帧旧画面，确保 live<->hd 秒级切流
+                self._h264_queue = asyncio.Queue(maxsize=4)
 
-            await ws.send_json(
+            await self._safe_send_json(
+                ws,
                 {
                     "type": "hello",
                     "device_id": did,
@@ -725,10 +755,10 @@ class CloudRelayAdapter(TransportAdapter):
                     "lan_port": self.hub._lan_port,
                     "video_only": self.video_only,
                     "capabilities": {"h264_fmp4": True},
-                }
+                },
             )
             # 立即推送首帧设备状态
-            await ws.send_json({"type": "status", "data": self.hub.status_payload()})
+            await self._safe_send_json(ws, {"type": "status", "data": self.hub.status_payload()})
             with self._lock:
                 self._tx_status += 1
 
@@ -737,9 +767,14 @@ class CloudRelayAdapter(TransportAdapter):
             h264_task = asyncio.create_task(self._h264_send_loop(ws))
             stop_watch = asyncio.create_task(self._watch_stop(ws))
             try:
-                async for msg in ws:
-                    if self._stopping:
+                while not self._stopping and not ws.closed:
+                    try:
+                        msg = await asyncio.wait_for(ws.receive(), timeout=35.0)
+                    except asyncio.TimeoutError:
+                        with self._lock:
+                            self._last_error = "云端 WSS 35s 无响应，主动重连"
                         break
+                    self._last_rx_mono = time.monotonic()
                     if msg.type == WSMsgType.TEXT:
                         try:
                             pkt = json.loads(msg.data)
@@ -762,7 +797,7 @@ class CloudRelayAdapter(TransportAdapter):
                             )
                         elif ptype == "rpc":
                             asyncio.create_task(self._handle_rpc(ws, pkt))
-                    elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
+                    elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                         break
             finally:
                 self._h264_encoder.stop()
@@ -825,11 +860,22 @@ class CloudRelayAdapter(TransportAdapter):
             w_h264 = bool(active and want_h264)
             w_mjpeg = bool(active and want_mjpeg)
 
+        prev_mode = self._camera_mode
         with self._lock:
             self._camera_demand = bool(active)
             self._want_h264 = w_h264
             self._want_mjpeg = w_mjpeg
             self._camera_mode = m
+
+        # 切换模式或停流时立即排空发送队列中残留的旧模式分片
+        if (not w_h264) or (prev_mode != m):
+            q = self._h264_queue
+            if q is not None:
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
 
         if active:
             self._wake_camera_if_off(m)
@@ -886,8 +932,14 @@ class CloudRelayAdapter(TransportAdapter):
             pkt = await q.get()
             if self._stopping or ws.closed:
                 break
+            # 发送前再次校验帧模式，彻底拦截已切流/停流后的过期旧模式分片
+            with self._lock:
+                cur_want = self._want_h264 and self._camera_demand
+                cur_mode_b = 1 if self._camera_mode == "hd" else 0
+            if (not cur_want) or (len(pkt) >= 2 and pkt[1] != cur_mode_b):
+                continue
             try:
-                await ws.send_bytes(pkt)
+                await self._safe_send_bytes(ws, pkt)
                 with self._lock:
                     self._tx_h264_frags += 1
             except Exception:
@@ -914,10 +966,10 @@ class CloudRelayAdapter(TransportAdapter):
                 break
             if self.video_only:
                 # MQTT 承担高频物模型上报时，WSS 仅发送轻量保活帧以维持按需视频通道在线
-                await ws.send_json({"type": "ping", "ts": time.time()})
+                await self._safe_send_json(ws, {"type": "ping", "ts": time.time()})
                 continue
             payload = self.hub.status_payload()
-            await ws.send_json({"type": "status", "data": payload})
+            await self._safe_send_json(ws, {"type": "status", "data": payload})
             with self._lock:
                 self._tx_status += 1
 
@@ -951,7 +1003,7 @@ class CloudRelayAdapter(TransportAdapter):
                     jpeg, stamp = res
                     if stamp != last_stamp and jpeg:
                         last_stamp = stamp
-                        await ws.send_bytes(prefix + jpeg)
+                        await self._safe_send_bytes(ws, prefix + jpeg)
                         with self._lock:
                             self._tx_frames += 1
             except Exception:
@@ -970,7 +1022,7 @@ class CloudRelayAdapter(TransportAdapter):
         resp = {"type": "rpc_resp", "id": req_id, **res}
 
         try:
-            await ws.send_json(resp)
+            await self._safe_send_json(ws, resp)
             if self._status_wake is not None:
                 self._status_wake.set()
         except Exception:

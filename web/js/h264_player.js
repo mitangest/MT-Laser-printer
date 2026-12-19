@@ -40,6 +40,9 @@ export class H264MsePlayer {
     this._objUrl = '';
     this._codec = '';
     this._queue = [];
+    this._awaitingInitBin = false;
+    this._initBytes = null;
+    this._initAppended = false;
     this._readyNotified = false;
     this._gotVideo = false;
     this._retries = 0;
@@ -115,7 +118,7 @@ export class H264MsePlayer {
         if (this._ws && this._ws.readyState === WebSocket.OPEN) {
           try { this._ws.send('ping'); } catch {}
         }
-      }, 15000);
+      }, 10000);
     };
 
     ws.onmessage = (ev) => {
@@ -125,6 +128,9 @@ export class H264MsePlayer {
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
         if (msg.type === 'init') {
+          this._awaitingInitBin = true;
+          this._initBytes = null;
+          this._initAppended = false;
           this._initMediaSource(String(msg.codec || 'avc1.42C01F'));
         } else if (msg.type === 'fallback') {
           this._wanted = false;
@@ -143,6 +149,12 @@ export class H264MsePlayer {
       if (ev.data instanceof ArrayBuffer) {
         const bytes = new Uint8Array(ev.data);
         if (!bytes.byteLength) return;
+        if (this._awaitingInitBin) {
+          this._awaitingInitBin = false;
+          this._initBytes = bytes;
+          this._flushQueue();
+          return;
+        }
         this._statBytes += bytes.byteLength;
         this._statFrags += 1;
         this._gotVideo = true;
@@ -157,7 +169,7 @@ export class H264MsePlayer {
       if (this._ws !== ws) return;
       this._teardownTransport();
       if (!this._wanted || document.visibilityState === 'hidden') return;
-      if (!this._gotVideo && this._retries >= 1) {
+      if (!this._gotVideo && this._retries >= 2) {
         this._wanted = false;
         this._teardownMedia();
         this.onFallback('H.264 通道连接超时，自动回落兼容流');
@@ -231,11 +243,22 @@ export class H264MsePlayer {
   _flushQueue() {
     const sb = this._sb;
     const ms = this._ms;
-    if (!sb || !ms || ms.readyState !== 'open' || sb.updating || !this._queue.length) return;
+    if (!sb || !ms || ms.readyState !== 'open' || sb.updating) return;
+    if (!this._initAppended) {
+      if (!this._initBytes) return;
+      try {
+        sb.appendBuffer(this._initBytes);
+        this._initAppended = true;
+      } catch {
+        if (this._wanted) this._connect();
+      }
+      return;
+    }
+    if (!this._queue.length) return;
     const next = this._queue.shift();
     try {
       sb.appendBuffer(next);
-      if (!this._readyNotified && this._statFrags >= 2) {
+      if (!this._readyNotified && this._statFrags >= 1) {
         this._readyNotified = true;
         this.onReady({ codec: this._codec, mode: this._mode });
         this.videoEl.play().catch(() => {});
@@ -313,6 +336,7 @@ export class H264MsePlayer {
   _teardownMedia() {
     if (this._chaseTimer) { clearInterval(this._chaseTimer); this._chaseTimer = null; }
     this._queue = [];
+    this._initAppended = false;
     this._sb = null;
     this._ms = null;
     if (this.videoEl) {

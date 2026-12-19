@@ -124,6 +124,9 @@ class H264StreamerTests(unittest.TestCase):
                 except OSError:
                     pass
 
+            def kill(self):
+                self.terminate()
+
             def wait(self, timeout=None):
                 self._dead = True
                 return 0
@@ -147,6 +150,130 @@ class H264StreamerTests(unittest.TestCase):
         self.assertEqual(got[1][0], "frag")
         self.assertTrue(got[1][3])
         self.assertFalse(enc.snapshot()["running"])
+
+    def test_hd_jpeg_decode_to_even_rgb24(self):
+        """回归验证：HD 模式将 JPEG 帧解码为偶数尺寸 rawvideo rgb24，彻底消除 image2pipe probesize 卡死。"""
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (131, 97), (80, 120, 200)).save(buf, format="JPEG", quality=80)
+        dec = h264_streamer.H264StreamEncoder._decode_jpeg_to_rgb24(buf.getvalue())
+        self.assertIsNotNone(dec)
+        raw_rgb, w, h = dec
+        self.assertEqual((w, h), (130, 96))
+        self.assertEqual(len(raw_rgb), 130 * 96 * 3)
+
+    def test_mode_switch_isolates_per_run_stop_event(self):
+        """回归验证：live -> hd 快速切流时每代 run_stop 独立，旧会话被彻底终止不复活。"""
+        import io
+        from PIL import Image
+
+        ftyp = _box(b"ftyp", b"iso5\x00\x00\x02\x00")
+        moov = _box(b"moov", _box(b"avcC", bytes([0x01, 0x42, 0xC0, 0x1F, 0xFF])))
+        moof = _box(b"moof", b"\x00" * 12)
+        mdat = _box(b"mdat", _avcc_nal(bytes([0x65, 0x55, 0x66, 0x77])))
+        sample_stream = ftyp + moov + moof + mdat
+
+        jpeg_buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (10, 20, 30)).save(jpeg_buf, format="JPEG", quality=80)
+        hd_jpeg = jpeg_buf.getvalue()
+
+        class FakeCam:
+            def latest_preview(self):
+                return (b"\x00" * (16 * 16 * 3), 16, 16, 1.0)
+
+            def latest_full(self):
+                return (hd_jpeg, 2.0)
+
+        class FakeHub:
+            camera = FakeCam()
+
+        class FakeStdin:
+            def write(self, b):
+                return len(b)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        killed_procs = []
+
+        def make_proc(*_args, **_kwargs):
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, sample_stream)
+            os.close(w_fd)
+            r_file = os.fdopen(r_fd, "rb", buffering=0)
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdin = FakeStdin()
+                    self.stdout = r_file
+                    self._dead = False
+
+                def poll(self):
+                    return 0 if self._dead else None
+
+                def kill(self):
+                    self._dead = True
+                    killed_procs.append(self)
+                    try:
+                        r_file.close()
+                    except OSError:
+                        pass
+
+                def terminate(self):
+                    self.kill()
+
+                def wait(self, timeout=None):
+                    self._dead = True
+                    return 0
+
+            return FakeProc()
+
+        live_evt = threading.Event()
+        hd_evt = threading.Event()
+        got = []
+
+        def on_chunk(kind, mode, payload, meta):
+            got.append((kind, mode))
+            if mode == "live" and kind == "frag":
+                live_evt.set()
+            elif mode == "hd" and kind == "frag":
+                hd_evt.set()
+
+        enc = h264_streamer.H264StreamEncoder(FakeHub(), live_fps=10, hd_fps=4, binary="fake-ffmpeg")
+        with mock.patch.object(h264_streamer.subprocess, "Popen", side_effect=make_proc):
+            self.assertTrue(enc.start("live", on_chunk))
+            old_stop_evt = enc._run_stop
+            self.assertTrue(live_evt.wait(timeout=2.0), f"live 未产出分片: {got}")
+
+            self.assertTrue(enc.start("hd", on_chunk))
+            self.assertTrue(old_stop_evt.is_set(), "切换至 hd 后旧 live 的 run_stop 必须保持已置位")
+            self.assertIsNot(old_stop_evt, enc._run_stop)
+            self.assertTrue(hd_evt.wait(timeout=2.0), f"切到 hd 后未产出分片: {got}")
+            enc.stop()
+
+        self.assertGreaterEqual(len(killed_procs), 2)
+        self.assertFalse(enc.snapshot()["running"])
+
+    def test_mqtt_wss_enforces_safe_keepalive_floor(self):
+        """回归验证：公网 WSS MQTT 隧道强制 keepalive_s >= 30，避免 Cloudflare 抖动误触发 LWT 频繁离线。"""
+        from mt_laser_device.mqtt_bridge import MqttRelayAdapter
+
+        class FakePairing:
+            device_id = "mt-test-ka"
+
+        class FakeHub:
+            pairing = FakePairing()
+            controller = None
+
+        adp_wss = MqttRelayAdapter(FakeHub(), url="wss://example.com/mqtt", keepalive_s=10)
+        self.assertGreaterEqual(adp_wss.keepalive_s, 30)
+        adp_tcp = MqttRelayAdapter(FakeHub(), url="mqtt://127.0.0.1:1883", keepalive_s=10)
+        self.assertEqual(adp_tcp.keepalive_s, 10)
 
 
 if __name__ == "__main__":

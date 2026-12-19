@@ -436,8 +436,8 @@ class CloudWebServer:
         self.demo_fleet = DemoFleetManager(self.db)
         self.vdev = CloudVirtualDevice(self.db)
         self._login_attempts: dict[str, list[float]] = {}
-        # (ws, user, device_id)
-        self._ws_clients: set[tuple[web.WebSocketResponse, dict[str, Any], str]] = set()
+        # ws -> (user_dict, device_id)（使用 dict 避免 user dict 无法哈希进入 set 触发 TypeError）
+        self._ws_clients: dict[web.WebSocketResponse, tuple[dict[str, Any], str]] = {}
         self._http_client: ClientSession | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task] = set()
@@ -490,11 +490,11 @@ class CloudWebServer:
         now = time.monotonic()
         if device_id:
             sess = self._bridge_sessions.get(device_id)
-            if sess and sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < 20.0:
+            if sess and sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < 35.0:
                 return sess
             return None
         for sess in self._bridge_sessions.values():
-            if sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < 20.0:
+            if sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < 35.0:
                 return sess
         return None
 
@@ -574,6 +574,18 @@ class CloudWebServer:
             "wss_devices": [k for k in self._bridge_sessions if self._wss_is_online(k)],
         }
 
+    async def _bridge_ws_send_json(self, sess: dict[str, Any], obj: dict[str, Any]) -> None:
+        ws = sess.get("ws")
+        if ws is None or ws.closed:
+            return
+        lock = sess.get("send_lock")
+        if lock is not None:
+            async with lock:
+                if not ws.closed:
+                    await ws.send_json(obj)
+        else:
+            await ws.send_json(obj)
+
     async def _send_camera_demand(self, sess: dict[str, Any]) -> None:
         ws = sess.get("ws")
         if ws is None or ws.closed:
@@ -585,18 +597,33 @@ class CloudWebServer:
         active = want_mjpeg or want_h264
         modes = list(mjpeg_viewers.values()) + [str(v.get("mode") or "live") for v in h264_viewers.values()]
         mode = "hd" if any(m == "hd" for m in modes) else "live"
+        prev_demand_mode = sess.get("h264_demand_mode")
+        sess["h264_demand_mode"] = mode if want_h264 else None
         if not want_h264:
             sess.get("h264_init", {}).clear()
             sess.get("h264_gop", {}).clear()
+            sess["h264_active_mode"] = None
+        elif prev_demand_mode and prev_demand_mode != mode:
+            # 模式切换时清空非目标模式缓存，防止切流瞬间给新观众喂旧模式缓存 init
+            for k in list((sess.get("h264_init") or {}).keys()):
+                if k != mode:
+                    sess["h264_init"].pop(k, None)
+            for k in list((sess.get("h264_gop") or {}).keys()):
+                if k != mode:
+                    sess["h264_gop"].pop(k, None)
+            if sess.get("h264_active_mode") != mode:
+                sess.get("h264_init", {}).pop(mode, None)
+                sess.get("h264_gop", {}).pop(mode, None)
         try:
-            await ws.send_json(
+            await self._bridge_ws_send_json(
+                sess,
                 {
                     "type": "camera_demand",
                     "active": active,
                     "mode": mode,
                     "want_h264": want_h264,
                     "want_mjpeg": want_mjpeg,
-                }
+                },
             )
         except Exception:
             pass
@@ -640,7 +667,7 @@ class CloudWebServer:
         fut: asyncio.Future = loop.create_future()
         self._bridge_rpcs[req_id] = fut
         try:
-            await ws.send_json({"type": "rpc", "id": req_id, "method": method, "payload": payload})
+            await self._bridge_ws_send_json(sess, {"type": "rpc", "id": req_id, "method": method, "payload": payload})
             res = await asyncio.wait_for(fut, timeout=timeout_s)
             return res if isinstance(res, dict) else {"ok": True, "data": res}
         except asyncio.TimeoutError:
@@ -1114,10 +1141,9 @@ class CloudWebServer:
     async def handle_ws(self, request: web.Request) -> web.StreamResponse:
         user = self._require_user(request)
         req_did = request.query.get("device_id", "").strip()
-        ws = web.WebSocketResponse(heartbeat=25.0)
+        ws = web.WebSocketResponse(heartbeat=None)
         await ws.prepare(request)
-        entry = (ws, user, req_did)
-        self._ws_clients.add(entry)
+        self._ws_clients[ws] = (user, req_did)
         try:
             st = await self._fetch_live_status(req_did or None)
             await ws.send_json({"type": "status", "data": self._sanitize_status_for_user(st, user)})
@@ -1125,7 +1151,7 @@ class CloudWebServer:
                 if msg.type == WSMsgType.TEXT and msg.data == "ping":
                     await ws.send_str("pong")
         finally:
-            self._ws_clients.discard(entry)
+            self._ws_clients.pop(ws, None)
         return ws
 
     async def handle_camera_stream(self, request: web.Request) -> web.StreamResponse:
@@ -1214,14 +1240,14 @@ class CloudWebServer:
             return web.json_response({"ok": False, "error": "摄像头视频流连接中断"}, status=503)
 
     async def handle_ws_camera(self, request: web.Request) -> web.StreamResponse:
-        """面向浏览器的超低延迟 H.264 fMP4 WebSocket 直播端点（配合 MSE 秒开与零等待 GOP 续播）。"""
+        """面向浏览器的超低延迟 H.264 fMP4 WebSocket 直播端点（配合 MSE 秒开、GOP 续播与桥接瞬断自愈）。"""
         self._require_user(request)
         mode = request.query.get("mode", "live").lower()
         if mode not in ("live", "hd"):
             mode = "live"
         req_did = self._resolve_device_id(request)
 
-        ws = web.WebSocketResponse(heartbeat=20.0)
+        ws = web.WebSocketResponse(heartbeat=None)
         await ws.prepare(request)
 
         if req_did and self.demo_fleet.is_demo_device(req_did):
@@ -1237,51 +1263,105 @@ class CloudWebServer:
 
         viewer_id = secrets.token_hex(6)
         q: asyncio.Queue[tuple[str, Any, bytes]] = asyncio.Queue(maxsize=48)
-        sess.setdefault("h264_viewers", {})[viewer_id] = {"mode": mode, "queue": q}
+        ws_lock = asyncio.Lock()
+
+        async def _ws_send_json(obj: dict[str, Any]) -> None:
+            async with ws_lock:
+                if not ws.closed:
+                    await ws.send_json(obj)
+
+        async def _ws_send_bytes(raw: bytes) -> None:
+            async with ws_lock:
+                if not ws.closed:
+                    await ws.send_bytes(raw)
+
+        async def _ws_send_str(txt: str) -> None:
+            async with ws_lock:
+                if not ws.closed:
+                    await ws.send_str(txt)
+
+        vinfo: dict[str, Any] = {"mode": mode, "queue": q, "active_mode": None}
+        sess.setdefault("h264_viewers", {})[viewer_id] = vinfo
         await self._schedule_camera_demand_update(sess)
 
-        # 独立接收任务：处理客户端保活 ping 并第一时间感知关闭
+        # 独立接收任务：处理客户端保活 ping 并第一时间通过队列哨兵唤醒主循环退出（0ms 释放观众）
         async def _rx_drain() -> None:
             try:
                 async for m in ws:
                     if m.type == WSMsgType.TEXT and m.data == "ping":
-                        await ws.send_str("pong")
+                        await _ws_send_str("pong")
                     elif m.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                         break
             except Exception:
                 pass
+            finally:
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait(("close", None, b""))
+                except asyncio.QueueFull:
+                    pass
 
         rx_task = asyncio.create_task(_rx_drain())
         sent_init = False
         try:
-            # 若云端已缓存目标模式的 init + 最新 GOP，则 0 等待立即推送首屏
+            # 仅在活跃编码模式与请求兼容（精确匹配，或 live 观众复用当前活跃 hd 流）时秒推缓存 init + GOP
+            active_stream_mode = sess.get("h264_active_mode")
             h_inits = sess.get("h264_init") or {}
-            init_key = mode if mode in h_inits else (next(iter(h_inits.keys()), None))
-            if init_key is not None:
-                codec_str, init_bytes, init_ts = h_inits[init_key]
+            cache_mode = None
+            if active_stream_mode == mode and mode in h_inits:
+                cache_mode = mode
+            elif mode == "live" and active_stream_mode == "hd" and "hd" in h_inits:
+                cache_mode = "hd"
+            if cache_mode is not None:
+                codec_str, init_bytes, init_ts = h_inits[cache_mode]
                 if init_bytes and (time.monotonic() - init_ts) < 30.0:
-                    await ws.send_json({"type": "init", "codec": codec_str, "mode": init_key})
-                    await ws.send_bytes(init_bytes)
+                    vinfo["active_mode"] = cache_mode
+                    await _ws_send_json({"type": "init", "codec": codec_str, "mode": cache_mode})
+                    await _ws_send_bytes(init_bytes)
                     sent_init = True
-                    for frag_bytes, _kf in list((sess.get("h264_gop") or {}).get(init_key) or []):
-                        await ws.send_bytes(frag_bytes)
+                    for frag_bytes, _kf in list((sess.get("h264_gop") or {}).get(cache_mode) or []):
+                        await _ws_send_bytes(frag_bytes)
 
-            init_deadline = time.monotonic() + 4.5
-            while not ws.closed and not rx_task.done() and not sess["ws"].closed:
-                timeout = 0.5 if sent_init else max(0.2, init_deadline - time.monotonic())
+            init_deadline = time.monotonic() + 10.0
+            while not ws.closed and not rx_task.done():
+                if sess["ws"].closed:
+                    # 桥接瞬断时宽容等待 6 秒自动续接新会话，避免前端视频跟着断掉
+                    rebound = None
+                    rebind_end = time.monotonic() + 6.0
+                    while not ws.closed and not rx_task.done() and time.monotonic() < rebind_end:
+                        cand = self._get_wss_session(req_did or None)
+                        if cand is not None and not cand["ws"].closed:
+                            rebound = cand
+                            break
+                        await asyncio.sleep(0.25)
+                    if rebound is None:
+                        break
+                    sess.get("h264_viewers", {}).pop(viewer_id, None)
+                    sess = rebound
+                    vinfo["active_mode"] = None
+                    sess.setdefault("h264_viewers", {})[viewer_id] = vinfo
+                    await self._schedule_camera_demand_update(sess)
+
+                timeout = 0.4 if sent_init else min(0.4, max(0.1, init_deadline - time.monotonic()))
                 try:
                     kind, meta, payload = await asyncio.wait_for(q.get(), timeout=timeout)
                 except asyncio.TimeoutError:
                     if not sent_init and time.monotonic() >= init_deadline:
-                        await ws.send_json({"type": "fallback", "reason": "mjpeg"})
+                        await _ws_send_json({"type": "fallback", "reason": "mjpeg"})
                         break
                     continue
+                if kind == "close":
+                    break
                 if kind == "init":
-                    await ws.send_json({"type": "init", "codec": str(meta), "mode": mode})
-                    await ws.send_bytes(payload)
+                    await _ws_send_json({"type": "init", "codec": str(meta), "mode": mode})
+                    await _ws_send_bytes(payload)
                     sent_init = True
                 elif kind == "frag" and sent_init:
-                    await ws.send_bytes(payload)
+                    await _ws_send_bytes(payload)
         except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
             pass
         finally:
@@ -2045,7 +2125,8 @@ class CloudWebServer:
         if not tok or not secrets.compare_digest(tok, expected):
             return web.json_response({"ok": False, "error": "设备桥接令牌无效"}, status=401)
 
-        ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=MAX_UPLOAD_BYTES)
+        # 经 Cloudflare Tunnel 代理时关闭 RFC6455 heartbeat，改用应用层 ping/pong + send_lock 保活
+        ws = web.WebSocketResponse(heartbeat=None, max_msg_size=MAX_UPLOAD_BYTES)
         await ws.prepare(request)
 
         explicit_did = request.query.get("device_id", "").strip()
@@ -2053,6 +2134,7 @@ class CloudWebServer:
         sess: dict[str, Any] = {
             "device_id": did,
             "ws": ws,
+            "send_lock": asyncio.Lock(),
             "last_seen": time.monotonic(),
             "meta": {
                 "device_id": did,
@@ -2069,6 +2151,8 @@ class CloudWebServer:
             "h264_viewers": {},
             "h264_init": {},
             "h264_gop": {},
+            "h264_active_mode": None,
+            "h264_demand_mode": None,
             "capabilities": {},
             "camera_idle_task": None,
         }
@@ -2124,7 +2208,8 @@ class CloudWebServer:
                         viewers = sess["camera_viewers"]
                         h264_v = sess["h264_viewers"]
                         all_modes = list(viewers.values()) + [str(v.get("mode") or "live") for v in h264_v.values()]
-                        await ws.send_json(
+                        await self._bridge_ws_send_json(
+                            sess,
                             {
                                 "type": "welcome",
                                 "ok": True,
@@ -2132,7 +2217,7 @@ class CloudWebServer:
                                 "camera_mode": "hd" if any(m == "hd" for m in all_modes) else "live",
                                 "want_h264": len(h264_v) > 0,
                                 "want_mjpeg": len(viewers) > 0,
-                            }
+                            },
                         )
                     elif ptype == "status" and isinstance(pkt.get("data"), dict):
                         sess["status"] = pkt["data"]
@@ -2146,7 +2231,7 @@ class CloudWebServer:
                         if fut is not None and not fut.done():
                             fut.set_result(pkt)
                     elif ptype == "ping":
-                        await ws.send_json({"type": "pong", "ts": time.time()})
+                        await self._bridge_ws_send_json(sess, {"type": "pong", "ts": time.time()})
                 elif msg.type == WSMsgType.BINARY and len(msg.data) > 1:
                     frame_type = msg.data[0]
                     if frame_type in (0, 1):
@@ -2164,9 +2249,17 @@ class CloudWebServer:
                         if 3 + clen < len(msg.data):
                             codec_str = bytes(msg.data[3:3 + clen]).decode("ascii", errors="ignore") or "avc1.42C01F"
                             init_bytes = bytes(msg.data[3 + clen:])
-                            sess["h264_init"][mode] = (codec_str, init_bytes, time.monotonic())
-                            sess["h264_gop"][mode] = []
+                            sess["h264_active_mode"] = mode
+                            sess["h264_init"] = {mode: (codec_str, init_bytes, time.monotonic())}
+                            sess["h264_gop"] = {mode: []}
                             for vinfo in list((sess.get("h264_viewers") or {}).values()):
+                                # RDK 发 hd 时全员兼容接收；发 live 时仅给 live 观众（避免干扰正在等 hd 的观众）
+                                if mode != "hd" and vinfo.get("mode") == "hd":
+                                    continue
+                                # 若需求已切为 live 而途中飘来旧 hd init，跳过只等 live 的新观众
+                                if mode == "hd" and sess.get("h264_demand_mode") == "live" and vinfo.get("mode") == "live":
+                                    continue
+                                vinfo["active_mode"] = mode
                                 vq = vinfo["queue"]
                                 while vq.full():
                                     try:
@@ -2182,13 +2275,17 @@ class CloudWebServer:
                         mode = "hd" if msg.data[1] == 1 else "live"
                         is_kf = bool(msg.data[2] & 1)
                         frag_bytes = bytes(msg.data[3:])
-                        gop = sess["h264_gop"].setdefault(mode, [])
-                        if is_kf:
-                            gop.clear()
-                            gop.append((frag_bytes, True))
-                        elif len(gop) < 45:
-                            gop.append((frag_bytes, False))
+                        if sess.get("h264_active_mode") == mode:
+                            gop = sess["h264_gop"].setdefault(mode, [])
+                            if is_kf:
+                                gop.clear()
+                                gop.append((frag_bytes, True))
+                            elif len(gop) < 45:
+                                gop.append((frag_bytes, False))
                         for vinfo in list((sess.get("h264_viewers") or {}).values()):
+                            # 严格保证仅向已接收同一模式 init 的观众下发分片，绝不跨分辨率污染 MSE
+                            if vinfo.get("active_mode") != mode:
+                                continue
                             vq = vinfo["queue"]
                             if vq.full():
                                 if not is_kf:
@@ -2947,7 +3044,7 @@ class CloudWebServer:
             ws = sess.get("ws")
             if ws is not None and not ws.closed:
                 await ws.close()
-        for ws, _u, _did in list(self._ws_clients):
+        for ws in list(self._ws_clients.keys()):
             await ws.close()
         if self._http_client is not None:
             await self._http_client.close()
@@ -2959,16 +3056,16 @@ class CloudWebServer:
                 continue
             try:
                 cache: dict[str, dict[str, Any]] = {}
-                for ws, user, req_did in list(self._ws_clients):
+                for ws, (user, req_did) in list(self._ws_clients.items()):
                     if ws.closed:
-                        self._ws_clients.discard((ws, user, req_did))
+                        self._ws_clients.pop(ws, None)
                         continue
                     if req_did not in cache:
                         cache[req_did] = await self._fetch_live_status(req_did or None)
                     try:
                         await ws.send_json({"type": "status", "data": self._sanitize_status_for_user(cache[req_did], user)})
                     except Exception:
-                        self._ws_clients.discard((ws, user, req_did))
+                        self._ws_clients.pop(ws, None)
             except Exception:
                 pass
 

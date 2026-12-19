@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import struct
@@ -133,12 +134,18 @@ def build_h264_ffmpeg_cmd(
 ) -> list[str]:
     """构造超低延迟 H.264 fMP4 ffmpeg 命令行。"""
     fps_i = max(2, min(30, int(fps)))
-    gop = max(fps_i, min(fps_i * 2, 30))
+    # 严格 1 秒 1 关键帧（gop=fps），降低公网首帧与切流等待时间
+    gop = max(2, min(fps_i, 15))
     br = max(150, int(bitrate_kbps))
     maxrate = int(br * 1.35)
     bufsize = max(120, int(br * 0.7))
 
-    cmd = [binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    cmd = [
+        binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-fflags", "nobuffer+flush_packets",
+        "-probesize", "32768",
+        "-analyzeduration", "0",
+    ]
     if input_mjpeg:
         cmd += ["-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps_i), "-i", "pipe:0"]
     else:
@@ -176,10 +183,10 @@ class H264StreamEncoder:
         self,
         hub: Any,
         *,
-        live_fps: int = 10,
+        live_fps: int = 8,
         hd_fps: int = 4,
-        live_bitrate_kbps: int = 450,
-        hd_bitrate_kbps: int = 950,
+        live_bitrate_kbps: int = 280,
+        hd_bitrate_kbps: int = 550,
         binary: str | None = None,
     ) -> None:
         self.hub = hub
@@ -190,7 +197,8 @@ class H264StreamEncoder:
         self.binary = binary
 
         self._lock = threading.RLock()
-        self._stop_evt = threading.Event()
+        self._run_stop: threading.Event = threading.Event()
+        self._run_stop.set()
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen | None = None
         self._mode = "live"
@@ -232,11 +240,12 @@ class H264StreamEncoder:
         with self._lock:
             self._mode = target_mode
             self._on_chunk = on_chunk
-            self._stop_evt.clear()
+            run_stop = threading.Event()
+            self._run_stop = run_stop
             self._last_error = ""
             self._thread = threading.Thread(
                 target=self._run_loop,
-                args=(ff, target_mode),
+                args=(ff, target_mode, run_stop),
                 daemon=True,
                 name=f"h264-enc-{target_mode}",
             )
@@ -244,8 +253,8 @@ class H264StreamEncoder:
         return True
 
     def stop(self) -> None:
-        self._stop_evt.set()
         with self._lock:
+            self._run_stop.set()
             proc = self._proc
             self._proc = None
             th = self._thread
@@ -254,57 +263,82 @@ class H264StreamEncoder:
         if proc is not None:
             self._terminate_proc(proc)
         if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=3.0)
+            th.join(timeout=1.5)
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen) -> None:
+        # 无状态实时编码器直接 SIGKILL 秒级释放（<10ms），避免切流时 SIGTERM 等待 1.5s+
         try:
-            if proc.stdin:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=1.5)
+            proc.kill()
         except Exception:
             try:
-                proc.kill()
-                proc.wait(timeout=1.0)
+                proc.terminate()
             except Exception:
                 pass
+        try:
+            proc.wait(timeout=0.8)
+        except Exception:
+            pass
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
-    def _run_loop(self, ff_bin: str, mode: str) -> None:
-        while not self._stop_evt.is_set():
+    @staticmethod
+    def _decode_jpeg_to_rgb24(jpeg_bytes: bytes) -> tuple[bytes, int, int] | None:
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(jpeg_bytes)) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                # H.264 yuv420p 要求偶数宽高
+                ew, eh = w - (w & 1), h - (h & 1)
+                if ew < 16 or eh < 16:
+                    return None
+                if ew != w or eh != h:
+                    rgb = rgb.crop((0, 0, ew, eh))
+                return rgb.tobytes(), ew, eh
+        except Exception:
+            return None
+
+    def _run_loop(self, ff_bin: str, mode: str, run_stop: threading.Event) -> None:
+        while not run_stop.is_set():
             cam = getattr(self.hub, "camera", None)
             if cam is None:
-                self._stop_evt.wait(0.3)
+                run_stop.wait(0.3)
                 continue
 
-            # 等待摄像头产出首帧以确定输入格式与分辨率
-            use_mjpeg = False
+            # 统一输出 rawvideo rgb24 给 ffmpeg（0ms 探测延迟，彻底杜绝 image2pipe 5MB probesize 卡死）
+            use_full_hd = False
             width, height = 640, 480
             first_bytes: bytes | None = None
+            last_full_stamp = -1.0
             deadline = time.monotonic() + 3.0
-            while not self._stop_evt.is_set() and time.monotonic() < deadline:
+            while not run_stop.is_set() and time.monotonic() < deadline:
                 if mode == "hd":
                     full = cam.latest_full()
                     if full is not None and full[0]:
-                        use_mjpeg = True
-                        first_bytes = bytes(full[0])
-                        break
+                        dec = self._decode_jpeg_to_rgb24(bytes(full[0]))
+                        if dec is not None:
+                            first_bytes, width, height = dec
+                            last_full_stamp = float(full[1])
+                            use_full_hd = True
+                            break
                 prev = cam.latest_preview()
                 if prev is not None and prev[0]:
-                    use_mjpeg = False
+                    use_full_hd = False
                     first_bytes = bytes(prev[0])
                     width, height = int(prev[1]), int(prev[2])
                     break
-                self._stop_evt.wait(0.08)
+                run_stop.wait(0.08)
 
-            if self._stop_evt.is_set() or first_bytes is None:
-                self._stop_evt.wait(0.25)
+            if run_stop.is_set() or first_bytes is None:
+                run_stop.wait(0.25)
                 continue
 
-            fps = self.hd_fps if (mode == "hd" and use_mjpeg) else self.live_fps
+            fps = self.hd_fps if (mode == "hd" and use_full_hd) else self.live_fps
             br = self.hd_bitrate_kbps if mode == "hd" else self.live_bitrate_kbps
             cmd = build_h264_ffmpeg_cmd(
                 binary=ff_bin,
@@ -313,7 +347,7 @@ class H264StreamEncoder:
                 height=height,
                 fps=fps,
                 bitrate_kbps=br,
-                input_mjpeg=use_mjpeg,
+                input_mjpeg=False,
             )
 
             try:
@@ -327,10 +361,13 @@ class H264StreamEncoder:
             except OSError as exc:
                 with self._lock:
                     self._last_error = f"启动 H.264 编码器失败：{exc}"
-                self._stop_evt.wait(1.0)
+                run_stop.wait(1.0)
                 continue
 
             with self._lock:
+                if run_stop.is_set():
+                    self._terminate_proc(proc)
+                    return
                 self._proc = proc
                 self._running = True
 
@@ -338,7 +375,7 @@ class H264StreamEncoder:
             reader_stop = threading.Event()
             reader = threading.Thread(
                 target=self._read_stdout,
-                args=(proc, mode, parser, reader_stop),
+                args=(proc, mode, parser, run_stop, reader_stop),
                 daemon=True,
                 name=f"h264-rd-{mode}",
             )
@@ -349,11 +386,17 @@ class H264StreamEncoder:
             last_payload = first_bytes
             try:
                 assert proc.stdin is not None
-                while not self._stop_evt.is_set() and proc.poll() is None:
-                    if use_mjpeg:
+                while not run_stop.is_set() and proc.poll() is None:
+                    if use_full_hd:
                         full = cam.latest_full()
-                        if full is not None and full[0]:
-                            last_payload = bytes(full[0])
+                        if full is not None and full[0] and float(full[1]) != last_full_stamp:
+                            dec = self._decode_jpeg_to_rgb24(bytes(full[0]))
+                            if dec is not None:
+                                rgb_b, nw, nh = dec
+                                if nw != width or nh != height:
+                                    break
+                                last_payload = rgb_b
+                                last_full_stamp = float(full[1])
                     else:
                         prev = cam.latest_preview()
                         if prev is not None and prev[0]:
@@ -369,7 +412,7 @@ class H264StreamEncoder:
                     next_tick += interval
                     delay = next_tick - time.monotonic()
                     if delay > 0:
-                        self._stop_evt.wait(delay)
+                        run_stop.wait(delay)
                     elif delay < -interval * 3:
                         next_tick = time.monotonic()
             except (BrokenPipeError, OSError, ValueError):
@@ -377,33 +420,38 @@ class H264StreamEncoder:
             finally:
                 reader_stop.set()
                 self._terminate_proc(proc)
-                reader.join(timeout=1.5)
+                reader.join(timeout=1.0)
                 with self._lock:
                     if self._proc is proc:
                         self._proc = None
-                    self._running = False
+                        self._running = False
 
-            if not self._stop_evt.is_set():
-                self._stop_evt.wait(0.2)
+            if not run_stop.is_set():
+                run_stop.wait(0.2)
 
     def _read_stdout(
         self,
         proc: subprocess.Popen,
         mode: str,
         parser: IsoBmffChunkParser,
+        run_stop: threading.Event,
         reader_stop: threading.Event,
     ) -> None:
         if proc.stdout is None:
             return
         fd = proc.stdout.fileno()
-        while not self._stop_evt.is_set() and not reader_stop.is_set():
+        while not run_stop.is_set() and not reader_stop.is_set():
             try:
                 chunk = os.read(fd, 16384)
             except OSError:
                 break
             if not chunk:
                 break
+            if run_stop.is_set():
+                break
             for kind, payload, meta in parser.feed(chunk):
+                if run_stop.is_set():
+                    break
                 with self._lock:
                     cb = self._on_chunk
                     if kind == "init":

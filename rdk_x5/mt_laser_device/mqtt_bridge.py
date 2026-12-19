@@ -142,8 +142,8 @@ class MqttRelayAdapter(TransportAdapter):
         username: str = "",
         password: str = "",
         device_id: str | None = None,
-        keepalive_s: int = 10,
-        property_interval_s: float = 0.5,
+        keepalive_s: int = 30,
+        property_interval_s: float = 1.0,
         shadow_path: str | Path | None = None,
         tls_insecure: bool = False,
         client_id: str | None = None,
@@ -153,8 +153,12 @@ class MqttRelayAdapter(TransportAdapter):
         self.username = str(username or "").strip()
         self.password = str(password or "")
         self.device_id = str(device_id or hub.pairing.device_id).strip()
-        self.keepalive_s = max(3, min(120, int(keepalive_s or 10)))
-        self.property_interval_s = max(0.2, min(10.0, float(property_interval_s or 0.5)))
+        raw_ka = max(3, min(120, int(keepalive_s or 30)))
+        if self.url.lower().startswith(("wss://", "ws://", "https://", "http://")):
+            # 公网 WSS/Cloudflare 隧道存在秒级 RTT 抖动，保底 30s 避免假超时触发 LWT 频繁掉线
+            raw_ka = max(30, raw_ka)
+        self.keepalive_s = raw_ka
+        self.property_interval_s = max(0.2, min(10.0, float(property_interval_s or 1.0)))
         self.shadow_path = Path(shadow_path) if shadow_path else DEFAULT_SHADOW_PATH
         self.tls_insecure = bool(tls_insecure)
         self.client_id = str(client_id or f"{self.device_id}-{secrets.token_hex(3)}")
@@ -274,6 +278,7 @@ class MqttRelayAdapter(TransportAdapter):
         )
         client.will_set(topic_status_lwt(self.device_id), lwt_payload, qos=1, retain=True)
         client.reconnect_delay_set(min_delay=1, max_delay=15)
+        client.max_queued_messages_set(24)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message = self._on_message

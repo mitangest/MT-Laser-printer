@@ -2,10 +2,10 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261219m';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219m';
-import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219m';
-import { bindImageConvertModal } from './image_convert.js?v=20261219m';
+import { DeviceAPI } from './api.js?v=20261219n';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219n';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219n';
+import { bindImageConvertModal } from './image_convert.js?v=20261219n';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
