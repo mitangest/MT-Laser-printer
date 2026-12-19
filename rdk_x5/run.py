@@ -100,6 +100,7 @@ def main(argv=None):
         from mt_laser_device.calibration import CalibrationManager
         from mt_laser_device.cloud_relay import CloudRelayAdapter, load_cloud_relay_config
         from mt_laser_device.edge_rules import EdgeRulesEngine
+        from mt_laser_device.fota_manager import FotaManager
         from mt_laser_device.job_queue import JobQueueManager
         from mt_laser_device.lan_api import DeviceHubService, LanApiServer
         from mt_laser_device.mqtt_bridge import MqttRelayAdapter
@@ -167,6 +168,20 @@ def main(argv=None):
                     )
                     hub.set_cloud_relay(cloud_relay)
                     cloud_relay.start()
+
+                def _emit_fota_event(ev: dict) -> None:
+                    if mqtt_relay is not None:
+                        mqtt_relay.publish_ota_event(ev)
+                    elif cloud_relay is not None:
+                        cloud_relay.publish_event(ev)
+
+                fota_manager = FotaManager(
+                    hub,
+                    server_url_getter=lambda: str(cloud_cfg.get("server_url") or ""),
+                    bridge_token_getter=lambda: str(cloud_cfg.get("bridge_token") or ""),
+                    event_emitter=_emit_fota_event,
+                )
+                hub.set_fota_manager(fota_manager)
             except Exception as exc:
                 print(f"云端主动桥接启动告警（不影响本地运行）：{exc}", file=sys.stderr)
                 cloud_relay = None

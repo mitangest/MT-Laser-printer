@@ -558,6 +558,20 @@ class MqttRelayAdapter(TransportAdapter):
                 self._tx_events += 1
         self._wake_event.set()
 
+    def publish_ota_event(self, event: dict[str, Any]) -> None:
+        """将远程 FOTA 进度与完成/失败事件经 QoS 1 实时上报云端；升级完成后立即刷新属性与影子。"""
+        if not isinstance(event, dict):
+            return
+        self.publish_rule_event(event)
+        ev_type = str(event.get("event_type") or "").lower()
+        if ev_type == "ota_complete":
+            try:
+                status_now = self.hub.status_payload()
+                self._publish_shadow_reported(status_now)
+                self._publish_property(status_now)
+            except Exception:
+                pass
+
     def _handle_service_invoke(self, pkt: dict[str, Any]) -> None:
         req_id = str(pkt.get("req_id") or pkt.get("id") or "")
         method = str(pkt.get("method") or "")

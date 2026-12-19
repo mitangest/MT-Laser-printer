@@ -164,6 +164,37 @@ class WebDatabase:
                     state TEXT NOT NULL DEFAULT 'IDLE'
                 );
                 CREATE INDEX IF NOT EXISTS idx_telemetry_series_dev_ts ON telemetry_series(device_id, ts DESC);
+
+                CREATE TABLE IF NOT EXISTS firmware_releases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    version TEXT NOT NULL UNIQUE,
+                    filename TEXT NOT NULL,
+                    stored_name TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    uploaded_by TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ota_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    firmware_id INTEGER,
+                    version TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT '',
+                    prev_fw_version TEXT NOT NULL DEFAULT '',
+                    new_fw_version TEXT NOT NULL DEFAULT '',
+                    initiated_by TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    finished_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ota_tasks_dev_ts ON ota_tasks(device_id, created_at DESC);
                 """
             )
             # 兼容既有数据库，平滑补齐 orders.device_id 字段
@@ -1007,6 +1038,248 @@ class WebDatabase:
             "online_rate_24h_pct": online_rate_24h,
             "series_points_24h": len(ts_rows),
         }
+
+    # ==================== 云端固件仓库与远程 FOTA 任务 (M4) ====================
+
+    def update_device_fw_version(self, device_id: str, fw_version: str) -> None:
+        did = str(device_id or "").strip()
+        fw = str(fw_version or "").strip()[:48]
+        if not did or not fw:
+            return
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("SELECT 1 FROM devices WHERE device_id = ?", (did,)).fetchone()
+            if cur is None:
+                conn.execute(
+                    "INSERT INTO devices(device_id, name, fw_version, online, last_seen, created_at) VALUES(?, ?, ?, 1, ?, ?)",
+                    (did, did, fw, now, now),
+                )
+            else:
+                conn.execute("UPDATE devices SET fw_version = ?, last_seen = ? WHERE device_id = ?", (fw, now, did))
+            conn.commit()
+
+    @staticmethod
+    def _row_to_firmware(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "version": row["version"],
+            "filename": row["filename"],
+            "stored_name": row["stored_name"],
+            "size_bytes": int(row["size_bytes"]),
+            "sha256": row["sha256"],
+            "notes": row["notes"],
+            "uploaded_by": row["uploaded_by"],
+            "created_at": float(row["created_at"]),
+            "created_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["created_at"])),
+        }
+
+    def create_firmware_release(
+        self,
+        *,
+        version: str,
+        filename: str,
+        stored_name: str,
+        size_bytes: int,
+        sha256: str,
+        notes: str = "",
+        uploaded_by: str = "",
+    ) -> dict[str, Any]:
+        ver = str(version or "").strip()[:48]
+        if not ver:
+            raise ValueError("固件版本号不能为空")
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO firmware_releases(version, filename, stored_name, size_bytes, sha256, notes, uploaded_by, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ver,
+                    str(filename or "stm32.bin").strip()[:120],
+                    str(stored_name or "").strip()[:160],
+                    int(size_bytes),
+                    str(sha256 or "").lower()[:64],
+                    str(notes or "").strip()[:500],
+                    str(uploaded_by or "").strip()[:48],
+                    now,
+                ),
+            )
+            fw_id = int(cur.lastrowid)
+            conn.commit()
+        return self.get_firmware_release(fw_id) or {}
+
+    def get_firmware_release(self, fw_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM firmware_releases WHERE id = ?", (int(fw_id),)).fetchone()
+        return self._row_to_firmware(row) if row else None
+
+    def get_firmware_release_by_version(self, version: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM firmware_releases WHERE version = ?", (str(version or "").strip(),)).fetchone()
+        return self._row_to_firmware(row) if row else None
+
+    def list_firmware_releases(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM firmware_releases ORDER BY created_at DESC, id DESC").fetchall()
+        return [self._row_to_firmware(r) for r in rows]
+
+    def delete_firmware_release(self, fw_id: int) -> dict[str, Any] | None:
+        existing = self.get_firmware_release(fw_id)
+        if not existing:
+            return None
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM firmware_releases WHERE id = ?", (int(fw_id),))
+            conn.commit()
+        return existing
+
+    @staticmethod
+    def _row_to_ota_task(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "task_id": row["task_id"],
+            "device_id": row["device_id"],
+            "firmware_id": row["firmware_id"],
+            "version": row["version"],
+            "sha256": row["sha256"],
+            "size_bytes": int(row["size_bytes"]),
+            "status": row["status"],
+            "progress": int(row["progress"] or 0),
+            "message": row["message"],
+            "prev_fw_version": row["prev_fw_version"],
+            "new_fw_version": row["new_fw_version"],
+            "initiated_by": row["initiated_by"],
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+            "finished_at": float(row["finished_at"]) if row["finished_at"] is not None else None,
+            "created_str": time.strftime("%m-%d %H:%M:%S", time.localtime(row["created_at"])),
+            "updated_str": time.strftime("%H:%M:%S", time.localtime(row["updated_at"])),
+        }
+
+    def has_active_ota_task(self, device_id: str, *, stale_sec: float = 300.0) -> bool:
+        did = str(device_id or "").strip()
+        cutoff = time.time() - max(30.0, float(stale_sec))
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM ota_tasks
+                WHERE device_id = ?
+                  AND status IN ('pending', 'downloading', 'verifying', 'flashing', 'rebooting')
+                  AND updated_at >= ?
+                LIMIT 1
+                """,
+                (did, cutoff),
+            ).fetchone()
+        return row is not None
+
+    def has_active_ota_for_firmware(self, fw_id: int, *, stale_sec: float = 300.0) -> bool:
+        cutoff = time.time() - max(30.0, float(stale_sec))
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM ota_tasks
+                WHERE firmware_id = ?
+                  AND status IN ('pending', 'downloading', 'verifying', 'flashing', 'rebooting')
+                  AND updated_at >= ?
+                LIMIT 1
+                """,
+                (int(fw_id), cutoff),
+            ).fetchone()
+        return row is not None
+
+    def create_ota_task(
+        self,
+        *,
+        device_id: str,
+        firmware_id: int | None,
+        version: str,
+        sha256: str,
+        size_bytes: int,
+        prev_fw_version: str = "",
+        initiated_by: str = "",
+        message: str = "已创建远程 FOTA 任务，正在下发指令…",
+    ) -> dict[str, Any]:
+        now = time.time()
+        tid = f"OTA-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}-{secrets.token_hex(3).upper()}"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ota_tasks(
+                    task_id, device_id, firmware_id, version, sha256, size_bytes,
+                    status, progress, message, prev_fw_version, new_fw_version,
+                    initiated_by, created_at, updated_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, '', ?, ?, ?, NULL)
+                """,
+                (
+                    tid,
+                    str(device_id or "").strip()[:64],
+                    int(firmware_id) if firmware_id is not None else None,
+                    str(version or "").strip()[:48],
+                    str(sha256 or "").lower()[:64],
+                    int(size_bytes),
+                    str(message or "")[:400],
+                    str(prev_fw_version or "").strip()[:48],
+                    str(initiated_by or "").strip()[:48],
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+        return self.get_ota_task(tid) or {}
+
+    def get_ota_task(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM ota_tasks WHERE task_id = ?", (str(task_id or "").strip(),)).fetchone()
+        return self._row_to_ota_task(row) if row else None
+
+    def list_ota_tasks(self, *, device_id: str | None = None, limit: int = 40) -> list[dict[str, Any]]:
+        did = str(device_id or "").strip()
+        cap = max(1, min(100, int(limit or 40)))
+        with self._lock, self._connect() as conn:
+            if did:
+                rows = conn.execute(
+                    "SELECT * FROM ota_tasks WHERE device_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (did, cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM ota_tasks ORDER BY created_at DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+        return [self._row_to_ota_task(r) for r in rows]
+
+    def update_ota_task(
+        self,
+        task_id: str,
+        *,
+        status: str | None = None,
+        progress: int | None = None,
+        message: str | None = None,
+        new_fw_version: str | None = None,
+        finished: bool = False,
+    ) -> dict[str, Any] | None:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return None
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("SELECT * FROM ota_tasks WHERE task_id = ?", (tid,)).fetchone()
+            if not cur:
+                return None
+            next_status = str(status or cur["status"]).strip().lower()[:24]
+            next_prog = int(cur["progress"] or 0) if progress is None else max(0, min(100, int(progress)))
+            next_msg = cur["message"] if message is None else str(message)[:400]
+            next_new_fw = cur["new_fw_version"] if new_fw_version is None else str(new_fw_version).strip()[:48]
+            next_fin = now if (finished or next_status in ("success", "failed", "rejected")) else cur["finished_at"]
+            conn.execute(
+                """
+                UPDATE ota_tasks
+                SET status = ?, progress = ?, message = ?, new_fw_version = ?, updated_at = ?, finished_at = ?
+                WHERE task_id = ?
+                """,
+                (next_status, next_prog, next_msg, next_new_fw, now, next_fin, tid),
+            )
+            conn.commit()
+        return self.get_ota_task(tid)
 
     # ==================== KV 配置与审计日志 ====================
 

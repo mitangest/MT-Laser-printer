@@ -445,6 +445,10 @@ def execute_hub_rpc(hub: DeviceHubService, method: str, payload: dict[str, Any])
             hub.controller.send_command(cmd)
             return {"ok": True, "command": cmd}
         raise ValueError(f"暂不支持透传指令：{cmd}")
+    if method == "ota_upgrade":
+        if getattr(hub, "fota_manager", None) is None:
+            raise ValueError("当前设备未启用远程 FOTA 执行器")
+        return hub.fota_manager.start_upgrade(payload)
     raise ValueError(f"未知的云端桥接 RPC 方法：{method}")
 
 
@@ -503,9 +507,22 @@ class CloudRelayAdapter(TransportAdapter):
         self._stopping = False
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._active_ws = None
         self._stop_event: asyncio.Event | None = None
         self._status_wake: asyncio.Event | None = None
         self._cam_wake: asyncio.Event | None = None
+
+    def publish_event(self, event: dict[str, Any]) -> bool:
+        """经 WSS 桥接上报设备事件（供无 MQTT 仅 WSS 场景下上报 FOTA 进度与告警）。"""
+        loop = self._loop
+        ws = self._active_ws
+        if loop is None or not loop.is_running() or ws is None or ws.closed:
+            return False
+        try:
+            asyncio.run_coroutine_threadsafe(ws.send_json({"type": "event", "data": event}), loop)
+            return True
+        except Exception:
+            return False
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -616,6 +633,7 @@ class CloudRelayAdapter(TransportAdapter):
                 self._connected = True
                 self._last_error = ""
                 self._camera_demand = False
+                self._active_ws = ws
 
             await ws.send_json(
                 {
@@ -660,6 +678,8 @@ class CloudRelayAdapter(TransportAdapter):
                 with self._lock:
                     self._connected = False
                     self._camera_demand = False
+                    if self._active_ws is ws:
+                        self._active_ws = None
 
     def _wake_camera_if_off(self, mode: str) -> None:
         cam = self.hub.camera

@@ -135,6 +135,11 @@ class TestWebServerRBACAndOrders(unittest.IsolatedAsyncioTestCase):
             ("POST", "/api/v1/orders/ORD-FAKE/approve", {"auto_start": True}),
             ("POST", "/api/v1/orders/ORD-FAKE/reject", {"review_note": "nope"}),
             ("DELETE", "/api/v1/orders/ORD-FAKE", None),
+            ("GET", "/api/v1/admin/firmware", None),
+            ("POST", "/api/v1/admin/firmware", {"version": "v9.9.9", "data_b64": ""}),
+            ("DELETE", "/api/v1/admin/firmware/1", None),
+            ("POST", "/api/v1/admin/ota/start", {"firmware_id": 1}),
+            ("GET", "/api/v1/admin/ota/tasks", None),
         ]
         for method, path, payload in forbidden_calls:
             resp = await self.alice.request(method, path, json=payload)

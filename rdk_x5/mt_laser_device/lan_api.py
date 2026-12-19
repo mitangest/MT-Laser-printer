@@ -170,6 +170,7 @@ class DeviceHubService:
         self.cloud_relay = None
         self.mqtt_relay = None
         self.edge_rules = None
+        self.fota_manager = None
 
     def set_lan_port(self, port: int) -> None:
         self._lan_port = int(port)
@@ -182,6 +183,9 @@ class DeviceHubService:
 
     def set_edge_rules(self, engine) -> None:
         self.edge_rules = engine
+
+    def set_fota_manager(self, manager) -> None:
+        self.fota_manager = manager
 
     def status_payload(self) -> dict:
         dev = self.controller.snapshot() if self.controller is not None else {}
@@ -213,6 +217,7 @@ class DeviceHubService:
             "rules_state": rules_state,
             "rules_config": rules_cfg,
             "health_score": health_score,
+            "fota": self.fota_manager.snapshot() if self.fota_manager is not None else {"active": False, "task": None},
         }
 
     def _require_remote_allowed(self, allow_when_locked: bool = False) -> None:

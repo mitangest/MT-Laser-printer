@@ -15,10 +15,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hashlib
 import json
 import math
 import os
 import secrets
+import struct
 import sys
 import time
 from pathlib import Path
@@ -34,6 +36,23 @@ import web_slicer
 
 SESSION_COOKIE_NAME = "mt_laser_session"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+STM32_APP_BASE = 0x08010000
+STM32_APP_MIN_BYTES = 512
+STM32_APP_MAX_BYTES = 448 * 1024  # 458752 B，与 STM32 双区 Bootloader 分区及 protocol.py 对齐
+
+
+def validate_stm32_app_image(image: bytes) -> None:
+    """严格校验 STM32F407 App 固件镜像大小与向量表（拒绝超大文件、Bootloader 或全量镜像）。"""
+    if not isinstance(image, (bytes, bytearray)):
+        raise ValueError("固件内容必须是二进制字节流")
+    size = len(image)
+    if not (STM32_APP_MIN_BYTES <= size <= STM32_APP_MAX_BYTES):
+        raise ValueError(f"STM32 App 固件大小必须在 {STM32_APP_MIN_BYTES}..{STM32_APP_MAX_BYTES} 字节之间（当前 {size} B）")
+    msp, reset = struct.unpack_from("<II", image)
+    if not (0x20000400 <= msp <= 0x2001FFC0) or (msp % 8 != 0):
+        raise ValueError(f"无效的 STM32 初始栈指针 MSP (0x{msp:08X})，请确认上传的是 App .bin 固件")
+    if not (STM32_APP_BASE <= (reset & ~1) < STM32_APP_BASE + size) or not (reset & 1):
+        raise ValueError("复位向量未链接在 0x08010000（请上传 stm32.bin，切勿上传 Bootloader 或 stm32_full.bin）")
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -382,6 +401,7 @@ class CloudWebServer:
         web_root: Path,
         db_path: Path,
         uploads_dir: Path,
+        firmware_dir: Path | None = None,
         mqtt_host: str | None = None,
         mqtt_port: int | None = None,
         mqtt_username: str | None = None,
@@ -391,6 +411,8 @@ class CloudWebServer:
         self.web_root = Path(web_root)
         self.uploads_dir = Path(uploads_dir)
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.firmware_dir = Path(firmware_dir) if firmware_dir is not None else (self.uploads_dir.parent / "firmware")
+        self.firmware_dir.mkdir(parents=True, exist_ok=True)
         self.snapshots_dir = self.uploads_dir / "event_snapshots"
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
         self.db = WebDatabase(db_path)
@@ -826,6 +848,58 @@ class CloudWebServer:
         sev = "critical" if raw_sev in ("critical", "error", "fatal") else ("warn" if raw_sev in ("warn", "warning") else "info")
         title = str(pkt.get("title") or f"设备事件：{ev_type}").strip()
         detail = str(pkt.get("detail") or pkt.get("message") or "").strip()
+        fields = pkt.get("fields") if isinstance(pkt.get("fields"), dict) else {}
+
+        # 处理远程 FOTA 进度与完成/失败事件（M4）：高频进度仅更新任务表，终态记录事件并刷新固件版本
+        if ev_type in ("ota_progress", "ota_complete", "ota_failed"):
+            task_id = str(fields.get("task_id") or pkt.get("task_id") or "").strip()
+            ota_status = str(fields.get("status") or ("success" if ev_type == "ota_complete" else ("failed" if ev_type == "ota_failed" else "flashing"))).strip().lower()
+            raw_prog = fields.get("progress") if "progress" in fields else pkt.get("progress")
+            prog_val: int | None = None
+            if raw_prog is not None:
+                try:
+                    prog_val = max(0, min(100, int(round(float(raw_prog)))))
+                except (TypeError, ValueError):
+                    prog_val = None
+            new_fw = str(fields.get("fw_version") or fields.get("version") or "").strip()
+            msg_txt = detail or str(fields.get("message") or "")
+            is_done = ota_status in ("success", "failed", "rejected") or ev_type in ("ota_complete", "ota_failed")
+            if ev_type == "ota_complete":
+                ota_status = "success"
+                prog_val = 100
+            elif ev_type == "ota_failed":
+                ota_status = "failed"
+            if task_id:
+                self.db.update_ota_task(
+                    task_id,
+                    status=ota_status,
+                    progress=prog_val,
+                    message=msg_txt or None,
+                    new_fw_version=new_fw or None,
+                    finished=is_done,
+                )
+            if ota_status == "success" and new_fw:
+                self.db.update_device_fw_version(device_id, new_fw)
+                if self.mqtt_hub is not None and device_id in self.mqtt_hub.devices:
+                    self.mqtt_hub.devices[device_id].setdefault("meta", {})["fw_version"] = new_fw
+            if not is_done:
+                return {"ok": True, "task_id": task_id, "status": ota_status, "progress": prog_val}
+            # 终态记录一条里程碑事件
+            final_sev = "info" if ota_status == "success" else "warn"
+            final_title = title if title and title != f"设备事件：{ev_type}" else (
+                f"远程 FOTA 升级成功：{new_fw or task_id}" if ota_status == "success" else f"远程 FOTA 升级失败：{task_id}"
+            )
+            return await self._record_and_notify_event(
+                device_id=device_id,
+                severity=final_sev,
+                event_type="ota_complete" if ota_status == "success" else "ota_failed",
+                title=final_title,
+                detail=msg_txt or f"任务 {task_id} 状态：{ota_status}",
+                capture_snapshot=False,
+                category="alarm" if ota_status != "success" else "order",
+                cooldown_key=f"ota:{task_id}:{ota_status}",
+            )
+
         need_snap = sev == "critical" or ev_type in ("estop", "over_temp", "fire_smoke", "motor_load_warn")
         category = "order" if ev_type in ("job_done", "print_done") else "alarm"
         return await self._record_and_notify_event(
@@ -1376,6 +1450,240 @@ class CloudWebServer:
     async def handle_iot_mqtt_trace(self, request: web.Request) -> web.Response:
         return await self.handle_admin_mqtt_trace(request)
 
+    # ==================== 云端固件仓库与远程 FOTA 接口 (M4) ====================
+
+    def _public_origin_from_request(self, request: web.Request) -> str:
+        proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "http").split(",")[0].strip()
+        host = (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.host or "").split(",")[0].strip()
+        if not host:
+            return ""
+        return f"{proto}://{host}".rstrip("/")
+
+    async def handle_admin_firmware_list(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        return web.json_response({"ok": True, "releases": self.db.list_firmware_releases(), "max_bytes": STM32_APP_MAX_BYTES})
+
+    async def handle_admin_firmware_upload(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        ctype = (request.content_type or "").lower()
+        version = ""
+        notes = ""
+        filename = "stm32.bin"
+        raw: bytes = b""
+
+        if "multipart" in ctype:
+            reader = await request.multipart()
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                pname = part.name or ""
+                if pname == "file":
+                    filename = Path(part.filename or "stm32.bin").name
+                    buf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > STM32_APP_MAX_BYTES + 1:
+                            return web.json_response(
+                                {"ok": False, "error": f"固件大小超过上限 {STM32_APP_MAX_BYTES} 字节（448 KB）"},
+                                status=400,
+                            )
+                    raw = bytes(buf)
+                elif pname == "version":
+                    version = (await part.text()).strip()
+                elif pname == "notes":
+                    notes = (await part.text()).strip()
+        elif "json" in ctype:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"ok": False, "error": "无效的 JSON 请求"}, status=400)
+            version = str(body.get("version") or "").strip()
+            notes = str(body.get("notes") or "").strip()
+            filename = Path(str(body.get("filename") or "stm32.bin")).name
+            b64 = str(body.get("data_b64") or "").strip()
+            if not b64:
+                return web.json_response({"ok": False, "error": "缺少固件二进制数据 (data_b64)"}, status=400)
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except Exception:
+                return web.json_response({"ok": False, "error": "data_b64 不是合法的 Base64 编码"}, status=400)
+        else:
+            return web.json_response({"ok": False, "error": "请使用 multipart/form-data 或 JSON 上传固件"}, status=400)
+
+        if not version:
+            return web.json_response({"ok": False, "error": "请填写固件版本号（例如 v3.0.1）"}, status=400)
+        if len(version) > 48:
+            return web.json_response({"ok": False, "error": "固件版本号不能超过 48 个字符"}, status=400)
+        if self.db.get_firmware_release_by_version(version) is not None:
+            return web.json_response({"ok": False, "error": f"固件版本 {version} 已存在，请使用新的版本号"}, status=409)
+
+        try:
+            validate_stm32_app_image(raw)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        digest = hashlib.sha256(raw).hexdigest()
+        safe_ver = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in version)[:32]
+        stored_name = f"fw_{safe_ver}_{digest[:10]}_{secrets.token_hex(3)}.bin"
+        target_path = self.firmware_dir / stored_name
+        target_path.write_bytes(raw)
+        try:
+            rel = self.db.create_firmware_release(
+                version=version,
+                filename=filename,
+                stored_name=stored_name,
+                size_bytes=len(raw),
+                sha256=digest,
+                notes=notes,
+                uploaded_by=admin["username"],
+            )
+        except Exception as exc:
+            try:
+                target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return web.json_response({"ok": False, "error": f"固件入库失败：{exc}"}, status=409)
+
+        self.db.append_log("INFO", admin["username"], f"上传 STM32 固件版本 {version} ({len(raw)} B, sha256={digest[:12]})")
+        return web.json_response({"ok": True, "release": rel}, status=201)
+
+    async def handle_admin_firmware_delete(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            fw_id = int(request.match_info["fw_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的固件 ID"}, status=400)
+        if self.db.has_active_ota_for_firmware(fw_id):
+            return web.json_response({"ok": False, "error": "该固件存在进行中的远程 FOTA 任务，暂不可删除"}, status=409)
+        removed = self.db.delete_firmware_release(fw_id)
+        if not removed:
+            return web.json_response({"ok": False, "error": "固件版本不存在"}, status=404)
+        try:
+            (self.firmware_dir / Path(removed["stored_name"]).name).unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.db.append_log("WARN", admin["username"], f"删除固件版本 {removed['version']} (#{fw_id})")
+        return web.json_response({"ok": True, "deleted": removed})
+
+    async def handle_bridge_firmware_download(self, request: web.Request) -> web.StreamResponse:
+        """仅持合法设备桥接令牌的 RDK 设备可下载固件，响应附带 SHA256 校验头。"""
+        tok = None
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            tok = auth[7:].strip()
+        if not tok:
+            tok = request.query.get("token", "").strip()
+        expected = self._get_bridge_token()
+        if not tok or not secrets.compare_digest(tok, expected):
+            return web.json_response({"ok": False, "error": "设备桥接令牌无效"}, status=401)
+        try:
+            fw_id = int(request.match_info["fw_id"])
+        except ValueError:
+            return web.json_response({"ok": False, "error": "无效的固件 ID"}, status=400)
+        rel = self.db.get_firmware_release(fw_id)
+        if not rel:
+            return web.json_response({"ok": False, "error": "固件不存在"}, status=404)
+        fpath = self.firmware_dir / Path(rel["stored_name"]).name
+        if not fpath.is_file():
+            return web.json_response({"ok": False, "error": "固件磁盘文件缺失"}, status=404)
+        raw = fpath.read_bytes()
+        return web.Response(
+            body=raw,
+            content_type="application/octet-stream",
+            headers={
+                "X-Firmware-SHA256": rel["sha256"],
+                "X-Firmware-Version": rel["version"],
+                "Content-Disposition": f'attachment; filename="{Path(rel["filename"]).name}"',
+            },
+        )
+
+    async def handle_admin_ota_start(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "无效的 JSON 请求"}, status=400)
+        try:
+            fw_id = int(body.get("firmware_id"))
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "请选择要升级的固件版本"}, status=400)
+
+        rel = self.db.get_firmware_release(fw_id)
+        if not rel:
+            return web.json_response({"ok": False, "error": "目标固件版本不存在"}, status=404)
+        fpath = self.firmware_dir / Path(rel["stored_name"]).name
+        if not fpath.is_file():
+            return web.json_response({"ok": False, "error": "云端固件文件已丢失，请重新上传"}, status=500)
+        disk_raw = fpath.read_bytes()
+        if hashlib.sha256(disk_raw).hexdigest() != rel["sha256"] or len(disk_raw) != rel["size_bytes"]:
+            return web.json_response({"ok": False, "error": "云端固件完整性校验失败，已中止升级"}, status=500)
+
+        did = self._resolve_device_id(request, explicit=str(body.get("device_id") or ""))
+        if not did or not self._bridge_is_online(did):
+            return web.json_response({"ok": False, "error": "目标设备未在线，无法下发远程 FOTA"}, status=503)
+        if self.db.has_active_ota_task(did):
+            return web.json_response({"ok": False, "error": f"设备 {did} 已有正在进行的 FOTA 任务，请等待完成后再试"}, status=409)
+
+        live_status = await self._fetch_live_status(did)
+        dev_obj = live_status.get("device") if isinstance(live_status.get("device"), dict) else {}
+        prev_fw = str((dev_obj.get("info") or {}).get("FW") or "").strip()
+        if not prev_fw:
+            db_dev = self.db.get_device(did)
+            prev_fw = (db_dev or {}).get("fw_version", "")
+
+        task = self.db.create_ota_task(
+            device_id=did,
+            firmware_id=rel["id"],
+            version=rel["version"],
+            sha256=rel["sha256"],
+            size_bytes=rel["size_bytes"],
+            prev_fw_version=prev_fw,
+            initiated_by=admin["username"],
+            message="正在通过 MQTT 下发远程 FOTA 指令并执行边缘安全检查…",
+        )
+
+        # 严禁在 MQTT 报文中携带 bridge_token！RDK 下载时将用本地持久化的 bridge_token 附加 Bearer 认证头
+        url_path = f"/api/v1/bridge/firmware/{rel['id']}"
+        origin = str(body.get("download_base_url") or "").strip().rstrip("/") or self._public_origin_from_request(request)
+        download_url = f"{origin}{url_path}" if origin else url_path
+        rpc_payload = {
+            "task_id": task["task_id"],
+            "firmware_id": rel["id"],
+            "version": rel["version"],
+            "url": download_url,
+            "url_path": url_path,
+            "sha256": rel["sha256"],
+            "size": rel["size_bytes"],
+        }
+
+        rpc_res = await self._bridge_rpc("ota_upgrade", rpc_payload, timeout_s=20.0, device_id=did)
+        if not rpc_res or not rpc_res.get("ok"):
+            err_msg = (rpc_res or {}).get("error") or "设备拒绝远程 FOTA 请求"
+            status_code = int((rpc_res or {}).get("_status", 409))
+            task = self.db.update_ota_task(task["task_id"], status="rejected", message=err_msg, finished=True) or task
+            self.db.append_log("WARN", admin["username"], f"远程 FOTA 被设备拦截 ({did}, {rel['version']})：{err_msg}")
+            return web.json_response({"ok": False, "error": err_msg, "task": task}, status=status_code)
+
+        rdata = rpc_res.get("data") if isinstance(rpc_res.get("data"), dict) else {}
+        init_status = str(rdata.get("status") or "downloading").lower()
+        init_msg = str(rdata.get("message") or "设备已通过安全检查，正在下载并校验固件…")
+        task = self.db.update_ota_task(task["task_id"], status=init_status, progress=5, message=init_msg) or task
+        self.db.append_log("INFO", admin["username"], f"发起远程 FOTA：{did} -> {rel['version']} ({task['task_id']})")
+        return web.json_response({"ok": True, "task": task})
+
+    async def handle_admin_ota_tasks(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        did = request.query.get("device_id", "").strip() or None
+        try:
+            limit = int(request.query.get("limit", "40") or 40)
+        except ValueError:
+            limit = 40
+        return web.json_response({"ok": True, "tasks": self.db.list_ota_tasks(device_id=did, limit=limit)})
+
     # ==================== RDK X5 主动反向桥接 WSS 通道（按需视频流 + 兼容控制） ====================
 
     async def handle_bridge_ws(self, request: web.Request) -> web.StreamResponse:
@@ -1469,6 +1777,8 @@ class CloudWebServer:
                         sess["status"] = pkt["data"]
                         self._bridge_status = pkt["data"]
                         self.record_telemetry_sample(did, pkt["data"])
+                    elif ptype == "event" and isinstance(pkt.get("data"), dict):
+                        self._spawn_bg(self._ingest_device_event(did, pkt["data"]))
                     elif ptype == "rpc_resp":
                         rid = str(pkt.get("id") or "")
                         fut = self._bridge_rpcs.get(rid)
@@ -2203,6 +2513,14 @@ class CloudWebServer:
         app.router.add_get("/api/v1/iot/overview", self.handle_iot_overview)
         app.router.add_get("/api/v1/iot/timeseries", self.handle_iot_timeseries)
         app.router.add_get("/api/v1/iot/mqtt_trace", self.handle_iot_mqtt_trace)
+
+        # 云端固件仓库与远程 FOTA（M4）
+        app.router.add_get("/api/v1/admin/firmware", self.handle_admin_firmware_list)
+        app.router.add_post("/api/v1/admin/firmware", self.handle_admin_firmware_upload)
+        app.router.add_delete("/api/v1/admin/firmware/{fw_id}", self.handle_admin_firmware_delete)
+        app.router.add_get("/api/v1/bridge/firmware/{fw_id}", self.handle_bridge_firmware_download)
+        app.router.add_post("/api/v1/admin/ota/start", self.handle_admin_ota_start)
+        app.router.add_get("/api/v1/admin/ota/tasks", self.handle_admin_ota_tasks)
 
         # RDK X5 主动反向接入桥接 WSS
         app.router.add_get("/api/v1/bridge/ws", self.handle_bridge_ws)

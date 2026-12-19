@@ -7,6 +7,7 @@ from .controller import (
     DeviceController, DEFAULT_Z_CONFIG, DEFAULT_MOTOR_PID, DEFAULT_MOTOR_DRV,
     Z_CFG_INT_BOUNDS, Z_CFG_FLOAT_BOUNDS, Z_CFG_FLOAT_DECIMALS,
 )
+from .protocol import validate_image
 from .wifi import Network
 
 
@@ -64,8 +65,12 @@ class PreviewCamera:
 
 
 class PreviewController(DeviceController):
-    def __init__(self):
+    def __init__(self, *, simulate_ota: bool = False, ota_step_delay_s: float = 0.03, simulated_ota_fw: str = ""):
         super().__init__()
+        self._simulate_ota = bool(simulate_ota)
+        self._ota_step_delay_s = max(0.005, float(ota_step_delay_s))
+        self.simulated_ota_fw = str(simulated_ota_fw or "")
+        self._ota_sim_thread: threading.Thread | None = None
         self._rgb_mode = "AUTO"
         self._rgb_user = (30, 158, 110)
         self._rgb_bri = 90
@@ -373,8 +378,57 @@ class PreviewController(DeviceController):
         self._message("预览模式：已停止并关光" if not emergency else "预览模式：急停已关光，全红警示已激活")
 
     def request_upgrade(self, path):
-        self._message("预览模式不执行升级")
-        return False
+        if not self._simulate_ota:
+            self._message("预览模式不执行升级")
+            return False
+        image = Path(path).read_bytes()
+        validate_image(image)
+        with self.lock:
+            if self.state["connection"] not in ("ready", "bootloader") or self.state["busy"]:
+                return False
+            if self.state["connection"] == "ready":
+                tel = self.state["telemetry"]
+                if tel.get("STATE") != "IDLE" or tel.get("ZS", "IDLE") != "IDLE" or int(tel.get("LASER", "0") or 0) > 0:
+                    self._message("预览设备非空闲状态，拒绝升级")
+                    return False
+            self.state.update(
+                connection="upgrading",
+                busy=True,
+                inhibited=True,
+                progress=0,
+                upgrade_done=False,
+                message="模拟：正在切换 STM32 进入 Bootloader…",
+            )
+
+        def _sim_flash():
+            steps = [
+                (15, "模拟：已连接 Bootloader，正在擦除 App 分区…"),
+                (45, "模拟：正在分块写入 Flash（45%）…"),
+                (78, "模拟：正在分块写入 Flash（78%）…"),
+                (96, "模拟：固件已写入并校验 CRC，正在重启进入 App…"),
+            ]
+            for pct, msg in steps:
+                time.sleep(self._ota_step_delay_s)
+                self._update(progress=pct, message=msg)
+            time.sleep(self._ota_step_delay_s)
+            with self.lock:
+                next_info = dict(self.state.get("info") or {})
+                if self.simulated_ota_fw:
+                    next_info["FW"] = self.simulated_ota_fw
+                self.state.update(
+                    connection="ready",
+                    info=next_info,
+                    busy=False,
+                    inhibited=True,
+                    progress=100,
+                    upgrade_done=True,
+                    telemetry_at=time.monotonic(),
+                    message=f"模拟：固件升级完成，已重新握手（{next_info.get('FW', '')}）",
+                )
+
+        self._ota_sim_thread = threading.Thread(target=_sim_flash, daemon=True, name="preview-ota-sim")
+        self._ota_sim_thread.start()
+        return True
 
     def aim(self, enabled: bool, permille: int = 50, sync: bool = False):
         with self.lock:

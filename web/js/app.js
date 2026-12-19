@@ -1,9 +1,9 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219d';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219d';
-import { bindImageConvertModal } from './image_convert.js?v=20261219d';
+import { DeviceAPI } from './api.js?v=20261219e';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219e';
+import { bindImageConvertModal } from './image_convert.js?v=20261219e';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -41,6 +41,9 @@ const appState = {
   lastUnackedEvents: -1,
   devices: [],
   lastDevicesFetchMs: 0,
+  fotaReleases: [],
+  fotaTasks: [],
+  fotaPollTimer: null,
   pollTimer: null,
   holdTimer: null,
   syncingInputs: false,
@@ -108,7 +111,13 @@ function getCurrentMaterialPreset() {
 /* ==================== 弹窗管理 ==================== */
 
 function openModal(id) { $(id)?.classList.remove('hidden'); }
-function closeModal(id) { $(id)?.classList.add('hidden'); }
+function closeModal(id) {
+  $(id)?.classList.add('hidden');
+  if (id === 'fotaModal' && appState.fotaPollTimer) {
+    clearInterval(appState.fotaPollTimer);
+    appState.fotaPollTimer = null;
+  }
+}
 
 function renderBridgeSummaryUI(b) {
   if (!b) return;
@@ -1159,6 +1168,124 @@ async function sendWorkspaceToRdk(autoStart) {
   }
 }
 
+/* ==================== 云端固件仓库与远程 FOTA 安全升级 (M4) ==================== */
+
+const FOTA_STATUS_META = {
+  pending:     { label: '已下发', cls: 'warn' },
+  downloading: { label: '下载中', cls: 'warn' },
+  verifying:   { label: 'SHA256 校验', cls: 'warn' },
+  flashing:    { label: 'Bootloader 刷写中', cls: 'warn' },
+  rebooting:   { label: '重启握手中', cls: 'warn' },
+  success:     { label: '升级成功', cls: 'ok' },
+  failed:      { label: '升级失败', cls: 'err' },
+  rejected:    { label: '安全拦截', cls: 'err' },
+};
+
+function updateFotaSafetyBanner() {
+  const st = appState.status || {};
+  const did = api.selectedDeviceId || st.device_id || cfg.machine.deviceId;
+  const proto = st.protocol || (st.source === 'rdk_bridge' ? 'online' : 'sim');
+  const fw = st.fw_version || st.raw?.device?.info?.FW || '未知';
+  const curState = String(st.state || 'IDLE').toUpperCase();
+  const online = st.source === 'rdk_bridge';
+  const locked = Boolean(st.raw?.lan?.local_maintenance_lock);
+
+  $('fotaTargetDevice').textContent = `${did} (${online ? proto.toUpperCase() : '未在线'})`;
+  const badge = $('fotaSafetyBadge');
+  if (!online) {
+    badge.textContent = `FW ${fw} · 设备离线（不可下发）`;
+    badge.className = 'text-red';
+  } else if (locked) {
+    badge.textContent = `FW ${fw} · 本地维护锁已开启（拒绝升级）`;
+    badge.className = 'text-amber';
+  } else if (curState !== 'IDLE') {
+    badge.textContent = `FW ${fw} · 当前 ${curState} 非空闲（安全拦截）`;
+    badge.className = 'text-amber';
+  } else {
+    badge.textContent = `FW ${fw} · IDLE 空闲可升级`;
+    badge.className = 'text-green';
+  }
+}
+
+function renderFotaReleases(releases) {
+  const list = Array.isArray(releases) ? releases : [];
+  appState.fotaReleases = list;
+  const box = $('fotaReleaseList');
+  if (!list.length) {
+    box.innerHTML = '<div class="tree-empty">暂无已上传的 STM32 固件版本，请先上传 stm32.bin</div>';
+    return;
+  }
+  box.innerHTML = list.map((r) => `
+    <div class="fota-row">
+      <div class="fota-row-head">
+        <div>
+          <span class="fota-ver">${escapeHtml(r.version)}</span>
+          <span class="fota-meta"> · ${escapeHtml(r.filename)} · ${(Number(r.size_bytes || 0) / 1024).toFixed(1)} KB</span>
+        </div>
+        <div class="fota-actions">
+          <button class="btn-primary-sm" data-fota-start="${r.id}" data-fota-ver="${escapeHtml(r.version)}">发起远程 FOTA</button>
+          <button class="btn-ghost-sm" data-fota-del="${r.id}" data-fota-ver="${escapeHtml(r.version)}">删除</button>
+        </div>
+      </div>
+      <div class="fota-meta">SHA-256: ${escapeHtml(String(r.sha256 || '').slice(0, 24))}… · 上传人 ${escapeHtml(r.uploaded_by || '-')} · ${escapeHtml(r.created_str || '')}</div>
+      ${r.notes ? `<div class="fota-notes">${escapeHtml(r.notes)}</div>` : ''}
+    </div>
+  `).join('');
+}
+
+function renderFotaTasks(tasks) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  appState.fotaTasks = list;
+  const box = $('fotaTaskList');
+  if (!list.length) {
+    box.innerHTML = '<div class="tree-empty">暂无远程 FOTA 升级记录</div>';
+    return;
+  }
+  box.innerHTML = list.map((t) => {
+    const meta = FOTA_STATUS_META[t.status] || { label: t.status, cls: '' };
+    const pct = Math.max(0, Math.min(100, Number(t.progress || 0)));
+    const isErr = t.status === 'failed' || t.status === 'rejected';
+    const verFlow = t.new_fw_version
+      ? `${t.prev_fw_version || '?'} → ${t.new_fw_version}`
+      : `${t.prev_fw_version || '?'} → ${t.version}`;
+    return `
+      <div class="fota-row">
+        <div class="fota-row-head">
+          <span class="fota-ver">${escapeHtml(t.device_id)} · ${escapeHtml(verFlow)}</span>
+          <span class="badge-xs ${meta.cls}">${escapeHtml(meta.label)} (${pct}%)</span>
+        </div>
+        <div class="fota-prog-bar"><div class="fota-prog-fill ${isErr ? 'err' : ''}" style="width:${pct}%"></div></div>
+        <div class="fota-meta">${escapeHtml(t.task_id)} · ${escapeHtml(t.updated_str || t.created_str || '')} · ${escapeHtml(t.message || '')}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function refreshFotaPanel() {
+  updateFotaSafetyBanner();
+  try {
+    const [relRes, taskRes] = await Promise.all([
+      api.listFirmwareReleases(),
+      api.listOtaTasks({ limit: 30 }),
+    ]);
+    if (relRes?.ok) renderFotaReleases(relRes.releases);
+    if (taskRes?.ok) renderFotaTasks(taskRes.tasks);
+  } catch (err) {
+    showToast(`刷新 FOTA 信息失败：${err.serverMessage || err.message}`, 'error');
+  }
+}
+
+async function openFotaModal() {
+  openModal('fotaModal');
+  await refreshFotaPanel();
+  if (appState.fotaPollTimer) clearInterval(appState.fotaPollTimer);
+  appState.fotaPollTimer = setInterval(() => {
+    if (!$('fotaModal')?.classList.contains('hidden')) {
+      refreshFotaPanel();
+    }
+  }, 1500);
+}
+
 /* ==================== 轮询与事件绑定 ==================== */
 
 async function refreshStatusOnce() {
@@ -1232,8 +1359,68 @@ function bindEvents() {
     await refreshStatusOnce();
   });
   $('btnOpenApiConfig').addEventListener('click', openApiConfigModal);
+  $('btnOpenFotaModal').addEventListener('click', openFotaModal);
+  $('btnDiagOpenFota').addEventListener('click', openFotaModal);
   $('btnConfigCameraQuick').addEventListener('click', openApiConfigModal);
   $('btnOpenDeviceInfo').addEventListener('click', openDeviceInfoModal);
+
+  // 固件 FOTA 弹窗交互
+  $('btnRefreshFota').addEventListener('click', async () => {
+    await refreshFotaPanel();
+    showToast('已刷新固件仓库与 FOTA 升级进度');
+  });
+  $('btnUploadFirmware').addEventListener('click', async () => {
+    const version = $('inpFotaVersion').value.trim();
+    const notes = $('inpFotaNotes').value.trim();
+    const file = $('inpFotaFile').files?.[0];
+    if (!version) { showToast('请先填写固件版本号（例如 v3.0.1）', 'warn'); return; }
+    if (!file) { showToast('请先选择 STM32 App .bin 固件文件', 'warn'); return; }
+    try {
+      const res = await api.uploadFirmwareRelease({ version, notes, file });
+      if (res?.ok) {
+        $('inpFotaVersion').value = '';
+        $('inpFotaNotes').value = '';
+        $('inpFotaFile').value = '';
+        showToast(`固件 ${version} 已校验入库（SHA256: ${String(res.release?.sha256 || '').slice(0, 12)}…）`);
+        await refreshFotaPanel();
+      }
+    } catch (err) {
+      showToast(`上传失败：${err.serverMessage || err.message}`, 'error');
+    }
+  });
+  $('fotaReleaseList').addEventListener('click', async (ev) => {
+    const startBtn = ev.target.closest('[data-fota-start]');
+    if (startBtn) {
+      const fwId = Number(startBtn.dataset.fotaStart);
+      const ver = startBtn.dataset.fotaVer || `#${fwId}`;
+      const did = api.selectedDeviceId || appState.status?.device_id || '';
+      if (!window.confirm(`确认向机台「${did || '当前在线设备'}」下发远程 FOTA 升级至 ${ver}？\n升级期间设备会重启进入 Bootloader 并中断控制约 15 秒。`)) {
+        return;
+      }
+      try {
+        const res = await api.startRemoteOta({ deviceId: did, firmwareId: fwId });
+        showToast(res?.task?.message || `已向 ${did} 下发 FOTA 升级任务`);
+        await refreshFotaPanel();
+      } catch (err) {
+        showToast(`FOTA 被拒绝：${err.serverMessage || err.message}`, 'error');
+        await refreshFotaPanel();
+      }
+      return;
+    }
+    const delBtn = ev.target.closest('[data-fota-del]');
+    if (delBtn) {
+      const fwId = Number(delBtn.dataset.fotaDel);
+      const ver = delBtn.dataset.fotaVer || `#${fwId}`;
+      if (!window.confirm(`确认从云端仓库删除固件版本 ${ver}？`)) return;
+      try {
+        await api.deleteFirmwareRelease(fwId);
+        showToast(`已删除固件版本 ${ver}`);
+        await refreshFotaPanel();
+      } catch (err) {
+        showToast(`删除失败：${err.serverMessage || err.message}`, 'error');
+      }
+    }
+  });
 
   // 视口头部控件
   $('btnViewCanvas').addEventListener('click', () => switchViewport('canvas'));

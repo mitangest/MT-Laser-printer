@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219d" />
+  <link rel="stylesheet" href="css/style.css?v=20261219e" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -54,6 +54,7 @@
 
       <span class="role-pill admin" id="adminIdentityPill">管理员 · --</span>
       <a class="topbar-link accent" id="linkIotDashboard" href="/dashboard.html" title="打开 AIoT 数字孪生运维大屏">物联大屏</a>
+      <button class="topbar-link" id="btnOpenFotaModal" title="云端固件仓库与远程 FOTA 安全升级 (STM32)">固件 FOTA</button>
       <a class="topbar-link" id="linkUserView" href="/user.html" title="切换到普通用户下单视角">用户视角</a>
       <button class="topbar-link" id="btnOpenApiConfig" title="配置云端上游 RDK 桥接、PIN 配对与通信模式">接口配置</button>
       <button class="topbar-link" id="btnOpenDeviceInfo" title="查看硬件参数、焦面基准与实时状态快照">设备信息</button>
@@ -748,7 +749,10 @@
           <div class="tab-pane" id="pane-diag">
             <div class="diag-pane-body">
               <div class="group-card">
-                <div class="group-title">实时连接与硬件摘要</div>
+                <div class="log-box-head">
+                  <span>实时连接与硬件摘要</span>
+                  <button class="btn-primary-sm" id="btnDiagOpenFota">远程 FOTA 升级</button>
+                </div>
                 <div class="kv-grid-2">
                   <div class="kv-cell"><span>链路状态</span><strong id="diagConnVal">云端在线 (IDLE)</strong></div>
                   <div class="kv-cell"><span>RDK 端点</span><strong id="diagEndpointVal">同源云端服务</strong></div>
@@ -1080,9 +1084,62 @@
     </div>
   </div>
 
+  <!-- ======================== 弹窗 6：云端固件仓库与远程 FOTA 安全升级 (M4) ======================== -->
+  <div class="modal-backdrop hidden" id="fotaModal" role="dialog" aria-modal="true" aria-labelledby="fotaModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="fotaModalTitle">云端固件仓库与远程 FOTA 安全升级 (Cloud → RDK → STM32)</h3>
+        <button class="modal-close" data-close-modal="fotaModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="kv-grid-2">
+          <div class="kv-cell"><span>目标升级机台</span><strong id="fotaTargetDevice">--</strong></div>
+          <div class="kv-cell"><span>当前固件与安全态</span><strong id="fotaSafetyBadge">检测中…</strong></div>
+        </div>
+        <div class="hint-muted">
+          安全互锁：仅允许上传链接在 <code>0x08010000</code> 且大小 ≤ 448 KB (458,752 B) 的 STM32 App <code>.bin</code>；
+          RDK 执行前强制校验 <code>IDLE</code> 空闲态、无活动打印任务、未开启本地维护锁与 SHA-256 完整性。
+        </div>
+
+        <div class="upstream-divider">一、上传新版本 STM32 App 固件</div>
+        <div class="form-grid">
+          <label class="form-field">
+            <span>固件版本号（如 v3.0.1）</span>
+            <input type="text" id="inpFotaVersion" maxlength="48" placeholder="v3.0.1" />
+          </label>
+          <label class="form-field">
+            <span>选择固件文件（stm32.bin）</span>
+            <input type="file" id="inpFotaFile" accept=".bin" />
+          </label>
+          <label class="form-field full">
+            <span>版本变更说明</span>
+            <input type="text" id="inpFotaNotes" maxlength="300" placeholder="例如：补全 SHT4x 湿度上报、优化双区 Bootloader 稳定性" />
+          </label>
+        </div>
+        <div class="row-flex" style="justify-content:flex-end; gap:8px;">
+          <button class="btn-secondary" id="btnRefreshFota">刷新列表与进度</button>
+          <button class="btn-primary" id="btnUploadFirmware">上传并校验入库</button>
+        </div>
+
+        <div class="upstream-divider">二、云端固件版本仓库</div>
+        <div class="fota-list" id="fotaReleaseList">
+          <div class="tree-empty">暂无已上传的 STM32 固件版本</div>
+        </div>
+
+        <div class="upstream-divider">三、远程 FOTA 升级任务与实时进度</div>
+        <div class="fota-list" id="fotaTaskList">
+          <div class="tree-empty">暂无远程 FOTA 升级记录</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" data-close-modal="fotaModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219d"></script>
-  <script type="module" src="js/app.js?v=20261219d"></script>
+  <script src="js/config.js?v=20261219e"></script>
+  <script type="module" src="js/app.js?v=20261219e"></script>
 </body>
 </html>

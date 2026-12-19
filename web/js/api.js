@@ -784,6 +784,42 @@ export class DeviceAPI {
     return this.request('GET', `${base}?limit=${encodeURIComponent(limit)}`);
   }
 
+  /* ==================== 云端固件仓库与远程 FOTA (M4) ==================== */
+
+  listFirmwareReleases() {
+    return this.request('GET', this.baseConfig.endpoints.adminFirmware || '/api/v1/admin/firmware');
+  }
+
+  uploadFirmwareRelease({ version, notes = '', file }) {
+    const fd = new FormData();
+    fd.append('version', String(version || '').trim());
+    fd.append('notes', String(notes || '').trim());
+    fd.append('file', file);
+    return this.request('POST', this.baseConfig.endpoints.adminFirmware || '/api/v1/admin/firmware', fd, null, { timeoutMs: 30000 });
+  }
+
+  deleteFirmwareRelease(fwId) {
+    const base = this.baseConfig.endpoints.adminFirmware || '/api/v1/admin/firmware';
+    return this.request('DELETE', `${base}/${encodeURIComponent(fwId)}`);
+  }
+
+  startRemoteOta({ deviceId = '', firmwareId }) {
+    return this.request(
+      'POST',
+      this.baseConfig.endpoints.adminOtaStart || '/api/v1/admin/ota/start',
+      { device_id: deviceId || this.selectedDeviceId || '', firmware_id: Number(firmwareId) },
+      null,
+      { timeoutMs: 25000 }
+    );
+  }
+
+  listOtaTasks({ deviceId = '', limit = 40 } = {}) {
+    const base = this.baseConfig.endpoints.adminOtaTasks || '/api/v1/admin/ota/tasks';
+    const q = new URLSearchParams({ limit: String(limit) });
+    if (deviceId) q.set('device_id', deviceId);
+    return this.request('GET', `${base}?${q.toString()}`);
+  }
+
   async pairWithPin(pin) {
     const res = await this.request('POST', this.baseConfig.endpoints.pair, {
       pin: String(pin || '').trim(),
