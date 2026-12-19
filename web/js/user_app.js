@@ -2,9 +2,10 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261219k';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219k';
-import { bindImageConvertModal } from './image_convert.js?v=20261219k';
+import { DeviceAPI } from './api.js?v=20261219m';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219m';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219m';
+import { bindImageConvertModal } from './image_convert.js?v=20261219m';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -571,21 +572,14 @@ function switchViewport(view) {
   if (view === 'canvas') canvas.resize();
 }
 
-function reloadCameraStream() {
+let userH264Player = null;
+
+function startUserMjpegFallback() {
   const img = $('cameraStreamImg');
+  const video = $('cameraStreamVideo');
   const ph = $('cameraPlaceholder');
   const line = $('cameraStatusLine');
-  if (!userState.streamOn) {
-    img.onload = null;
-    img.onerror = null;
-    img.removeAttribute('src');
-    img.classList.add('hidden');
-    ph.classList.remove('hidden');
-    $('cameraStatusText').textContent = '摄像头实况流已暂停';
-    $('cameraSubText').textContent = '点击左上「开启实况流」实时查看加工台面画面（普通用户仅支持只读观看）';
-    line.textContent = '摄像头流未启动 · 只读实时监控通道';
-    return;
-  }
+  if (video) video.classList.add('hidden');
   const url = api.buildCameraStreamUrl(userState.camMode);
   ph.classList.remove('hidden');
   img.classList.add('hidden');
@@ -604,6 +598,62 @@ function reloadCameraStream() {
     line.textContent = '摄像头暂未接入或离线';
   };
   img.src = url;
+}
+
+function reloadCameraStream() {
+  const img = $('cameraStreamImg');
+  const video = $('cameraStreamVideo');
+  const ph = $('cameraPlaceholder');
+  const line = $('cameraStatusLine');
+  if (userH264Player) userH264Player.stop();
+  img.onload = null;
+  img.onerror = null;
+  img.removeAttribute('src');
+  img.classList.add('hidden');
+  if (video) video.classList.add('hidden');
+
+  if (!userState.streamOn) {
+    ph.classList.remove('hidden');
+    $('cameraStatusText').textContent = '摄像头实况流已暂停';
+    $('cameraSubText').textContent = '点击左上「开启实况流」实时查看加工台面画面（普通用户仅支持只读观看）';
+    line.textContent = '摄像头流未启动 · 只读实时监控通道';
+    return;
+  }
+
+  if (video && window.location.protocol !== 'file:' && isH264MseSupported()) {
+    if (!userH264Player) {
+      userH264Player = new H264MsePlayer(video, {
+        onReady: ({ mode }) => {
+          ph.classList.add('hidden');
+          img.classList.add('hidden');
+          video.classList.remove('hidden');
+          line.textContent = `H.264 低延迟监控中 (${mode === 'hd' ? '高清' : '流畅'})`;
+        },
+        onStats: ({ mode, kbps, fps, lagMs }) => {
+          if (!userState.streamOn) return;
+          line.textContent = `H.264 监控 (${mode === 'hd' ? '高清' : '流畅'}) · ${fps}fps · ${kbps} kbps · 缓冲 ${lagMs}ms`;
+        },
+        onFallback: () => {
+          if (!userState.streamOn) return;
+          startUserMjpegFallback();
+        },
+        onError: (msg) => {
+          video.classList.add('hidden');
+          ph.classList.remove('hidden');
+          $('cameraStatusText').textContent = msg || '摄像头暂不可用';
+          $('cameraSubText').textContent = '请切换至在线真实机台观看实况监控画面';
+          line.textContent = msg || '摄像头暂不可用';
+        },
+      });
+    }
+    ph.classList.remove('hidden');
+    $('cameraStatusText').textContent = '正在建立 H.264 低延迟监控流…';
+    line.textContent = `连接 H.264 (${userState.camMode === 'hd' ? '高清' : '流畅'})…`;
+    userH264Player.start(api.buildCameraWsUrl(userState.camMode), userState.camMode);
+    return;
+  }
+
+  startUserMjpegFallback();
 }
 
 /* ==================== 导入文件 ==================== */

@@ -524,6 +524,23 @@ export class DeviceAPI {
     return `${fullBase}${sep}${params.join('&')}`;
   }
 
+  buildCameraWsUrl(mode = 'live') {
+    const path = this.baseConfig.endpoints?.cameraWs || '/api/v1/ws/camera';
+    const httpBase = this.resolveUrl(path);
+    let wsBase;
+    if (httpBase.startsWith('https://')) wsBase = 'wss://' + httpBase.slice('https://'.length);
+    else if (httpBase.startsWith('http://')) wsBase = 'ws://' + httpBase.slice('http://'.length);
+    else {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsBase = `${proto}//${window.location.host}${httpBase.startsWith('/') ? '' : '/'}${httpBase}`;
+    }
+    const sep = wsBase.includes('?') ? '&' : '?';
+    const params = [`mode=${encodeURIComponent(mode)}`];
+    if (this.selectedDeviceId) params.push(`device_id=${encodeURIComponent(this.selectedDeviceId)}`);
+    if (this.runtime.authToken) params.push(`token=${encodeURIComponent(this.runtime.authToken)}`);
+    return `${wsBase}${sep}${params.join('&')}`;
+  }
+
   buildCameraSnapshotUrl() {
     const base = this.baseConfig.cameraSnapshotUrl || '/api/v1/camera/snapshot';
     const fullBase = base.startsWith('http') ? base : this.resolveUrl(base);

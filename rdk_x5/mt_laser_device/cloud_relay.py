@@ -26,6 +26,7 @@ import urllib.request
 from aiohttp import ClientSession, ClientTimeout, WSMsgType
 
 from .calibration import CalibrationError
+from .h264_streamer import H264StreamEncoder, pack_h264_frag_frame, pack_h264_init_frame
 from .job_queue import JobValidationError
 from .lan_api import DeviceHubService, TransportAdapter, get_local_ipv4
 from .mt_job import (
@@ -564,10 +565,14 @@ class CloudRelayAdapter(TransportAdapter):
         self._last_error = ""
         self._tx_status = 0
         self._tx_frames = 0
+        self._tx_h264_frags = 0
         self._rx_rpcs = 0
         self._camera_demand = False
+        self._want_h264 = False
+        self._want_mjpeg = False
         self._camera_mode = "live"
         self._cam_auto_woken = False
+        self._h264_encoder = H264StreamEncoder(hub, live_fps=10, hd_fps=4)
 
         self._stopping = False
         self._thread: threading.Thread | None = None
@@ -576,6 +581,7 @@ class CloudRelayAdapter(TransportAdapter):
         self._stop_event: asyncio.Event | None = None
         self._status_wake: asyncio.Event | None = None
         self._cam_wake: asyncio.Event | None = None
+        self._h264_queue: asyncio.Queue | None = None
 
     def publish_event(self, event: dict[str, Any]) -> bool:
         """经 WSS 桥接上报设备事件（供无 MQTT 仅 WSS 场景下上报 FOTA 进度与告警）。"""
@@ -598,8 +604,12 @@ class CloudRelayAdapter(TransportAdapter):
                 "last_error": self._last_error,
                 "tx_status": self._tx_status,
                 "tx_frames": self._tx_frames,
+                "tx_h264_frags": self._tx_h264_frags,
                 "rx_rpcs": self._rx_rpcs,
                 "camera_demand": self._camera_demand,
+                "want_h264": self._want_h264,
+                "want_mjpeg": self._want_mjpeg,
+                "h264": self._h264_encoder.snapshot(),
                 "video_only": self.video_only,
             }
 
@@ -619,6 +629,10 @@ class CloudRelayAdapter(TransportAdapter):
 
     def stop(self) -> None:
         self._stopping = True
+        try:
+            self._h264_encoder.stop()
+        except Exception:
+            pass
         if self.hub.controller is not None:
             try:
                 self.hub.controller.remove_event_listener(self._on_device_event)
@@ -698,7 +712,10 @@ class CloudRelayAdapter(TransportAdapter):
                 self._connected = True
                 self._last_error = ""
                 self._camera_demand = False
+                self._want_h264 = False
+                self._want_mjpeg = False
                 self._active_ws = ws
+                self._h264_queue = asyncio.Queue(maxsize=24)
 
             await ws.send_json(
                 {
@@ -707,6 +724,7 @@ class CloudRelayAdapter(TransportAdapter):
                     "lan_ip": get_local_ipv4(),
                     "lan_port": self.hub._lan_port,
                     "video_only": self.video_only,
+                    "capabilities": {"h264_fmp4": True},
                 }
             )
             # 立即推送首帧设备状态
@@ -716,6 +734,7 @@ class CloudRelayAdapter(TransportAdapter):
 
             status_task = asyncio.create_task(self._status_loop(ws))
             camera_task = asyncio.create_task(self._camera_loop(ws))
+            h264_task = asyncio.create_task(self._h264_send_loop(ws))
             stop_watch = asyncio.create_task(self._watch_stop(ws))
             try:
                 async for msg in ws:
@@ -728,21 +747,35 @@ class CloudRelayAdapter(TransportAdapter):
                             continue
                         ptype = pkt.get("type")
                         if ptype == "welcome":
-                            self._apply_camera_demand(bool(pkt.get("camera_demand", False)), str(pkt.get("camera_mode", "live")))
+                            self._apply_camera_demand(
+                                bool(pkt.get("camera_demand", False)),
+                                str(pkt.get("camera_mode", "live")),
+                                want_h264=pkt.get("want_h264"),
+                                want_mjpeg=pkt.get("want_mjpeg"),
+                            )
                         elif ptype == "camera_demand":
-                            self._apply_camera_demand(bool(pkt.get("active", False)), str(pkt.get("mode", "live")))
+                            self._apply_camera_demand(
+                                bool(pkt.get("active", False)),
+                                str(pkt.get("mode", "live")),
+                                want_h264=pkt.get("want_h264"),
+                                want_mjpeg=pkt.get("want_mjpeg"),
+                            )
                         elif ptype == "rpc":
                             asyncio.create_task(self._handle_rpc(ws, pkt))
                     elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
                         break
             finally:
-                for t in (status_task, camera_task, stop_watch):
+                self._h264_encoder.stop()
+                for t in (status_task, camera_task, h264_task, stop_watch):
                     t.cancel()
-                await asyncio.gather(status_task, camera_task, stop_watch, return_exceptions=True)
+                await asyncio.gather(status_task, camera_task, h264_task, stop_watch, return_exceptions=True)
                 self._restore_camera_if_woken()
                 with self._lock:
                     self._connected = False
                     self._camera_demand = False
+                    self._want_h264 = False
+                    self._want_mjpeg = False
+                    self._h264_queue = None
                     if self._active_ws is ws:
                         self._active_ws = None
 
@@ -776,17 +809,89 @@ class CloudRelayAdapter(TransportAdapter):
         except Exception:
             pass
 
-    def _apply_camera_demand(self, active: bool, mode: str) -> None:
+    def _apply_camera_demand(
+        self,
+        active: bool,
+        mode: str,
+        *,
+        want_h264: Any = None,
+        want_mjpeg: Any = None,
+    ) -> None:
         m = "hd" if str(mode).lower() == "hd" else "live"
+        if want_h264 is None and want_mjpeg is None:
+            w_h264 = False
+            w_mjpeg = bool(active)
+        else:
+            w_h264 = bool(active and want_h264)
+            w_mjpeg = bool(active and want_mjpeg)
+
         with self._lock:
             self._camera_demand = bool(active)
+            self._want_h264 = w_h264
+            self._want_mjpeg = w_mjpeg
             self._camera_mode = m
+
         if active:
             self._wake_camera_if_off(m)
+            if w_h264:
+                if not self._h264_encoder.start(m, self._on_h264_chunk):
+                    # ffmpeg 不可用时自动降级为 MJPEG，确保云端画面永不中断
+                    with self._lock:
+                        self._want_h264 = False
+                        self._want_mjpeg = True
+            else:
+                self._h264_encoder.stop()
         else:
+            self._h264_encoder.stop()
             self._restore_camera_if_woken()
         if self._cam_wake is not None:
             self._cam_wake.set()
+
+    def _on_h264_chunk(self, kind: str, mode: str, payload: bytes, meta: Any) -> None:
+        loop = self._loop
+        q = self._h264_queue
+        if loop is None or not loop.is_running() or q is None:
+            return
+        if kind == "init":
+            pkt = pack_h264_init_frame(mode, str(meta or "avc1.42C01F"), payload)
+            priority = True
+        else:
+            is_kf = bool(meta)
+            pkt = pack_h264_frag_frame(mode, is_kf, payload)
+            priority = is_kf
+
+        def _enqueue() -> None:
+            if q.full():
+                if not priority:
+                    return
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(pkt)
+            except asyncio.QueueFull:
+                pass
+
+        try:
+            loop.call_soon_threadsafe(_enqueue)
+        except RuntimeError:
+            pass
+
+    async def _h264_send_loop(self, ws) -> None:
+        q = self._h264_queue
+        if q is None:
+            return
+        while not self._stopping and not ws.closed:
+            pkt = await q.get()
+            if self._stopping or ws.closed:
+                break
+            try:
+                await ws.send_bytes(pkt)
+                with self._lock:
+                    self._tx_h264_frags += 1
+            except Exception:
+                await asyncio.sleep(0.1)
 
     async def _watch_stop(self, ws) -> None:
         assert self._stop_event is not None
@@ -822,7 +927,7 @@ class CloudRelayAdapter(TransportAdapter):
         last_stamp = -1.0
         while not self._stopping and not ws.closed:
             with self._lock:
-                active = self._camera_demand
+                active = self._camera_demand and self._want_mjpeg
                 mode = self._camera_mode
             if not active:
                 self._cam_wake.clear()

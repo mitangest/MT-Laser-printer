@@ -172,6 +172,9 @@ class DeviceHubService:
         self.edge_rules = None
         self.edge_vision = None
         self.fota_manager = None
+        self._jpeg_cache_lock = threading.Lock()
+        self._jpeg_cache_key: tuple[float, int] | None = None
+        self._jpeg_cache_bytes: bytes = b""
 
     def set_lan_port(self, port: int) -> None:
         self._lan_port = int(port)
@@ -392,12 +395,21 @@ class DeviceHubService:
         if frame is None:
             return None
         rgb_bytes, width, height, stamp = frame
+        q = int(quality)
+        key = (float(stamp), q)
+        with self._jpeg_cache_lock:
+            if self._jpeg_cache_key == key and self._jpeg_cache_bytes:
+                return self._jpeg_cache_bytes, float(stamp)
         from PIL import Image
 
         img = Image.frombytes("RGB", (int(width), int(height)), rgb_bytes)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=quality, optimize=False)
-        return buf.getvalue(), float(stamp)
+        img.save(buf, format="JPEG", quality=q, subsampling="4:2:0", optimize=False)
+        data = buf.getvalue()
+        with self._jpeg_cache_lock:
+            self._jpeg_cache_key = key
+            self._jpeg_cache_bytes = data
+        return data, float(stamp)
 
     def get_hd_jpeg(self) -> tuple[bytes, float] | None:
         if self.camera is None:

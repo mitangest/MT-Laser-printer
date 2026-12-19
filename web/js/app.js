@@ -1,10 +1,11 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219k';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219k';
-import { bindImageConvertModal } from './image_convert.js?v=20261219k';
-import { renderQrSvg } from './qr_svg.js?v=20261219k';
+import { DeviceAPI } from './api.js?v=20261219m';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219m';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219m';
+import { bindImageConvertModal } from './image_convert.js?v=20261219m';
+import { renderQrSvg } from './qr_svg.js?v=20261219m';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -880,24 +881,81 @@ function switchViewport(view) {
   if (isCanvas) requestAnimationFrame(() => canvas.resize());
 }
 
-function reloadCameraStream() {
+let adminH264Player = null;
+
+function startAdminMjpegFallback() {
   const img = $('cameraStreamImg');
+  const video = $('cameraStreamVideo');
   const ph = $('cameraPlaceholder');
-  const rt = api.getRuntimeConfig();
-  if (!appState.streamOn || rt.transportMode === 'mock' || (window.location.protocol === 'file:' && !rt.apiBaseUrl)) {
-    img.onload = null;
-    img.onerror = null;
-    img.removeAttribute('src');
+  if (video) video.classList.add('hidden');
+  const fullUrl = api.buildCameraStreamUrl(appState.camMode);
+  img.onload = () => {
+    ph.classList.add('hidden');
+    img.classList.remove('hidden');
+    $('cameraStatusLine').textContent = `MJPEG 兼容流已连接 (${appState.camMode === 'hd' ? '高清 2fps' : '流畅 10fps'})`;
+  };
+  img.onerror = () => {
     img.classList.add('hidden');
     ph.classList.remove('hidden');
+    $('cameraStatusText').textContent = '无法连接摄像头流';
+    $('cameraStatusLine').textContent = `连接失败：${fullUrl}`;
+  };
+  img.src = fullUrl;
+}
+
+function reloadCameraStream() {
+  const img = $('cameraStreamImg');
+  const video = $('cameraStreamVideo');
+  const ph = $('cameraPlaceholder');
+  const rt = api.getRuntimeConfig();
+  if (adminH264Player) adminH264Player.stop();
+  img.onload = null;
+  img.onerror = null;
+  img.removeAttribute('src');
+  img.classList.add('hidden');
+  if (video) video.classList.add('hidden');
+
+  if (!appState.streamOn || rt.transportMode === 'mock' || (window.location.protocol === 'file:' && !rt.apiBaseUrl)) {
+    ph.classList.remove('hidden');
     $('cameraStatusText').textContent = appState.streamOn ? '仿真模式下无实机视频流' : '摄像头实况流已暂停';
-    $('cameraStatusLine').textContent = appState.streamOn ? '当前处于仿真模式，配置 RDK 地址后可接入真实 MJPEG 流' : '摄像头流未启动 · 点击「开启实况流」观看实时画面';
+    $('cameraStatusLine').textContent = appState.streamOn ? '当前处于仿真模式，配置 RDK 地址后可接入真实视频流' : '摄像头流未启动 · 点击「开启实况流」观看实时画面';
     return;
   }
-  const fullUrl = api.buildCameraStreamUrl(appState.camMode);
-  img.onload = () => { ph.classList.add('hidden'); img.classList.remove('hidden'); $('cameraStatusLine').textContent = `实况流已连接 (${appState.camMode === 'hd' ? '高清 2fps' : '流畅 10fps'})`; };
-  img.onerror = () => { img.classList.add('hidden'); ph.classList.remove('hidden'); $('cameraStatusText').textContent = '无法连接摄像头流'; $('cameraStatusLine').textContent = `连接失败：${fullUrl}`; };
-  img.src = fullUrl;
+
+  const useCustomCamUrl = Boolean(rt.cameraStreamUrl && rt.cameraStreamUrl !== '/api/v1/camera/stream');
+  if (video && !useCustomCamUrl && window.location.protocol !== 'file:' && isH264MseSupported()) {
+    if (!adminH264Player) {
+      adminH264Player = new H264MsePlayer(video, {
+        onReady: ({ mode }) => {
+          ph.classList.add('hidden');
+          img.classList.add('hidden');
+          video.classList.remove('hidden');
+          $('cameraStatusLine').textContent = `H.264 低延迟直播中 (${mode === 'hd' ? '高清' : '流畅'})`;
+        },
+        onStats: ({ mode, kbps, fps, lagMs }) => {
+          if (!appState.streamOn) return;
+          $('cameraStatusLine').textContent = `H.264 直播 (${mode === 'hd' ? '高清' : '流畅'}) · ${fps}fps · ${kbps} kbps · 缓冲 ${lagMs}ms`;
+        },
+        onFallback: () => {
+          if (!appState.streamOn) return;
+          startAdminMjpegFallback();
+        },
+        onError: (msg) => {
+          video.classList.add('hidden');
+          ph.classList.remove('hidden');
+          $('cameraStatusText').textContent = msg || '摄像头暂不可用';
+          $('cameraStatusLine').textContent = msg || '无法连接摄像头流';
+        },
+      });
+    }
+    ph.classList.remove('hidden');
+    $('cameraStatusText').textContent = '正在建立 H.264 低延迟视频流…';
+    $('cameraStatusLine').textContent = `连接 H.264 (${appState.camMode === 'hd' ? '高清' : '流畅'})…`;
+    adminH264Player.start(api.buildCameraWsUrl(appState.camMode), appState.camMode);
+    return;
+  }
+
+  startAdminMjpegFallback();
 }
 
 /* ==================== 导入本地文件（位图 / SVG / G-code） ==================== */

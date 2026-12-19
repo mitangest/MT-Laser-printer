@@ -578,11 +578,26 @@ class CloudWebServer:
         ws = sess.get("ws")
         if ws is None or ws.closed:
             return
-        viewers = sess.get("camera_viewers") or {}
-        active = len(viewers) > 0
-        mode = "hd" if any(m == "hd" for m in viewers.values()) else "live"
+        mjpeg_viewers = sess.get("camera_viewers") or {}
+        h264_viewers = sess.get("h264_viewers") or {}
+        want_mjpeg = len(mjpeg_viewers) > 0
+        want_h264 = len(h264_viewers) > 0
+        active = want_mjpeg or want_h264
+        modes = list(mjpeg_viewers.values()) + [str(v.get("mode") or "live") for v in h264_viewers.values()]
+        mode = "hd" if any(m == "hd" for m in modes) else "live"
+        if not want_h264:
+            sess.get("h264_init", {}).clear()
+            sess.get("h264_gop", {}).clear()
         try:
-            await ws.send_json({"type": "camera_demand", "active": active, "mode": mode})
+            await ws.send_json(
+                {
+                    "type": "camera_demand",
+                    "active": active,
+                    "mode": mode,
+                    "want_h264": want_h264,
+                    "want_mjpeg": want_mjpeg,
+                }
+            )
         except Exception:
             pass
 
@@ -591,13 +606,14 @@ class CloudWebServer:
         if idle_task is not None and not idle_task.done():
             idle_task.cancel()
             sess["camera_idle_task"] = None
-        viewers = sess.get("camera_viewers") or {}
-        if len(viewers) > 0:
+        total = len(sess.get("camera_viewers") or {}) + len(sess.get("h264_viewers") or {})
+        if total > 0:
             await self._send_camera_demand(sess)
         else:
             async def _delayed_off():
-                await asyncio.sleep(3.0)
-                if len(sess.get("camera_viewers") or {}) == 0:
+                await asyncio.sleep(2.0)
+                rem = len(sess.get("camera_viewers") or {}) + len(sess.get("h264_viewers") or {})
+                if rem == 0:
                     await self._send_camera_demand(sess)
             sess["camera_idle_task"] = asyncio.create_task(_delayed_off())
 
@@ -1125,7 +1141,9 @@ class CloudWebServer:
         # 优先使用目标机台的专属 WSS 按需视频流通道（控制面 MQTT 与视频面 WSS 解耦）
         if sess is not None:
             viewer_id = secrets.token_hex(6)
+            my_ev = asyncio.Event()
             sess["camera_viewers"][viewer_id] = mode
+            sess.setdefault("mjpeg_waiters", set()).add(my_ev)
             await self._schedule_camera_demand_update(sess)
             resp = web.StreamResponse(
                 status=200,
@@ -1155,18 +1173,15 @@ class CloudWebServer:
                                 + b"\r\n"
                             )
                             await resp.write(chunk)
-                    ev = sess.get("camera_event")
-                    if ev is not None:
-                        ev.clear()
-                        try:
-                            await asyncio.wait_for(ev.wait(), timeout=0.5)
-                        except asyncio.TimeoutError:
-                            pass
-                    else:
-                        await asyncio.sleep(0.15)
+                    my_ev.clear()
+                    try:
+                        await asyncio.wait_for(my_ev.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
             except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
                 pass
             finally:
+                sess.get("mjpeg_waiters", set()).discard(my_ev)
                 sess["camera_viewers"].pop(viewer_id, None)
                 await self._schedule_camera_demand_update(sess)
             return resp
@@ -1197,6 +1212,88 @@ class CloudWebServer:
                 return resp
         except Exception:
             return web.json_response({"ok": False, "error": "摄像头视频流连接中断"}, status=503)
+
+    async def handle_ws_camera(self, request: web.Request) -> web.StreamResponse:
+        """面向浏览器的超低延迟 H.264 fMP4 WebSocket 直播端点（配合 MSE 秒开与零等待 GOP 续播）。"""
+        self._require_user(request)
+        mode = request.query.get("mode", "live").lower()
+        if mode not in ("live", "hd"):
+            mode = "live"
+        req_did = self._resolve_device_id(request)
+
+        ws = web.WebSocketResponse(heartbeat=20.0)
+        await ws.prepare(request)
+
+        if req_did and self.demo_fleet.is_demo_device(req_did):
+            await ws.send_json({"type": "error", "error": "演示机台无实机摄像头，切回真实机台可观看实时画面"})
+            await ws.close()
+            return ws
+
+        sess = self._get_wss_session(req_did or None)
+        if sess is None:
+            await ws.send_json({"type": "fallback", "reason": "offline", "error": "实机视频桥接未在线"})
+            await ws.close()
+            return ws
+
+        viewer_id = secrets.token_hex(6)
+        q: asyncio.Queue[tuple[str, Any, bytes]] = asyncio.Queue(maxsize=48)
+        sess.setdefault("h264_viewers", {})[viewer_id] = {"mode": mode, "queue": q}
+        await self._schedule_camera_demand_update(sess)
+
+        # 独立接收任务：处理客户端保活 ping 并第一时间感知关闭
+        async def _rx_drain() -> None:
+            try:
+                async for m in ws:
+                    if m.type == WSMsgType.TEXT and m.data == "ping":
+                        await ws.send_str("pong")
+                    elif m.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                        break
+            except Exception:
+                pass
+
+        rx_task = asyncio.create_task(_rx_drain())
+        sent_init = False
+        try:
+            # 若云端已缓存目标模式的 init + 最新 GOP，则 0 等待立即推送首屏
+            h_inits = sess.get("h264_init") or {}
+            init_key = mode if mode in h_inits else (next(iter(h_inits.keys()), None))
+            if init_key is not None:
+                codec_str, init_bytes, init_ts = h_inits[init_key]
+                if init_bytes and (time.monotonic() - init_ts) < 30.0:
+                    await ws.send_json({"type": "init", "codec": codec_str, "mode": init_key})
+                    await ws.send_bytes(init_bytes)
+                    sent_init = True
+                    for frag_bytes, _kf in list((sess.get("h264_gop") or {}).get(init_key) or []):
+                        await ws.send_bytes(frag_bytes)
+
+            init_deadline = time.monotonic() + 4.5
+            while not ws.closed and not rx_task.done() and not sess["ws"].closed:
+                timeout = 0.5 if sent_init else max(0.2, init_deadline - time.monotonic())
+                try:
+                    kind, meta, payload = await asyncio.wait_for(q.get(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    if not sent_init and time.monotonic() >= init_deadline:
+                        await ws.send_json({"type": "fallback", "reason": "mjpeg"})
+                        break
+                    continue
+                if kind == "init":
+                    await ws.send_json({"type": "init", "codec": str(meta), "mode": mode})
+                    await ws.send_bytes(payload)
+                    sent_init = True
+                elif kind == "frag" and sent_init:
+                    await ws.send_bytes(payload)
+        except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
+            pass
+        finally:
+            rx_task.cancel()
+            sess.get("h264_viewers", {}).pop(viewer_id, None)
+            await self._schedule_camera_demand_update(sess)
+            if not ws.closed:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+        return ws
 
     async def handle_camera_snapshot(self, request: web.Request) -> web.StreamResponse:
         self._require_user(request)
@@ -1965,15 +2062,22 @@ class CloudWebServer:
             },
             "status": None,
             "camera_viewers": {},
+            "mjpeg_waiters": set(),
             "camera_frames": {},
             "camera_seq": 0,
             "camera_event": asyncio.Event(),
+            "h264_viewers": {},
+            "h264_init": {},
+            "h264_gop": {},
+            "capabilities": {},
             "camera_idle_task": None,
         }
 
         old_sess = self._bridge_sessions.get(did)
         if old_sess is not None:
             sess["camera_viewers"] = dict(old_sess.get("camera_viewers") or {})
+            sess["mjpeg_waiters"] = set(old_sess.get("mjpeg_waiters") or ())
+            sess["h264_viewers"] = dict(old_sess.get("h264_viewers") or {})
             if old_sess.get("ws") is not None and not old_sess["ws"].closed and old_sess["ws"] is not ws:
                 try:
                     await old_sess["ws"].close()
@@ -2015,13 +2119,19 @@ class CloudWebServer:
                         )
                         self._bridge_meta = sess["meta"]
                         self.db.upsert_device(did, name=did, lan_ip=sess["meta"]["lan_ip"], protocol=self._device_protocol(did), online=True)
+                        if isinstance(pkt.get("capabilities"), dict):
+                            sess["capabilities"] = dict(pkt["capabilities"])
                         viewers = sess["camera_viewers"]
+                        h264_v = sess["h264_viewers"]
+                        all_modes = list(viewers.values()) + [str(v.get("mode") or "live") for v in h264_v.values()]
                         await ws.send_json(
                             {
                                 "type": "welcome",
                                 "ok": True,
-                                "camera_demand": len(viewers) > 0,
-                                "camera_mode": "hd" if any(m == "hd" for m in viewers.values()) else "live",
+                                "camera_demand": (len(viewers) + len(h264_v)) > 0,
+                                "camera_mode": "hd" if any(m == "hd" for m in all_modes) else "live",
+                                "want_h264": len(h264_v) > 0,
+                                "want_mjpeg": len(viewers) > 0,
                             }
                         )
                     elif ptype == "status" and isinstance(pkt.get("data"), dict):
@@ -2038,12 +2148,59 @@ class CloudWebServer:
                     elif ptype == "ping":
                         await ws.send_json({"type": "pong", "ts": time.time()})
                 elif msg.type == WSMsgType.BINARY and len(msg.data) > 1:
-                    mode_byte = msg.data[0]
-                    mode = "hd" if mode_byte == 1 else "live"
-                    jpeg = bytes(msg.data[1:])
-                    sess["camera_seq"] += 1
-                    sess["camera_frames"][mode] = (jpeg, sess["camera_seq"], time.monotonic())
-                    sess["camera_event"].set()
+                    frame_type = msg.data[0]
+                    if frame_type in (0, 1):
+                        mode = "hd" if frame_type == 1 else "live"
+                        jpeg = bytes(msg.data[1:])
+                        sess["camera_seq"] += 1
+                        sess["camera_frames"][mode] = (jpeg, sess["camera_seq"], time.monotonic())
+                        sess["camera_event"].set()
+                        for w_ev in list(sess.get("mjpeg_waiters") or ()):
+                            w_ev.set()
+                    elif frame_type == 2 and len(msg.data) > 4:
+                        # 0x02: H.264 fMP4 Init Segment [0x02][mode][codec_len][codec_ascii][ftyp+moov]
+                        mode = "hd" if msg.data[1] == 1 else "live"
+                        clen = msg.data[2]
+                        if 3 + clen < len(msg.data):
+                            codec_str = bytes(msg.data[3:3 + clen]).decode("ascii", errors="ignore") or "avc1.42C01F"
+                            init_bytes = bytes(msg.data[3 + clen:])
+                            sess["h264_init"][mode] = (codec_str, init_bytes, time.monotonic())
+                            sess["h264_gop"][mode] = []
+                            for vinfo in list((sess.get("h264_viewers") or {}).values()):
+                                vq = vinfo["queue"]
+                                while vq.full():
+                                    try:
+                                        vq.get_nowait()
+                                    except asyncio.QueueEmpty:
+                                        break
+                                try:
+                                    vq.put_nowait(("init", codec_str, init_bytes))
+                                except asyncio.QueueFull:
+                                    pass
+                    elif frame_type == 3 and len(msg.data) > 3:
+                        # 0x03: H.264 fMP4 Media Fragment [0x03][mode][flags(bit0=keyframe)][moof+mdat]
+                        mode = "hd" if msg.data[1] == 1 else "live"
+                        is_kf = bool(msg.data[2] & 1)
+                        frag_bytes = bytes(msg.data[3:])
+                        gop = sess["h264_gop"].setdefault(mode, [])
+                        if is_kf:
+                            gop.clear()
+                            gop.append((frag_bytes, True))
+                        elif len(gop) < 45:
+                            gop.append((frag_bytes, False))
+                        for vinfo in list((sess.get("h264_viewers") or {}).values()):
+                            vq = vinfo["queue"]
+                            if vq.full():
+                                if not is_kf:
+                                    continue
+                                try:
+                                    vq.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    pass
+                            try:
+                                vq.put_nowait(("frag", is_kf, frag_bytes))
+                            except asyncio.QueueFull:
+                                pass
         finally:
             if sess.get("camera_idle_task") is not None:
                 sess["camera_idle_task"].cancel()
@@ -2836,6 +2993,7 @@ class CloudWebServer:
         # 只读遥测与摄像头（已登录用户共用）
         app.router.add_get("/api/v1/device/status", self.handle_device_status)
         app.router.add_get("/api/v1/ws", self.handle_ws)
+        app.router.add_get("/api/v1/ws/camera", self.handle_ws_camera)
         app.router.add_get("/api/v1/camera/stream", self.handle_camera_stream)
         app.router.add_get("/api/v1/camera/snapshot", self.handle_camera_snapshot)
         app.router.add_get("/api/v1/calibration/region", self.handle_cal_region_get)
