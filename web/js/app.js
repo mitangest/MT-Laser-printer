@@ -1,10 +1,10 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219i';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219i';
-import { bindImageConvertModal } from './image_convert.js?v=20261219i';
-import { renderQrSvg } from './qr_svg.js?v=20261219i';
+import { DeviceAPI } from './api.js?v=20261219k';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219k';
+import { bindImageConvertModal } from './image_convert.js?v=20261219k';
+import { renderQrSvg } from './qr_svg.js?v=20261219k';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -514,9 +514,8 @@ function syncSelectedInspector() {
 function formatDeviceOptionLabel(d) {
   const fStatus = d.fleet_status || (d.online ? 'normal' : 'offline');
   const dot = fStatus === 'maintenance' ? '▲' : (d.online ? '●' : '○');
-  const kind = d.simulated ? '模拟' : '实机';
   const label = d.fleet_label || (fStatus === 'maintenance' ? '异常待维修' : (d.online ? '正常' : '离线'));
-  return `${dot} ${d.device_id} [${kind}·${label}]`;
+  return `${dot} ${d.device_id} [${label}]`;
 }
 
 function renderDeviceSelector(devices, defaultId = '') {
@@ -580,11 +579,12 @@ function renderConnectionBadge(status) {
     } else if (status.fleetStatus === 'offline') {
       dot.classList.add('offline');
       badge.classList.add('error');
-      badge.textContent = '模拟 · 已离线';
+      badge.textContent = '已离线';
     } else {
       dot.classList.add('online');
       badge.classList.add('online');
-      badge.textContent = `模拟 · ${status.fleetLabel || '正常'}${tempTxt}`;
+      const tag = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : 'MQTT 在线';
+      badge.textContent = `${tag}${tempTxt}`;
     }
   } else if (status?.source === 'cloud_sim') {
     dot.classList.add('mock');

@@ -2,9 +2,9 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261219i';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219i';
-import { bindImageConvertModal } from './image_convert.js?v=20261219i';
+import { DeviceAPI } from './api.js?v=20261219k';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219k';
+import { bindImageConvertModal } from './image_convert.js?v=20261219k';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -315,9 +315,8 @@ function syncSelectedInspector() {
 function formatDeviceOptionLabel(d) {
   const fStatus = d.fleet_status || (d.online ? 'normal' : 'offline');
   const dot = fStatus === 'maintenance' ? '▲' : (d.online ? '●' : '○');
-  const kind = d.simulated ? '模拟' : '实机';
   const label = d.fleet_label || (fStatus === 'maintenance' ? '异常待维修' : (d.online ? '正常' : '离线'));
-  return `${dot} ${d.device_id} [${kind}·${label}]`;
+  return `${dot} ${d.device_id} [${label}]`;
 }
 
 function getSelectedDeviceMeta() {
@@ -439,7 +438,8 @@ function renderConnectionBadge(status) {
     } else {
       dot.classList.add('online');
       badge.classList.add('online');
-      badge.textContent = `模拟 · ${status.fleetLabel || '正常'}${tempTxt}`;
+      const tag = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : 'MQTT 在线';
+      badge.textContent = `${tag}${tempTxt}`;
     }
   } else if (status?.source === 'cloud_sim') {
     dot.classList.add('mock');

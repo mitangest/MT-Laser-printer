@@ -5,7 +5,7 @@
  * 2. 左侧三组原生矢量图表：SHT4x 温湿度双轴曲线、CoreXY+Z 三轴电流波形、激光功率+近7日订单柱图；
  * 3. 右侧实时协同：MQTT 标准物模型报文监视流、边缘告警抓拍时间线、设备影子对比与规则在线下发。
  */
-import { DeviceAPI } from './api.js?v=20261219i';
+import { DeviceAPI } from './api.js?v=20261219k';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -409,9 +409,8 @@ function renderOverviewUI(ov) {
     sel.innerHTML = devices.map((d) => {
       const fStatus = d.fleet_status || (d.online ? 'normal' : 'offline');
       const dot = fStatus === 'maintenance' ? '▲' : (d.online ? '●' : '○');
-      const kind = d.simulated ? '模拟' : '实机';
       const label = d.fleet_label || (fStatus === 'maintenance' ? '异常待维修' : (d.online ? '正常' : '离线'));
-      const txt = `${dot} ${d.device_id} [${kind}·${label}]`;
+      const txt = `${dot} ${d.device_id} [${label}]`;
       return `<option value="${escapeHtml(d.device_id)}">${escapeHtml(txt)}</option>`;
     }).join('');
     sel.value = target;
@@ -450,15 +449,15 @@ function renderOverviewUI(ov) {
     if (st.fleet_status === 'maintenance') {
       dot.classList.add('offline');
       pBadge.classList.add('error');
-      pBadge.textContent = '模拟 · 异常待维修';
+      pBadge.textContent = '异常待维修';
     } else if (st.fleet_status === 'offline') {
       dot.classList.add('offline');
       pBadge.classList.add('error');
-      pBadge.textContent = '模拟 · 已离线';
+      pBadge.textContent = '已离线';
     } else {
       dot.classList.add('online');
       pBadge.classList.add('online');
-      pBadge.textContent = `模拟 · ${st.fleet_label || '正常在线'}`;
+      pBadge.textContent = proto === 'mqtt+wss' ? 'MQTT+WSS 在线' : 'MQTT 在线';
     }
   } else {
     dot.classList.add('mock');
@@ -491,10 +490,16 @@ function renderOverviewUI(ov) {
   const warnParts = [];
   if (vstate.fire_alert_active) warnParts.push('AI 明火告警');
   else if (vstate.smoke_alert_active) warnParts.push('AI 浓烟预警');
+  if (rstate.sensor_fault) warnParts.push('温湿度传感器故障');
   if (rstate.temp_estop_active) warnParts.push('严重过温');
   else if (rstate.temp_warn_active) warnParts.push('温度偏高');
   if (rstate.humidity_warn) warnParts.push('湿度偏高');
-  if ((rstate.motor_warn_axes || []).length) warnParts.push(`电机过载(${rstate.motor_warn_axes.join(',')})`);
+  const motorAxes = rstate.motor_warn_axes || [];
+  if (motorAxes.includes('M1') && motorAxes.includes('M2')) {
+    warnParts.push(`XY轴电机故障(${motorAxes.join(',')})`);
+  } else if (motorAxes.length) {
+    warnParts.push(`电机过载(${motorAxes.join(',')})`);
+  }
   const aiBrief = vstate.enabled ? ` · AI哨兵 ${Number(vstate.infer_ms || 0).toFixed(1)}ms` : '';
   $('kpiHealthSub').textContent = warnParts.length ? `异常项：${warnParts.join(' · ')}` : `温湿度与闭环电机正常${aiBrief}`;
 
@@ -561,12 +566,13 @@ function renderFleetWall(devices, activeId, fleetCounts) {
     const rhTxt = (d.rh_pct !== null && d.rh_pct !== undefined) ? `${Math.round(Number(d.rh_pct))}%RH` : '--';
     const score = Number(d.health_score ?? (d.online ? 100 : 0));
     const scoreCls = fStatus === 'offline' ? '' : (score < 70 ? 'text-red' : (score < 90 ? 'text-amber' : 'text-green'));
+    const hasEnv = (d.temp_c !== null && d.temp_c !== undefined) || (d.rh_pct !== null && d.rh_pct !== undefined);
+    const envTxt = hasEnv
+      ? `${tempTxt} · ${rhTxt}`
+      : (fStatus === 'maintenance' ? '温湿度传感异常' : '--°C · --');
     const subTxt = d.fault_summary
       ? `<div class="fleet-card-fault" title="${escapeHtml(d.fault_summary)}">${escapeHtml(d.fault_summary)}</div>`
       : `<div class="fleet-card-id"><span>${escapeHtml(d.location || '共享制造工位')}</span><span>${escapeHtml(d.state || (d.online ? 'IDLE' : 'OFFLINE'))}</span></div>`;
-    const tagHtml = d.simulated
-      ? '<span class="fleet-tag-sim">模拟</span>'
-      : '<span class="fleet-tag-real">实机</span>';
     return `
       <button type="button" class="fleet-card ${escapeHtml(fStatus)} ${d.device_id === activeId ? 'active' : ''}" data-fleet-did="${escapeHtml(d.device_id)}">
         <div class="fleet-card-top">
@@ -575,10 +581,10 @@ function renderFleetWall(devices, activeId, fleetCounts) {
         </div>
         <div class="fleet-card-id">
           <span>${escapeHtml(d.device_id)}</span>
-          ${tagHtml}
+          <span>${escapeHtml(d.state || (d.online ? 'IDLE' : 'OFFLINE'))}</span>
         </div>
         <div class="fleet-card-metrics">
-          <span>${tempTxt} · ${rhTxt}</span>
+          <span>${envTxt}</span>
           <span class="${scoreCls}">健康 ${fStatus === 'offline' ? '--' : `${score}`}</span>
         </div>
         ${subTxt}

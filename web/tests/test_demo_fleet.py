@@ -85,10 +85,14 @@ class TestDemoFleetCluster(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["fleet_counts"], {"total": 4, "online": 3, "normal": 2, "maintenance": 1, "offline": 1})
         by_id = {d["device_id"]: d for d in data["devices"]}
         self.assertEqual(by_id["mt-laser-lab-01"]["fleet_status"], "normal")
+        self.assertEqual(by_id["mt-laser-lab-01"]["state"], "IDLE")
         self.assertTrue(by_id["mt-laser-lab-01"]["orderable"])
         self.assertEqual(by_id["mt-laser-lab-02"]["fleet_status"], "normal")
+        self.assertEqual(by_id["mt-laser-lab-02"]["state"], "IDLE")
         self.assertTrue(by_id["mt-laser-lab-02"]["orderable"])
         self.assertEqual(by_id["mt-laser-lab-03"]["fleet_status"], "maintenance")
+        self.assertIsNone(by_id["mt-laser-lab-03"]["temp_c"])
+        self.assertIsNone(by_id["mt-laser-lab-03"]["rh_pct"])
         self.assertFalse(by_id["mt-laser-lab-03"]["orderable"])
         self.assertEqual(by_id["mt-laser-lab-04"]["fleet_status"], "offline")
         self.assertFalse(by_id["mt-laser-lab-04"]["online"])
@@ -96,19 +100,24 @@ class TestDemoFleetCluster(unittest.IsolatedAsyncioTestCase):
 
         # 5. 大屏总览、时序波形、告警确认与影子更新全部可用
         ov3 = await (await self.admin.get("/api/v1/iot/overview?device_id=mt-laser-lab-03")).json()
-        self.assertEqual(ov3["health_score"], 42)
+        self.assertEqual(ov3["health_score"], 38)
         self.assertEqual(ov3["status"]["fleet_status"], "maintenance")
+        self.assertTrue(ov3["status"]["rules_state"]["sensor_fault"])
+        self.assertEqual(ov3["status"]["rules_state"]["motor_warn_axes"], ["M1", "M2"])
 
         ts3 = await (await self.admin.get("/api/v1/iot/timeseries?device_id=mt-laser-lab-03&window=15m")).json()
         self.assertGreaterEqual(ts3["count"], 24)
-        self.assertGreater(max(p["temp_c"] for p in ts3["points"]), 55.0)
+        self.assertIsNone(ts3["points"][-1]["temp_c"])
+        self.assertIsNone(ts3["points"][-1]["rh_pct"])
         self.assertGreater(max(p["m1_ma"] for p in ts3["points"]), 800.0)
+        self.assertGreater(max(p["m2_ma"] for p in ts3["points"]), 800.0)
 
         ts4 = await (await self.admin.get("/api/v1/iot/timeseries?device_id=mt-laser-lab-04&window=1h")).json()
         self.assertGreater(ts4["count"], 0)
 
         evs3 = await (await self.admin.get("/api/v1/iot/events?device_id=mt-laser-lab-03")).json()
         self.assertEqual(len(evs3["events"]), 2)
+        self.assertEqual({e["event_type"] for e in evs3["events"]}, {"sensor_fault", "motor_fault"})
         self.assertEqual(evs3["unacked_count"], 2)
         ev_id = evs3["events"][0]["id"]
         ack_res = await self.admin.post(f"/api/v1/iot/events/{ev_id}/ack")

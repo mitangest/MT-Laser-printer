@@ -46,15 +46,15 @@ DEMO_PROFILES: list[dict[str, Any]] = [
         "fw_version": "3.0.0",
         "lan_ip": "10.42.0.112",
         "fleet_status": "normal",
-        "fleet_label": "正常加工中",
+        "fleet_label": "正常空闲",
         "online": True,
         "protocol": "mqtt+wss",
         "orderable": True,
         "order_block_reason": "",
         "fault_summary": "",
-        "base_health": 96,
-        "base_temp": 31.6,
-        "base_rh": 42.0,
+        "base_health": 99,
+        "base_temp": 25.1,
+        "base_rh": 47.0,
         "base_hours": 28.45,
         "today_orders": 6,
         "week_orders": 37,
@@ -71,11 +71,11 @@ DEMO_PROFILES: list[dict[str, Any]] = [
         "online": True,
         "protocol": "mqtt",
         "orderable": False,
-        "order_block_reason": "B区-03号机 当前处于【异常待维修】状态（舱内过温急停 + M1 轴过流），暂停接单，请选择其他正常机台",
-        "fault_summary": "舱内过温保护 (56.8°C) 且 M1 闭环电机过流 (842mA)，需检修排烟风道与同步带张力",
-        "base_health": 42,
-        "base_temp": 56.8,
-        "base_rh": 38.5,
+        "order_block_reason": "B区-03号机 当前处于【异常待维修】状态（温湿度传感器故障 + XY 轴电机故障），暂停接单，请选择其他正常机台",
+        "fault_summary": "SHT4x 温湿度传感器读数失效且 XY 轴电机故障 (M1/M2 过流)，需检修",
+        "base_health": 38,
+        "base_temp": None,
+        "base_rh": None,
         "base_hours": 41.20,
         "today_orders": 2,
         "week_orders": 19,
@@ -227,51 +227,50 @@ class DemoFleetManager:
                 "energy": {"total_laser_sec": p["base_hours"] * 3600.0, "total_energy_wh": round(p["base_hours"] * 40.0, 1)},
             }
         elif device_id == "mt-laser-lab-02":
-            temp = round(p["base_temp"] + 1.1 * math.sin(t_phase * 1.2), 1)
-            rh = round(p["base_rh"] + 1.2 * math.cos(t_phase * 0.6), 1)
-            m1 = 330 + int(85 * abs(math.sin(now * 0.9)))
-            m2 = 315 + int(80 * abs(math.cos(now * 0.8)))
-            zc = 16
-            state = "PRINT"
-            laser_pm = 420 + int(110 * abs(math.sin(now * 0.7)))
-            fan = "1"
+            temp = round(p["base_temp"] + 0.35 * math.cos(t_phase * 0.9), 1)
+            rh = round(p["base_rh"] + 1.2 * math.sin(t_phase * 0.6), 1)
+            m1 = 16 + int(4 * abs(math.cos(t_phase)))
+            m2 = 19 + int(4 * abs(math.sin(t_phase)))
+            zc = 11
+            state = "IDLE"
+            laser_pm = 0
+            fan = "0"
             inhibited = False
-            pct = round(18.0 + (now * 1.4) % 74.0, 1)
-            x_mm = round(40.0 + 110.0 * (0.5 + 0.5 * math.sin(now * 0.7)), 1)
-            y_mm = round(25.0 + pct * 1.1, 1)
-            z_mm = -53.0
+            x_mm, y_mm, z_mm = 0.0, 0.0, 0.0
             streamer = {
-                "status": "running",
-                "job_name": "[演示] 校园文创木质书签.mtjob",
-                "progress_pct": pct,
-                "completed_segments": int(pct * 12),
-                "total_segments": 1200,
-                "elapsed_s": round(pct * 2.6, 1),
-                "eta_s": round((100.0 - pct) * 2.6, 1),
+                "status": "idle",
+                "job_name": "",
+                "progress_pct": 0.0,
+                "completed_segments": 0,
+                "total_segments": 0,
+                "elapsed_s": 0.0,
+                "eta_s": 0.0,
             }
             rules_state = {
-                "health_score": 96,
+                "health_score": 99,
+                "sensor_fault": False,
                 "temp_warn_active": False,
                 "temp_estop_active": False,
                 "humidity_warn": False,
                 "rh_pct": rh,
                 "motor_warn_axes": [],
-                "energy": {"total_laser_sec": p["base_hours"] * 3600.0 + (now % 300.0), "total_energy_wh": round(p["base_hours"] * 40.0, 1)},
+                "energy": {"total_laser_sec": p["base_hours"] * 3600.0, "total_energy_wh": round(p["base_hours"] * 40.0, 1)},
             }
         elif device_id == "mt-laser-lab-03":
-            temp = round(p["base_temp"] + 0.6 * math.sin(t_phase * 1.4), 1)
-            rh = round(p["base_rh"] + 0.8 * math.cos(t_phase), 1)
-            m1 = 835 + int(18 * abs(math.sin(now * 1.1)))
-            m2 = 192 + int(10 * abs(math.cos(now)))
+            # 温湿度传感器故障（读数失效 NA）+ XY 轴闭环电机故障（M1/M2 双轴过流堵转）
+            temp = None
+            rh = None
+            m1 = 838 + int(18 * abs(math.sin(now * 1.1)))
+            m2 = 812 + int(16 * abs(math.cos(now * 0.9)))
             zc = 14
             state = "ESTOP"
             laser_pm = 0
-            fan = "1"
+            fan = "0"
             inhibited = True
             x_mm, y_mm, z_mm = 128.4, 86.2, -52.5
             streamer = {
                 "status": "aborted",
-                "job_name": "[已中断] 亚克力校徽切割.mtjob",
+                "job_name": "[故障中止] 亚克力校徽切割.mtjob",
                 "progress_pct": 63.0,
                 "completed_segments": 504,
                 "total_segments": 800,
@@ -279,12 +278,13 @@ class DemoFleetManager:
                 "eta_s": 0.0,
             }
             rules_state = {
-                "health_score": 42,
-                "temp_warn_active": True,
-                "temp_estop_active": True,
+                "health_score": 38,
+                "sensor_fault": True,
+                "temp_warn_active": False,
+                "temp_estop_active": False,
                 "humidity_warn": False,
-                "rh_pct": rh,
-                "motor_warn_axes": ["M1"],
+                "rh_pct": None,
+                "motor_warn_axes": ["M1", "M2"],
                 "energy": {"total_laser_sec": p["base_hours"] * 3600.0, "total_energy_wh": round(p["base_hours"] * 40.0, 1)},
             }
         else:
@@ -423,39 +423,43 @@ class DemoFleetManager:
                 fan_on = False
                 state = "IDLE"
             elif device_id == "mt-laser-lab-02":
-                temp = round(26.5 + 5.8 * min(1.0, frac * 1.4) + 0.9 * math.sin(frac * 11.0), 1)
-                rh = round(44.0 - 2.0 * frac + 1.1 * math.cos(frac * 7.0), 1)
-                m1 = round(290 + 125 * abs(math.sin(frac * 18.0)), 1)
-                m2 = round(275 + 115 * abs(math.cos(frac * 16.0)), 1)
-                zc = 16.0
-                laser = round(35.0 + 22.0 * abs(math.sin(frac * 14.0)), 1)
-                fan_on = True
-                state = "PRINT"
+                temp = round(25.0 + 0.5 * math.cos(frac * 5.0) + 0.2 * math.sin(frac * 11.0), 1)
+                rh = round(47.0 + 1.8 * math.sin(frac * 4.5), 1)
+                m1 = round(16 + 5 * abs(math.cos(frac * 8.0)), 1)
+                m2 = round(19 + 5 * abs(math.sin(frac * 7.5)), 1)
+                zc = 11.0
+                laser = 0.0
+                fan_on = False
+                state = "IDLE"
             elif device_id == "mt-laser-lab-03":
-                # 前半段正常加工，后半段散热受阻温度冲过 42°C / 55°C 线，M1 堵转冲过 650mA 后急停断光
+                # 前半段正常运转，后半段 SHT4x 温湿度传感器断流失效且 XY 双轴电机同时过流堵转急停
                 if frac < 0.55:
-                    temp = round(31.0 + (frac / 0.55) * 14.0 + 0.6 * math.sin(frac * 10.0), 1)
-                    m1 = round(360 + (frac / 0.55) * 210 + 40 * math.sin(frac * 20.0), 1)
-                    m2 = round(310 + 35 * math.cos(frac * 14.0), 1)
-                    laser = round(48.0 + 10.0 * math.sin(frac * 12.0), 1)
+                    temp = round(26.2 + (frac / 0.55) * 3.1 + 0.4 * math.sin(frac * 10.0), 1)
+                    rh = round(46.0 - 1.5 * frac + 0.8 * math.cos(frac * 8.0), 1)
+                    m1 = round(280 + 55 * abs(math.sin(frac * 16.0)), 1)
+                    m2 = round(270 + 50 * abs(math.cos(frac * 14.0)), 1)
+                    laser = round(38.0 + 12.0 * abs(math.sin(frac * 12.0)), 1)
+                    fan_on = True
                     state = "PRINT"
-                elif frac < 0.82:
-                    u = (frac - 0.55) / 0.27
-                    temp = round(45.0 + u * 13.2, 1)
-                    m1 = round(570 + u * 295, 1)
-                    m2 = round(260 - u * 60, 1)
-                    laser = round(52.0 * (1.0 - 0.3 * u), 1)
+                elif frac < 0.78:
+                    u = (frac - 0.55) / 0.23
+                    temp = None
+                    rh = None
+                    m1 = round(340 + u * 515, 1)
+                    m2 = round(325 + u * 495, 1)
+                    laser = round(30.0 * (1.0 - u), 1)
+                    fan_on = True
                     state = "PRINT"
                 else:
-                    u = (frac - 0.82) / 0.18
-                    temp = round(58.2 - u * 1.4, 1)
-                    m1 = round(845 - u * 10, 1)
-                    m2 = 192.0
+                    u = (frac - 0.78) / 0.22
+                    temp = None
+                    rh = None
+                    m1 = round(852 - u * 14, 1)
+                    m2 = round(824 - u * 12, 1)
                     laser = 0.0
+                    fan_on = False
                     state = "ESTOP"
-                rh = round(40.5 - 2.0 * frac, 1)
                 zc = 14.0
-                fan_on = True
             else:
                 # mt-laser-lab-04 47 分钟前掉线：仅保留断连前的历史点，之后留空体现断流
                 if ts > (now - 2820.0):
@@ -500,9 +504,9 @@ class DemoFleetManager:
                 "device_id": "mt-laser-lab-03",
                 "ts": now - 420.0,
                 "severity": "critical",
-                "event_type": "temp_estop",
-                "title": "[待维修] B区-03号机 舱内严重过温急停 (56.8°C)",
-                "detail": "舱内温度连续突破 55.0°C 急停红线，边缘规则引擎已本地触发 ESTOP 切断激光并强开排烟，请检修排烟风道后复位。",
+                "event_type": "sensor_fault",
+                "title": "[待维修] B区-03号机 SHT4x 温湿度传感器故障",
+                "detail": "I2C 温湿度传感器连续读数超时（返回 NA），舱内环境安全监测失效，已联锁停机并暂停接单，请检修 I2C 总线或更换 SHT4x 模块。",
                 "has_snapshot": False,
                 "simulated": True,
             },
@@ -511,9 +515,9 @@ class DemoFleetManager:
                 "device_id": "mt-laser-lab-03",
                 "ts": now - 435.0,
                 "severity": "critical",
-                "event_type": "motor_overcurrent",
-                "title": "[待维修] B区-03号机 M1 闭环电机过流堵转 (842 mA)",
-                "detail": "CoreXY A 轴相电流超过 650 mA 预警阈值并触发过流保护，请检查 X/Y 同步带阻力与导轨润滑。",
+                "event_type": "motor_fault",
+                "title": "[待维修] B区-03号机 XY 轴闭环电机故障 (M1 842mA / M2 815mA)",
+                "detail": "CoreXY M1/M2 双轴闭环电机同时触发过流堵转与定位失步保护，已急停锁定，请检修 XY 同步带、导轨滑块与 Emm42 驱动。",
                 "has_snapshot": False,
                 "simulated": True,
             },
@@ -624,9 +628,9 @@ class DemoFleetManager:
             "total_laser_hours": round(p["base_hours"], 2),
             "total_energy_wh": round(p["base_hours"] * 40.0, 1),
             "today_orders": today_ord,
-            "today_completed": max(0, today_ord - (1 if device_id == "mt-laser-lab-02" else 0)),
+            "today_completed": today_ord,
             "week_orders": week_ord,
-            "week_completed": max(0, week_ord - (1 if device_id in ("mt-laser-lab-02", "mt-laser-lab-03") else 0)),
+            "week_completed": max(0, week_ord - (1 if device_id == "mt-laser-lab-03" else 0)),
             "completion_rate_pct": 92.0 if device_id == "mt-laser-lab-03" else 97.5,
             "unacked_events": unacked,
             "alarm_24h": alarm_24h,
