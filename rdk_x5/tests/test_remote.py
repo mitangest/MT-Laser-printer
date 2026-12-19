@@ -20,7 +20,25 @@ class RemoteTests(unittest.TestCase):
             self.assertIsNone(validator({"DISPLAY": "192.168.1.2:0"}))
             result = validator({"DISPLAY": ":0"})
             self.assertEqual(result["QT_QPA_PLATFORM"], "xcb")
-            self.assertEqual(result["XAUTHORITY"], str(home / ".Xauthority"))
+            self.assertEqual(result["XAUTHORITY"], str((home / ".Xauthority").resolve()))
+
+    def test_xfce_autostart_display_zero_dot_zero_deduplicated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            auth = home / ".Xauthority"
+            auth.write_bytes(b"test")
+            validator = lambda values, rt, hm: remote.validate_display(values, rt, hm, lambda path: True)
+            # Xfce autostart 向子进程传入 DISPLAY=:0.0，而 xfce4-session/xfwm4 环境变量为 DISPLAY=:0
+            candidates = [
+                {"DISPLAY": ":0.0", "XAUTHORITY": str(auth)},
+                {"DISPLAY": ":0", "XAUTHORITY": str(auth)},
+                {"DISPLAY": ":0", "XAUTHORITY": str(auth)},
+            ]
+            selected = remote.select_display(candidates, home, home, validator=validator)
+            self.assertEqual(selected, {"DISPLAY": ":0", "XAUTHORITY": str(auth.resolve()), "QT_QPA_PLATFORM": "xcb"})
+            # 显式指定 :0.0 时也能正确匹配到归一化后的 :0
+            selected_explicit = remote.select_display(candidates, home, home, display=":0.0", validator=validator)
+            self.assertEqual(selected_explicit["DISPLAY"], ":0")
 
     def test_wayland_socket_required_and_no_traversal(self):
         runtime = Path("/run/user/1000")

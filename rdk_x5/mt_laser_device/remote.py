@@ -71,6 +71,17 @@ def desktop_environments(proc=Path("/proc"), uid=None):
     return candidates
 
 
+def normalize_x11_display(display: str) -> str:
+    """将 X11 本地显示号归一化（如 :0.0 -> :0），避免 Xfce autostart 注入 :0.0 与桌面进程 :0 冲突。"""
+    match = re.fullmatch(r":(\d+)(?:\.(\d+))?", str(display or "").strip())
+    if not match:
+        return ""
+    disp_num, screen_num = match[1], match[2]
+    if screen_num is None or screen_num == "0":
+        return f":{disp_num}"
+    return f":{disp_num}.{screen_num}"
+
+
 def validate_display(values, runtime, home, socket_exists=None):
     """Accept Unix-local displays only; never use ssh -X localhost:10.0."""
     socket_exists = socket_exists or (lambda path: path.exists() and stat.S_ISSOCK(path.stat().st_mode))
@@ -78,13 +89,18 @@ def validate_display(values, runtime, home, socket_exists=None):
     if wayland and re.fullmatch(r"wayland-[\w.-]+", wayland) and socket_exists(runtime / wayland):
         return {"WAYLAND_DISPLAY": wayland, "QT_QPA_PLATFORM": "wayland"}
     display = values.get("DISPLAY", "")
-    match = re.fullmatch(r":(\d+)(?:\.\d+)?", display)
+    match = re.fullmatch(r":(\d+)(?:\.(\d+))?", display)
     if not match or not socket_exists(Path("/tmp/.X11-unix") / ("X" + match[1])):
         return None
+    norm_display = normalize_x11_display(display)
     authority = Path(values.get("XAUTHORITY", str(home / ".Xauthority")))
     if not authority.is_absolute() or not authority.is_file() or not os.access(authority, os.R_OK):
         return None
-    return {"DISPLAY": display, "XAUTHORITY": str(authority), "QT_QPA_PLATFORM": "xcb"}
+    try:
+        auth_resolved = str(authority.resolve())
+    except OSError:
+        auth_resolved = str(authority)
+    return {"DISPLAY": norm_display, "XAUTHORITY": auth_resolved, "QT_QPA_PLATFORM": "xcb"}
 
 
 def select_display(candidates, runtime, home, display=None, xauthority=None, wayland=None,
@@ -93,14 +109,17 @@ def select_display(candidates, runtime, home, display=None, xauthority=None, way
         raise RuntimeError("--xauthority 必须与 --display 一起指定")
     if display and wayland:
         raise RuntimeError("--display 与 --wayland 不能同时指定")
-    explicit = {"DISPLAY": display or "", "WAYLAND_DISPLAY": wayland or ""}
+    want_display = normalize_x11_display(display) if display else ""
+    explicit = {"DISPLAY": want_display or (display or ""), "WAYLAND_DISPLAY": wayland or ""}
     if xauthority:
         explicit["XAUTHORITY"] = xauthority
     options = []
     for candidate in candidates:
         candidate = dict(candidate)
         if display:
-            if candidate.get("DISPLAY") != display:
+            cand_disp = candidate.get("DISPLAY", "")
+            cand_norm = normalize_x11_display(cand_disp) or cand_disp
+            if cand_norm != (want_display or display):
                 continue
             candidate.pop("WAYLAND_DISPLAY", None)
             if xauthority:
