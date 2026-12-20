@@ -2,11 +2,11 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261220d';
+import { DeviceAPI } from './api.js?v=20261220e';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
-import { bindNameplateModal } from './nameplate.js?v=20261220d';
+import { bindNameplateModal } from './nameplate.js?v=20261220e';
 import { bindSlicePreviewModal } from './slice_preview.js?v=20261220c';
 
 const cfg = window.APP_CONFIG;
@@ -374,7 +374,9 @@ function syncSubmitOrderGuard() {
       btn.textContent = block.kind === 'maintenance' ? '当前机台异常待维修，暂停下单' : '当前机台已离线，暂停下单';
     } else {
       btn.disabled = !okCanvas;
-      btn.textContent = '提交打印订单（等待管理员审核）';
+      btn.textContent = $('chkAutoDispatch')?.checked
+        ? '下发生产工单（APS-Lite 自动寻优）'
+        : '下发生产工单（等待调度审批）';
     }
   }
 }
@@ -1454,9 +1456,10 @@ function bindEvents() {
   $('btnExportProject').addEventListener('click', exportProjectJson);
   $('btnSlicePreview').addEventListener('click', () => {
     const payload = buildUserOrderPayload();
+    const previewDid = payload.device_id || userState.apsRecommend?.recommended_device_id || api.selectedDeviceId || '';
     slicePreviewCtrl.openForProject(
       {
-        device_id: payload.device_id,
+        device_id: previewDid,
         name: payload.title,
         material: payload.material,
         thickness_mm: payload.thickness_mm,

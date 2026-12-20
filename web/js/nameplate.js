@@ -7,7 +7,7 @@
  *     （带 ≥4 模块纯白静音区，适配 QR Version 2/3，24×24mm 单码元 ~0.9mm，木板/氧化铝标牌稳定秒扫）；
  *  3. 支持自动组合「光栅雕刻层 (d45/threshold 高锐度) + 外框切割矢量层」，并回调绑定当前工单的 `product_sn` 与 `batch_no`。
  */
-import { encodeQrMatrix } from './qr_svg.js?v=20261220d';
+import { encodeQrMatrix } from './qr_svg.js?v=20261220e';
 
 const $ = (id) => document.getElementById(id);
 
@@ -38,16 +38,17 @@ function renderNameplateCanvas({ model, batchNo, subtitle, productSn, productHan
   ctx.lineWidth = Math.max(2, Math.round(0.45 * ppm));
   ctx.strokeRect(pad, pad, W - pad * 2, H - pad * 2);
 
-  // 右侧：高对比纯黑实心 QR 码（保证 ≥4 模块纯白静音区，木板雕刻一扫即开）
-  const qrZoneMm = Math.min(heightMm - 7.0, widthMm * 0.40);
+  // 右侧：高对比纯黑实心 QR 码（严格保留 ISO/IEC 18004 标准 4 模块纯白静音区，木板雕刻一扫即开）
+  const qrZoneMm = Math.min(heightMm - 5.4, widthMm * 0.45);
   const qrBoxPx = Math.round(qrZoneMm * ppm);
-  const qrRightPad = Math.round(3.8 * ppm);
+  const qrRightPad = Math.round(3.4 * ppm);
   const qrX0 = W - qrRightPad - qrBoxPx;
   const qrY0 = Math.round((H - qrBoxPx) * 0.5);
 
-  const matrix = encodeQrMatrix(passportUrl);
-  const mSize = matrix.length;
-  const quiet = 3;
+  const qrResult = encodeQrMatrix(passportUrl);
+  const matrix = qrResult.matrix;
+  const mSize = qrResult.size;
+  const quiet = 4;
   const totalMods = mSize + quiet * 2;
   const modPx = Math.max(2, Math.floor(qrBoxPx / totalMods));
   const actualQrPx = modPx * totalMods;
@@ -105,7 +106,7 @@ function renderNameplateCanvas({ model, batchNo, subtitle, productSn, productHan
   return {
     dataUrl: cv.toDataURL('image/png'),
     qrModules: mSize,
-    moduleMm: Number((qrZoneMm / totalMods).toFixed(2)),
+    moduleMm: Number((modPx / ppm).toFixed(2)),
   };
 }
 

@@ -5,9 +5,10 @@ set "KIT_DIR=%~dp0"
 set "RUNTIME_DIR=D:\MT-Laser-Local-Runtime"
 
 echo ====================================================================
-echo   将 RDK X5 一键切换至连接本机热点全栈（自动备份原始公网配置）
+echo   将 RDK X5 一键切换至连接本机局域网全栈（支持有线以太网直连 + 无线热点双网）
 echo ====================================================================
-echo 请确保 RDK X5 已接入笔记本热点（默认 SSID 见 D:\MT-Laser-Local-Runtime\config\local_secrets.json）
+echo 请确保 RDK X5 已通过有线以太网直连本机（10.42.0.*）或接入本机热点（192.168.137.*）
+echo 脚本将自动探测 RDK 地址并下发同网段本机源 IP，同时自动备份原始公网配置。
 echo.
 set /p RDK_IP=若已知 RDK 的 IP 可直接输入（直接按回车将自动扫描探测）: 
 if "%RDK_IP%"=="" (

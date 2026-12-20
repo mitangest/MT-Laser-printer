@@ -1,12 +1,12 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261220d';
+import { DeviceAPI } from './api.js?v=20261220e';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
-import { bindNameplateModal } from './nameplate.js?v=20261220d';
-import { renderQrSvg } from './qr_svg.js?v=20261220d';
+import { bindNameplateModal } from './nameplate.js?v=20261220e';
+import { renderQrSvg } from './qr_svg.js?v=20261220e';
 import { bindSlicePreviewModal } from './slice_preview.js?v=20261220c';
 
 const cfg = window.APP_CONFIG;

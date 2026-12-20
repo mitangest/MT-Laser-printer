@@ -2083,6 +2083,8 @@ class CloudWebServer:
             end_ts = float(order.get("finished_at") or time.time())
             start_ts = float(order.get("started_at") or order.get("reviewed_at") or (end_ts - 120.0))
             pts = self.db.query_telemetry_window(did, start_ts - 5.0, end_ts + 5.0) if did else []
+            if not pts and did and self.demo_fleet.is_demo_device(did):
+                pts = self.demo_fleet.build_timeseries(did, window="15m", max_points=24)
             evs = self.db.query_events_window(did, start_ts - 5.0, end_ts + 5.0) if did else []
             qc = iiot_analytics.build_qc_snapshot(order, pts, events_in_window=evs)
 
@@ -2821,8 +2823,7 @@ class CloudWebServer:
         summary = proj.get("summary") or {}
         job_name = f"[{order['username']}] {order['title']}"
         target_did = self._resolve_device_id(request, explicit=str(body.get("device_id") or order.get("device_id") or ""))
-        if body.get("device_id") and str(body.get("device_id")).strip() != str(order.get("device_id") or "").strip():
-            self.db.update_order_device(oid, target_did, dispatch_note=f"管理员改派至工位 {target_did}")
+        reassigned = bool(body.get("device_id") and str(body.get("device_id")).strip() != str(order.get("device_id") or "").strip())
         demo_prof = self.demo_fleet.get_profile(target_did)
         if demo_prof is not None:
             if not demo_prof.get("orderable", True):
@@ -2903,6 +2904,8 @@ class CloudWebServer:
                     auto_start=auto_start,
                     order_id=oid,
                 )
+        if reassigned:
+            self.db.update_order_device(oid, target_did, dispatch_note=f"管理员改派至工位 {target_did}")
         new_status = "printing" if job_res.get("auto_started") else "approved"
         updated = self.db.update_order_status(
             oid,

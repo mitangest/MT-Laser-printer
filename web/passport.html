@@ -65,7 +65,7 @@
       border-radius: 10px; padding: 10px 12px;
     }
     .meta-lbl { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-    .meta-val { font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
+    .meta-val { font-size: 14px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; word-break: normal; }
     .sec-title {
       font-size: 14px; font-weight: 700; color: var(--cyan);
       margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between;
@@ -74,12 +74,13 @@
     .check-row {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
       background: var(--card-dark); border: 1px solid var(--border);
-      border-radius: 10px; padding: 10px 12px; flex-wrap: wrap;
+      border-radius: 10px; padding: 10px 12px; flex-wrap: nowrap;
     }
+    .check-row > div { min-width: 0; flex: 1; }
     .check-name { font-size: 13px; font-weight: 600; }
     .check-val { font-size: 12px; color: var(--muted); }
-    .tag-ok { color: var(--green); font-weight: 700; font-size: 12px; }
-    .tag-warn { color: var(--amber); font-weight: 700; font-size: 12px; }
+    .tag-ok { color: var(--green); font-weight: 700; font-size: 12px; flex-shrink: 0; white-space: nowrap; }
+    .tag-warn { color: var(--amber); font-weight: 700; font-size: 12px; flex-shrink: 0; white-space: nowrap; }
     .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
     .media-box {
       background: var(--card-dark); border: 1px solid var(--border);
@@ -170,6 +171,6 @@
     <div class="footer-note">MT-Laser 工业互联网精密激光柔性微制造系统 · 标识解析只读存证页（零外部 CDN · 严格数据脱敏）</div>
   </div>
 
-  <script type="module" src="/js/passport.js?v=20261220d"></script>
+  <script type="module" src="/js/passport.js?v=20261220e"></script>
 </body>
 </html>

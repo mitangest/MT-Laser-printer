@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>登录 — MT-Laser 工业互联网激光云制造与设备运维平台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261220d" />
+  <link rel="stylesheet" href="css/style.css?v=20261220e" />
 </head>
 <body class="login-body">
   <div class="login-backdrop" aria-hidden="true"></div>
@@ -41,8 +41,8 @@
           />
         </label>
 
-        <label class="login-field">
-          <span>密码</span>
+        <div class="login-field">
+          <label for="inpPassword">密码</label>
           <div class="login-pass-wrap">
             <input
               type="password"
@@ -52,9 +52,9 @@
               autocomplete="current-password"
               required
             />
-            <button type="button" class="login-eye-btn" id="btnTogglePwd" aria-label="显示或隐藏密码">显示</button>
+            <button type="button" class="login-eye-btn" id="btnTogglePwd" aria-label="切换密码可见性">显示</button>
           </div>
-        </label>
+        </div>
 
         <div class="login-error hidden" id="loginError" role="alert"></div>
 
@@ -70,7 +70,7 @@
     </section>
   </main>
 
-  <script src="js/config.js?v=20261220d"></script>
-  <script type="module" src="js/login.js?v=20261220d"></script>
+  <script src="js/config.js?v=20261220e"></script>
+  <script type="module" src="js/login.js?v=20261220e"></script>
 </body>
 </html>

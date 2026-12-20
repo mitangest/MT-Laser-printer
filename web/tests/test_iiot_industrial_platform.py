@@ -175,6 +175,51 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
             raw = await r_csv.read()
             self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"{rtype} CSV 必须带 UTF-8 BOM 防止 WPS/Excel 乱码")
 
+    async def test_reassign_failure_preserves_order_device_and_nameplate_qr_contract(self) -> None:
+        # 1. 改派到故障机 lab-03 失败 (409) 时，绝不能污染原待审工单的目标工位
+        r_ord = await self.user.post(
+            "/api/v1/orders",
+            json={
+                "title": "改派回滚验证工单",
+                "material": "3mm 椴木板",
+                "thickness_mm": 3.0,
+                "device_id": "mt-laser-lab-01",
+                "object_count": 1,
+                "project": {"objects": [{"id": "v1", "kind": "vector", "x": 30, "y": 30, "w": 40, "h": 24}]},
+            },
+        )
+        self.assertEqual(r_ord.status, 201)
+        oid = (await r_ord.json())["order"]["order_id"]
+
+        r_bad = await self.admin.post(
+            f"/api/v1/orders/{oid}/approve",
+            json={"auto_start": False, "device_id": "mt-laser-lab-03"},
+        )
+        self.assertEqual(r_bad.status, 409)
+        unchanged = self.srv.db.get_order(oid, include_project=False)
+        self.assertEqual(unchanged["device_id"], "mt-laser-lab-01")
+        self.assertEqual(unchanged["status"], "pending")
+
+        # 2. 合法改派到健康工位 lab-02 审批通过并校验护照遥测兜底
+        r_ok = await self.admin.post(
+            f"/api/v1/orders/{oid}/approve",
+            json={"auto_start": False, "device_id": "mt-laser-lab-02"},
+        )
+        self.assertEqual(r_ok.status, 200)
+        approved = (await r_ok.json())["order"]
+        self.assertEqual(approved["device_id"], "mt-laser-lab-02")
+        r_pub = await self.anon.get(f"/api/v1/public/passport/{approved['product_sn']}")
+        self.assertEqual(r_pub.status, 200)
+        pub = (await r_pub.json())["passport"]
+        self.assertGreater(pub["qc_snapshot"]["sample_count"], 0)
+
+        # 3. 回归防线：nameplate.js 必须正确解构 encodeQrMatrix() 的 { size, matrix } 且静音区为 4 模块
+        np_src = (WEB_ROOT / "js" / "nameplate.js").read_text(encoding="utf-8")
+        self.assertIn("qrResult.matrix", np_src)
+        self.assertIn("qrResult.size", np_src)
+        self.assertIn("const quiet = 4;", np_src)
+        self.assertNotIn("matrix.length", np_src)
+
 
 if __name__ == "__main__":
     unittest.main()

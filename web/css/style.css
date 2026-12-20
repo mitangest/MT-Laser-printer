@@ -2238,6 +2238,17 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   border: 1px solid #334155;
   background: #fff;
 }
+@media (max-width: 480px) {
+  .login-brand h1 {
+    font-size: 18px;
+    line-height: 1.25;
+  }
+  .login-foot {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+}
 
 
 

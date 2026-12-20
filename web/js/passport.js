@@ -1,7 +1,7 @@
 /**
  * 工业互联网产品数字质量护照独立只读页面脚本（免登录脱敏展示）。
  */
-import { renderQrSvg } from './qr_svg.js?v=20261220d';
+import { renderQrSvg } from './qr_svg.js?v=20261220e';
 
 const $ = (id) => document.getElementById(id);
 
@@ -65,7 +65,11 @@ function renderPassport(data) {
   $('passBatchNo').textContent = pass.batch_no || '--';
   $('passDeviceHandle').textContent = pass.device_handle || '--';
   $('passOrderStatus').textContent = `${pass.order_id || '--'} · ${STATUS_CN[pass.status] || pass.status || '--'}`;
-  $('passMaterial').textContent = `${pass.material || '--'} (${Number(pass.thickness_mm || 0).toFixed(1)} mm)`;
+  const matStr = String(pass.material || '--').trim();
+  const thVal = Number(pass.thickness_mm || 0);
+  $('passMaterial').textContent = (matStr.toLowerCase().includes('mm') || thVal <= 0)
+    ? matStr
+    : `${matStr} (${thVal.toFixed(1)} mm)`;
   $('passDuration').textContent = qc.duration_s > 0 ? `${Number(qc.duration_s).toFixed(1)} s` : (pass.status === 'printing' ? '实时计时中…' : '--');
   $('passEnergy').textContent = qc.est_energy_wh > 0 ? `${Number(qc.est_energy_wh).toFixed(3)} Wh` : '--';
   $('passDispatch').textContent = pass.dispatch_mode === 'auto'
@@ -77,7 +81,7 @@ function renderPassport(data) {
   // 本地零依赖生成当前护照页二维码
   const qrUrl = `${window.location.origin}/p/${encodeURIComponent(pass.product_sn || pass.order_id || '')}`;
   try {
-    $('passQrBox').innerHTML = renderQrSvg(qrUrl, { margin: 2, fg: '#000000', bg: '#FFFFFF' });
+    $('passQrBox').innerHTML = renderQrSvg(qrUrl, { margin: 2, fg: '#000000', bg: '#FFFFFF', title: '产品数字质量护照二维码' });
   } catch {
     $('passQrBox').innerHTML = '';
   }
