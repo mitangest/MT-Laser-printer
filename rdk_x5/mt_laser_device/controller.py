@@ -288,6 +288,7 @@ class DeviceController:
         )
         self._boot_auto_home_due_at = None
         self._job_session_active = False
+        self._sleep_only_inhibited = False
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
                           z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=0,
@@ -487,8 +488,11 @@ class DeviceController:
             )
             if print_or_motion:
                 return False
+            was_inhibited = bool(self.state["inhibited"])
             self.state["sleeping"] = True
             self.state["inhibited"] = True
+            # 区分「单纯屏幕休眠锁」与「急停/断连/过流硬安全锁」：仅当休眠前未锁时标记为可授权唤醒
+            self._sleep_only_inhibited = not was_inhibited
             self.pending = self.hold = None
             self.epoch += 1
             laser_active = (
@@ -519,6 +523,26 @@ class DeviceController:
             self._message("面板已唤醒；请确认设备后解除操作锁")
             return True
 
+    def wake_for_authorized_print(self) -> bool:
+        """管理员显式批准/下发打印时，若仅因无操作自动休眠锁定（无急停/断连等硬安全锁），自动唤醒并解除休眠锁。"""
+        with self.lock:
+            if self.state["connection"] != "ready" or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE:
+                return False
+            if self.state["busy"] or self.urgent or self.hold:
+                return False
+            if not self._sleep_only_inhibited:
+                return False
+            self.state["sleeping"] = False
+            self.state["inhibited"] = False
+            self._sleep_only_inhibited = False
+            if (self.state["info"].get("RGB") == "1"
+                    and self.pending is None
+                    and parse_rgb_telemetry(self.state["telemetry"].get("RGB", "")).get("mode") == "OFF"):
+                self.pending = ("RGB=AUTO", self.clock())
+                self.wake_evt.set()
+            self._message("收到已授权打印任务，已自动唤醒面板并解除休眠锁")
+            return True
+
     def unlock_controls(self):
         with self.lock:
             if self.state["connection"] != "ready" or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE:
@@ -526,6 +550,7 @@ class DeviceController:
             if self.state["busy"] or self.urgent or self.hold:
                 return False
             self.state["inhibited"] = False
+            self._sleep_only_inhibited = False
             if (self.state["info"].get("RGB") == "1"
                     and self.pending is None
                     and parse_rgb_telemetry(self.state["telemetry"].get("RGB", "")).get("override") == "ESTOP"):
@@ -1122,6 +1147,7 @@ class DeviceController:
                 self.state["inhibited"] = True
                 self._boot_auto_home_done = True
                 self._job_session_active = False
+                self._sleep_only_inhibited = False
         self.wake_evt.set()
 
     def _ui_lease_limit(self):
@@ -1157,6 +1183,7 @@ class DeviceController:
             self.pending = self.hold = self.urgent = None
             self.epoch += 1
             self._job_session_active = False
+            self._sleep_only_inhibited = False
             self.state.update(connection="disconnected", busy=False, inhibited=True,
                               telemetry_at=-math.inf)
         self.next_connect = self.clock() + 1
@@ -1184,6 +1211,7 @@ class DeviceController:
                 return False
             self.pending = self.hold = None
             self.upgrade = image
+            self._sleep_only_inhibited = False
             self.state.update(busy=True, inhibited=True, upgrade_done=False)
             return True
 

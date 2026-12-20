@@ -160,6 +160,101 @@ class JobQueueManager:
                 self._last_progress_save = now_t
                 self.save()
             self._notify()
+        # 仅当活动任务正常 completed 时自动顺延拉起队列中下一条已批准自动打印的任务（异常/中止绝不续打）
+        if status_changed and mapped == "completed":
+            self._schedule_next_queued()
+
+    def _schedule_next_queued(self) -> None:
+        """在上一单正常完成后，延迟片刻待流控线程完全退出与硬件回归 IDLE，自动拉起下一条待打任务。"""
+        with self.lock:
+            has_next = any(j.get("status") == "queued" and j.get("auto_start") for j in self.jobs)
+        if not has_next:
+            return
+
+        def _runner() -> None:
+            # 最多等待 4 秒让上一任务线程彻底收尾并回到 IDLE
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                if self.streamer is None or not self.streamer.is_active():
+                    break
+                time.sleep(0.12)
+            time.sleep(0.35)
+            with self.lock:
+                nxt = next((copy.deepcopy(j) for j in self.jobs if j.get("status") == "queued" and j.get("auto_start")), None)
+            if nxt is None:
+                return
+            jid = nxt["job_id"]
+            is_remote = nxt.get("source") != "local"
+            if is_remote and self.controller is not None and self.controller.is_local_maintenance_locked():
+                self._set_job_message(jid, "等待手动启动：设备处于本地维护锁")
+                return
+            if self.controller is not None and hasattr(self.controller, "wake_for_authorized_print"):
+                self.controller.wake_for_authorized_print()
+            try:
+                tl = nxt.get("timelapse") or {}
+                self.start_job(
+                    jid,
+                    timelapse_enabled=bool(tl.get("enabled", False)),
+                    timelapse_interval_s=int(tl.get("interval_s", 5)),
+                    remote=is_remote,
+                    skip_revalidation=False,
+                )
+            except Exception as exc:
+                self._set_job_message(jid, f"自动顺延启动受阻：{exc}")
+
+        threading.Thread(target=_runner, daemon=True, name="job-queue-next").start()
+
+    def _set_job_message(self, job_id: str, msg: str) -> None:
+        with self.lock:
+            item = self._find(job_id)
+            if item is not None:
+                item["message"] = str(msg)
+        self.save()
+        self._notify()
+
+    def _try_start_enqueued(
+        self,
+        job_id: str,
+        *,
+        is_remote: bool,
+        tl_en: bool,
+        tl_iv: int,
+        skip_revalidation: bool,
+    ) -> tuple[bool, str]:
+        """尝试立即启动刚入队的自动打印任务（支持自动唤醒单纯屏幕休眠 + 短等待消除瞬时运动竞态）。"""
+        if is_remote and self.controller is not None and self.controller.is_local_maintenance_locked():
+            return False, "设备已开启本地维护锁定，暂不允许远端自动启动打印"
+        if self.streamer is not None and self.streamer.is_active():
+            return False, "busy_queued"
+
+        # 若设备仅因空闲超时自动休眠锁定（非急停/断连硬安全锁），管理员已显式批准则自动唤醒解锁
+        if self.controller is not None and hasattr(self.controller, "wake_for_authorized_print"):
+            c_snap0 = self.controller.snapshot() or {}
+            if c_snap0.get("inhibited"):
+                self.controller.wake_for_authorized_print()
+
+        # 短等待最多 1.5s，避免上一动作刚结束、遥测尚停留在运动帧的瞬时误判
+        if self.controller is not None:
+            wait_end = time.monotonic() + 1.5
+            while time.monotonic() < wait_end:
+                tel = (self.controller.snapshot() or {}).get("telemetry") or {}
+                if tel.get("STATE") in ("IDLE", None) and tel.get("ZS") in ("IDLE", None):
+                    break
+                time.sleep(0.1)
+
+        try:
+            self.start_job(
+                job_id,
+                timelapse_enabled=tl_en,
+                timelapse_interval_s=tl_iv,
+                remote=is_remote,
+                skip_revalidation=skip_revalidation,
+            )
+            return True, ""
+        except Exception as exc:
+            reason = str(exc)
+            self._set_job_message(job_id, f"已入队，暂未自动启动：{reason}")
+            return False, reason
 
     # ======================== 核心操作 ========================
 
@@ -173,7 +268,35 @@ class JobQueueManager:
         timelapse_interval_s: int | None = None,
         order_id: str = "",
     ) -> dict:
-        """接收并校验 `.mtjob` 入队；满足条件且 `auto_start=True` 时自动启动打印。"""
+        """接收并校验 `.mtjob` 入队；满足条件且 `auto_start=True` 时自动启动打印（支持按 order_id 幂等防重）。"""
+        clean_oid = str(order_id or "").strip()
+        if clean_oid:
+            with self.lock:
+                existing = next(
+                    (copy.deepcopy(j) for j in self.jobs if str(j.get("order_id") or "") == clean_oid and j.get("status") in ("running", "paused", "queued")),
+                    None,
+                )
+            if existing is not None:
+                auto_started = existing.get("status") == "running"
+                auto_reason = ""
+                if auto_start and existing.get("status") == "queued":
+                    with self.lock:
+                        raw_item = self._find(existing["job_id"])
+                        if raw_item is not None:
+                            raw_item["auto_start"] = True
+                    tl = existing.get("timelapse") or {}
+                    auto_started, auto_reason = self._try_start_enqueued(
+                        existing["job_id"],
+                        is_remote=(source != "local"),
+                        tl_en=bool(tl.get("enabled", False)) if timelapse_enabled is None else bool(timelapse_enabled),
+                        tl_iv=int(tl.get("interval_s", 5)) if timelapse_interval_s is None else int(timelapse_interval_s),
+                        skip_revalidation=False,
+                    )
+                    existing = copy.deepcopy(self.get_job(existing["job_id"]) or existing)
+                existing["auto_started"] = auto_started
+                existing["auto_reason"] = auto_reason
+                return existing
+
         self.root.mkdir(parents=True, exist_ok=True)
         temp_id = str(uuid.uuid4())
         tmp_dir = self.root / f".tmp_{temp_id}"
@@ -220,6 +343,7 @@ class JobQueueManager:
                 "order_id": str(order_id or meta.get("order_id", "")),
                 "name": str(meta.get("name", "未命名任务")),
                 "status": "queued",
+                "auto_start": bool(auto_start),
                 "source": str(source),
                 "created_at": _iso_now(),
                 "finished_at": "",
@@ -257,23 +381,13 @@ class JobQueueManager:
             auto_started = False
             auto_reason = ""
             if auto_start:
-                is_remote = source != "local"
-                if is_remote and self.controller is not None and self.controller.is_local_maintenance_locked():
-                    auto_reason = "local_maintenance_locked"
-                elif self.streamer is not None and self.streamer.is_active():
-                    auto_reason = "busy_queued"
-                else:
-                    try:
-                        self.start_job(
-                            job_id,
-                            timelapse_enabled=tl_en,
-                            timelapse_interval_s=tl_iv,
-                            remote=is_remote,
-                            skip_revalidation=validate_region,
-                        )
-                        auto_started = True
-                    except Exception as exc:
-                        auto_reason = str(exc)
+                auto_started, auto_reason = self._try_start_enqueued(
+                    job_id,
+                    is_remote=(source != "local"),
+                    tl_en=tl_en,
+                    tl_iv=tl_iv,
+                    skip_revalidation=validate_region,
+                )
 
             result = copy.deepcopy(self.get_job(job_id) or entry)
             result["auto_started"] = auto_started

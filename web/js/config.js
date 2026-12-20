@@ -26,10 +26,10 @@ window.APP_CONFIG = {
   cameraSnapshotUrl: '/api/v1/camera/snapshot',
 
   /** 轮询周期与看门狗心跳 (ms) */
-  pollIntervalMs: 800,
-  diagPollIntervalMs: 2500,
+  pollIntervalMs: 2500,
+  diagPollIntervalMs: 3500,
   holdHeartbeatMs: 180,
-  requestTimeoutMs: 3500,
+  requestTimeoutMs: 10000,
 
   /** 后端 REST 接口映射（兼容 RDK X5 实机接口与通用网关接口） */
   endpoints: {

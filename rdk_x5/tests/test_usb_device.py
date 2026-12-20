@@ -856,6 +856,36 @@ class ControllerTests(unittest.TestCase):
         ctrl2._cycle()
         self.assertFalse(any("HOME=XYZ" in ",".join(p.decode_text(w)[2:]) for w in port2.writes))
 
+    def test_sleep_only_inhibit_allows_authorized_print_wake_but_estop_does_not(self):
+        """验证单纯屏幕休眠锁允许管理员批准打印自动唤醒，但急停/硬安全锁绝不允许绕过。"""
+        # 1. 正常空闲休眠 -> 管理员批准打印可直接唤醒解除休眠锁
+        self.controller.state["telemetry"]["RGB"] = "AUTO-1E9E6E-90-NONE"
+        self.assertTrue(self.controller.enter_sleep(rgb_off=True))
+        self.assertTrue(self.controller.state["sleeping"])
+        self.assertTrue(self.controller.state["inhibited"])
+        self.controller._cycle()
+        self.controller.state["telemetry"]["RGB"] = "OFF-000000-0-NONE"
+        self.assertTrue(self.controller.wake_for_authorized_print())
+        self.assertFalse(self.controller.state["sleeping"])
+        self.assertFalse(self.controller.state["inhibited"])
+
+        # 2. 休眠后仅触屏 wake() 尚未点解锁 -> 依然保留单纯休眠锁标记，批准打印仍可自动解锁
+        self.assertTrue(self.controller.enter_sleep(rgb_off=False))
+        self.assertTrue(self.controller.wake())
+        self.assertFalse(self.controller.state["sleeping"])
+        self.assertTrue(self.controller.state["inhibited"])
+        self.assertTrue(self.controller.wake_for_authorized_print())
+        self.assertFalse(self.controller.state["inhibited"])
+
+        # 3. 急停触发硬安全锁（即使后续又休眠）-> wake_for_authorized_print 必须坚决拒绝
+        self.controller.stop_motion(emergency=True)
+        self.controller._cycle()
+        self.assertTrue(self.controller.state["inhibited"])
+        self.assertFalse(self.controller.wake_for_authorized_print())
+        self.assertTrue(self.controller.enter_sleep(rgb_off=False))
+        self.assertFalse(self.controller.wake_for_authorized_print())
+        self.assertTrue(self.controller.state["inhibited"])
+
 
 if __name__ == "__main__":
     unittest.main()

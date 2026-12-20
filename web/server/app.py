@@ -473,7 +473,7 @@ class CloudWebServer:
                 on_event=self._on_mqtt_event_threadsafe,
                 on_property=self._on_mqtt_property_threadsafe,
                 on_offline=self._on_mqtt_offline_threadsafe,
-                stale_timeout_s=8.0,
+                stale_timeout_s=12.0,
             )
             if use_mqtt
             else None
@@ -764,15 +764,19 @@ class CloudWebServer:
         device_id: str | None = None,
     ) -> dict[str, Any] | None:
         did = self._resolve_device_id(explicit=device_id)
-        # 优先走标准 MQTT Service RPC（控制面与视频面解耦）
+        mqtt_err: dict[str, Any] | None = None
+        # 优先走标准 MQTT Service RPC（控制面与视频面解耦）；若遇到瞬断/超时且 WSS 在线则自动无缝回退 WSS 重试
         if did and self.mqtt_hub is not None and self.mqtt_hub.is_device_online(did):
-            return await self.mqtt_hub.invoke_service(did, method, payload, timeout_s=timeout_s)
+            m_res = await self.mqtt_hub.invoke_service(did, method, payload, timeout_s=timeout_s)
+            if isinstance(m_res, dict) and (m_res.get("ok") or int(m_res.get("_status", 0)) not in (0, 502, 503, 504)):
+                return m_res
+            mqtt_err = m_res
 
         # 回退至 WSS 桥接通道 RPC
         sess = self._get_wss_session(did or None)
         ws = sess.get("ws") if sess else None
         if ws is None or ws.closed:
-            return None
+            return mqtt_err
         req_id = secrets.token_hex(8)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
@@ -955,8 +959,14 @@ class CloudWebServer:
         if (m_now - self._series_last_prune_mono) >= 3600.0:
             self._series_last_prune_mono = m_now
             self.db.prune_telemetry_series(retention_days=7.0, now_ts=now_wall)
-        # 同步实机已完成作业到关联用户订单，确保用户端「我的订单」自动进入已完成态
+        # 同步实机活动与已完成作业到关联用户订单，确保顺延启动进入 printing、完成进入 completed
         q_obj = status_data.get("queue") if isinstance(status_data.get("queue"), dict) else {}
+        act_obj = q_obj.get("active") if isinstance(q_obj.get("active"), dict) else None
+        if act_obj and act_obj.get("status") == "running":
+            try:
+                self.db.sync_running_job_order(str(act_obj.get("job_id") or ""), str(act_obj.get("order_id") or ""))
+            except Exception:
+                pass
         hist = q_obj.get("history") if isinstance(q_obj.get("history"), list) else []
         done_ids = [str(j.get("job_id") or "") for j in hist[:12] if isinstance(j, dict) and j.get("status") == "completed" and j.get("job_id")]
         if done_ids:
@@ -2613,8 +2623,9 @@ class CloudWebServer:
                     {"ok": False, "error": (rpc_res or {}).get("error") or "RDK 实机入队失败"},
                     status=int((rpc_res or {}).get("_status", 422)),
                 )
-            job_res = rpc_res.get("data") or {"ok": True, "job_id": "", "auto_started": auto_start}
-            job_res.setdefault("auto_started", auto_start)
+            job_res = rpc_res.get("data") or {"ok": True, "job_id": "", "auto_started": False, "auto_reason": "未返回启动状态"}
+            job_res.setdefault("auto_started", False)
+            job_res.setdefault("auto_reason", "")
             job_res["slice_meta"] = {
                 "total_raster_rows": full_meta.get("total_raster_rows", 0),
                 "total_segments": full_meta.get("total_segments", 0),
@@ -2650,10 +2661,12 @@ class CloudWebServer:
             review_note=review_note,
             job_id=job_res.get("job_id", ""),
         )
+        auto_reason = str(job_res.get("auto_reason") or "").strip()
+        reason_suffix = f"（未立即启动原因：{auto_reason}）" if (auto_start and not job_res.get("auto_started") and auto_reason) else ""
         self.db.append_log(
-            "INFO",
+            "WARN" if reason_suffix else "INFO",
             admin["username"],
-            f"审核通过订单 {oid}（用户 {order['username']}）-> {'已开始打印' if job_res.get('auto_started') else '已入队'}",
+            f"审核通过订单 {oid}（用户 {order['username']}）-> {'已开始打印' if job_res.get('auto_started') else '已入队'}{reason_suffix}",
         )
         self._spawn_bg(
             self._record_and_notify_event(
@@ -3221,6 +3234,43 @@ class CloudWebServer:
             self.mqtt_hub.start(self._loop)
         self._broadcast_task = asyncio.create_task(self._ws_broadcast_loop())
 
+    async def _on_shutdown(self, _app: web.Application) -> None:
+        """优雅关停钩子：在 aiohttp 等待连接结束前主动关闭全部长连接 WS 与 MQTT，防止 systemd 重启 SIGTERM 超时强杀。"""
+        if hasattr(self, "_broadcast_task"):
+            self._broadcast_task.cancel()
+        for t in list(self._bg_tasks):
+            t.cancel()
+        if self.mqtt_hub is not None and hasattr(self.mqtt_hub, "stop"):
+            self.mqtt_hub.stop()
+        for sess in list(self._bridge_sessions.values()):
+            if sess.get("camera_idle_task") is not None:
+                sess["camera_idle_task"].cancel()
+            for vinfo in list((sess.get("h264_viewers") or {}).values()):
+                vws = vinfo.get("ws") if isinstance(vinfo, dict) else None
+                if vws is not None and not vws.closed:
+                    try:
+                        await vws.close()
+                    except Exception:
+                        pass
+            ws = sess.get("ws")
+            if ws is not None and not ws.closed:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            for ev in list(sess.get("mjpeg_waiters") or ()):
+                try:
+                    ev.set()
+                except Exception:
+                    pass
+        for ws in list(self._ws_clients.keys()):
+            if not ws.closed:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+        self._ws_clients.clear()
+
     async def _on_cleanup(self, _app: web.Application) -> None:
         if hasattr(self, "_broadcast_task"):
             self._broadcast_task.cancel()
@@ -3228,16 +3278,8 @@ class CloudWebServer:
             t.cancel()
         if self._bg_tasks:
             await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
-        if self.mqtt_hub is not None:
+        if self.mqtt_hub is not None and hasattr(self.mqtt_hub, "stop"):
             self.mqtt_hub.stop()
-        for sess in list(self._bridge_sessions.values()):
-            if sess.get("camera_idle_task") is not None:
-                sess["camera_idle_task"].cancel()
-            ws = sess.get("ws")
-            if ws is not None and not ws.closed:
-                await ws.close()
-        for ws in list(self._ws_clients.keys()):
-            await ws.close()
         if self._http_client is not None:
             await self._http_client.close()
 
@@ -3288,6 +3330,7 @@ class CloudWebServer:
     def build_app(self) -> web.Application:
         app = web.Application(client_max_size=MAX_UPLOAD_BYTES)
         app.on_startup.append(self._on_startup)
+        app.on_shutdown.append(self._on_shutdown)
         app.on_cleanup.append(self._on_cleanup)
 
         # 页面入口与服务端角色守卫

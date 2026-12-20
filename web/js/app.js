@@ -1,12 +1,12 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261220a';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220a';
-import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220a';
-import { bindImageConvertModal } from './image_convert.js?v=20261220a';
-import { renderQrSvg } from './qr_svg.js?v=20261220a';
-import { bindSlicePreviewModal } from './slice_preview.js?v=20261220a';
+import { DeviceAPI } from './api.js?v=20261220b';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
+import { bindImageConvertModal } from './image_convert.js?v=20261220b';
+import { renderQrSvg } from './qr_svg.js?v=20261220b';
+import { bindSlicePreviewModal } from './slice_preview.js?v=20261220c';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -1277,9 +1277,17 @@ async function sendWorkspaceToRdk(autoStart) {
   try {
     const res = await api.submitWorkspaceProject(payload, { autoStart });
     const brief = formatSliceMetaBrief(res?.slice_meta);
-    showToast((autoStart ? `已切片并启动打印：${res.name || payload.name}` : `已切片入队：${res.name || payload.name}`) + brief);
-    setStatusMsg((autoStart ? `已下发并自动启动：${res.name || payload.name}` : `已加入队列：${res.name || payload.name}`) + brief);
-    await refreshStatusOnce();
+    if (autoStart && res?.auto_started === false) {
+      const rsn = res?.auto_reason === 'busy_queued'
+        ? '当前正在打印，已排入队列并将自动顺延启动'
+        : `未立即启动：${res?.auto_reason || '请检查操作锁或队列状态'}`;
+      showToast(`已切片入队 (${res.name || payload.name}) · ${rsn}${brief}`, 'warn');
+      setStatusMsg(`已入队未立即启动：${rsn}${brief}`);
+    } else {
+      showToast((autoStart ? `已切片并启动打印：${res.name || payload.name}` : `已切片入队：${res.name || payload.name}`) + brief);
+      setStatusMsg((autoStart ? `已下发并自动启动：${res.name || payload.name}` : `已加入队列：${res.name || payload.name}`) + brief);
+    }
+    await refreshStatusOnce(true);
   } catch (err) {
     showToast(`下发失败：${err.serverMessage || err.message}`, 'error');
     setStatusMsg(`下发失败：${err.serverMessage || err.message}`, 'ERROR');
@@ -1430,22 +1438,36 @@ function openDeviceQrModal() {
 
 /* ==================== 轮询与事件绑定 ==================== */
 
-async function refreshStatusOnce() {
+let statusPollInFlight = false;
+let lastWsStatusAt = 0;
+
+async function refreshStatusOnce(forceHttp = false) {
+  // WebSocket 实时推流健康时跳过定时 HTTP 兜底轮询，大幅降低公网 RTT 排队与服务器负载
+  if (!forceHttp && api.ws && api.ws.readyState === WebSocket.OPEN && (Date.now() - lastWsStatusAt) < 4000) {
+    if (Date.now() - appState.lastDevicesFetchMs >= 8000) {
+      refreshDevices();
+    }
+    return;
+  }
+  if (statusPollInFlight) return;
+  statusPollInFlight = true;
   try {
     const st = await api.getDeviceStatus();
     renderStatus(st);
   } catch {
     renderConnectionBadge(appState.status);
+  } finally {
+    statusPollInFlight = false;
   }
-  if (Date.now() - appState.lastDevicesFetchMs >= 5000) {
+  if (Date.now() - appState.lastDevicesFetchMs >= 8000) {
     refreshDevices();
   }
 }
 
 function restartPolling() {
   if (appState.pollTimer) clearInterval(appState.pollTimer);
-  const ms = Math.max(250, api.getRuntimeConfig().pollIntervalMs || 800);
-  appState.pollTimer = setInterval(refreshStatusOnce, ms);
+  const ms = Math.max(1200, api.getRuntimeConfig().pollIntervalMs || 2500);
+  appState.pollTimer = setInterval(() => refreshStatusOnce(false), ms);
 }
 
 function bindEvents() {
@@ -1783,28 +1805,50 @@ function bindEvents() {
 
     const approve = ev.target.closest('[data-admin-approve]');
     if (approve) {
+      if (approve.disabled) return;
       const oid = approve.dataset.adminApprove;
+      const origTxt = approve.textContent;
+      approve.disabled = true;
+      approve.textContent = '切片派发中…';
       try {
         const res = await api.approveOrder(oid, { autoStart: true, reviewNote: '管理员审核通过并启动打印' });
         const brief = formatSliceMetaBrief(res?.job?.slice_meta);
-        showToast((res?.job?.auto_started ? `已批准并开始打印 (${oid})` : `已批准并加入打印队列 (${oid})`) + brief);
-        await Promise.all([refreshAdminOrders(), refreshStatusOnce()]);
+        if (res?.job?.auto_started) {
+          showToast(`已批准并开始打印 (${oid})${brief}`);
+        } else {
+          const rawReason = String(res?.job?.auto_reason || '').trim();
+          const hint = rawReason === 'busy_queued'
+            ? '当前正在加工，已排入队列，上一单完成后将自动顺延启动'
+            : (rawReason ? `暂未自动启动：${rawReason}` : '已入队待打，请核对设备操作锁或点击队列启动');
+          showToast(`订单已批准入队 (${oid}) · ${hint}${brief}`, rawReason === 'busy_queued' ? 'info' : 'warn');
+        }
+        await Promise.all([refreshAdminOrders(), refreshStatusOnce(true)]);
       } catch (err) {
         showToast(`批准失败：${err.serverMessage || err.message}`, 'error');
+      } finally {
+        approve.disabled = false;
+        approve.textContent = origTxt;
       }
       return;
     }
 
     const queueOnly = ev.target.closest('[data-admin-queue]');
     if (queueOnly) {
+      if (queueOnly.disabled) return;
       const oid = queueOnly.dataset.adminQueue;
+      const origTxt = queueOnly.textContent;
+      queueOnly.disabled = true;
+      queueOnly.textContent = '切片入队中…';
       try {
         const res = await api.approveOrder(oid, { autoStart: false, reviewNote: '管理员审核通过（已入队待打）' });
         const brief = formatSliceMetaBrief(res?.job?.slice_meta);
         showToast(`已批准入队 (${oid})${brief}`);
-        await Promise.all([refreshAdminOrders(), refreshStatusOnce()]);
+        await Promise.all([refreshAdminOrders(), refreshStatusOnce(true)]);
       } catch (err) {
         showToast(`入队失败：${err.serverMessage || err.message}`, 'error');
+      } finally {
+        queueOnly.disabled = false;
+        queueOnly.textContent = origTxt;
       }
       return;
     }
@@ -2495,10 +2539,13 @@ async function bootstrap() {
   bindEvents();
   appendLog('INFO', 'MT-Laser 远程网页控制台已就绪，与 PC 端 UI 与 -56.0 mm 基准同步');
 
-  api.onTelemetryPush((norm) => renderStatus(norm));
+  api.onTelemetryPush((norm) => {
+    lastWsStatusAt = Date.now();
+    renderStatus(norm);
+  });
   await refreshDevices();
   api.connectWebSocket();
-  await Promise.all([refreshStatusOnce(), refreshAdminOrders(), refreshAdminUsers(), refreshServerLogs(), refreshIotEvents()]);
+  await Promise.all([refreshStatusOnce(true), refreshAdminOrders(), refreshAdminUsers(), refreshServerLogs(), refreshIotEvents()]);
   restartPolling();
 }
 

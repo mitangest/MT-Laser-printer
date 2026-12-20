@@ -50,6 +50,7 @@ export class H264MsePlayer {
     this._pingTimer = null;
     this._chaseTimer = null;
     this._reconnectTimer = null;
+    this._firstFrameTimer = null;
     this._statBytes = 0;
     this._statFrags = 0;
     this._statAt = 0;
@@ -119,6 +120,20 @@ export class H264MsePlayer {
           try { this._ws.send('ping'); } catch {}
         }
       }, 10000);
+      // 首帧看门狗：若 7 秒内未收到 H.264 画面，自动重连或降级 MJPEG，避免死等预览失败
+      if (this._firstFrameTimer) clearTimeout(this._firstFrameTimer);
+      this._firstFrameTimer = setTimeout(() => {
+        if (this._ws !== ws || !this._wanted || this._readyNotified) return;
+        if (this._retries >= 1) {
+          this._wanted = false;
+          this._teardownTransport();
+          this._teardownMedia();
+          this.onFallback('H.264 首帧超时，自动切换兼容实况流');
+        } else {
+          this._retries += 1;
+          this._connect();
+        }
+      }, 7000);
     };
 
     ws.onmessage = (ev) => {
@@ -260,6 +275,7 @@ export class H264MsePlayer {
       sb.appendBuffer(next);
       if (!this._readyNotified && this._statFrags >= 1) {
         this._readyNotified = true;
+        if (this._firstFrameTimer) { clearTimeout(this._firstFrameTimer); this._firstFrameTimer = null; }
         this.onReady({ codec: this._codec, mode: this._mode });
         this.videoEl.play().catch(() => {});
       }
@@ -295,10 +311,10 @@ export class H264MsePlayer {
       const start = v.buffered.start(0);
       const lag = end - v.currentTime;
       lagMs = Math.max(0, Math.round(lag * 1000));
-      if (lag > 0.75) {
-        v.currentTime = Math.max(start, end - 0.12);
+      if (lag > 0.55) {
+        v.currentTime = Math.max(start, end - 0.08);
         v.playbackRate = 1.0;
-      } else if (lag > 0.32) {
+      } else if (lag > 0.22) {
         v.playbackRate = 1.15;
       } else if (v.playbackRate !== 1.0) {
         v.playbackRate = 1.0;
@@ -326,6 +342,7 @@ export class H264MsePlayer {
   _teardownTransport() {
     if (this._pingTimer) { clearInterval(this._pingTimer); this._pingTimer = null; }
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    if (this._firstFrameTimer) { clearTimeout(this._firstFrameTimer); this._firstFrameTimer = null; }
     if (this._ws) {
       const ws = this._ws;
       this._ws = null;

@@ -696,7 +696,6 @@ export class WorkspaceCanvas2D {
           cropBox: o.cropBox || [0, 0, 1, 1],
           rasterParams: o.rasterParams,
           rasterDataUrl: fullUrl,
-          rasterThumbUrl: fullUrl,
         };
       }
       if (o.kind === 'preset') {

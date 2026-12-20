@@ -712,11 +712,17 @@ export class DeviceAPI {
     return this.request('POST', '/api/v1/image/hybrid_comic', payload, null, { timeoutMs: 35000 });
   }
 
-  previewSliceProject(payload) {
+  async previewSliceProject(payload) {
     const base = this.baseConfig.endpoints.slicePreview || '/api/v1/slice/preview';
     const body = { ...payload };
     if (!body.device_id && this.selectedDeviceId) body.device_id = this.selectedDeviceId;
-    return this.request('POST', base, body, null, { timeoutMs: 45000 });
+    try {
+      return await this.request('POST', base, body, null, { timeoutMs: 60000 });
+    } catch (err) {
+      // 公网代理偶发抖动时自动无感重试 1 次（4xx 参数/权限错误不重试）
+      if (err && err.status && err.status >= 400 && err.status < 500) throw err;
+      return await this.request('POST', base, body, null, { timeoutMs: 60000 });
+    }
   }
 
   rejectOrder(orderId, reviewNote = '') {

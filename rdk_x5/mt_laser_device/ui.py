@@ -2728,6 +2728,12 @@ class MainWindow(QMainWindow):
         job_running = (streamer_st in ("preparing", "prefilling", "running", "cooldown")) or (
             tel.get("PR") in ("RUN", "BUF", "PAUSING")
         )
+        # 若远程批准打印自动唤醒了控制器，同步撤掉触屏休眠遮罩并恢复摄像头档位
+        if self.overlay.isVisible() and not state.get("sleeping"):
+            self.overlay.hide()
+            if self.camera is not None:
+                self.camera.set_tier(self.camera_tier)
+            self.reset_idle()
         # 打印作业或轴运动活跃期间持续重置无操作休眠计时器，确保打印全程绝不触发休眠
         if job_running or job_paused or tel.get("STATE", "IDLE") not in ("IDLE", "") or tel.get("ZS", "IDLE") not in ("IDLE", ""):
             self.reset_idle()

@@ -421,7 +421,7 @@ class WebDatabase:
         return self.get_order(oid, include_project=False)
 
     def sync_completed_job_orders(self, finished_job_ids: list[str]) -> int:
-        """当设备上报历史队列中存在已完成 job_id 时，自动将对应 printing 订单置为 completed。"""
+        """当设备上报历史队列中存在已完成 job_id 时，自动将对应 printing/approved 订单置为 completed。"""
         clean = [str(j).strip() for j in (finished_job_ids or []) if str(j).strip()]
         if not clean:
             return 0
@@ -432,6 +432,31 @@ class WebDatabase:
                 cur = conn.execute(
                     "UPDATE orders SET status = 'completed', updated_at = ? WHERE job_id = ? AND status IN ('printing', 'approved')",
                     (now, jid),
+                )
+                updated += int(cur.rowcount or 0)
+            if updated:
+                conn.commit()
+        return updated
+
+    def sync_running_job_order(self, active_job_id: str, active_order_id: str = "") -> int:
+        """当设备队列自动顺延拉起某任务打印时，将关联 approved 订单自动升级为 printing。"""
+        jid = str(active_job_id or "").strip()
+        oid = str(active_order_id or "").strip()
+        if not jid and not oid:
+            return 0
+        now = time.time()
+        updated = 0
+        with self._lock, self._connect() as conn:
+            if jid:
+                cur = conn.execute(
+                    "UPDATE orders SET status = 'printing', updated_at = ? WHERE job_id = ? AND status = 'approved'",
+                    (now, jid),
+                )
+                updated += int(cur.rowcount or 0)
+            if oid and not updated:
+                cur = conn.execute(
+                    "UPDATE orders SET status = 'printing', job_id = CASE WHEN job_id = '' THEN ? ELSE job_id END, updated_at = ? WHERE order_id = ? AND status = 'approved'",
+                    (jid, now, oid),
                 )
                 updated += int(cur.rowcount or 0)
             if updated:

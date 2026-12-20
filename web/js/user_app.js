@@ -2,11 +2,11 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261220a';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220a';
-import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220a';
-import { bindImageConvertModal } from './image_convert.js?v=20261220a';
-import { bindSlicePreviewModal } from './slice_preview.js?v=20261220a';
+import { DeviceAPI } from './api.js?v=20261220b';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
+import { bindImageConvertModal } from './image_convert.js?v=20261220b';
+import { bindSlicePreviewModal } from './slice_preview.js?v=20261220c';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -997,14 +997,27 @@ function switchUserTab(tab) {
 
 /* ==================== 轮询与事件绑定 ==================== */
 
-async function refreshStatusOnce() {
+let userPollInFlight = false;
+let lastUserWsAt = 0;
+
+async function refreshStatusOnce(forceHttp = false) {
+  if (!forceHttp && api.ws && api.ws.readyState === WebSocket.OPEN && (Date.now() - lastUserWsAt) < 4000) {
+    if (Date.now() - userState.lastDevicesFetchMs >= 8000) {
+      refreshDevices();
+    }
+    return;
+  }
+  if (userPollInFlight) return;
+  userPollInFlight = true;
   try {
     const st = await api.getDeviceStatus();
     renderStatus(st);
   } catch {
     renderConnectionBadge(userState.status);
+  } finally {
+    userPollInFlight = false;
   }
-  if (Date.now() - userState.lastDevicesFetchMs >= 5000) {
+  if (Date.now() - userState.lastDevicesFetchMs >= 8000) {
     refreshDevices();
   }
 }
@@ -1481,15 +1494,18 @@ async function bootstrap() {
   }
 
   bindEvents();
-  api.onTelemetryPush((norm) => renderStatus(norm));
+  api.onTelemetryPush((norm) => {
+    lastUserWsAt = Date.now();
+    renderStatus(norm);
+  });
   await refreshDevices();
   api.connectWebSocket();
-  await Promise.all([refreshStatusOnce(), refreshMyOrders()]);
+  await Promise.all([refreshStatusOnce(true), refreshMyOrders()]);
 
   userState.pollTimer = setInterval(async () => {
-    await refreshStatusOnce();
+    await refreshStatusOnce(false);
     if (userState.activeTab === 'my-orders') await refreshMyOrders();
-  }, 1500);
+  }, 2500);
 }
 
 bootstrap();

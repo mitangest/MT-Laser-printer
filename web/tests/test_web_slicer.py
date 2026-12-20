@@ -284,11 +284,12 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 200)
         data = await resp.json()
         self.assertTrue(data["ok"])
-        self.assertTrue(data["burn_preview_data_url"].startswith("data:image/png;base64,"))
+        self.assertTrue(data["burn_preview_data_url"].startswith("data:image/jpeg;base64,"))
         self.assertTrue(data["toolpath_preview_data_url"].startswith("data:image/png;base64,"))
         burn_bytes = base64.b64decode(data["burn_preview_data_url"].split(",", 1)[1])
         path_bytes = base64.b64decode(data["toolpath_preview_data_url"].split(",", 1)[1])
-        self.assertTrue(burn_bytes.startswith(b"\x89PNG"))
+        self.assertTrue(burn_bytes.startswith(b"\xff\xd8"))
+        self.assertLess(len(burn_bytes), 150_000)
         self.assertTrue(path_bytes.startswith(b"\x89PNG"))
 
         meta = data["meta"]
@@ -309,7 +310,44 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
         oob_data = await resp_oob.json()
         self.assertTrue(oob_data["ok"])
         self.assertFalse(oob_data["meta"]["validation_ok"])
-        self.assertTrue(oob_data["burn_preview_data_url"].startswith("data:image/png;base64,"))
+        self.assertTrue(oob_data["burn_preview_data_url"].startswith("data:image/jpeg;base64,"))
+
+    async def test_slice_preview_tolerates_blank_or_nan_numeric_fields(self) -> None:
+        """验证前端输入框临时留空/NaN 时后端切片预览安全回退默认值，不返回 400。"""
+        project = {
+            "name": "空参数防呆测试",
+            "material": "3mm 椴木板",
+            "z_policy": {"mode": "manual_thickness", "thickness_mm": ""},
+            "objects": [
+                {
+                    "id": "r_blank",
+                    "kind": "raster",
+                    "name": "空参位图",
+                    "x": "",
+                    "y": None,
+                    "w": "30",
+                    "h": "30",
+                    "rotation": "nan",
+                    "rasterDataUrl": self.img_url,
+                    "rasterParams": {
+                        "mode": "grayscale_256",
+                        "scanAxis": "d45",
+                        "lineInterval": "",
+                        "power": "",
+                        "speed": None,
+                        "overscan": "NaN",
+                    },
+                }
+            ],
+        }
+        resp = await self.client.post(
+            "/api/v1/slice/preview",
+            json={"project": project, "material": "3mm 椴木板", "thickness_mm": ""},
+        )
+        self.assertEqual(resp.status, 200)
+        data = await resp.json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["burn_preview_data_url"].startswith("data:image/jpeg;base64,"))
 
 
 if __name__ == "__main__":

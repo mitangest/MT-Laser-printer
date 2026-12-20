@@ -1,19 +1,22 @@
 /**
  * 网页端共享「切片后图像实时预览」弹窗控制器（管理员与普通用户共用，纯计算零硬件控制）。
  *
- * 调用后端 `/api/v1/slice/preview` 运行与真机完全同源的 PC/RDK 切片引擎，返回双视图高清 PNG：
- *   1. 雕刻烧灼效果图（浅椴木板仿真底色，自动放大聚焦作品区域，清晰分辨 45°斜扫/256级灰度/抖动网点/切割线）
+ * 调用后端 `/api/v1/slice/preview` 运行与真机完全同源的 PC/RDK 切片引擎，返回双视图高清预览：
+ *   1. 雕刻烧灼效果图（浅椴木板仿真底色，高质量紧凑 JPEG，自动放大聚焦作品区域）
  *   2. 全幅刀路与围栏图（280×180 mm 完整工作台视角，核对绿色安全围栏与灰色空移路径）
  */
 
 const DITHER_LABELS = {
   grayscale_256: '256 级真灰度',
   grayscale_16: '16 级灰度',
+  blue_noise: 'FM 蓝噪声抖动',
+  ostromoukhov: 'FM Ostromoukhov',
   floyd_steinberg: 'Floyd-Steinberg 误差扩散',
   atkinson: 'Atkinson 艺术抖动',
   jarvis: 'Jarvis-Judice-Ninke',
   stucki: 'Stucki 抖动',
   bayer: '有序抖动 (Bayer)',
+  am_euclidean: 'AM 欧氏圆网点',
   am_halftone: '调幅粗网点 (AM)',
   threshold: '硬阈值二值',
 };
@@ -36,6 +39,62 @@ function escapeHtml(s) {
   }[c]));
 }
 
+/**
+ * 仅对发往预览接口的临时位图副本执行轻量降采样（<= 640px JPEG），
+ * 把数 MB 的原始图压缩到 ~40 KB 以大幅降低公网延迟并避免上传超时，绝不修改画布原图。
+ */
+function downscaleDataUrlForPreview(dataUrl, maxSide = 640) {
+  return new Promise((resolve) => {
+    const src = String(dataUrl || '');
+    if (!src.startsWith('data:image/') || src.length <= 80000) {
+      resolve(src);
+      return;
+    }
+    const im = new Image();
+    im.onload = () => {
+      try {
+        const nw = im.naturalWidth || im.width || 1;
+        const nh = im.naturalHeight || im.height || 1;
+        const scale = Math.min(1, maxSide / Math.max(nw, nh));
+        const off = document.createElement('canvas');
+        off.width = Math.max(1, Math.round(nw * scale));
+        off.height = Math.max(1, Math.round(nh * scale));
+        const ctx = off.getContext('2d');
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, off.width, off.height);
+        ctx.drawImage(im, 0, 0, off.width, off.height);
+        resolve(off.toDataURL('image/jpeg', 0.78));
+      } catch {
+        resolve(src);
+      }
+    };
+    im.onerror = () => resolve(src);
+    im.src = src;
+  });
+}
+
+async function compactPayloadForPreview(payload) {
+  const srcProj = (payload && typeof payload.project === 'object') ? payload.project : payload;
+  const rawObjs = Array.isArray(srcProj?.objects) ? srcProj.objects : [];
+  const compactObjs = [];
+  for (const obj of rawObjs) {
+    if (!obj || typeof obj !== 'object') continue;
+    if (obj.kind === 'raster') {
+      const imgUrl = obj.rasterDataUrl || obj.rasterThumbUrl || '';
+      const liteUrl = imgUrl ? await downscaleDataUrlForPreview(imgUrl, 640) : '';
+      const copy = { ...obj, rasterDataUrl: liteUrl };
+      delete copy.rasterThumbUrl;
+      compactObjs.push(copy);
+    } else {
+      compactObjs.push(obj);
+    }
+  }
+  if (payload && typeof payload.project === 'object') {
+    return { ...payload, project: { ...payload.project, objects: compactObjs } };
+  }
+  return { ...payload, objects: compactObjs };
+}
+
 export function bindSlicePreviewModal({
   api,
   openModal,
@@ -46,7 +105,8 @@ export function bindSlicePreviewModal({
 
   let activeTab = 'burn'; // 'burn' | 'toolpath'
   let zoomMode = 'fit';   // 'fit' | '100' | '150' | '200'
-  let lastData = null;    // { burn_preview_data_url, toolpath_preview_data_url, meta }
+  let lastData = null;
+  let lastArgs = null;    // { payload, titleLabel }
   let reqSeq = 0;
 
   function applyZoom() {
@@ -116,6 +176,7 @@ export function bindSlicePreviewModal({
       return;
     }
 
+    lastArgs = { payload, titleLabel };
     reqSeq += 1;
     const mySeq = reqSeq;
     lastData = null;
@@ -125,16 +186,19 @@ export function bindSlicePreviewModal({
     $('slicePreviewTitle').textContent = titleLabel;
     $('slicePreviewImg').classList.add('hidden');
     $('slicePreviewImg').removeAttribute('src');
-    $('slicePreviewLoading').textContent = '正在运行同源切片引擎生成高清烧灼效果与刀路图，请稍候…';
+    $('slicePreviewLoading').textContent = '正在压缩素材并运行同源切片引擎生成预览…';
     $('slicePreviewLoading').classList.remove('hidden');
     $('slicePreviewBanner').classList.add('hidden');
     $('slicePreviewMeta').innerHTML = '';
     $('btnSliceDownloadPng').disabled = true;
+    $('btnSliceRetry').classList.add('hidden');
     renderActiveImage();
     openModal('slicePreviewModal');
 
     try {
-      const res = await api.previewSliceProject(payload);
+      const compactPayload = await compactPayloadForPreview(payload);
+      if (mySeq !== reqSeq) return;
+      const res = await api.previewSliceProject(compactPayload);
       if (mySeq !== reqSeq) return;
       if (!res?.ok) {
         throw new Error(res?.error || '切片预览生成失败');
@@ -142,14 +206,17 @@ export function bindSlicePreviewModal({
       lastData = res;
       $('slicePreviewLoading').classList.add('hidden');
       $('btnSliceDownloadPng').disabled = false;
+      $('btnSliceRetry').classList.add('hidden');
       renderMeta(res.meta);
       renderActiveImage();
       const brief = `${res.meta?.total_raster_rows || 0} 行光栅 / ${res.meta?.total_segments || 0} 段矢量 · ${formatDurationText(res.meta?.est_seconds)}`;
       setStatusMsg?.(`切片预览已生成：${brief}`);
     } catch (err) {
       if (mySeq !== reqSeq) return;
-      const msg = err?.serverMessage || err?.message || '切片预览失败';
+      const rawMsg = err?.serverMessage || err?.message || '切片预览失败';
+      const msg = err?.name === 'AbortError' ? '网络响应超时，请点击「重新生成」重试' : rawMsg;
       $('slicePreviewLoading').textContent = `切片预览失败：${msg}`;
+      $('btnSliceRetry').classList.remove('hidden');
       showToast(`切片预览失败：${msg}`, 'error');
     }
   }
@@ -166,6 +233,9 @@ export function bindSlicePreviewModal({
   $('btnSliceZoom100').addEventListener('click', () => { zoomMode = '100'; applyZoom(); });
   $('btnSliceZoom150').addEventListener('click', () => { zoomMode = '150'; applyZoom(); });
   $('btnSliceZoom200').addEventListener('click', () => { zoomMode = '200'; applyZoom(); });
+  $('btnSliceRetry').addEventListener('click', () => {
+    if (lastArgs) openForProject(lastArgs.payload, lastArgs.titleLabel);
+  });
   $('btnSliceDownloadPng').addEventListener('click', () => {
     if (!lastData) return;
     const url = activeTab === 'toolpath'
@@ -176,11 +246,12 @@ export function bindSlicePreviewModal({
       .replace(/\.mtjob$/i, '')
       .replace(/[\\/:*?"<>|]/g, '_');
     const suffix = activeTab === 'toolpath' ? 'toolpath' : 'burn';
+    const ext = url.startsWith('data:image/jpeg') ? 'jpg' : 'png';
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${baseName}_${suffix}_preview.png`;
+    a.download = `${baseName}_${suffix}_preview.${ext}`;
     a.click();
-    showToast('已下载切片预览图 PNG');
+    showToast(`已下载切片预览图 (${ext.toUpperCase()})`);
   });
 
   return { openForProject };

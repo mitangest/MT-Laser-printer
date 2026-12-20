@@ -233,6 +233,70 @@ class TestWebServerRBACAndOrders(unittest.IsolatedAsyncioTestCase):
         r = await self.admin.delete(f"/api/v1/orders/{oid3}")
         self.assertEqual(r.status, 200)
 
+    async def test_bridge_rpc_mqtt_timeout_fallbacks_to_wss_and_running_order_sync(self) -> None:
+        """验证 MQTT RPC 遇 504/超时自动回退 WSS，以及顺延开打任务自动同步 approved 订单为 printing。"""
+        await self._login(self.alice, "usr_alice", "UsrPass!11")
+        r = await self.alice.post(
+            "/api/v1/orders",
+            json={
+                "title": "顺延同步验证单",
+                "material": "3mm 椴木板",
+                "thickness_mm": 3.0,
+                "z_mode": "manual_thickness",
+                "object_count": 1,
+                "project": {"objects": [{"id": "v1", "kind": "vector", "name": "框", "x": 30, "y": 30, "w": 30, "h": 20}]},
+            },
+        )
+        self.assertEqual(r.status, 201)
+        oid = (await r.json())["order"]["order_id"]
+        # 模拟管理员批准时因前单正忙而暂为 approved + 绑定了 job_id
+        self.srv.db.update_order_status(oid, status="approved", reviewed_by="adm_test", review_note="排队中", job_id="job-chain-99")
+        self.assertEqual(self.srv.db.get_order(oid)["status"], "approved")
+        # 当设备遥测报告该任务已自动顺延开始打印时，订单自动升级为 printing
+        changed = self.srv.db.sync_running_job_order("job-chain-99")
+        self.assertEqual(changed, 1)
+        self.assertEqual(self.srv.db.get_order(oid)["status"], "printing")
+
+        # 模拟 MQTT 通道瞬时超时（504），同时 WSS 通道在线 -> _bridge_rpc 自动回退 WSS 成功返回
+        import asyncio
+
+        class FakeMqttTimeout:
+            def is_device_online(self, _did: str) -> bool:
+                return True
+
+            async def invoke_service(self, _did: str, _method: str, _payload: dict, timeout_s: float = 15.0):
+                return {"ok": False, "error": "MQTT timeout", "_status": 504}
+
+            def stop(self) -> None:
+                pass
+
+        class FakeWs:
+            def __init__(self, srv_ref):
+                self.closed = False
+                self.srv_ref = srv_ref
+
+            async def send_json(self, msg: dict) -> None:
+                req_id = msg["id"]
+                fut = self.srv_ref._bridge_rpcs.get(req_id)
+                if fut is not None and not fut.done():
+                    fut.set_result({"ok": True, "via": "wss_fallback", "method": msg["method"]})
+
+            async def close(self) -> None:
+                self.closed = True
+
+        self.srv.mqtt_hub = FakeMqttTimeout()
+        did = "rdk-fallback-test"
+        self.srv._bridge_sessions[did] = {
+            "device_id": did,
+            "ws": FakeWs(self.srv),
+            "ws_lock": asyncio.Lock(),
+            "last_seen": 1e18,
+        }
+        res = await self.srv._bridge_rpc("queue_enqueue", {"order_id": oid}, timeout_s=3.0, device_id=did)
+        self.assertIsNotNone(res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["via"], "wss_fallback")
+
 
 class TestWebFrontendIntegrity(unittest.TestCase):
     """校验前端三个 HTML 与 JS 的 DOM ID 一致性及普通用户界面无硬件操控元素。"""

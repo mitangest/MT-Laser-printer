@@ -921,6 +921,83 @@ class PrintStreamerTests(unittest.TestCase):
         finally:
             ctrl_abort.close()
 
+    def test_queue_auto_wake_sleep_idempotent_order_and_auto_chain_next(self):
+        """验证休眠自动唤醒启动、按 order_id 幂等防重、正常完成后自动顺延下一单，以及中止绝不续打。"""
+        class SleepAwareController(FakePrintController):
+            def __init__(self):
+                super().__init__(queue_cap=64)
+                self.sleeping = True
+                self.inhibited = True
+                self.sleep_only = True
+                self.wake_calls = 0
+
+            def snapshot(self):
+                s = super().snapshot()
+                s["sleeping"] = self.sleeping
+                s["inhibited"] = self.inhibited
+                return s
+
+            def wake_for_authorized_print(self):
+                self.wake_calls += 1
+                if not self.sleep_only:
+                    return False
+                self.sleeping = False
+                self.inhibited = False
+                self.sleep_only = False
+                return True
+
+        ctrl = SleepAwareController()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.commit_region(points=[[5, 5], [200, 150]], kind="rect", inset_mm=0.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal)
+                jq = job_queue.JobQueueManager(strm, calibration=cal, controller=ctrl, root=Path(tmp) / "jobs")
+
+                # 1. 休眠锁状态下入队 auto_start=True：自动唤醒解锁并直接启动
+                pkg1 = make_job_file(Path(tmp) / "ord1.mtjob", count=25)
+                e1 = jq.enqueue(pkg1, auto_start=True, source="cloud_relay", order_id="ORD-AUTO-1")
+                self.assertTrue(e1["auto_started"])
+                self.assertEqual(ctrl.wake_calls, 1)
+                self.assertFalse(ctrl.inhibited)
+
+                # 2. 同 order_id 重复入队必须幂等返回同一 job_id，不创建重复任务
+                e1_dup = jq.enqueue(pkg1, auto_start=True, source="cloud_relay", order_id="ORD-AUTO-1")
+                self.assertEqual(e1_dup["job_id"], e1["job_id"])
+                self.assertEqual(len(jq.list_jobs()), 1)
+
+                # 3. 第一单打印中入队第二单：返回 busy_queued，待第一单完成后自动顺延跑至 completed
+                pkg2 = make_job_file(Path(tmp) / "ord2.mtjob", count=10)
+                e2 = jq.enqueue(pkg2, auto_start=True, source="cloud_relay", order_id="ORD-AUTO-2")
+                self.assertFalse(e2["auto_started"])
+                self.assertEqual(e2["auto_reason"], "busy_queued")
+
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    j1 = jq.get_job(e1["job_id"])
+                    j2 = jq.get_job(e2["job_id"])
+                    if j1 and j1["status"] == "completed" and j2 and j2["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(jq.get_job(e1["job_id"])["status"], "completed")
+                self.assertEqual(jq.get_job(e2["job_id"])["status"], "completed")
+
+                # 4. 急停/中止任务后，排队的下一单绝不自动续打
+                pkg3 = make_job_file(Path(tmp) / "ord3.mtjob", count=70)
+                pkg4 = make_job_file(Path(tmp) / "ord4.mtjob", count=10)
+                e3 = jq.enqueue(pkg3, auto_start=True, source="cloud_relay", order_id="ORD-AUTO-3")
+                self.assertTrue(e3["auto_started"])
+                e4 = jq.enqueue(pkg4, auto_start=True, source="cloud_relay", order_id="ORD-AUTO-4")
+                self.assertFalse(e4["auto_started"])
+                time.sleep(0.05)
+                jq.abort_active(emergency=False)
+                strm.join(timeout=5.0)
+                time.sleep(0.6)
+                self.assertIn(jq.get_job(e3["job_id"])["status"], ("aborted", "failed"))
+                self.assertEqual(jq.get_job(e4["job_id"])["status"], "queued")
+        finally:
+            ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()
