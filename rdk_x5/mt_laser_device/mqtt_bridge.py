@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 import concurrent.futures
 import json
 import os
@@ -35,6 +36,7 @@ from .lan_api import DeviceHubService, TransportAdapter, get_local_ipv4
 
 TOPIC_PREFIX = "mtlaser/v1"
 DEFAULT_SHADOW_PATH = Path.home() / ".config" / "mt-laser-device" / "shadow_desired.json"
+DEFAULT_SPOOL_PATH = Path.home() / ".config" / "mt-laser-device" / "offline_spool.jsonl"
 
 
 def topic_property_post(device_id: str) -> str:
@@ -145,6 +147,9 @@ class MqttRelayAdapter(TransportAdapter):
         keepalive_s: int = 30,
         property_interval_s: float = 1.0,
         shadow_path: str | Path | None = None,
+        spool_path: str | Path | None = None,
+        max_spool_items: int = 240,
+        offline_prop_interval_s: float = 5.0,
         tls_insecure: bool = False,
         client_id: str | None = None,
     ):
@@ -160,6 +165,11 @@ class MqttRelayAdapter(TransportAdapter):
         self.keepalive_s = raw_ka
         self.property_interval_s = max(0.2, min(10.0, float(property_interval_s or 1.0)))
         self.shadow_path = Path(shadow_path) if shadow_path else DEFAULT_SHADOW_PATH
+        self.spool_path = Path(spool_path) if spool_path else (
+            self.shadow_path.parent / "offline_spool.jsonl" if shadow_path else DEFAULT_SPOOL_PATH
+        )
+        self.max_spool_items = max(16, min(2000, int(max_spool_items or 240)))
+        self.offline_prop_interval_s = max(1.0, min(60.0, float(offline_prop_interval_s or 5.0)))
         self.tls_insecure = bool(tls_insecure)
         self.client_id = str(client_id or f"{self.device_id}-{secrets.token_hex(3)}")
 
@@ -171,10 +181,16 @@ class MqttRelayAdapter(TransportAdapter):
         self._tx_props = 0
         self._tx_events = 0
         self._rx_rpcs = 0
+        self._replayed_total = 0
+        self._last_replay_at = 0.0
+        self._last_offline_prop_mono = 0.0
+        self._flushing_spool = False
+        self._offline_spool: deque[dict[str, Any]] = deque(maxlen=self.max_spool_items)
 
         self._shadow_version = 0
         self._shadow_config: dict[str, Any] = {}
         self._load_shadow()
+        self._load_spool()
 
         self._wake_event = threading.Event()
         self._prop_thread: threading.Thread | None = None
@@ -214,6 +230,142 @@ class MqttRelayAdapter(TransportAdapter):
         with self._lock:
             return json.loads(json.dumps(self._shadow_config))
 
+    def _load_spool(self) -> None:
+        """从本地 JSONL 环形缓存文件恢复上次断网期间未补传的遥测与事件。"""
+        try:
+            if not self.spool_path.is_file():
+                return
+            lines = self.spool_path.read_text(encoding="utf-8").splitlines()
+            loaded: list[dict[str, Any]] = []
+            for ln in lines[-self.max_spool_items :]:
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                    if isinstance(rec, dict) and rec.get("topic") and isinstance(rec.get("payload"), dict):
+                        loaded.append(rec)
+                except ValueError:
+                    continue
+            with self._lock:
+                self._offline_spool = deque(loaded[-self.max_spool_items :], maxlen=self.max_spool_items)
+        except OSError:
+            pass
+
+    def _save_spool_unlocked(self, items: list[dict[str, Any]]) -> None:
+        """将当前离线缓存原子落盘，确保断电/重启不丢失待补传记录。"""
+        try:
+            self.spool_path.parent.mkdir(parents=True, exist_ok=True)
+            if not items:
+                if self.spool_path.exists():
+                    self.spool_path.unlink(missing_ok=True)
+                return
+            tmp = self.spool_path.with_suffix(".jsonl.tmp")
+            text = "\n".join(json.dumps(it, ensure_ascii=False, separators=(",", ":")) for it in items) + "\n"
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, self.spool_path)
+            if os.name != "nt":
+                os.chmod(self.spool_path, 0o600)
+        except OSError:
+            pass
+
+    def _enqueue_offline(self, kind: str, topic: str, payload: dict[str, Any], *, qos: int = 1) -> None:
+        """在断网状态下将事件或精简遥测写入本地持久化环形队列，等待联网自动补传。"""
+        rec = {
+            "kind": str(kind),
+            "topic": str(topic),
+            "qos": int(qos),
+            "payload": payload,
+        }
+        with self._lock:
+            self._offline_spool.append(rec)
+            snap = list(self._offline_spool)
+        self._save_spool_unlocked(snap)
+
+    def _build_compact_offline_property(self, status_data: dict[str, Any] | None = None) -> dict[str, Any]:
+        """构造紧凑的断网离线遥测快照（保留三轴相电流、SHT4x 温湿度、激光与运行态，控制单行体积 <500 B）。"""
+        data = status_data if isinstance(status_data, dict) else self.hub.status_payload()
+        dev = data.get("device") if isinstance(data.get("device"), dict) else {}
+        tel = dev.get("telemetry") if isinstance(dev.get("telemetry"), dict) else {}
+        rstate = data.get("rules_state") if isinstance(data.get("rules_state"), dict) else {}
+        compact_props = {
+            "device": {"telemetry": dict(tel)},
+            "rules_state": {
+                "rh_pct": rstate.get("rh_pct"),
+                "health_score": rstate.get("health_score"),
+                "sensor_fault": rstate.get("sensor_fault"),
+            },
+        }
+        return {
+            "msg_id": secrets.token_hex(6),
+            "ts": round(time.time(), 3),
+            "device_id": self.device_id,
+            "replayed": True,
+            "properties": compact_props,
+        }
+
+    def flush_offline_spool(self) -> tuple[int, int]:
+        """按时间顺序将本地离线缓存补传至云端，返回 (补传遥测条数, 补传事件条数)。"""
+        with self._lock:
+            if self._flushing_spool or not self._connected or not self._offline_spool:
+                return (0, 0)
+            self._flushing_spool = True
+
+        n_prop = 0
+        n_evt = 0
+        try:
+            while not self._stopping:
+                with self._lock:
+                    if not self._connected or not self._offline_spool:
+                        break
+                    item = self._offline_spool[0]
+                payload = dict(item.get("payload") or {})
+                payload["replayed"] = True
+                topic = str(item.get("topic") or "")
+                qos = int(item.get("qos", 1))
+                if not topic:
+                    with self._lock:
+                        if self._offline_spool:
+                            self._offline_spool.popleft()
+                    continue
+                if not self._publish_json(topic, payload, qos=qos, retain=False):
+                    # 若补传途中再次断网，立即停止并保留剩余条目待下次重连继续补传
+                    break
+                with self._lock:
+                    if self._offline_spool and self._offline_spool[0] is item:
+                        self._offline_spool.popleft()
+                    if item.get("kind") == "property":
+                        self._tx_props += 1
+                        n_prop += 1
+                    else:
+                        self._tx_events += 1
+                        n_evt += 1
+            total = n_prop + n_evt
+            with self._lock:
+                snap = list(self._offline_spool)
+                if total > 0:
+                    self._replayed_total += total
+                    self._last_replay_at = round(time.time(), 3)
+            self._save_spool_unlocked(snap)
+            if total > 0:
+                summary_pkt = {
+                    "msg_id": secrets.token_hex(6),
+                    "ts": round(time.time(), 3),
+                    "device_id": self.device_id,
+                    "event_type": "edge_offline_replayed",
+                    "severity": "INFO",
+                    "title": f"边缘断网缓存补传完成（遥测 {n_prop} 条 / 事件 {n_evt} 条）",
+                    "detail": f"网络恢复后已按原始时间戳自动补传 {total} 条离线本地缓存记录，剩余待传 {len(snap)} 条。",
+                    "fields": {"replayed_properties": n_prop, "replayed_events": n_evt, "remaining": len(snap)},
+                }
+                if self._publish_json(topic_event_post(self.device_id), summary_pkt, qos=1, retain=False):
+                    with self._lock:
+                        self._tx_events += 1
+            return (n_prop, n_evt)
+        finally:
+            with self._lock:
+                self._flushing_spool = False
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -225,6 +377,9 @@ class MqttRelayAdapter(TransportAdapter):
                 "tx_props": self._tx_props,
                 "tx_events": self._tx_events,
                 "rx_rpcs": self._rx_rpcs,
+                "offline_buffered": len(self._offline_spool),
+                "replayed_total": self._replayed_total,
+                "last_replay_at": self._last_replay_at,
                 "shadow_version": self._shadow_version,
                 "last_error": self._last_error,
             }
@@ -444,9 +599,20 @@ class MqttRelayAdapter(TransportAdapter):
             qos=1,
             retain=True,
         )
-        # 立即上报当前影子与首帧物模型属性
+        # 立即上报当前影子与首帧物模型属性，并异步补传断网期间的本地缓存
         self._publish_shadow_reported(status_now)
         self._publish_property(status_now)
+        with self._lock:
+            has_spool = bool(self._offline_spool)
+            executor = self._executor
+        if has_spool and executor is not None:
+            def _delayed_flush() -> None:
+                time.sleep(0.25)
+                try:
+                    self.flush_offline_spool()
+                except Exception:
+                    pass
+            executor.submit(_delayed_flush)
         self._wake_event.set()
 
     def _on_disconnect(self, _client, _userdata, _disconnect_flags, reason_code, _properties=None) -> None:
@@ -565,6 +731,8 @@ class MqttRelayAdapter(TransportAdapter):
         if self._publish_json(topic_event_post(self.device_id), pkt, qos=1, retain=False):
             with self._lock:
                 self._tx_events += 1
+        else:
+            self._enqueue_offline("event", topic_event_post(self.device_id), pkt, qos=1)
         self._wake_event.set()
 
     def publish_ota_event(self, event: dict[str, Any]) -> None:
@@ -620,6 +788,8 @@ class MqttRelayAdapter(TransportAdapter):
         if self._publish_json(topic_event_post(self.device_id), pkt, qos=1, retain=False):
             with self._lock:
                 self._tx_events += 1
+        else:
+            self._enqueue_offline("event", topic_event_post(self.device_id), pkt, qos=1)
         self._wake_event.set()
 
     def _property_loop(self) -> None:
@@ -633,3 +803,12 @@ class MqttRelayAdapter(TransportAdapter):
                     self._publish_property()
                 except Exception:
                     pass
+            else:
+                now_mono = time.monotonic()
+                if (now_mono - self._last_offline_prop_mono) >= self.offline_prop_interval_s:
+                    self._last_offline_prop_mono = now_mono
+                    try:
+                        compact_pkt = self._build_compact_offline_property()
+                        self._enqueue_offline("property", topic_property_post(self.device_id), compact_pkt, qos=1)
+                    except Exception:
+                        pass

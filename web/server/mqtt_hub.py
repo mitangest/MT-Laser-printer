@@ -356,6 +356,25 @@ class MqttIoTHub:
         data = pkt.get("properties") if isinstance(pkt.get("properties"), dict) else pkt.get("data")
         if not isinstance(data, dict):
             return
+        is_replayed = bool(pkt.get("replayed", False))
+        raw_ts = pkt.get("ts")
+        replay_ts: float | None = None
+        if is_replayed and raw_ts is not None:
+            try:
+                v = float(raw_ts)
+                if v > 1_600_000_000.0:
+                    replay_ts = v
+            except (TypeError, ValueError):
+                replay_ts = None
+        if is_replayed:
+            # 历史离线补传遥测不覆盖内存实时状态，仅透传原始时间戳补填云端时序库曲线
+            if self.on_property is not None:
+                try:
+                    self.on_property(device_id, {**data, "_replayed": True, "_ts": replay_ts})
+                except Exception:
+                    pass
+            return
+
         now_mono = time.monotonic()
         now_wall = time.time()
         lan_info = data.get("lan") if isinstance(data.get("lan"), dict) else {}

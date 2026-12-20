@@ -919,10 +919,12 @@ class CloudWebServer:
         if not did or not isinstance(status_data, dict):
             return False
         m_now = float(time.monotonic() if now_mono is None else now_mono)
+        is_replayed = bool(status_data.get("_replayed", False))
         prev = self._series_last_write_mono.get(did)
         if (not force) and (prev is not None) and ((m_now - prev) < self.series_sample_interval_s):
             return False
-        self._series_last_write_mono[did] = m_now
+        if not is_replayed:
+            self._series_last_write_mono[did] = m_now
 
         dev = status_data.get("device") if isinstance(status_data.get("device"), dict) else {}
         tel = dev.get("telemetry") if isinstance(dev.get("telemetry"), dict) else {}
@@ -961,6 +963,8 @@ class CloudWebServer:
         if (m_now - self._series_last_prune_mono) >= 3600.0:
             self._series_last_prune_mono = m_now
             self.db.prune_telemetry_series(retention_days=7.0, now_ts=now_wall)
+        if is_replayed:
+            return True
         # 同步实机活动与已完成作业到关联用户订单，确保顺延启动进入 printing、完成进入 completed
         q_obj = status_data.get("queue") if isinstance(status_data.get("queue"), dict) else {}
         act_obj = q_obj.get("active") if isinstance(q_obj.get("active"), dict) else None
@@ -980,7 +984,15 @@ class CloudWebServer:
 
     def _on_mqtt_property_threadsafe(self, device_id: str, data: dict[str, Any]) -> None:
         try:
-            self.record_telemetry_sample(device_id, data)
+            if isinstance(data, dict) and data.get("_replayed"):
+                self.record_telemetry_sample(
+                    device_id,
+                    data,
+                    now_wall=data.get("_ts"),
+                    force=True,
+                )
+            else:
+                self.record_telemetry_sample(device_id, data)
         except Exception:
             pass
 
@@ -1023,6 +1035,7 @@ class CloudWebServer:
         snapshot_bytes: bytes | None = None,
         category: str = "alarm",
         cooldown_key: str | None = None,
+        ts: float | None = None,
     ) -> dict[str, Any]:
         ev = self.db.create_device_event(
             device_id=device_id,
@@ -1030,6 +1043,7 @@ class CloudWebServer:
             event_type=event_type,
             title=title,
             detail=detail,
+            ts=ts,
         )
         if (snapshot_bytes or capture_snapshot) and ev.get("id"):
             try:
@@ -1117,8 +1131,19 @@ class CloudWebServer:
             except Exception:
                 inline_snap = None
 
-        need_snap = sev == "critical" or ev_type in ("estop", "over_temp", "fire_smoke", "smoke_warn", "motor_load_warn")
-        category = "order" if ev_type in ("job_done", "print_done") else "alarm"
+        is_replayed = bool(pkt.get("replayed", False))
+        orig_ts: float | None = None
+        if is_replayed and pkt.get("ts") is not None:
+            try:
+                v = float(pkt["ts"])
+                if v > 1_600_000_000.0:
+                    orig_ts = v
+            except (TypeError, ValueError):
+                orig_ts = None
+        if is_replayed and not title.startswith("[补传]"):
+            title = f"[补传] {title}"
+        need_snap = (not is_replayed) and (sev == "critical" or ev_type in ("estop", "over_temp", "fire_smoke", "smoke_warn", "motor_load_warn"))
+        category = "order" if ev_type in ("job_done", "print_done", "edge_offline_replayed") else "alarm"
         return await self._record_and_notify_event(
             device_id=device_id,
             severity=sev,
@@ -1128,6 +1153,7 @@ class CloudWebServer:
             capture_snapshot=need_snap,
             snapshot_bytes=inline_snap,
             category=category,
+            ts=orig_ts,
         )
 
     # ==================== 页面路由（带服务端角色门禁） ====================

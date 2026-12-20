@@ -220,6 +220,46 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertIn("const quiet = 4;", np_src)
         self.assertNotIn("matrix.length", np_src)
 
+    async def test_edge_offline_replayed_telemetry_and_event_backfill(self) -> None:
+        """验证云端接收边缘端断网补传（replayed=True）时，按原始时间戳无损回填时序库与事件时间线。"""
+        did = "mt-laser-ubuntu"
+        t_hist_1 = time.time() - 45.0
+        t_hist_2 = time.time() - 35.0
+        self.srv._on_mqtt_property_threadsafe(
+            did,
+            {
+                "_replayed": True,
+                "_ts": t_hist_1,
+                "device": {"telemetry": {"TEMP": "33.5", "RH": "48.0", "M1C": "180", "M2C": "184", "ZC": "80", "LASER": "0", "FAN": "0", "STATE": "IDLE"}},
+            },
+        )
+        self.srv._on_mqtt_property_threadsafe(
+            did,
+            {
+                "_replayed": True,
+                "_ts": t_hist_2,
+                "device": {"telemetry": {"TEMP": "34.1", "RH": "49.5", "M1C": "195", "M2C": "192", "ZC": "82", "LASER": "0", "FAN": "1", "STATE": "IDLE"}},
+            },
+        )
+        pts = self.srv.db.query_telemetry_window(did, t_hist_1 - 2.0, t_hist_2 + 2.0)
+        self.assertEqual(len(pts), 2)
+        self.assertAlmostEqual(pts[0]["temp_c"], 33.5, places=1)
+        self.assertAlmostEqual(pts[1]["temp_c"], 34.1, places=1)
+
+        ev = await self.srv._ingest_device_event(
+            did,
+            {
+                "replayed": True,
+                "ts": t_hist_1,
+                "event_type": "over_temp",
+                "severity": "WARN",
+                "title": "腔体温度偏高触发本地排烟",
+                "detail": "断网期间本地规则自治已自动开启排烟",
+            },
+        )
+        self.assertTrue(str(ev.get("title", "")).startswith("[补传]"))
+        self.assertAlmostEqual(float(ev["ts"]), t_hist_1, delta=0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
