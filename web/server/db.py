@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import iiot_analytics
+
 PBKDF2_ITERATIONS = 180_000
 SESSION_TTL_SEC = 7 * 24 * 3600
 
@@ -197,12 +199,27 @@ class WebDatabase:
                 CREATE INDEX IF NOT EXISTS idx_ota_tasks_dev_ts ON ota_tasks(device_id, created_at DESC);
                 """
             )
-            # 兼容既有数据库，平滑补齐 orders.device_id 与 orders.timelapse_path 字段
+            # 兼容既有数据库，平滑补齐 orders 扩展字段（工业标识、批次、加工时段、质检快照与排产记录）
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
             if "device_id" not in cols:
                 conn.execute("ALTER TABLE orders ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
             if "timelapse_path" not in cols:
                 conn.execute("ALTER TABLE orders ADD COLUMN timelapse_path TEXT NOT NULL DEFAULT ''")
+            if "product_sn" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN product_sn TEXT NOT NULL DEFAULT ''")
+            if "batch_no" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN batch_no TEXT NOT NULL DEFAULT ''")
+            if "started_at" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN started_at REAL")
+            if "finished_at" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN finished_at REAL")
+            if "qc_snapshot_json" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN qc_snapshot_json TEXT NOT NULL DEFAULT '{}'")
+            if "dispatch_mode" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'manual'")
+            if "dispatch_note" not in cols:
+                conn.execute("ALTER TABLE orders ADD COLUMN dispatch_note TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_product_sn ON orders(product_sn)")
             conn.commit()
 
     # ==================== 用户与会话 ====================
@@ -319,23 +336,39 @@ class WebDatabase:
         attachment_name: str = "",
         attachment_path: str = "",
         device_id: str = "",
+        product_sn: str = "",
+        batch_no: str = "",
+        dispatch_mode: str = "manual",
+        dispatch_note: str = "",
     ) -> dict[str, Any]:
         oid = f"ORD-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2).upper()}"
         now = time.time()
+        clean_sn = iiot_analytics.normalize_product_sn(product_sn) or iiot_analytics.generate_product_sn(now)
+        clean_batch = str(batch_no or "").strip()[:48] or iiot_analytics.generate_batch_no(now)
+        clean_dmode = "auto" if str(dispatch_mode or "").strip().lower() == "auto" else "manual"
+        clean_dnote = str(dispatch_note or "").strip()[:260]
         with self._lock, self._connect() as conn:
+            # 保障短序列号全局唯一，如极罕见碰撞则重新生成
+            for _ in range(5):
+                exists = conn.execute("SELECT 1 FROM orders WHERE product_sn = ?", (clean_sn,)).fetchone()
+                if not exists:
+                    break
+                clean_sn = iiot_analytics.generate_product_sn(now)
             conn.execute(
                 """
                 INSERT INTO orders(
                     order_id, username, title, material, thickness_mm, z_mode, notes,
                     status, review_note, reviewed_by, reviewed_at, job_id,
                     object_count, summary_text, preview_data_url, project_json,
-                    attachment_name, attachment_path, device_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', '', NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    attachment_name, attachment_path, device_id,
+                    product_sn, batch_no, started_at, finished_at, qc_snapshot_json,
+                    dispatch_mode, dispatch_note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', '', '', NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '{}', ?, ?, ?, ?)
                 """,
                 (
                     oid,
                     username,
-                    title.strip() or "未命名打印订单",
+                    title.strip() or "未命名生产工单",
                     material.strip() or "3mm 椴木板",
                     float(thickness_mm),
                     z_mode or "manual_thickness",
@@ -347,6 +380,10 @@ class WebDatabase:
                     attachment_name[:120],
                     attachment_path[:260],
                     str(device_id or "").strip()[:64],
+                    clean_sn,
+                    clean_batch,
+                    clean_dmode,
+                    clean_dnote,
                     now,
                     now,
                 ),
@@ -355,7 +392,19 @@ class WebDatabase:
         return self.get_order(oid) or {}
 
     def _row_to_order(self, row: sqlite3.Row, include_project: bool = False) -> dict[str, Any]:
-        tl_path = row["timelapse_path"] if "timelapse_path" in row.keys() else ""
+        keys = set(row.keys())
+        tl_path = row["timelapse_path"] if "timelapse_path" in keys else ""
+        did = row["device_id"] if "device_id" in keys else ""
+        psn = (row["product_sn"] if "product_sn" in keys else "") or ""
+        batch_no = (row["batch_no"] if "batch_no" in keys else "") or ""
+        qc_raw = (row["qc_snapshot_json"] if "qc_snapshot_json" in keys else "{}") or "{}"
+        try:
+            qc_snap = json.loads(qc_raw) if isinstance(qc_raw, str) else {}
+            if not isinstance(qc_snap, dict):
+                qc_snap = {}
+        except ValueError:
+            qc_snap = {}
+        pass_key = psn or row["order_id"]
         d = {
             "order_id": row["order_id"],
             "username": row["username"],
@@ -373,7 +422,17 @@ class WebDatabase:
             "summary_text": row["summary_text"],
             "preview_data_url": row["preview_data_url"],
             "attachment_name": row["attachment_name"],
-            "device_id": row["device_id"] if "device_id" in row.keys() else "",
+            "device_id": did,
+            "device_handle": iiot_analytics.format_device_handle(did) if did else "",
+            "product_sn": psn,
+            "product_handle": iiot_analytics.format_product_handle(psn or row["order_id"]),
+            "passport_url": f"/p/{pass_key}",
+            "batch_no": batch_no,
+            "started_at": row["started_at"] if "started_at" in keys else None,
+            "finished_at": row["finished_at"] if "finished_at" in keys else None,
+            "qc_snapshot": qc_snap,
+            "dispatch_mode": (row["dispatch_mode"] if "dispatch_mode" in keys else "manual") or "manual",
+            "dispatch_note": (row["dispatch_note"] if "dispatch_note" in keys else "") or "",
             "timelapse_path": tl_path,
             "has_timelapse": bool(tl_path),
             "timelapse_url": f"/api/v1/orders/{row['order_id']}/timelapse" if tl_path else "",
@@ -391,6 +450,108 @@ class WebDatabase:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)).fetchone()
         return self._row_to_order(row, include_project=include_project) if row else None
+
+    def get_order_by_sn(self, sn_or_order_id: str, include_project: bool = False) -> dict[str, Any] | None:
+        """按产品短序列号 product_sn、标准工业标识 88.100.MT/PROD-<sn> 或 order_id 检索工单。"""
+        raw = str(sn_or_order_id or "").strip()
+        if not raw:
+            return None
+        clean_sn = iiot_analytics.normalize_product_sn(raw)
+        with self._lock, self._connect() as conn:
+            row = None
+            if clean_sn:
+                row = conn.execute(
+                    "SELECT * FROM orders WHERE product_sn = ? ORDER BY created_at DESC LIMIT 1",
+                    (clean_sn,),
+                ).fetchone()
+            if row is None:
+                row = conn.execute("SELECT * FROM orders WHERE order_id = ?", (raw,)).fetchone()
+        return self._row_to_order(row, include_project=include_project) if row else None
+
+    def query_telemetry_window(self, device_id: str, start_ts: float, end_ts: float, *, limit: int = 360) -> list[dict[str, Any]]:
+        did = str(device_id or "").strip()
+        if not did or end_ts < start_ts:
+            return []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts, temp_c, rh_pct, m1_ma, m2_ma, z_ma, laser_pct, fan_on, state
+                FROM telemetry_series
+                WHERE device_id = ? AND ts >= ? AND ts <= ?
+                ORDER BY ts ASC LIMIT ?
+                """,
+                (did, float(start_ts), float(end_ts), int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def query_events_window(self, device_id: str, start_ts: float, end_ts: float) -> list[dict[str, Any]]:
+        did = str(device_id or "").strip()
+        if not did or end_ts < start_ts:
+            return []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, ts, severity, event_type, title, detail
+                FROM device_events
+                WHERE device_id = ? AND ts >= ? AND ts <= ?
+                ORDER BY ts ASC LIMIT 60
+                """,
+                (did, float(start_ts), float(end_ts)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def finalize_order_qc_snapshot(self, order_id: str, *, thresholds: dict[str, float] | None = None) -> dict[str, Any] | None:
+        """为工单固化基于真实加工时间窗遥测样本的数字质量快照。"""
+        order = self.get_order(order_id, include_project=False)
+        if not order:
+            return None
+        did = str(order.get("device_id") or "").strip()
+        end_ts = float(order.get("finished_at") or order.get("updated_at") or time.time())
+        start_ts = float(order.get("started_at") or order.get("reviewed_at") or (end_ts - 120.0))
+        if start_ts > end_ts:
+            start_ts = max(0.0, end_ts - 120.0)
+        pts = self.query_telemetry_window(did, start_ts - 5.0, end_ts + 5.0) if did else []
+        evs = self.query_events_window(did, start_ts - 5.0, end_ts + 5.0) if did else []
+        qc = iiot_analytics.build_qc_snapshot(order, pts, thresholds=thresholds, events_in_window=evs)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE orders SET qc_snapshot_json = ?, finished_at = COALESCE(finished_at, ?) WHERE order_id = ?",
+                (json.dumps(qc, ensure_ascii=False), end_ts if order.get("status") == "completed" else None, order_id),
+            )
+            conn.commit()
+        return qc
+
+    def update_order_device(self, order_id: str, device_id: str, *, dispatch_note: str = "") -> dict[str, Any] | None:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            if dispatch_note:
+                conn.execute(
+                    "UPDATE orders SET device_id = ?, dispatch_note = ?, updated_at = ? WHERE order_id = ?",
+                    (str(device_id or "").strip()[:64], str(dispatch_note)[:260], now, order_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE orders SET device_id = ?, updated_at = ? WHERE order_id = ?",
+                    (str(device_id or "").strip()[:64], now, order_id),
+                )
+            conn.commit()
+        return self.get_order(order_id, include_project=False)
+
+    def query_order_status_counts(self, device_id: str | None = None) -> dict[str, int]:
+        did = str(device_id or "").strip()
+        with self._lock, self._connect() as conn:
+            if did:
+                rows = conn.execute("SELECT status, COUNT(1) AS cnt FROM orders WHERE device_id = ? GROUP BY status", (did,)).fetchall()
+            else:
+                rows = conn.execute("SELECT status, COUNT(1) AS cnt FROM orders GROUP BY status").fetchall()
+        counts = {"total": 0, "pending": 0, "approved": 0, "printing": 0, "completed": 0, "rejected": 0, "cancelled": 0, "aborted": 0}
+        for r in rows:
+            st = str(r["status"] or "")
+            c = int(r["cnt"] or 0)
+            counts["total"] += c
+            if st in counts:
+                counts[st] = c
+        return counts
 
     def get_order_by_job_id(self, job_id: str, include_project: bool = False) -> dict[str, Any] | None:
         jid = str(job_id or "").strip()
@@ -414,32 +575,42 @@ class WebDatabase:
                 return None
             next_status = "completed" if (mark_completed_if_printing and cur["status"] in ("printing", "approved")) else cur["status"]
             conn.execute(
-                "UPDATE orders SET timelapse_path = ?, status = ?, updated_at = ? WHERE order_id = ?",
-                (str(timelapse_filename or "").strip()[:260], next_status, now, oid),
+                "UPDATE orders SET timelapse_path = ?, status = ?, finished_at = CASE WHEN ? = 'completed' THEN COALESCE(finished_at, ?) ELSE finished_at END, updated_at = ? WHERE order_id = ?",
+                (str(timelapse_filename or "").strip()[:260], next_status, next_status, now, now, oid),
             )
             conn.commit()
+        if next_status == "completed":
+            self.finalize_order_qc_snapshot(oid)
         return self.get_order(oid, include_project=False)
 
     def sync_completed_job_orders(self, finished_job_ids: list[str]) -> int:
-        """当设备上报历史队列中存在已完成 job_id 时，自动将对应 printing/approved 订单置为 completed。"""
+        """当设备上报历史队列中存在已完成 job_id 时，自动将对应 printing/approved 订单置为 completed 并固化质检快照。"""
         clean = [str(j).strip() for j in (finished_job_ids or []) if str(j).strip()]
         if not clean:
             return 0
         now = time.time()
-        updated = 0
+        completed_oids: list[str] = []
         with self._lock, self._connect() as conn:
             for jid in clean:
-                cur = conn.execute(
-                    "UPDATE orders SET status = 'completed', updated_at = ? WHERE job_id = ? AND status IN ('printing', 'approved')",
-                    (now, jid),
-                )
-                updated += int(cur.rowcount or 0)
-            if updated:
+                rows = conn.execute(
+                    "SELECT order_id FROM orders WHERE job_id = ? AND status IN ('printing', 'approved')",
+                    (jid,),
+                ).fetchall()
+                for r in rows:
+                    completed_oids.append(str(r["order_id"]))
+                if rows:
+                    conn.execute(
+                        "UPDATE orders SET status = 'completed', finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE job_id = ? AND status IN ('printing', 'approved')",
+                        (now, now, jid),
+                    )
+            if completed_oids:
                 conn.commit()
-        return updated
+        for oid in completed_oids:
+            self.finalize_order_qc_snapshot(oid)
+        return len(completed_oids)
 
     def sync_running_job_order(self, active_job_id: str, active_order_id: str = "") -> int:
-        """当设备队列自动顺延拉起某任务打印时，将关联 approved 订单自动升级为 printing。"""
+        """当设备队列自动顺延拉起某任务打印时，将关联 approved 订单自动升级为 printing 并记录开工时间。"""
         jid = str(active_job_id or "").strip()
         oid = str(active_order_id or "").strip()
         if not jid and not oid:
@@ -449,14 +620,14 @@ class WebDatabase:
         with self._lock, self._connect() as conn:
             if jid:
                 cur = conn.execute(
-                    "UPDATE orders SET status = 'printing', updated_at = ? WHERE job_id = ? AND status = 'approved'",
-                    (now, jid),
+                    "UPDATE orders SET status = 'printing', started_at = COALESCE(started_at, ?), updated_at = ? WHERE job_id = ? AND status = 'approved'",
+                    (now, now, jid),
                 )
                 updated += int(cur.rowcount or 0)
             if oid and not updated:
                 cur = conn.execute(
-                    "UPDATE orders SET status = 'printing', job_id = CASE WHEN job_id = '' THEN ? ELSE job_id END, updated_at = ? WHERE order_id = ? AND status = 'approved'",
-                    (jid, now, oid),
+                    "UPDATE orders SET status = 'printing', started_at = COALESCE(started_at, ?), job_id = CASE WHEN job_id = '' THEN ? ELSE job_id END, updated_at = ? WHERE order_id = ? AND status = 'approved'",
+                    (now, jid, now, oid),
                 )
                 updated += int(cur.rowcount or 0)
             if updated:
@@ -504,12 +675,17 @@ class WebDatabase:
             conn.execute(
                 """
                 UPDATE orders
-                SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?, job_id = ?, updated_at = ?
+                SET status = ?, review_note = ?, reviewed_by = ?, reviewed_at = ?, job_id = ?,
+                    started_at = CASE WHEN ? = 'printing' THEN COALESCE(started_at, ?) ELSE started_at END,
+                    finished_at = CASE WHEN ? = 'completed' THEN COALESCE(finished_at, ?) ELSE finished_at END,
+                    updated_at = ?
                 WHERE order_id = ?
                 """,
-                (status, review_note[:400], next_rev_by, next_rev_at, next_job, now, order_id),
+                (status, review_note[:400], next_rev_by, next_rev_at, next_job, status, now, status, now, now, order_id),
             )
             conn.commit()
+        if status == "completed":
+            self.finalize_order_qc_snapshot(order_id)
         return self.get_order(order_id, include_project=False)
 
     def delete_order(self, order_id: str) -> bool:

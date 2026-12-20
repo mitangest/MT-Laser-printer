@@ -26,19 +26,23 @@ RDK_BAK_REL = ".config/mt-laser-device/cloud_relay.cloud_backup.json"
 
 
 def _discover_rdk_candidates() -> list[str]:
-    """从 Windows ARP 缓存中自动探测移动热点 192.168.137.* 网段设备及历史局域网地址。"""
+    """从 Windows ARP 缓存中自动探测有线直连（10.42.0.*）与无线热点（192.168.137.*）及常规局域网设备 IP。"""
     ips: list[str] = []
+    # 优先保留历史有线/局域网固定 IP，确保有线以太网直连时最快命中
+    if "10.42.0.101" not in ips:
+        ips.append("10.42.0.101")
     if os.name == "nt":
         try:
-            out = subprocess.check_output(["arp", "-a"], text=True, timeout=4, stderr=subprocess.DEVNULL)
-            for m in re.finditer(r"(192\.168\.137\.\d{1,3})", out):
-                ip = m.group(1)
-                if ip not in ("192.168.137.1", "192.168.137.255") and ip not in ips:
+            raw = subprocess.check_output(["arp", "-a"], timeout=4, stderr=subprocess.DEVNULL)
+            out = raw.decode("gbk", errors="ignore")
+            for pattern in (r"(10\.42\.0\.\d{1,3})", r"(192\.168\.137\.\d{1,3})"):
+                for m in re.finditer(pattern, out):
+                    ip = m.group(1)
+                    if ip.endswith((".1", ".255")) or ip in ips:
+                        continue
                     ips.append(ip)
         except Exception:
             pass
-    if "10.42.0.101" not in ips:
-        ips.append("10.42.0.101")
     return ips
 
 
@@ -192,6 +196,18 @@ def _apply_via_ssh(args: argparse.Namespace) -> int:
 
     print(f"[SSH OK] 已连接 RDK X5 ({connected_ip})")
     try:
+        # 有线/无线双网自适应路由：若未显式指定 --hub-host 且未要求强制切入热点 Wi-Fi，
+        # 自动采用当前 SSH 套接字的本端源 IP（保证 RDK 经有线网直连时直接回连本机有线口 IP，
+        # 而无线手机终端继续通过本机无线热点访问同一 0.0.0.0:8085 服务，实现双网无缝融合！）
+        if args.mode == "lan" and not args.hub_host and not args.join_hotspot:
+            try:
+                sock_local_ip = client.get_transport().sock.getsockname()[0]
+                if sock_local_ip and not sock_local_ip.startswith(("127.", "0.")):
+                    hub_host = sock_local_ip
+                    print(f"[NET] 自动匹配与 RDK 同网段的本机直连 IP：{hub_host}（支持有线直连 + 无线终端双网并行）")
+            except Exception:
+                pass
+
         # 同步脚本本身到 RDK，便于今后无 SSH 时也能在 RDK 本地一键切换
         sftp = client.open_sftp()
         remote_script = "/home/sunrise/rdkx5/deploy/rdk_switch_mode.py"

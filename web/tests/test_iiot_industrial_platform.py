@@ -1,0 +1,180 @@
+"""MT-Laser 工业互联网升级（P0 + P1）全栈自动化单测。
+
+覆盖：
+  1. 工业标识预签发 (/api/v1/iiot/reserve_sn) 与产品数字质量护照 (/p/{sn} + 免登录脱敏 API + Range MP4)；
+  2. 加工窗口真实遥测固化 QC 快照（均温/峰值电流/质检印章）；
+  3. SCADA 大屏 OEE 三因子与 PdM 预测性维护诊断（含故障工位 lab-03 维保工单生成）；
+  4. 多工位 APS-Lite 智能排产寻优（严格淘汰故障机与离线机、自动派单与审批改派）；
+  5. 标准工业台账 UTF-8 BOM CSV 导出（RBAC 403 拦截普通用户）。
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from aiohttp.test_utils import TestClient, TestServer
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WEB_ROOT = REPO_ROOT / "web"
+SERVER_DIR = WEB_ROOT / "server"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from app import CloudWebServer  # noqa: E402
+
+
+class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self._tmp.name)
+        self.srv = CloudWebServer(web_root=WEB_ROOT, db_path=tmp / "iiot.db", uploads_dir=tmp / "uploads")
+        self.srv.db.upsert_user("adm", "AdmPass!99", "admin", "产线管理员")
+        self.srv.db.upsert_user("op1", "OpPass!11", "user", "工艺员甲")
+        self.srv.demo_fleet.set_enabled(True)
+        self.server = TestServer(self.srv.build_app())
+        await self.server.start_server()
+        self.anon = TestClient(self.server)
+        self.admin = TestClient(self.server)
+        self.user = TestClient(self.server)
+        for c in (self.anon, self.admin, self.user):
+            await c.start_server()
+        r1 = await self.admin.post("/api/v1/auth/login", json={"username": "adm", "password": "AdmPass!99"})
+        r2 = await self.user.post("/api/v1/auth/login", json={"username": "op1", "password": "OpPass!11"})
+        self.assertEqual(r1.status, 200)
+        self.assertEqual(r2.status, 200)
+
+    async def asyncTearDown(self) -> None:
+        for c in (self.anon, self.admin, self.user):
+            await c.close()
+        await self.server.close()
+        self._tmp.cleanup()
+
+    async def test_reserve_sn_passport_qc_snapshot_and_privacy_masking(self) -> None:
+        # 1. 预签发工业标识短码
+        r_sn = await self.user.post("/api/v1/iiot/reserve_sn", json={})
+        self.assertEqual(r_sn.status, 200)
+        sn_data = await r_sn.json()
+        self.assertTrue(sn_data["ok"])
+        sn = sn_data["product_sn"]
+        self.assertTrue(sn_data["product_handle"].startswith("88.100.MT/PROD-"))
+        self.assertEqual(sn_data["passport_path"], f"/p/{sn}")
+
+        # 2. 绑定预签发 sn 提报工单并经 APS-Lite 自动排产
+        r_ord = await self.user.post(
+            "/api/v1/orders",
+            json={
+                "title": "工业铭牌_MT-NODE-01",
+                "material": "3mm 椴木板",
+                "thickness_mm": 3.0,
+                "dispatch_mode": "auto",
+                "product_sn": sn,
+                "batch_no": "BATCH-20261220-08",
+                "object_count": 2,
+                "project": {"objects": [{"id": "v1", "kind": "vector", "x": 30, "y": 30, "w": 60, "h": 36}]},
+            },
+        )
+        self.assertEqual(r_ord.status, 201)
+        ord_obj = (await r_ord.json())["order"]
+        oid = ord_obj["order_id"]
+        assigned_did = ord_obj["device_id"]
+        self.assertEqual(ord_obj["product_sn"], sn)
+        self.assertEqual(ord_obj["batch_no"], "BATCH-20261220-08")
+        self.assertEqual(ord_obj["dispatch_mode"], "auto")
+        # 必须自动避开故障机 lab-03 和离线机 lab-04，派往健康在线工位
+        self.assertIn(assigned_did, ("mt-laser-lab-01", "mt-laser-lab-02"))
+
+        # 3. 未完工时免登录公开护照延时视频必须 404 防越权
+        r_tl_early = await self.anon.get(f"/api/v1/public/passport/{sn}/timelapse")
+        self.assertEqual(r_tl_early.status, 404)
+
+        # 4. 模拟工单开工并写入加工时间窗真实遥测采样
+        self.srv.db.update_order_status(oid, status="printing", reviewed_by="adm", review_note="审批通过")
+        now = time.time()
+        for i in range(4):
+            self.srv.db.insert_telemetry_point(
+                device_id=assigned_did,
+                ts=now - 1.5 + i * 0.4,
+                temp_c=31.2 + i * 0.4,
+                rh_pct=46.0,
+                m1_ma=210.0 + i * 10,
+                m2_ma=215.0 + i * 8,
+                z_ma=95.0,
+                laser_pct=45.0,
+                fan_on=True,
+                state="PRINTING",
+            )
+
+        # 5. 模拟加工完成 + 归档合法延时 MP4 文件 -> 自动固化真实 QC 快照
+        tl_file = self.srv.timelapse_dir / f"{oid}.mp4"
+        tl_file.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 64)
+        self.srv.db.update_order_timelapse(oid, tl_file.name, mark_completed_if_printing=True)
+
+        # 6. 免登录匿名客户端直接访问 /p/{sn} 页面与公开脱敏 JSON 与延时视频流
+        r_page = await self.anon.get(f"/p/{sn}")
+        self.assertEqual(r_page.status, 200)
+        html = await r_page.text()
+        self.assertIn("产品数字质量护照", html)
+
+        r_pub = await self.anon.get(f"/api/v1/public/passport/{sn}")
+        self.assertEqual(r_pub.status, 200)
+        pub_json = await r_pub.json()
+        self.assertTrue(pub_json["ok"])
+        p = pub_json["passport"]
+        self.assertEqual(p["product_sn"], sn)
+        self.assertEqual(p["product_handle"], f"88.100.MT/PROD-{sn}")
+        self.assertEqual(p["batch_no"], "BATCH-20261220-08")
+        self.assertEqual(p["qc_snapshot"]["verdict"], "PASS")
+        self.assertEqual(p["qc_snapshot"]["sample_count"], 4)
+        self.assertTrue(p["has_timelapse"])
+        # 严格脱敏检查：绝不能泄露操作员账号、密码、Token 或内网 IP
+        for secret_key in ("username", "reviewed_by", "password", "token", "lan_ip"):
+            self.assertNotIn(secret_key, p)
+
+        r_mp4 = await self.anon.get(f"/api/v1/public/passport/{sn}/timelapse")
+        self.assertEqual(r_mp4.status, 200)
+        self.assertEqual(r_mp4.headers.get("Content-Type"), "video/mp4")
+        self.assertTrue((await r_mp4.read()).startswith(b"\x00\x00\x00\x18ftyp"))
+
+    async def test_oee_pdm_dispatch_recommend_and_bom_csv_export(self) -> None:
+        # 1. 健康工位 OEE + PdM
+        r_ok = await self.admin.get("/api/v1/iot/overview?device_id=mt-laser-lab-01")
+        self.assertEqual(r_ok.status, 200)
+        d_ok = await r_ok.json()
+        self.assertEqual(d_ok["device_handle"], "88.100.MT/DEV-mt-laser-lab-01")
+        self.assertGreater(d_ok["oee"]["oee_pct"], 50.0)
+        self.assertEqual(d_ok["pdm"]["overall_level"], "healthy")
+
+        # 2. 故障待检工位 lab-03 必须自动触发 PdM 维保建议工单（温湿度 + XY 电机）
+        r_fault = await self.admin.get("/api/v1/iot/overview?device_id=mt-laser-lab-03")
+        self.assertEqual(r_fault.status, 200)
+        d_fault = await r_fault.json()
+        self.assertEqual(d_fault["pdm"]["overall_level"], "maintenance_required")
+        wo_codes = {w["code"] for w in d_fault["pdm"]["work_orders"]}
+        self.assertIn("WO-PDM-XY", wo_codes)
+        self.assertIn("WO-PDM-ENV", wo_codes)
+
+        # 3. APS-Lite 智能排产推荐必须自动淘汰 lab-03（故障）与 lab-04（离线）
+        r_rec = await self.user.get("/api/v1/iiot/dispatch/recommend")
+        self.assertEqual(r_rec.status, 200)
+        rec = await r_rec.json()
+        self.assertTrue(rec["ok"])
+        self.assertIn(rec["recommended_device_id"], ("mt-laser-lab-01", "mt-laser-lab-02"))
+        c_map = {c["device_id"]: c for c in rec["candidates"]}
+        self.assertFalse(c_map["mt-laser-lab-03"]["eligible"])
+        self.assertFalse(c_map["mt-laser-lab-04"]["eligible"])
+
+        # 4. CSV 台账导出：普通用户 403，管理员 200 且带 UTF-8 BOM
+        r_forbid = await self.user.get("/api/v1/iot/export/report?type=orders")
+        self.assertEqual(r_forbid.status, 403)
+        for rtype in ("orders", "events", "telemetry"):
+            r_csv = await self.admin.get(f"/api/v1/iot/export/report?type={rtype}&device_id=mt-laser-lab-01")
+            self.assertEqual(r_csv.status, 200)
+            raw = await r_csv.read()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"{rtype} CSV 必须带 UTF-8 BOM 防止 WPS/Excel 乱码")
+
+
+if __name__ == "__main__":
+    unittest.main()

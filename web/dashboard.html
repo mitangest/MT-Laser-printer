@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AIoT 数字孪生运维大屏 — MT Laser printer</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219j" />
-  <link rel="stylesheet" href="css/dashboard.css?v=20261219j" />
+  <title>工业互联网 SCADA 数字孪生运维大屏 — MT-Laser IIoT</title>
+  <link rel="stylesheet" href="css/style.css?v=20261220d" />
+  <link rel="stylesheet" href="css/dashboard.css?v=20261220d" />
 </head>
 <body class="dash-body">
   <!-- ======================== 大屏顶部导航栏 ======================== -->
@@ -16,16 +16,17 @@
         <path d="M32 18L46 26v16L32 50 18 42V26l14-8z" stroke="#38BDF8" stroke-width="2"></path>
         <circle cx="32" cy="32" r="4" fill="#22C55E"></circle>
       </svg>
-      <span class="dash-brand-title">MT-Laser AIoT 数字孪生运维大屏</span>
-      <span class="dash-brand-sub">端-边-云协同 · 零外网依赖</span>
+      <span class="dash-brand-title">MT-Laser 工业互联网 SCADA 数字孪生大屏</span>
+      <span class="dash-brand-sub">OT-Edge-Cloud · 标识解析 · 零外网依赖</span>
 
       <div class="device-tab" id="dashDeviceTab">
         <span class="status-dot idle" id="dashConnDot"></span>
-        <select class="device-select" id="dashSelDevice" title="切换监控机台" aria-label="选择监控机台">
+        <select class="device-select" id="dashSelDevice" title="切换监控工位" aria-label="选择监控工位">
           <option value="">加载设备中…</option>
         </select>
         <span class="device-tab-badge" id="dashProtoBadge">探测中</span>
       </div>
+      <span class="iiot-handle-pill" id="dashDeviceHandle" title="工业互联网设备唯一标识（IIoT Handle）">88.100.MT/DEV---</span>
     </div>
 
     <div class="dash-actions">
@@ -34,25 +35,42 @@
         <button class="seg-mini-btn" data-window="1h">1 小时</button>
         <button class="seg-mini-btn" data-window="24h">24 小时</button>
       </div>
-      <button class="btn-ghost-sm dash-toggle-btn" id="btnToggleDemoFleet" title="一键开启/关闭 4 台虚拟演示机台（2 正常 / 1 异常待维修 / 1 离线）">演示集群：关</button>
+      <div class="dash-export-group">
+        <select class="dash-export-sel" id="selExportType" title="选择导出工业台账类型" aria-label="工业台账类型">
+          <option value="orders">工单质量台账</option>
+          <option value="events">安全告警台账</option>
+          <option value="telemetry">24h遥测采样</option>
+        </select>
+        <button class="btn-ghost-sm" id="btnExportCsv" title="导出标准 UTF-8 BOM CSV 台账">导出CSV</button>
+      </div>
+      <button class="btn-ghost-sm dash-toggle-btn" id="btnToggleDemoFleet" title="一键开启/关闭 4 台虚拟演示工位（2 正常 / 1 异常待维修 / 1 离线）">产线演示群：关</button>
       <button class="btn-ghost-sm" id="btnDashRefresh" title="立即刷新全量遥测与曲线">刷新</button>
-      <a class="topbar-link" href="/admin.html">返回控制台</a>
-      <span class="role-pill admin" id="dashAdminPill">管理员</span>
+      <a class="topbar-link" href="/admin.html">返回 MES 调度台</a>
+      <span class="role-pill admin" id="dashAdminPill">产线管理员</span>
       <button class="topbar-link danger-hover" id="btnDashLogout">退出</button>
     </div>
   </header>
 
   <!-- ======================== 大屏主体内容 ======================== -->
   <main class="dash-main">
-    <!-- 顶部 5 列 KPI 概览条 -->
-    <section class="dash-kpi-grid" aria-label="核心运维指标">
+    <!-- 顶部 6 列工业核心 KPI 概览条 -->
+    <section class="dash-kpi-grid" aria-label="核心运维与效能指标">
       <article class="kpi-card">
         <div class="kpi-head">
-          <span class="kpi-label">在线机台 / MQTT 中枢</span>
+          <span class="kpi-label">在线工位 / MQTT 中枢</span>
           <span class="badge-xs ok" id="kpiBrokerBadge">连接中</span>
         </div>
         <div class="kpi-value" id="kpiOnlineDevices">0 / 0</div>
         <div class="kpi-sub" id="kpiOnlineSub">24h 在线率 --% · 等待采样</div>
+      </article>
+
+      <article class="kpi-card kpi-card-oee">
+        <div class="kpi-head">
+          <span class="kpi-label">产线综合效率 (OEE)</span>
+          <span class="badge-xs ok" id="kpiOeeGrade">计算中</span>
+        </div>
+        <div class="kpi-value text-cyan" id="kpiOeeVal">--%</div>
+        <div class="kpi-sub" id="kpiOeeSub">A --% × P --% × Q --%</div>
       </article>
 
       <article class="kpi-card">
@@ -75,7 +93,7 @@
 
       <article class="kpi-card">
         <div class="kpi-head">
-          <span class="kpi-label">今日 / 7日制造订单</span>
+          <span class="kpi-label">今日 / 7日生产工单</span>
           <span class="badge-xs ok" id="kpiOrderRateBadge">完成率 100%</span>
         </div>
         <div class="kpi-value" id="kpiTodayOrders">0 / 0</div>
@@ -92,10 +110,10 @@
       </article>
     </section>
 
-    <!-- 多机台集群实时监控墙（实机 + 4 台演示模拟机台：正常 / 异常待维修 / 离线） -->
-    <section class="dash-fleet-wall" id="dashFleetWall" aria-label="多机台集群监控墙">
+    <!-- 多工位集群实时监控墙（实机 + 4 台演示模拟工位：正常 / 异常待维修 / 离线） -->
+    <section class="dash-fleet-wall" id="dashFleetWall" aria-label="多工位产线集群监控墙">
       <div class="fleet-wall-head">
-        <div class="dash-card-title">多机台集群状态墙 <span class="fleet-wall-hint">点击任意机台卡片切换下方实时波形、告警与设备影子</span></div>
+        <div class="dash-card-title">工业产线多工位集群状态墙 <span class="fleet-wall-hint">点击任意工位卡片切换下方 OEE、PdM 预测性维护诊断、实时波形与设备影子</span></div>
         <div class="fleet-counts-bar" id="fleetCountsBar">
           <span class="badge-xs ok" id="fleetCountNormal">正常 0</span>
           <span class="badge-xs err" id="fleetCountMaint">异常待维修 0</span>
@@ -103,6 +121,21 @@
         </div>
       </div>
       <div class="fleet-grid" id="dashFleetGrid"></div>
+    </section>
+
+    <!-- 预测性维护 (PdM) 实时健康诊断与维保工单建议面板 -->
+    <section class="dash-pdm-panel" id="dashPdmPanel" aria-label="预测性维护健康诊断">
+      <div class="pdm-head">
+        <div class="dash-card-title">
+          预测性维护 (PdM) 健康诊断与维保建议
+          <span class="fleet-wall-hint">基于 CoreXY 三轴相电流对称度、Z 轴丝杆负载与 SHT4x 腔体热趋势实时推理</span>
+        </div>
+        <span class="badge-xs ok" id="pdmOverallBadge">运行健康 · 100 分</span>
+      </div>
+      <div class="pdm-body-grid">
+        <div class="pdm-subsystems" id="pdmSubsystems"></div>
+        <div class="pdm-workorders" id="pdmWorkOrders"></div>
+      </div>
     </section>
 
     <!-- 双栏主体：左侧 3 组原生 Canvas 实时曲线 + 右侧 MQTT 报文 / 告警时间线 / 设备影子 -->
@@ -230,7 +263,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261220a"></script>
-  <script type="module" src="js/dashboard.js?v=20261220a"></script>
+  <script src="js/config.js?v=20261220d"></script>
+  <script type="module" src="js/dashboard.js?v=20261220d"></script>
 </body>
 </html>

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
-  <link rel="stylesheet" href="css/style.css?v=20261220b" />
+  <title>MT-Laser 工业互联网 — 产线调度与设备运维台 (MES-Lite)</title>
+  <link rel="stylesheet" href="css/style.css?v=20261220d" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -36,6 +36,7 @@
       <input type="file" id="inpImportGcode" accept=".gcode,.gc,.nc,.txt" hidden />
 
       <button class="btn-ghost-sm" id="btnImportRaster" title="导入多张位图同台排版（256 级真灰度）">+ 位图</button>
+      <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫二维码的工业互联网追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
 
       <div class="dropdown-wrap" id="presetMenuWrap">
         <button class="btn-ghost-sm" id="btnPresetMenu" aria-haspopup="true" aria-expanded="false">+ 矢量/预设 ▾</button>
@@ -52,12 +53,12 @@
 
       <button class="btn-estop" id="btnGlobalEstop" title="立即急停所有电机并关闭激光 (ESTOP)">ESTOP 急停</button>
 
-      <span class="role-pill admin" id="adminIdentityPill">管理员 · --</span>
-      <a class="topbar-link accent" id="linkIotDashboard" href="/dashboard.html" title="打开 AIoT 数字孪生运维大屏">物联大屏</a>
-      <button class="topbar-link" id="btnAdminDemoFleet" title="一键开启/关闭 4 台虚拟演示机台（2 正常 / 1 异常待维修 / 1 离线）">演示集群</button>
-      <button class="topbar-link" id="btnOpenQrModal" title="生成当前机台的一机一码扫码下单二维码">机台二维码</button>
-      <button class="topbar-link" id="btnOpenFotaModal" title="云端固件仓库与远程 FOTA 安全升级 (STM32)">固件 FOTA</button>
-      <a class="topbar-link" id="linkUserView" href="/user.html" title="切换到普通用户下单视角">用户视角</a>
+      <span class="role-pill admin" id="adminIdentityPill">产线管理员 · --</span>
+      <a class="topbar-link accent" id="linkIotDashboard" href="/dashboard.html" title="打开工业互联网 SCADA 数字孪生运维大屏（OEE / PdM / 5 工位集群）">SCADA 大屏</a>
+      <button class="topbar-link" id="btnAdminDemoFleet" title="一键开启/关闭 4 台虚拟演示工位（2 正常 / 1 异常待维修 / 1 离线）">产线演示群</button>
+      <button class="topbar-link" id="btnOpenQrModal" title="生成当前工位的一机一码资产二维码">工位资产码</button>
+      <button class="topbar-link" id="btnOpenFotaModal" title="云端固件仓库与远程 FOTA 四重防砖安全升级 (STM32)">固件 FOTA</button>
+      <a class="topbar-link" id="linkUserView" href="/user.html" title="切换到产线工艺员制单工作台">工艺员视角</a>
       <button class="topbar-link" id="btnOpenApiConfig" title="配置云端上游 RDK 桥接、PIN 配对与通信模式">接口配置</button>
       <button class="topbar-link" id="btnOpenDeviceInfo" title="查看硬件参数、焦面基准与实时状态快照">设备信息</button>
       <button class="topbar-link danger-hover" id="btnLogout" title="退出管理员登录">退出</button>
@@ -1218,9 +1219,49 @@
     </div>
   </div>
 
+  <!-- ======================== 弹窗 9：一键生成工业追溯铭牌（含激光可扫 QR） ======================== -->
+  <div class="modal-backdrop hidden" id="nameplateModal" role="dialog" aria-modal="true" aria-labelledby="nameplateModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="nameplateModalTitle">一键生成工业追溯铭牌（一物一码数字质量护照）</h3>
+        <button class="modal-close" id="btnCloseNameplateModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="nameplate-grid">
+          <div class="nameplate-form">
+            <label class="spin-chip wide"><span>产品型号</span><input type="text" id="inpNameplateModel" maxlength="24" value="MT-NODE-01" /></label>
+            <label class="spin-chip wide"><span>生产批次</span><input type="text" id="inpNameplateBatch" maxlength="32" value="" placeholder="自动生成当日批次" /></label>
+            <label class="spin-chip wide"><span>铭牌副标</span><input type="text" id="inpNameplateSub" maxlength="32" value="工业互联网柔性微制造溯源件" /></label>
+            <label class="spin-chip wide">
+              <span>铭牌尺寸</span>
+              <select id="selNameplateSize">
+                <option value="60x36" selected>60×36 mm（经典工业铭牌·推荐）</option>
+                <option value="50x30">50×30 mm（紧凑标牌）</option>
+                <option value="72x42">72×42 mm（大号铭牌）</option>
+              </select>
+            </label>
+            <label class="mini-check"><input type="checkbox" id="chkNameplateCutBorder" checked /><span>叠加外框贯穿切割矢量层（标刻后自动下料）</span></label>
+            <div class="row-flex" style="gap:8px; margin-top:4px;">
+              <button type="button" class="btn-ghost-sm" id="btnNameplateNewSn">换新序列号</button>
+              <span class="hint-muted">自动绑定 `/p/短码` 数字护照</span>
+            </div>
+          </div>
+          <div class="nameplate-preview-wrap">
+            <img id="imgNameplatePreview" class="nameplate-preview-img" alt="工业追溯铭牌实时预览" />
+            <div class="hint-muted" id="lblNameplateMeta">正在预签发工业产品标识…</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" id="btnCancelNameplate">取消</button>
+        <button type="button" class="btn-primary" id="btnInsertNameplate">插入画布（可直接切片预览/加工）</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261220c"></script>
-  <script type="module" src="js/app.js?v=20261220c"></script>
+  <script src="js/config.js?v=20261220d"></script>
+  <script type="module" src="js/app.js?v=20261220d"></script>
 </body>
 </html>

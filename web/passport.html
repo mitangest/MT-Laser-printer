@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>工业互联网产品数字质量护照 — MT-Laser IIoT</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --card: #131f36;
+      --card-dark: #0e1729;
+      --border: #253a5e;
+      --cyan: #00d4ff;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top right, rgba(0, 212, 255, 0.12), transparent 45%), var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+      padding: 16px;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 18px; border-radius: 14px; background: var(--card);
+      border: 1px solid var(--border); margin-bottom: 14px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-title { font-size: 16px; font-weight: 700; color: var(--cyan); }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+    .stamp {
+      padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      border: 1.5px solid var(--green); color: var(--green); background: rgba(34, 197, 94, 0.12);
+    }
+    .stamp.progress { border-color: var(--cyan); color: var(--cyan); background: rgba(0, 212, 255, 0.12); }
+    .stamp.warn { border-color: var(--amber); color: var(--amber); background: rgba(245, 158, 11, 0.12); }
+    .stamp.err { border-color: var(--red); color: var(--red); background: rgba(239, 68, 68, 0.12); }
+    .hero-card, .section-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px; margin-bottom: 14px;
+    }
+    .handle-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      flex-wrap: wrap; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    .handle-code {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 18px; font-weight: 700; color: var(--cyan); word-break: break-all;
+    }
+    .product-title { font-size: 20px; font-weight: 700; margin: 12px 0 4px; }
+    .meta-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px; margin-top: 14px;
+    }
+    .meta-item {
+      background: var(--card-dark); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 12px;
+    }
+    .meta-lbl { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .meta-val { font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
+    .sec-title {
+      font-size: 14px; font-weight: 700; color: var(--cyan);
+      margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between;
+    }
+    .checks-list { display: grid; gap: 8px; }
+    .check-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--card-dark); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 12px; flex-wrap: wrap;
+    }
+    .check-name { font-size: 13px; font-weight: 600; }
+    .check-val { font-size: 12px; color: var(--muted); }
+    .tag-ok { color: var(--green); font-weight: 700; font-size: 12px; }
+    .tag-warn { color: var(--amber); font-weight: 700; font-size: 12px; }
+    .media-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .media-box {
+      background: var(--card-dark); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px; text-align: center;
+    }
+    .media-box img, .media-box video {
+      max-width: 100%; border-radius: 8px; background: #000; display: block; margin: 8px auto 0;
+    }
+    .qr-box {
+      width: 116px; height: 116px; background: #fff; padding: 6px; border-radius: 10px;
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .qr-box svg { width: 100%; height: 100%; display: block; }
+    .empty-msg { color: var(--muted); font-size: 13px; padding: 24px 12px; text-align: center; }
+    .footer-note { text-align: center; font-size: 12px; color: var(--muted); margin-top: 12px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 64 64" width="28" height="28" fill="none" aria-hidden="true">
+          <path d="M32 6L56 19v26L32 58 8 45V19L32 6z" fill="#00D4FF" fill-opacity="0.16" stroke="#00D4FF" stroke-width="2.5"></path>
+          <circle cx="32" cy="32" r="5" fill="#22C55E"></circle>
+        </svg>
+        <div>
+          <div class="brand-title">MT-Laser 工业互联网 · 产品数字质量护照</div>
+          <div class="brand-sub">一物一码全生命周期标识解析与加工工况存证（只读脱敏）</div>
+        </div>
+      </div>
+      <span class="stamp progress" id="passStamp">正在解析标识…</span>
+    </header>
+
+    <div id="passErrorCard" class="hero-card hidden">
+      <div class="empty-msg" id="passErrorText">未找到对应工业标识记录</div>
+    </div>
+
+    <div id="passBody" class="hidden">
+      <section class="hero-card">
+        <div class="handle-bar">
+          <div>
+            <div class="meta-lbl">工业互联网产品唯一标识（IIoT Handle）</div>
+            <div class="handle-code" id="passProductHandle">--</div>
+            <div class="product-title" id="passProductTitle">--</div>
+            <div class="brand-sub" id="passSummaryText">--</div>
+          </div>
+          <div class="qr-box" id="passQrBox" title="产品数字质量护照二维码"></div>
+        </div>
+
+        <div class="meta-grid">
+          <div class="meta-item"><div class="meta-lbl">生产批次号</div><div class="meta-val" id="passBatchNo">--</div></div>
+          <div class="meta-item"><div class="meta-lbl">加工工位设备标识</div><div class="meta-val" id="passDeviceHandle">--</div></div>
+          <div class="meta-item"><div class="meta-lbl">工单编号 / 状态</div><div class="meta-val" id="passOrderStatus">--</div></div>
+          <div class="meta-item"><div class="meta-lbl">物料与厚度</div><div class="meta-val" id="passMaterial">--</div></div>
+          <div class="meta-item"><div class="meta-lbl">实际加工时长</div><div class="meta-val" id="passDuration">--</div></div>
+          <div class="meta-item"><div class="meta-lbl">单件估算能耗</div><div class="meta-val" id="passEnergy">--</div></div>
+          <div class="meta-item"><div class="meta-lbl">排产调度方式</div><div class="meta-val" id="passDispatch">--</div></div>
+          <div class="meta-item"><div class="meta-lbl">完工归档时间</div><div class="meta-val" id="passFinishedAt">--</div></div>
+        </div>
+      </section>
+
+      <section class="section-card">
+        <h2 class="sec-title">
+          <span>加工过程实测工况与质量放行校验</span>
+          <span class="brand-sub" id="passSampleMeta">采样 -- 点</span>
+        </h2>
+        <div class="checks-list" id="passChecksList"></div>
+      </section>
+
+      <section class="section-card">
+        <h2 class="sec-title"><span>工艺图稿与单件加工全过程延时追溯</span></h2>
+        <div class="media-grid">
+          <div class="media-box" id="passPreviewWrap">
+            <div class="meta-lbl">工艺排版快照</div>
+            <img id="passPreviewImg" alt="工艺排版快照" class="hidden" />
+            <div class="empty-msg hidden" id="passNoPreview">暂无工艺预览图</div>
+          </div>
+          <div class="media-box" id="passVideoWrap">
+            <div class="meta-lbl">单件加工延时追溯视频 (MP4)</div>
+            <video id="passVideo" controls playsinline preload="metadata" class="hidden"></video>
+            <div class="empty-msg" id="passNoVideo">完工并上传延时视频后自动展示</div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="footer-note">MT-Laser 工业互联网精密激光柔性微制造系统 · 标识解析只读存证页（零外部 CDN · 严格数据脱敏）</div>
+  </div>
+
+  <script type="module" src="/js/passport.js?v=20261220d"></script>
+</body>
+</html>

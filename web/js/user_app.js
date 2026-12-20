@@ -2,10 +2,11 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261220b';
+import { DeviceAPI } from './api.js?v=20261220d';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
+import { bindNameplateModal } from './nameplate.js?v=20261220d';
 import { bindSlicePreviewModal } from './slice_preview.js?v=20261220c';
 
 const cfg = window.APP_CONFIG;
@@ -327,6 +328,13 @@ function getSelectedDeviceMeta() {
 }
 
 function getOrderBlockInfo() {
+  // 启用 APS-Lite 智能排产时，由云端制造资源池自动寻优并规避故障/离线工位，不因当前查看工位离线而阻塞制单
+  if ($('chkAutoDispatch')?.checked) {
+    if (userState.apsRecommend && userState.apsRecommend.ok === false) {
+      return { blocked: true, kind: 'offline', reason: userState.apsRecommend.reason || '当前无可用健康工位' };
+    }
+    return { blocked: false, kind: 'normal', reason: '' };
+  }
   const dev = getSelectedDeviceMeta();
   const st = userState.status;
   if (dev && dev.orderable === false) {
@@ -785,19 +793,26 @@ function buildUserOrderPayload() {
   if (vecCnt) summaryParts.push(`矢量×${vecCnt}`);
 
   const wantTl = Boolean($('chkUserTimelapse')?.checked);
+  const autoDispatch = Boolean($('chkAutoDispatch')?.checked);
+  const pendingNp = userState.pendingNameplate || null;
   return {
-    device_id: api.selectedDeviceId || $('selDeviceId')?.value || '',
+    device_id: autoDispatch ? '' : (api.selectedDeviceId || $('selDeviceId')?.value || ''),
     title,
     material: mat,
     thickness_mm: th,
     z_mode: zMode,
     notes,
+    dispatch_mode: autoDispatch ? 'auto' : 'manual',
+    product_sn: pendingNp?.product_sn || '',
+    batch_no: pendingNp?.batch_no || '',
     object_count: objects.length,
-    summary_text: `${summaryParts.join(' + ') || `${objects.length}个对象`} · ${mat} (${th.toFixed(1)}mm)${wantTl ? ' · 含延时摄影' : ''}`,
+    summary_text: `${summaryParts.join(' + ') || `${objects.length}个对象`} · ${mat} (${th.toFixed(1)}mm)${wantTl ? ' · 含延时追溯' : ''}`,
     preview_data_url: canvas.exportPreviewDataUrl(640),
     project: {
       name: `${title}.mtjob`,
       material: mat,
+      product_sn: pendingNp?.product_sn || '',
+      batch_no: pendingNp?.batch_no || '',
       timelapse_enabled: wantTl,
       timelapse_interval_s: 5,
       z_policy: { mode: zMode, thickness_mm: th, z_bed_mm: -56.0 },
@@ -842,8 +857,10 @@ async function submitPrintOrder() {
     const payload = buildUserOrderPayload();
     const res = await api.createOrder(payload);
     if (res?.ok && res.order) {
-      showToast(`订单 ${res.order.order_id} 已提交，等待管理员审核`);
-      setStatusMsg(`订单已提交：${res.order.order_id}（${res.order.title}），等待管理员审核`);
+      const dispTxt = res.order.dispatch_mode === 'auto' ? ` · ${res.order.dispatch_note || 'APS-Lite 智能派单'}` : '';
+      showToast(`生产工单 ${res.order.order_id} 已提交（标识 ${res.order.product_handle}）${dispTxt}`);
+      setStatusMsg(`工单已提交：${res.order.order_id}（${res.order.product_handle}），等待产线调度审批`);
+      userState.pendingNameplate = null;
       $('inpOrderTitle').value = '';
       $('inpOrderNotes').value = '';
       await refreshMyOrders();
@@ -883,12 +900,23 @@ function renderMyOrders() {
     const tlBtnHtml = o.has_timelapse
       ? `<button class="btn-primary-sm" data-watch-timelapse="${escapeHtml(o.order_id)}">观看延时 MP4</button>`
       : '';
+    const passBtnHtml = o.passport_url
+      ? `<a class="btn-secondary-sm" href="${escapeHtml(o.passport_url)}" target="_blank" rel="noopener">数字护照</a>`
+      : '';
+    const snLineHtml = o.product_handle
+      ? `<div class="iiot-sn-line">标识：${escapeHtml(o.product_handle)}${o.batch_no ? ` · ${escapeHtml(o.batch_no)}` : ''}${o.device_id ? ` · 工位 ${escapeHtml(o.device_id)}` : ''}</div>`
+      : '';
+    const dispLineHtml = o.dispatch_note
+      ? `<div class="order-note-line">排产：${escapeHtml(o.dispatch_note)}</div>`
+      : '';
     const actionsHtml = o.status === 'pending'
       ? `<div class="order-actions">
+           ${passBtnHtml}
            <button class="btn-ghost-sm" data-preview-order="${escapeHtml(o.order_id)}">查看详情</button>
-           <button class="btn-danger-sm" data-cancel-order="${escapeHtml(o.order_id)}">撤回订单</button>
+           <button class="btn-danger-sm" data-cancel-order="${escapeHtml(o.order_id)}">撤回工单</button>
          </div>`
       : `<div class="order-actions">
+           ${passBtnHtml}
            ${tlBtnHtml}
            <button class="btn-ghost-sm" data-preview-order="${escapeHtml(o.order_id)}">查看详情</button>
          </div>`;
@@ -903,9 +931,11 @@ function renderMyOrders() {
               <span class="order-status-pill ${st.cls}">${st.label}</span>
             </div>
             <div class="order-sub">${escapeHtml(o.order_id)} · ${formatTimeShort(o.created_at)}</div>
+            ${snLineHtml}
             <div class="order-sub">${escapeHtml(o.summary_text || `${o.material} (${o.thickness_mm}mm)`)}</div>
           </div>
         </div>
+        ${dispLineHtml}
         ${notesHtml}
         ${reviewHtml}
         ${actionsHtml}
@@ -1379,6 +1409,46 @@ function bindEvents() {
     showToast,
     setStatusMsg,
   });
+
+  bindNameplateModal({
+    api,
+    canvas,
+    getMaterialDefaults: () => getCurrentMaterialPreset().preset,
+    showToast,
+    onInsertMeta: (meta) => {
+      userState.pendingNameplate = meta;
+      if ($('inpOrderTitle') && !$('inpOrderTitle').value.trim()) {
+        $('inpOrderTitle').value = meta.title || `工业铭牌_${meta.product_sn}`;
+      }
+      setStatusMsg(`已绑定产品标识 ${meta.product_handle}（批次 ${meta.batch_no}）`);
+    },
+  });
+
+  async function refreshApsRecommendation(silent = false) {
+    const hintEl = $('apsRecommendText');
+    try {
+      const rec = await api.getDispatchRecommend({ preferReal: true });
+      userState.apsRecommend = rec;
+      if (hintEl) {
+        hintEl.textContent = rec?.ok
+          ? rec.reason
+          : (rec?.reason || '暂无可用健康工位');
+      }
+      syncSubmitOrderGuard();
+      if (!silent && rec?.ok) showToast(rec.reason);
+    } catch (err) {
+      if (hintEl) hintEl.textContent = `寻优查询暂不可用：${err.serverMessage || err.message}`;
+    }
+  }
+  $('chkAutoDispatch')?.addEventListener('change', () => {
+    if ($('chkAutoDispatch').checked) {
+      refreshApsRecommendation(false);
+    } else {
+      syncSubmitOrderGuard();
+    }
+  });
+  $('btnRefreshDispatch')?.addEventListener('click', () => refreshApsRecommendation(false));
+  refreshApsRecommendation(true);
 
   // 下单、切片预览 & 导出
   $('btnExportProject').addEventListener('click', exportProjectJson);

@@ -33,6 +33,7 @@ from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import WebDatabase
 from demo_fleet import DemoFleetManager
+import iiot_analytics
 from mqtt_hub import MqttIoTHub
 from notifier import AlertNotifier
 import web_slicer
@@ -1163,6 +1164,10 @@ class CloudWebServer:
             raise web.HTTPFound("/user.html")
         return web.FileResponse(self.web_root / "dashboard.html")
 
+    async def handle_passport_page(self, _request: web.Request) -> web.StreamResponse:
+        """免登录公开的工业互联网产品数字质量护照页（严格脱敏只读）。"""
+        return web.FileResponse(self.web_root / "passport.html")
+
     # ==================== 认证接口 ====================
 
     async def handle_health(self, _request: web.Request) -> web.Response:
@@ -1611,8 +1616,12 @@ class CloudWebServer:
                 block_reason = ""
                 fault_summary = ""
 
+            q_jobs = ((live_snap or {}).get("queue") or {}).get("jobs") or []
+            q_depth = sum(1 for j in q_jobs if str((j or {}).get("status") or "") in ("running", "queued", "paused"))
             base.update(
                 {
+                    "device_handle": iiot_analytics.format_device_handle(did),
+                    "queue_depth": q_depth,
                     "online": online,
                     "mqtt_online": m_on,
                     "wss_online": w_on,
@@ -1636,7 +1645,10 @@ class CloudWebServer:
         existing_ids = {d["device_id"] for d in devices}
         for sim_dev in self.demo_fleet.list_device_entries():
             if sim_dev["device_id"] not in existing_ids:
-                devices.append(sim_dev)
+                sim_copy = dict(sim_dev)
+                sim_copy.setdefault("device_handle", iiot_analytics.format_device_handle(sim_copy["device_id"]))
+                sim_copy.setdefault("queue_depth", 0)
+                devices.append(sim_copy)
 
         status_rank = {"normal": 0, "maintenance": 1, "offline": 2}
         devices.sort(
@@ -1880,10 +1892,47 @@ class CloudWebServer:
             h_raw = (live_status.get("rules_state") or {}).get("health_score")
         h_score = 100 if h_raw is None else int(h_raw)
 
+        # 计算工业互联网真实 OEE（可用率×性能率×合格率）与预测性维护（PdM）健康诊断
+        is_demo_cur = bool(eff_did and self.demo_fleet.is_demo_device(eff_did))
+        cur_dev_entry = next((d for d in devices if d.get("device_id") == eff_did), {})
+        cur_online = bool(cur_dev_entry.get("online")) if cur_dev_entry else bool(eff_did and self._bridge_is_online(eff_did))
+        is_maint_cur = str(cur_dev_entry.get("fleet_status") or "") == "maintenance"
+        rcfg = live_status.get("rules_config") if isinstance(live_status.get("rules_config"), dict) else {}
+        thr_map = {
+            "temp_fan_on_c": float(rcfg.get("temp_fan_on_c", 42.0)),
+            "temp_estop_c": float(rcfg.get("temp_estop_c", 55.0)),
+            "rh_warn_pct": float(rcfg.get("rh_warn_pct", 70.0)),
+            "motor_warn_ma": float(rcfg.get("motor_warn_ma", 650.0)),
+        }
+        if is_demo_cur:
+            pdm_pts = self.demo_fleet.build_timeseries(eff_did, window="15m", max_points=60)
+            ord_counts = {"completed": int(summary.get("week_completed", 0)), "total": int(summary.get("week_orders", 0))}
+        else:
+            pdm_pts = self.db.query_timeseries(eff_did, time.time() - 900.0, max_points=90) if eff_did else []
+            ord_counts = self.db.query_order_status_counts(device_id=eff_did or None)
+        dev_state = str(((live_status.get("device") or {}).get("telemetry") or {}).get("STATE") or cur_dev_entry.get("state") or "IDLE")
+        oee = iiot_analytics.compute_oee_metrics(
+            online=cur_online,
+            summary=summary,
+            order_stats=ord_counts,
+            telemetry_points=pdm_pts,
+            device_state=dev_state,
+            is_maintenance=is_maint_cur,
+        )
+        pdm = iiot_analytics.compute_pdm_diagnosis(
+            device_id=eff_did or "unknown",
+            online=cur_online,
+            telemetry_points=pdm_pts,
+            live_status=live_status,
+            unacked_events=int(summary.get("unacked_events", 0) or 0),
+            thresholds=thr_map,
+        )
+
         return web.json_response(
             {
                 "ok": True,
                 "device_id": eff_did,
+                "device_handle": iiot_analytics.format_device_handle(eff_did) if eff_did else "",
                 "online_devices": online_count,
                 "total_devices": len(devices),
                 "demo_fleet_enabled": self.demo_fleet.is_enabled(),
@@ -1892,10 +1941,192 @@ class CloudWebServer:
                 "status": live_status,
                 "health_score": h_score,
                 "summary": summary,
+                "oee": oee,
+                "pdm": pdm,
                 "shadow": shadow,
                 "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
             }
         )
+
+    async def handle_iot_export_report(self, request: web.Request) -> web.Response:
+        """导出带 UTF-8 BOM 的标准工业台账 CSV（工单质量台账 / 告警台账 / 时序采样）。"""
+        self._require_admin(request)
+        rtype = str(request.query.get("type") or "orders").strip().lower()
+        did = str(request.query.get("device_id") or "").strip()
+        ts_tag = time.strftime("%Y%m%d_%H%M%S")
+
+        if rtype == "events":
+            evs = self.db.list_device_events(device_id=did or None, limit=500)
+            headers = ["事件ID", "发生时间", "设备ID", "设备工业标识", "级别", "事件类型", "标题", "详情", "是否已确认"]
+            rows = [
+                [
+                    e["id"],
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(e["ts"]))),
+                    e["device_id"],
+                    iiot_analytics.format_device_handle(e["device_id"]),
+                    e["severity"],
+                    e["event_type"],
+                    e["title"],
+                    e["detail"],
+                    "已确认" if e["acked"] else "未确认",
+                ]
+                for e in evs
+            ]
+            fname = f"mt_laser_events_{ts_tag}.csv"
+        elif rtype == "telemetry":
+            target_did = did or self._resolve_device_id(request)
+            pts = (
+                self.demo_fleet.build_timeseries(target_did, window="24h", max_points=300)
+                if (target_did and self.demo_fleet.is_demo_device(target_did))
+                else self.db.query_timeseries(target_did, time.time() - 86400.0, max_points=600)
+            )
+            headers = ["时间", "设备ID", "温度(°C)", "湿度(%RH)", "M1相电流(mA)", "M2相电流(mA)", "Z轴相电流(mA)", "激光功率(%)", "排烟风扇", "运行态"]
+            rows = [
+                [
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(p["ts"]))),
+                    target_did,
+                    p.get("temp_c"),
+                    p.get("rh_pct"),
+                    p.get("m1_ma"),
+                    p.get("m2_ma"),
+                    p.get("z_ma"),
+                    p.get("laser_pct"),
+                    "开" if p.get("fan_on") else "关",
+                    p.get("state"),
+                ]
+                for p in pts
+            ]
+            fname = f"mt_laser_telemetry_{target_did or 'all'}_{ts_tag}.csv"
+        else:
+            ords = self.db.list_orders(limit=500)
+            if did:
+                ords = [o for o in ords if o.get("device_id") == did]
+            headers = [
+                "工单编号", "工业产品标识", "生产批次", "产品名称", "目标工位", "工位标识",
+                "物料", "板厚(mm)", "状态", "排产方式", "质检结论", "峰值温度(°C)",
+                "M1峰值(mA)", "M2峰值(mA)", "Z峰值(mA)", "加工时长(s)", "估算能耗(Wh)", "创建时间",
+            ]
+            rows = []
+            for o in ords:
+                qc = o.get("qc_snapshot") or {}
+                rows.append(
+                    [
+                        o["order_id"],
+                        o.get("product_handle", ""),
+                        o.get("batch_no", ""),
+                        o["title"],
+                        o.get("device_id", ""),
+                        o.get("device_handle", ""),
+                        o["material"],
+                        o["thickness_mm"],
+                        o["status"],
+                        o.get("dispatch_mode", "manual"),
+                        qc.get("verdict_label", ""),
+                        qc.get("temp_max_c", ""),
+                        qc.get("m1_peak_ma", ""),
+                        qc.get("m2_peak_ma", ""),
+                        qc.get("z_peak_ma", ""),
+                        qc.get("duration_s", ""),
+                        qc.get("est_energy_wh", ""),
+                        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(o["created_at"]))),
+                    ]
+                )
+            fname = f"mt_laser_orders_{ts_tag}.csv"
+
+        csv_bytes = iiot_analytics.export_rows_to_bom_csv(headers, rows)
+        return web.Response(
+            body=csv_bytes,
+            content_type="text/csv",
+            charset="utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    async def handle_iiot_reserve_sn(self, request: web.Request) -> web.Response:
+        """为即将生成的工业追溯铭牌预签发唯一短序列号与工业互联网标识。"""
+        self._require_user(request)
+        sn = iiot_analytics.generate_product_sn()
+        for _ in range(5):
+            if self.db.get_order_by_sn(sn) is None:
+                break
+            sn = iiot_analytics.generate_product_sn()
+        batch_no = iiot_analytics.generate_batch_no()
+        return web.json_response(
+            {
+                "ok": True,
+                "product_sn": sn,
+                "product_handle": iiot_analytics.format_product_handle(sn),
+                "passport_path": f"/p/{sn}",
+                "batch_no": batch_no,
+            }
+        )
+
+    async def handle_iiot_dispatch_recommend(self, request: web.Request) -> web.Response:
+        """多工位云制造资源池智能排产寻优接口（APS-Lite）。"""
+        self._require_user(request)
+        devs_resp = await self.handle_devices_list(request)
+        devs_payload = json.loads(devs_resp.text or "{}")
+        devices = devs_payload.get("devices") or []
+        prefer_real = request.query.get("prefer_real", "1").lower() not in ("0", "false", "no")
+        rec = iiot_analytics.recommend_dispatch_device(devices, prefer_real=prefer_real)
+        return web.json_response(rec)
+
+    async def handle_public_passport_get(self, request: web.Request) -> web.Response:
+        """免登录只读脱敏产品数字质量护照 API（绝不返回操作员账号、IP、Token 或控制接口）。"""
+        sn = str(request.match_info.get("sn") or "").strip()
+        order = self.db.get_order_by_sn(sn, include_project=False)
+        if not order:
+            return web.json_response({"ok": False, "error": f"未找到工业标识 {sn} 对应的产品数字质量护照"}, status=404)
+
+        qc = order.get("qc_snapshot") or {}
+        if not qc or order["status"] in ("printing", "approved"):
+            did = str(order.get("device_id") or "").strip()
+            end_ts = float(order.get("finished_at") or time.time())
+            start_ts = float(order.get("started_at") or order.get("reviewed_at") or (end_ts - 120.0))
+            pts = self.db.query_telemetry_window(did, start_ts - 5.0, end_ts + 5.0) if did else []
+            evs = self.db.query_events_window(did, start_ts - 5.0, end_ts + 5.0) if did else []
+            qc = iiot_analytics.build_qc_snapshot(order, pts, events_in_window=evs)
+
+        pass_key = order.get("product_sn") or order["order_id"]
+        has_tl = bool(order.get("has_timelapse")) and order["status"] == "completed"
+        sanitized = {
+            "order_id": order["order_id"],
+            "product_sn": order.get("product_sn") or order["order_id"],
+            "product_handle": order.get("product_handle") or iiot_analytics.format_product_handle(pass_key),
+            "batch_no": order.get("batch_no") or "",
+            "title": order["title"],
+            "material": order["material"],
+            "thickness_mm": order["thickness_mm"],
+            "z_mode": order["z_mode"],
+            "summary_text": order["summary_text"],
+            "status": order["status"],
+            "device_id": order.get("device_id") or "",
+            "device_handle": order.get("device_handle") or iiot_analytics.format_device_handle(order.get("device_id") or ""),
+            "dispatch_mode": order.get("dispatch_mode") or "manual",
+            "dispatch_note": order.get("dispatch_note") or "",
+            "preview_data_url": order.get("preview_data_url") or "",
+            "has_timelapse": has_tl,
+            "timelapse_url": f"/api/v1/public/passport/{quote(pass_key, safe='')}/timelapse" if has_tl else "",
+            "created_at": order["created_at"],
+            "started_at": order.get("started_at"),
+            "finished_at": order.get("finished_at"),
+            "updated_at": order["updated_at"],
+            "qc_snapshot": qc,
+        }
+        return web.json_response({"ok": True, "passport": sanitized})
+
+    async def handle_public_passport_timelapse(self, request: web.Request) -> web.StreamResponse:
+        """免登录只读单件工艺追溯延时视频流（仅放行已完成且绑定合法 sn 的 MP4）。"""
+        sn = str(request.match_info.get("sn") or "").strip()
+        order = self.db.get_order_by_sn(sn, include_project=False)
+        if not order or order["status"] != "completed":
+            return web.json_response({"ok": False, "error": "该产品追溯视频尚未归档或不存在"}, status=404)
+        tl_name = str(order.get("timelapse_path") or "").strip()
+        if not tl_name:
+            return web.json_response({"ok": False, "error": "本单件未附带延时追溯视频"}, status=404)
+        fpath = self.timelapse_dir / Path(tl_name).name
+        if not fpath.is_file():
+            return web.json_response({"ok": False, "error": "延时视频文件不存在"}, status=404)
+        return web.FileResponse(fpath, headers={"Content-Type": "video/mp4"})
 
     async def handle_iot_timeseries(self, request: web.Request) -> web.Response:
         self._require_admin(request)
@@ -2500,15 +2731,27 @@ class CloudWebServer:
         if obj_cnt <= 0 and not body.get("attachment_name"):
             return web.json_response({"ok": False, "error": "请先在画布排版或添加至少一个对象再下单"}, status=400)
 
+        dispatch_mode = str(body.get("dispatch_mode") or "manual").strip().lower()
+        dispatch_note = ""
         explicit_did = str(body.get("device_id") or request.query.get("device_id") or "").strip()
-        target_did = explicit_did or self._resolve_device_id()
+        if dispatch_mode == "auto":
+            devs_resp = await self.handle_devices_list(request)
+            devs_payload = json.loads(devs_resp.text or "{}")
+            rec = iiot_analytics.recommend_dispatch_device(devs_payload.get("devices") or [])
+            if not rec.get("ok"):
+                return web.json_response({"ok": False, "error": rec.get("reason") or "当前无可用健康工位"}, status=409)
+            target_did = str(rec["recommended_device_id"])
+            dispatch_note = str(rec.get("reason") or "APS-Lite 自动寻优派单")
+        else:
+            target_did = explicit_did or self._resolve_device_id()
+
         demo_prof = self.demo_fleet.get_profile(target_did)
         if demo_prof is not None and not demo_prof.get("orderable", True):
             return web.json_response(
                 {"ok": False, "error": demo_prof.get("order_block_reason") or "所选机台当前不可下单"},
                 status=409,
             )
-        if explicit_did and demo_prof is None and self.db.get_device(explicit_did) is not None and not self._bridge_is_online(explicit_did):
+        if explicit_did and dispatch_mode != "auto" and demo_prof is None and self.db.get_device(explicit_did) is not None and not self._bridge_is_online(explicit_did):
             return web.json_response(
                 {"ok": False, "error": f"机台 {explicit_did} 当前已【离线】，暂无法接单，请选择其他正常在线机台"},
                 status=409,
@@ -2526,6 +2769,10 @@ class CloudWebServer:
             project_json=json.dumps(project, ensure_ascii=False),
             attachment_name=str(body.get("attachment_name") or ""),
             device_id=target_did,
+            product_sn=str(body.get("product_sn") or project.get("product_sn") or ""),
+            batch_no=str(body.get("batch_no") or project.get("batch_no") or ""),
+            dispatch_mode=dispatch_mode,
+            dispatch_note=dispatch_note,
         )
         self.db.append_log("INFO", user["username"], f"提交打印订单 {order['order_id']}：{order['title']}（待管理员审核）")
         self._spawn_bg(
@@ -2574,6 +2821,8 @@ class CloudWebServer:
         summary = proj.get("summary") or {}
         job_name = f"[{order['username']}] {order['title']}"
         target_did = self._resolve_device_id(request, explicit=str(body.get("device_id") or order.get("device_id") or ""))
+        if body.get("device_id") and str(body.get("device_id")).strip() != str(order.get("device_id") or "").strip():
+            self.db.update_order_device(oid, target_did, dispatch_note=f"管理员改派至工位 {target_did}")
         demo_prof = self.demo_fleet.get_profile(target_did)
         if demo_prof is not None:
             if not demo_prof.get("orderable", True):
@@ -3347,6 +3596,15 @@ class CloudWebServer:
         app.router.add_get("/admin.html", self.handle_admin_page)
         app.router.add_get("/user.html", self.handle_user_page)
         app.router.add_get("/dashboard.html", self.handle_dashboard_page)
+        app.router.add_get("/p/{sn}", self.handle_passport_page)
+        app.router.add_get("/passport.html", self.handle_passport_page)
+
+        # 工业互联网标识解析、免登录产品数字质量护照与 APS-Lite 智能排产
+        app.router.add_post("/api/v1/iiot/reserve_sn", self.handle_iiot_reserve_sn)
+        app.router.add_get("/api/v1/iiot/dispatch/recommend", self.handle_iiot_dispatch_recommend)
+        app.router.add_get("/api/v1/public/passport/{sn}", self.handle_public_passport_get)
+        app.router.add_get("/api/v1/public/passport/{sn}/timelapse", self.handle_public_passport_timelapse)
+        app.router.add_get("/api/v1/iot/export/report", self.handle_iot_export_report)
 
         # 认证与健康检查
         app.router.add_get("/api/v1/health", self.handle_health)

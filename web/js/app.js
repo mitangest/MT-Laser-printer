@@ -1,11 +1,12 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261220b';
+import { DeviceAPI } from './api.js?v=20261220d';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
-import { renderQrSvg } from './qr_svg.js?v=20261220b';
+import { bindNameplateModal } from './nameplate.js?v=20261220d';
+import { renderQrSvg } from './qr_svg.js?v=20261220d';
 import { bindSlicePreviewModal } from './slice_preview.js?v=20261220c';
 
 const cfg = window.APP_CONFIG;
@@ -1114,6 +1115,19 @@ function renderAdminOrders() {
       : '';
     const canApprove = o.status === 'pending' || o.status === 'rejected';
     const canReject = o.status === 'pending';
+    const snLineHtml = o.product_handle
+      ? `<div class="iiot-sn-line">标识：${escapeHtml(o.product_handle)}${o.batch_no ? ` · ${escapeHtml(o.batch_no)}` : ''}${o.device_id ? ` · 工位 ${escapeHtml(o.device_id)}` : ''}</div>`
+      : '';
+    const dispLineHtml = o.dispatch_note
+      ? `<div class="order-note-line">排产调度：${escapeHtml(o.dispatch_note)}</div>`
+      : '';
+    const passBtnHtml = o.passport_url
+      ? `<a class="btn-ghost-sm" href="${escapeHtml(o.passport_url)}" target="_blank" rel="noopener">数字护照</a>`
+      : '';
+    const availDevs = (appState.devices || []).filter((d) => d.online && d.orderable !== false);
+    const dispatchSelHtml = (canApprove && availDevs.length > 1)
+      ? `<select class="order-dispatch-select" data-admin-dispatch-sel="${escapeHtml(o.order_id)}" title="审批时可选改派目标健康工位">${availDevs.map((d) => `<option value="${escapeHtml(d.device_id)}" ${d.device_id === o.device_id ? 'selected' : ''}>派至: ${escapeHtml(d.device_id)}</option>`).join('')}</select>`
+      : '';
     return `
       <div class="order-card ${o.status}">
         <div class="order-card-top">
@@ -1123,18 +1137,22 @@ function renderAdminOrders() {
               <span class="order-title" title="${escapeHtml(o.title)}">${escapeHtml(o.title)}</span>
               <span class="order-status-pill ${st.cls}">${st.label}</span>
             </div>
-            <div class="order-sub">提交人：<strong>${escapeHtml(o.username)}</strong> · ${escapeHtml(o.order_id)} · ${formatTimeShort(o.created_at)}</div>
+            <div class="order-sub">工艺员：<strong>${escapeHtml(o.username)}</strong> · ${escapeHtml(o.order_id)} · ${formatTimeShort(o.created_at)}</div>
+            ${snLineHtml}
             <div class="order-sub">${escapeHtml(o.summary_text || `${o.material} (${o.thickness_mm}mm)`)}</div>
           </div>
         </div>
+        ${dispLineHtml}
         ${notesHtml}
         ${reviewHtml}
         <div class="order-actions">
+          ${dispatchSelHtml}
+          ${passBtnHtml}
           <button class="btn-ghost-sm" data-admin-load="${escapeHtml(o.order_id)}">载入画布复查</button>
           ${canApprove ? `<button class="btn-secondary-sm" data-admin-queue="${escapeHtml(o.order_id)}">仅批准入队</button>` : ''}
-          ${canApprove ? `<button class="btn-primary-sm" data-admin-approve="${escapeHtml(o.order_id)}">批准并开始打印</button>` : ''}
+          ${canApprove ? `<button class="btn-primary-sm" data-admin-approve="${escapeHtml(o.order_id)}">批准并开始加工</button>` : ''}
           ${canReject ? `<button class="btn-danger-sm" data-admin-reject="${escapeHtml(o.order_id)}">驳回</button>` : ''}
-          <button class="btn-ghost-sm" data-admin-delete="${escapeHtml(o.order_id)}" title="删除此条订单记录">删除</button>
+          <button class="btn-ghost-sm" data-admin-delete="${escapeHtml(o.order_id)}" title="删除此条工单记录">删除</button>
         </div>
       </div>
     `;
@@ -1811,7 +1829,9 @@ function bindEvents() {
       approve.disabled = true;
       approve.textContent = '切片派发中…';
       try {
-        const res = await api.approveOrder(oid, { autoStart: true, reviewNote: '管理员审核通过并启动打印' });
+        const cardEl = approve.closest('.order-card');
+        const selDid = cardEl?.querySelector('[data-admin-dispatch-sel]')?.value || '';
+        const res = await api.approveOrder(oid, { autoStart: true, reviewNote: '调度审批通过并启动加工', deviceId: selDid });
         const brief = formatSliceMetaBrief(res?.job?.slice_meta);
         if (res?.job?.auto_started) {
           showToast(`已批准并开始打印 (${oid})${brief}`);
@@ -1840,7 +1860,9 @@ function bindEvents() {
       queueOnly.disabled = true;
       queueOnly.textContent = '切片入队中…';
       try {
-        const res = await api.approveOrder(oid, { autoStart: false, reviewNote: '管理员审核通过（已入队待打）' });
+        const cardEl = queueOnly.closest('.order-card');
+        const selDid = cardEl?.querySelector('[data-admin-dispatch-sel]')?.value || '';
+        const res = await api.approveOrder(oid, { autoStart: false, reviewNote: '调度审批通过（已入队待加工）', deviceId: selDid });
         const brief = formatSliceMetaBrief(res?.job?.slice_meta);
         showToast(`已批准入队 (${oid})${brief}`);
         await Promise.all([refreshAdminOrders(), refreshStatusOnce(true)]);
@@ -1874,6 +1896,16 @@ function bindEvents() {
     openModal,
     showToast,
     setStatusMsg,
+  });
+
+  bindNameplateModal({
+    api,
+    canvas,
+    getMaterialDefaults: () => getCurrentMaterialPreset().preset,
+    showToast,
+    onInsertMeta: (meta) => {
+      setStatusMsg(`已插入工业追溯铭牌 ${meta.product_handle}（批次 ${meta.batch_no}）`);
+    },
   });
 
   $('btnPreviewOrderSlice')?.addEventListener('click', async () => {

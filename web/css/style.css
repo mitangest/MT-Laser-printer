@@ -2149,5 +2149,96 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   text-align: center;
 }
 
+/* ======================== 工业互联网标识、APS-Lite 排产与追溯铭牌 ======================== */
+.btn-accent-iiot {
+  color: #7DD3FC !important;
+  border-color: rgba(56, 189, 248, 0.45) !important;
+  background: rgba(56, 189, 248, 0.12) !important;
+}
+.btn-accent-iiot:hover {
+  background: rgba(56, 189, 248, 0.24) !important;
+  color: #fff !important;
+}
+.aps-dispatch-box {
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 7px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.aps-dispatch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.aps-dispatch-hint {
+  font-size: 11px;
+  color: #BAE6FD;
+  line-height: 1.35;
+}
+.iiot-sn-line {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #7DD3FC;
+  margin-top: 2px;
+}
+.order-dispatch-select {
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  font-size: 11px;
+  padding: 2px 6px;
+  height: 26px;
+}
+.nameplate-grid {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) minmax(280px, 1.25fr);
+  gap: 14px;
+  align-items: start;
+}
+@media (max-width: 720px) {
+  .nameplate-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.nameplate-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.nameplate-form input[type="text"],
+.nameplate-form select {
+  width: 100%;
+  min-width: 0;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+.nameplate-preview-wrap {
+  background: #0D1117;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.nameplate-preview-img {
+  max-width: 100%;
+  max-height: 260px;
+  border-radius: 6px;
+  border: 1px solid #334155;
+  background: #fff;
+}
+
+
 
 

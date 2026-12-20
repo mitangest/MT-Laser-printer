@@ -315,10 +315,13 @@ class TestWebFrontendIntegrity(unittest.TestCase):
             ("user.html", "js/user_app.js"),
             ("user.html", "js/image_convert.js"),
             ("user.html", "js/slice_preview.js"),
+            ("user.html", "js/nameplate.js"),
             ("admin.html", "js/app.js"),
             ("admin.html", "js/image_convert.js"),
             ("admin.html", "js/slice_preview.js"),
+            ("admin.html", "js/nameplate.js"),
             ("dashboard.html", "js/dashboard.js"),
+            ("passport.html", "js/passport.js"),
         ]
         for html_rel, js_rel in pairs:
             html_ids = self._extract_html_ids(WEB_ROOT / html_rel)

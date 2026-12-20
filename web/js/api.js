@@ -693,11 +693,21 @@ export class DeviceAPI {
     return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/cancel`, {});
   }
 
-  approveOrder(orderId, { autoStart = true, reviewNote = '' } = {}) {
-    return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/approve`, {
+  approveOrder(orderId, { autoStart = true, reviewNote = '', deviceId = '' } = {}) {
+    const body = {
       auto_start: autoStart,
       review_note: reviewNote,
-    }, null, { timeoutMs: 35000 });
+    };
+    if (deviceId) body.device_id = deviceId;
+    return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/approve`, body, null, { timeoutMs: 35000 });
+  }
+
+  reserveProductSn() {
+    return this.request('POST', '/api/v1/iiot/reserve_sn', {}, null, { timeoutMs: 10000 });
+  }
+
+  getDispatchRecommend({ preferReal = true } = {}) {
+    return this.request('GET', '/api/v1/iiot/dispatch/recommend', null, { prefer_real: preferReal ? '1' : '0' }, { timeoutMs: 10000 });
   }
 
   convertVectorize(payload) {

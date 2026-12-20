@@ -422,8 +422,12 @@ function renderOverviewUI(ov) {
   const demoOn = Boolean(ov.demo_fleet_enabled);
   const demoBtn = $('btnToggleDemoFleet');
   if (demoBtn) {
-    demoBtn.textContent = demoOn ? '演示集群：开 (4台)' : '演示集群：关';
+    demoBtn.textContent = demoOn ? '产线演示群：开 (4台)' : '产线演示群：关';
     demoBtn.classList.toggle('on', demoOn);
+  }
+  const handleEl = $('dashDeviceHandle');
+  if (handleEl) {
+    handleEl.textContent = ov.device_handle || `88.100.MT/DEV-${dashState.deviceId || 'unknown'}`;
   }
 
   // 渲染多机台集群状态墙
@@ -480,6 +484,20 @@ function renderOverviewUI(ov) {
   bBadge.textContent = mq.connected ? 'Broker 在线' : (mq.enabled ? '重连中' : '未启用');
   bBadge.className = `badge-xs ${mq.connected ? 'ok' : 'warn'}`;
   $('kpiOnlineSub').textContent = `正常 ${fc.normal} · 待维修 ${fc.maintenance} · 离线 ${fc.offline} · 在线率 ${Number(sum.online_rate_24h_pct ?? 0).toFixed(0)}%`;
+
+  // KPI OEE: 产线综合效率（时间开动率 × 性能开动率 × 质量合格率）
+  const oee = ov.oee || {};
+  const oeePct = Number(oee.oee_pct ?? 0);
+  const oeeValEl = $('kpiOeeVal');
+  oeeValEl.textContent = `${oeePct.toFixed(1)}%`;
+  oeeValEl.className = `kpi-value ${oeePct >= 80 ? 'text-cyan' : (oeePct >= 60 ? 'text-amber' : 'text-red')}`;
+  const oeeBadge = $('kpiOeeGrade');
+  oeeBadge.textContent = oee.grade || '运行中';
+  oeeBadge.className = `badge-xs ${oeePct >= 80 ? 'ok' : (oeePct >= 60 ? 'warn' : 'err')}`;
+  $('kpiOeeSub').textContent = `A ${Number(oee.availability_pct ?? 0).toFixed(0)}% × P ${Number(oee.performance_pct ?? 0).toFixed(0)}% × Q ${Number(oee.quality_pct ?? 0).toFixed(0)}% · 均耗 ${Number(oee.avg_energy_wh_per_job ?? 0).toFixed(2)} Wh`;
+
+  // 渲染预测性维护 (PdM) 诊断面板
+  renderPdmPanel(ov.pdm || null);
 
   // KPI 2: 健康度评分
   const score = Number(ov.health_score ?? 100);
@@ -538,6 +556,43 @@ function renderOverviewUI(ov) {
 
   // 渲染设备影子对比与规则输入框（用户未编辑时同步最新设备值）
   renderShadowPanel(ov.shadow || {}, st.rules_config || {});
+}
+
+function renderPdmPanel(pdm) {
+  const badge = $('pdmOverallBadge');
+  const subEl = $('pdmSubsystems');
+  const woEl = $('pdmWorkOrders');
+  if (!badge || !subEl || !woEl) return;
+  if (!pdm) {
+    badge.textContent = '等待采样';
+    badge.className = 'badge-xs';
+    subEl.innerHTML = '<div class="tree-empty">正在聚合闭环相电流与温湿度基线…</div>';
+    woEl.innerHTML = '';
+    return;
+  }
+  const lv = String(pdm.overall_level || 'healthy');
+  badge.textContent = `${pdm.overall_label || '正常'} · ${pdm.overall_score ?? 100} 分`;
+  badge.className = `badge-xs ${lv === 'healthy' ? 'ok' : (lv === 'watch' ? 'warn' : 'err')}`;
+
+  const subs = Array.isArray(pdm.subsystems) ? pdm.subsystems : [];
+  subEl.innerHTML = subs.map((s) => `
+    <div class="pdm-sub-card ${escapeHtml(s.level || 'healthy')}">
+      <div class="pdm-sub-top">
+        <span>${escapeHtml(s.name)}</span>
+        <span class="badge-xs ${s.level === 'healthy' ? 'ok' : (s.level === 'watch' ? 'warn' : 'err')}">${Number(s.score ?? 0)}分</span>
+      </div>
+      <div class="pdm-sub-metric">${escapeHtml(s.metric || '--')}</div>
+      <div class="pdm-sub-detail">${escapeHtml(s.detail || '')}</div>
+    </div>
+  `).join('');
+
+  const wos = Array.isArray(pdm.work_orders) ? pdm.work_orders : [];
+  woEl.innerHTML = wos.map((w) => `
+    <div class="pdm-wo-row ${escapeHtml(w.priority || 'low')}">
+      <div class="pdm-wo-title"><span class="pdm-wo-code">[${escapeHtml(w.code || 'WO')}]</span>${escapeHtml(w.title || '维保建议')}</div>
+      <div class="pdm-sub-detail">${escapeHtml(w.action || '')}</div>
+    </div>
+  `).join('');
 }
 
 function renderFleetWall(devices, activeId, fleetCounts) {
@@ -757,6 +812,15 @@ function bindEvents() {
   $('btnDashLogout').addEventListener('click', async () => {
     try { await api.logout(); } catch {}
     window.location.replace('/');
+  });
+
+  $('btnExportCsv').addEventListener('click', () => {
+    const rtype = $('selExportType')?.value || 'orders';
+    const did = dashState.deviceId || '';
+    const qs = new URLSearchParams({ type: rtype });
+    if (did && rtype !== 'orders') qs.set('device_id', did);
+    window.open(`/api/v1/iot/export/report?${qs.toString()}`, '_blank');
+    showToast(`已触发导出工业台账 CSV（${rtype}）`);
   });
 
   $('btnToggleTracePause').addEventListener('click', () => {

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MT Laser printer — 用户下单与实时监控工作台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261220b" />
+  <title>MT-Laser 工业互联网 — 产线工艺员制单与质量追溯工作台</title>
+  <link rel="stylesheet" href="css/style.css?v=20261220d" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（普通用户只读 + 排版下单） ======================== -->
@@ -37,6 +37,7 @@
       <input type="file" id="inpImportGcode" accept=".gcode,.gc,.nc,.txt" hidden />
 
       <button class="btn-ghost-sm" id="btnImportRaster" title="导入多张位图同台排版（256 级真灰度）">+ 位图</button>
+      <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫二维码的工业互联网追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
 
       <div class="dropdown-wrap" id="presetMenuWrap">
         <button class="btn-ghost-sm" id="btnPresetMenu" aria-haspopup="true" aria-expanded="false">+ 矢量/预设 ▾</button>
@@ -520,14 +521,21 @@
                 <button type="button" class="btn-ghost-sm" id="btnSwitchAvailDevice">切回可用机台</button>
               </div>
               <div class="order-submit-fields">
-                <input type="text" id="inpOrderTitle" maxlength="60" placeholder="订单名称（留空默认取首个对象名，如：毕业纪念木牌）" />
-                <input type="text" id="inpOrderNotes" maxlength="240" placeholder="给管理员的加工备注（可选，如：需先核对 3mm 椴木板位置）" />
-                <label class="mini-check"><input type="checkbox" id="chkUserTimelapse" /><span>同步录制加工延时摄影 MP4（完成后自动回传「我的订单」画廊）</span></label>
+                <div class="aps-dispatch-box" id="apsDispatchBox">
+                  <div class="aps-dispatch-row">
+                    <label class="mini-check"><input type="checkbox" id="chkAutoDispatch" /><span><strong>APS-Lite 智能排产</strong>（云制造资源池自动避开故障/离线工位）</span></label>
+                    <button type="button" class="btn-ghost-sm" id="btnRefreshDispatch" title="刷新多工位排产评分">寻优</button>
+                  </div>
+                  <div class="aps-dispatch-hint" id="apsRecommendText">可手动指定工位，或开启智能排产自动寻优派单</div>
+                </div>
+                <input type="text" id="inpOrderTitle" maxlength="60" placeholder="生产工单名称（留空默认取首个对象名，如：工业铭牌_MT-NODE-01）" />
+                <input type="text" id="inpOrderNotes" maxlength="240" placeholder="工艺/质检备注（可选，如：3mm 椴木板批次校验）" />
+                <label class="mini-check"><input type="checkbox" id="chkUserTimelapse" checked /><span>同步录制单件工艺追溯延时 MP4（完工后自动归档至数字质量护照）</span></label>
               </div>
               <div class="footer-btn-row">
-                <button class="btn-ghost-sm" id="btnExportProject" disabled>导出本地工程</button>
-                <button class="btn-secondary-sm" id="btnSlicePreview" disabled title="运行真实切片引擎预览雕刻烧灼效果与全幅刀路">预览切片图像</button>
-                <button class="btn-primary flex-1" id="btnSubmitOrder" disabled>提交打印订单（等待管理员审核）</button>
+                <button class="btn-ghost-sm" id="btnExportProject" disabled>导出工艺工程</button>
+                <button class="btn-secondary-sm" id="btnSlicePreview" disabled title="运行真实切片引擎预仿真烧灼热影响与全幅电子围栏">切片预仿真</button>
+                <button class="btn-primary flex-1" id="btnSubmitOrder" disabled>下发生产工单（等待调度审批）</button>
               </div>
             </div>
           </div>
@@ -554,7 +562,7 @@
   </main>
 
   <footer class="footer-bar" id="footerBar">
-    就绪 · MT Laser printer 用户下单工作台（只读设备监控 · 订单需经管理员审核后启动加工）
+    就绪 · MT-Laser 工业互联网产线工艺员工作台（RBAC 权限隔离 · 虚拟预仿真 · 标识追溯）
   </footer>
 
   <!-- ======================== 弹窗：设备只读信息 ======================== -->
@@ -735,9 +743,49 @@
     </div>
   </div>
 
+  <!-- ======================== 弹窗：一键生成工业追溯铭牌（含激光可扫 QR） ======================== -->
+  <div class="modal-backdrop hidden" id="nameplateModal" role="dialog" aria-modal="true" aria-labelledby="nameplateModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="nameplateModalTitle">一键生成工业追溯铭牌（一物一码数字质量护照）</h3>
+        <button class="modal-close" id="btnCloseNameplateModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="nameplate-grid">
+          <div class="nameplate-form">
+            <label class="spin-chip wide"><span>产品型号</span><input type="text" id="inpNameplateModel" maxlength="24" value="MT-NODE-01" /></label>
+            <label class="spin-chip wide"><span>生产批次</span><input type="text" id="inpNameplateBatch" maxlength="32" value="" placeholder="自动生成当日批次" /></label>
+            <label class="spin-chip wide"><span>铭牌副标</span><input type="text" id="inpNameplateSub" maxlength="32" value="工业互联网柔性微制造溯源件" /></label>
+            <label class="spin-chip wide">
+              <span>铭牌尺寸</span>
+              <select id="selNameplateSize">
+                <option value="60x36" selected>60×36 mm（经典工业铭牌·推荐）</option>
+                <option value="50x30">50×30 mm（紧凑标牌）</option>
+                <option value="72x42">72×42 mm（大号铭牌）</option>
+              </select>
+            </label>
+            <label class="mini-check"><input type="checkbox" id="chkNameplateCutBorder" checked /><span>叠加外框贯穿切割矢量层（标刻后自动下料）</span></label>
+            <div class="row-flex" style="gap:8px; margin-top:4px;">
+              <button type="button" class="btn-ghost-sm" id="btnNameplateNewSn">换新序列号</button>
+              <span class="hint-muted">自动绑定至当前工单 `/p/短码`</span>
+            </div>
+          </div>
+          <div class="nameplate-preview-wrap">
+            <img id="imgNameplatePreview" class="nameplate-preview-img" alt="工业追溯铭牌实时预览" />
+            <div class="hint-muted" id="lblNameplateMeta">正在预签发工业产品标识…</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" id="btnCancelNameplate">取消</button>
+        <button type="button" class="btn-primary" id="btnInsertNameplate">插入画布并绑定工单标识</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261220c"></script>
-  <script type="module" src="js/user_app.js?v=20261220c"></script>
+  <script src="js/config.js?v=20261220d"></script>
+  <script type="module" src="js/user_app.js?v=20261220d"></script>
 </body>
 </html>
