@@ -54,6 +54,7 @@ window.APP_CONFIG = {
     adminVisionStatus: '/api/v1/admin/vision/status',
     adminVisionConfig: '/api/v1/admin/vision/config',
     adminVisionTestFrame: '/api/v1/admin/vision/test_frame',
+    slicePreview:    '/api/v1/slice/preview',
     devices:         '/api/v1/devices',
     pair:            '/api/v1/pair',
     deviceInfo:      '/api/v1/device/info',

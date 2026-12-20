@@ -501,13 +501,11 @@ def execute_hub_rpc(hub: DeviceHubService, method: str, payload: dict[str, Any])
         return hub.fota_manager.start_upgrade(payload)
     if method == "vision_test_frame":
         if getattr(hub, "edge_vision", None) is None:
-            raise ValueError("当前设备未挂载端侧视觉安全哨兵")
-        drill_only = bool(payload.get("drill_only", True))
-        if not drill_only:
-            hub._require_remote_allowed()
+            raise ValueError("当前设备未挂载端侧视觉安全演练模块")
+        # 实时火灾检测已关闭，仅保留零风险安全演练（严禁演练触发真机物理急停）
         return hub.edge_vision.inject_demo_scenario(
             scenario=str(payload.get("scenario") or "flame_drill"),
-            drill_only=drill_only,
+            drill_only=True,
             image_b64=payload.get("image_b64"),
         )
     if method == "vision_config":

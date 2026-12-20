@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 用户下单与实时监控工作台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219j" />
+  <link rel="stylesheet" href="css/style.css?v=20261220a" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（普通用户只读 + 排版下单） ======================== -->
@@ -526,6 +526,7 @@
               </div>
               <div class="footer-btn-row">
                 <button class="btn-ghost-sm" id="btnExportProject" disabled>导出本地工程</button>
+                <button class="btn-secondary-sm" id="btnSlicePreview" disabled title="运行真实切片引擎预览雕刻烧灼效果与全幅刀路">预览切片图像</button>
                 <button class="btn-primary flex-1" id="btnSubmitOrder" disabled>提交打印订单（等待管理员审核）</button>
               </div>
             </div>
@@ -699,9 +700,43 @@
     </div>
   </div>
 
+  <!-- ======================== 弹窗：切片后图像高清预览 ======================== -->
+  <div class="modal-backdrop hidden" id="slicePreviewModal" role="dialog" aria-modal="true" aria-labelledby="slicePreviewTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="slicePreviewTitle">切片后图像预览</h3>
+        <button class="modal-close" data-close-modal="slicePreviewModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="slice-preview-toolbar">
+          <div class="slice-preview-tabs">
+            <button type="button" class="filter-pill active" id="btnSliceTabBurn">雕刻烧灼效果（切片放大）</button>
+            <button type="button" class="filter-pill" id="btnSliceTabToolpath">全幅刀路与围栏（280×180mm）</button>
+          </div>
+          <div class="slice-preview-zoom">
+            <button type="button" class="filter-pill active" id="btnSliceZoomFit">适配</button>
+            <button type="button" class="filter-pill" id="btnSliceZoom100">100%</button>
+            <button type="button" class="filter-pill" id="btnSliceZoom150">150%</button>
+            <button type="button" class="filter-pill" id="btnSliceZoom200">200%</button>
+            <button type="button" class="btn-ghost-sm" id="btnSliceDownloadPng" disabled>保存 PNG</button>
+          </div>
+        </div>
+        <div class="slice-preview-banner hidden" id="slicePreviewBanner"></div>
+        <div class="slice-preview-stage" id="slicePreviewStage">
+          <div class="slice-preview-loading" id="slicePreviewLoading">正在生成切片预览…</div>
+          <img id="slicePreviewImg" class="slice-preview-img zoom-fit hidden" alt="切片后图像预览" />
+        </div>
+        <div class="info-grid" id="slicePreviewMeta"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-primary" data-close-modal="slicePreviewModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219o"></script>
-  <script type="module" src="js/user_app.js?v=20261219o"></script>
+  <script src="js/config.js?v=20261220a"></script>
+  <script type="module" src="js/user_app.js?v=20261220a"></script>
 </body>
 </html>

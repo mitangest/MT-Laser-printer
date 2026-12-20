@@ -161,6 +161,7 @@ class PreviewController(DeviceController):
 
     def job_session_start(self):
         with self.lock:
+            self._job_session_active = True
             self._rgb_estop = False
             self._rgb_job = True
             self._sync_preview_rgb()
@@ -168,12 +169,14 @@ class PreviewController(DeviceController):
 
     def job_session_end(self):
         with self.lock:
+            self._job_session_active = False
             self._rgb_job = False
             self._sync_preview_rgb()
         return {"ST": "END"}
 
     def job_session_abort(self):
         with self.lock:
+            self._job_session_active = False
             self._rgb_job = False
             self._sync_preview_rgb()
         return {"ST": "ABORT"}

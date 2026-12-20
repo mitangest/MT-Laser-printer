@@ -162,10 +162,10 @@ class TestVisionEndToEnd(unittest.IsolatedAsyncioTestCase):
         jpg = await r_snap.read()
         self.assertTrue(jpg.startswith(b"\xff\xd8"))
 
-        # 4. 通过云端接口更新视觉配置 -> 经 MQTT Shadow 同步到 RDK 端
+        # 4. 通过云端接口更新视觉演练参数 -> 经 MQTT Shadow 同步到 RDK 端（实时监测始终保持关闭）
         r_cfg = await self.admin.put(
             "/api/v1/admin/vision/config",
-            json={"device_id": self.device_id, "confirm_frames": 4, "fire_area_pct": 1.2},
+            json={"device_id": self.device_id, "confirm_frames": 4, "fire_area_pct": 1.2, "enabled": True},
         )
         self.assertEqual(r_cfg.status, 200)
         await self._wait_until(
@@ -173,6 +173,8 @@ class TestVisionEndToEnd(unittest.IsolatedAsyncioTestCase):
             "等待 MQTT Shadow 同步 vision 配置超时",
         )
         self.assertAlmostEqual(self.vision.get_config()["fire_area_pct"], 1.2, places=2)
+        self.assertFalse(self.vision.get_config()["enabled"])
+        self.assertTrue(self.vision.get_config()["drill_only_mode"])
 
 
 if __name__ == "__main__":

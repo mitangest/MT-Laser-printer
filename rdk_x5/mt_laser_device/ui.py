@@ -2532,12 +2532,39 @@ class MainWindow(QMainWindow):
         if persist:
             self.write_settings()
 
+    def _is_busy_for_sleep(self):
+        """判断设备是否正忙（延时摄影/打印队列/流控作业/轴运动中），忙时严禁自动休眠。"""
+        if self.timelapse and self.timelapse.snapshot().get("active"):
+            return True
+        if self.hub is not None and getattr(self.hub, "job_queue", None) is not None:
+            jq = self.hub.job_queue
+            strm = getattr(jq, "streamer", None)
+            if strm is not None and strm.is_active():
+                return True
+            try:
+                if (jq.snapshot() or {}).get("active") is not None:
+                    return True
+            except Exception:
+                pass
+        if hasattr(self.controller, "is_print_or_motion_active") and self.controller.is_print_or_motion_active():
+            return True
+        tel = (self.controller.snapshot() or {}).get("telemetry") or {}
+        if tel.get("PR", "IDLE") in ("BUF", "RUN", "PAUSING", "PAUSED"):
+            return True
+        if tel.get("STATE", "IDLE") not in ("IDLE", "") or tel.get("ZS", "IDLE") not in ("IDLE", ""):
+            return True
+        return False
+
     def enter_sleep(self):
         if self.sleep_minutes <= 0:
             return
-        if self.timelapse and self.timelapse.snapshot()["active"]:
+        if self._is_busy_for_sleep():
+            # 打印、回零、延时摄影或运动期间延后休眠，绝不锁操作锁或中断打印
+            self.reset_idle()
             return
-        self.controller.enter_sleep(rgb_off=self.rgb_sleep_off)
+        if not self.controller.enter_sleep(rgb_off=self.rgb_sleep_off):
+            self.reset_idle()
+            return
         if self.camera is not None:
             self.camera.set_tier("T0")
         self.overlay.setGeometry(self.rect())
@@ -2701,6 +2728,9 @@ class MainWindow(QMainWindow):
         job_running = (streamer_st in ("preparing", "prefilling", "running", "cooldown")) or (
             tel.get("PR") in ("RUN", "BUF", "PAUSING")
         )
+        # 打印作业或轴运动活跃期间持续重置无操作休眠计时器，确保打印全程绝不触发休眠
+        if job_running or job_paused or tel.get("STATE", "IDLE") not in ("IDLE", "") or tel.get("ZS", "IDLE") not in ("IDLE", ""):
+            self.reset_idle()
 
         # 1) 顶部温度胶囊（带温和防抖与变更判定，杜绝 10 Hz 末位跳字闪烁）
         raw_temp = tel.get("TEMP", "")

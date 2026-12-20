@@ -226,6 +226,91 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
         got = (await det.json())["order"]
         self.assertEqual(len(got["project"]["objects"][0]["pad"]), 620_000)
 
+    async def test_slice_preview_endpoint_returns_burn_and_toolpath_pngs(self) -> None:
+        """验证网页端 /api/v1/slice/preview 返回真实双视图 PNG（烧灼放大图 + 全幅刀路图）与精确围栏校验。"""
+        # 1. 未登录匿名客户端必须 401
+        import aiohttp
+        async with aiohttp.ClientSession() as anon_sess:
+            async with anon_sess.post(self.server.make_url("/api/v1/slice/preview"), json={"objects": []}) as r_unauth:
+                self.assertEqual(r_unauth.status, 401)
+
+        # 2. 已登录普通用户提交 45°斜扫256级位图 + 外框切割矢量混合工程
+
+        project = {
+            "name": "测试杯垫预览.mtjob",
+            "material": "3mm 椴木板",
+            "z_policy": {"mode": "manual_thickness", "thickness_mm": 3.0},
+            "objects": [
+                {
+                    "id": "r_prev",
+                    "kind": "raster",
+                    "name": "测试位图",
+                    "x": 40.0,
+                    "y": 40.0,
+                    "w": 36.0,
+                    "h": 36.0,
+                    "rotation": 0.0,
+                    "rasterDataUrl": self.img_url,
+                    "rasterParams": {
+                        "mode": "grayscale_256",
+                        "scanAxis": "d45",
+                        "lineInterval": 0.25,
+                        "power": 420,
+                        "speed": 45.0,
+                        "overscan": 4.0,
+                    },
+                },
+                {
+                    "id": "v_cut",
+                    "kind": "vector",
+                    "name": "外框切割",
+                    "x": 38.0,
+                    "y": 38.0,
+                    "w": 40.0,
+                    "h": 40.0,
+                    "processType": "through_cut",
+                    "power": 920,
+                    "speed": 10.0,
+                    "passes": 2,
+                    "paths": [{"closed": True, "points": [[0, 0], [40, 0], [40, 40], [0, 40], [0, 0]]}],
+                },
+            ],
+        }
+        fence = [[20.0, 20.0], [200.0, 20.0], [200.0, 150.0], [20.0, 150.0]]
+        resp = await self.client.post(
+            "/api/v1/slice/preview",
+            json={"project": project, "region_polygon": fence, "material": "3mm 椴木板", "thickness_mm": 3.0},
+        )
+        self.assertEqual(resp.status, 200)
+        data = await resp.json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["burn_preview_data_url"].startswith("data:image/png;base64,"))
+        self.assertTrue(data["toolpath_preview_data_url"].startswith("data:image/png;base64,"))
+        burn_bytes = base64.b64decode(data["burn_preview_data_url"].split(",", 1)[1])
+        path_bytes = base64.b64decode(data["toolpath_preview_data_url"].split(",", 1)[1])
+        self.assertTrue(burn_bytes.startswith(b"\x89PNG"))
+        self.assertTrue(path_bytes.startswith(b"\x89PNG"))
+
+        meta = data["meta"]
+        self.assertEqual(meta["scan_axis"], "d45")
+        self.assertGreater(meta["total_raster_rows"], 10)
+        self.assertGreater(meta["total_segments"], 4)
+        self.assertTrue(meta["validation_ok"])
+        self.assertGreater(meta["est_seconds"], 1.0)
+        self.assertGreaterEqual(meta["bounds"]["width_mm"], 35.0)
+
+        # 3. 越界对象依然返回可视切片预览图，但 validation_ok 必须为 False 以警示用户
+        tight_fence = [[100.0, 100.0], [160.0, 100.0], [160.0, 150.0], [100.0, 150.0]]
+        resp_oob = await self.client.post(
+            "/api/v1/slice/preview",
+            json={"project": project, "region_polygon": tight_fence},
+        )
+        self.assertEqual(resp_oob.status, 200)
+        oob_data = await resp_oob.json()
+        self.assertTrue(oob_data["ok"])
+        self.assertFalse(oob_data["meta"]["validation_ok"])
+        self.assertTrue(oob_data["burn_preview_data_url"].startswith("data:image/png;base64,"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,31 +80,75 @@ class TestEdgeVisionSentinel(unittest.TestCase):
         self.assertEqual(self.ctrl.estop_calls, 0)
         self.assertEqual(self.jq.abort_calls, 0)
 
-    def test_flame_three_consecutive_frames_triggers_offline_estop_without_network(self) -> None:
-        # 故意不绑定任何网络/MQTT 事件监听器，验证完全断网状态下仍 100% 执行边缘离线自治急停！
+    def test_realtime_camera_fire_monitor_is_disabled_and_never_false_alarms(self) -> None:
+        """验证实时摄像头火灾自动监测已彻底关闭：即使旧配置写 enabled=True 且摄像头输出明火帧也不触发任何告警/急停。"""
+        cfg_file = self.tmp / "legacy_vision.json"
+        cfg_file.write_text('{"enabled": true, "auto_estop_on_fire": true, "auto_fan_on_smoke": true}', encoding="utf-8")
+
+        class _FlameCam:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def latest_preview(self):
+                self.calls += 1
+                return (make_flame_frame(320, 180, frame_idx=self.calls), 320, 180, float(self.calls))
+
+        cam = _FlameCam()
+        sentinel = EdgeVisionSentinel(
+            camera=cam,
+            controller=self.ctrl,
+            job_queue=self.jq,
+            config_path=cfg_file,
+            bpu_model_path=self.tmp / "no_model.bin",
+            snapshot_dir=self.tmp / "snaps",
+            clock=lambda: self.now,
+        )
+        events: list[dict] = []
+        sentinel.add_event_listener(events.append)
+        cfg = sentinel.get_config()
+        self.assertFalse(cfg["enabled"])
+        self.assertTrue(cfg["drill_only_mode"])
+        self.assertFalse(cfg["auto_estop_on_fire"])
+        self.assertFalse(cfg["auto_fan_on_smoke"])
+
+        # 试图通过 update_config 重新开启实时监测同样被锁定为仅演练模式
+        cfg2 = sentinel.update_config({"enabled": True, "auto_estop_on_fire": True, "confirm_frames": 4}, persist=False)
+        self.assertFalse(cfg2["enabled"])
+        self.assertFalse(cfg2["auto_estop_on_fire"])
+        self.assertEqual(cfg2["confirm_frames"], 4)
+
+        sentinel.start()
+        sentinel.stop()
+        self.assertEqual(cam.calls, 0)
+        self.assertEqual(events, [])
+        self.assertEqual(self.ctrl.estop_calls, 0)
+        self.assertEqual(self.jq.abort_calls, 0)
+        self.assertEqual(self.ctrl.fan_calls, [])
+
+    def test_flame_drill_three_frames_emits_annotated_snapshot_without_hardware_estop(self) -> None:
+        # 仅演练模式：连续 3 帧明火识别成功、生成带框抓拍图与告警事件，但绝不误触真机急停或乱开风扇
         res1 = self.sentinel.analyze_rgb_frame(make_flame_frame(320, 180, frame_idx=0), 320, 180)
         self.now += 0.4
         res2 = self.sentinel.analyze_rgb_frame(make_flame_frame(320, 180, frame_idx=1), 320, 180)
         self.assertFalse(res1["fire_triggered"])
         self.assertFalse(res2["fire_triggered"])
-        self.assertEqual(self.ctrl.estop_calls, 0)
 
         self.now += 0.4
         res3 = self.sentinel.analyze_rgb_frame(make_flame_frame(320, 180, frame_idx=2), 320, 180)
         self.assertTrue(res3["fire_triggered"])
-        self.assertTrue(res3["estop_executed"])
+        self.assertFalse(res3["estop_executed"])
         self.assertGreaterEqual(res3["fire_score"], 0.70)
         self.assertIsNotNone(res3["fire_bbox"])
-        # 验证断网状态下已毫秒级执行本地急停 + 中止队列 + 开启排烟
-        self.assertEqual(self.ctrl.estop_calls, 1)
-        self.assertEqual(self.jq.abort_calls, 1)
-        self.assertEqual(self.ctrl.fan_calls, [True])
+        self.assertEqual(self.ctrl.estop_calls, 0)
+        self.assertEqual(self.jq.abort_calls, 0)
+        self.assertEqual(self.ctrl.fan_calls, [])
 
-        # 验证生成的事件载荷包含合法带框 JPEG 抓拍图
+        # 验证生成的演练事件载荷包含合法带框 JPEG 抓拍图
         self.assertEqual(len(res3["events"]), 1)
         ev = res3["events"][0]
         self.assertEqual(ev["event_type"], "fire_smoke")
-        self.assertEqual(ev["severity"], "CRITICAL")
+        self.assertEqual(ev["severity"], "WARN")
+        self.assertTrue(ev["fields"]["drill_only"])
         jpg = base64.b64decode(ev["fields"]["snapshot_b64"])
         self.assertTrue(jpg.startswith(b"\xff\xd8"))
         self.assertTrue(Path(ev["fields"]["local_snapshot"]).is_file())
@@ -152,7 +196,7 @@ class TestEdgeVisionSentinel(unittest.TestCase):
         self.assertEqual(events, [])
         self.assertEqual(self.ctrl.estop_calls, 0)
 
-    def test_smoke_haze_sequence_triggers_smoke_warn_and_fan(self) -> None:
+    def test_smoke_haze_drill_triggers_smoke_warn_without_hardware_fan_misaction(self) -> None:
         events: list[dict] = []
         self.sentinel.add_event_listener(events.append)
         # 先喂 2 帧清晰高纹理木板建立基线
@@ -160,7 +204,7 @@ class TestEdgeVisionSentinel(unittest.TestCase):
             self.now += 0.4
             bg = bytes(generate_wood_background(320, 180, seed=i))
             self.sentinel.analyze_rgb_frame(bg, 320, 180)
-        # 再喂连续 3 帧浓烟雾化画面
+        # 再喂连续 3 帧浓烟雾化演练画面
         last_res = None
         for i in range(3):
             self.now += 0.4
@@ -169,8 +213,8 @@ class TestEdgeVisionSentinel(unittest.TestCase):
 
         self.assertIsNotNone(last_res)
         self.assertTrue(last_res["smoke_triggered"])
-        self.assertTrue(last_res["fan_executed"])
-        self.assertEqual(self.ctrl.fan_calls, [True])
+        self.assertFalse(last_res["fan_executed"])
+        self.assertEqual(self.ctrl.fan_calls, [])
         self.assertEqual(self.ctrl.estop_calls, 0)
         self.assertTrue(any(e["event_type"] == "smoke_warn" for e in events))
 

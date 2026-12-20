@@ -712,6 +712,13 @@ export class DeviceAPI {
     return this.request('POST', '/api/v1/image/hybrid_comic', payload, null, { timeoutMs: 35000 });
   }
 
+  previewSliceProject(payload) {
+    const base = this.baseConfig.endpoints.slicePreview || '/api/v1/slice/preview';
+    const body = { ...payload };
+    if (!body.device_id && this.selectedDeviceId) body.device_id = this.selectedDeviceId;
+    return this.request('POST', base, body, null, { timeoutMs: 45000 });
+  }
+
   rejectOrder(orderId, reviewNote = '') {
     return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/reject`, {
       review_note: reviewNote,

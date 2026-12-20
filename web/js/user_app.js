@@ -2,10 +2,11 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261219o';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219o';
-import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219o';
-import { bindImageConvertModal } from './image_convert.js?v=20261219o';
+import { DeviceAPI } from './api.js?v=20261220a';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220a';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220a';
+import { bindImageConvertModal } from './image_convert.js?v=20261220a';
+import { bindSlicePreviewModal } from './slice_preview.js?v=20261220a';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -1359,8 +1360,30 @@ function bindEvents() {
     showToast(`已拆分为 ${o.paths.length} 个独立笔画对象`);
   });
 
-  // 下单 & 导出
+  const slicePreviewCtrl = bindSlicePreviewModal({
+    api,
+    openModal,
+    showToast,
+    setStatusMsg,
+  });
+
+  // 下单、切片预览 & 导出
   $('btnExportProject').addEventListener('click', exportProjectJson);
+  $('btnSlicePreview').addEventListener('click', () => {
+    const payload = buildUserOrderPayload();
+    slicePreviewCtrl.openForProject(
+      {
+        device_id: payload.device_id,
+        name: payload.title,
+        material: payload.material,
+        thickness_mm: payload.thickness_mm,
+        z_mode: payload.z_mode,
+        region_polygon: canvas.regionPolygon,
+        project: payload.project,
+      },
+      `切片后图像预览 — ${payload.title}`
+    );
+  });
   $('btnSubmitOrder').addEventListener('click', submitPrintOrder);
 
   // 我的订单筛选与操作
@@ -1438,6 +1461,7 @@ async function bootstrap() {
       banner.textContent = ok ? `√ ${res.summary}` : (n ? `× ${res.summary}（越界路径已标红，提交订单已锁定）` : res.summary);
       banner.className = `oob-banner ${ok ? 'ok' : (n ? 'err' : '')}`;
       $('btnExportProject').disabled = !ok;
+      $('btnSlicePreview').disabled = n === 0;
       syncSubmitOrderGuard();
       $('valCardSlice').textContent = n ? `${n} 对象 · ${ok ? '可下单' : '越界拦截'}` : '0 对象 · 空台面';
     },

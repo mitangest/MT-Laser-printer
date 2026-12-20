@@ -17,10 +17,12 @@ import io
 import math
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageDraw
 
 
 def _ensure_slicer_paths() -> None:
@@ -41,6 +43,7 @@ def _ensure_slicer_paths() -> None:
 
 _ensure_slicer_paths()
 
+from mt_laser_device import mt_job  # noqa: E402
 from pc_client.slicer import (  # noqa: E402
     CONTENT_TYPES,
     CrossHatchConfig,
@@ -50,6 +53,7 @@ from pc_client.slicer import (  # noqa: E402
     VectorPath,
     VectorizeConfig,
     build_hybrid_comic_job,
+    build_segments_from_layers,
     export_mtjob_file,
     generate_bidir_calibration_pattern,
     generate_cross_hatch_paths_with_stats,
@@ -260,21 +264,11 @@ def convert_image_hybrid_comic(
     }
 
 
-# ==================== 网页排版工程完整切片为 .mtjob ====================
+# ==================== 网页排版工程完整切片与切片预览 ====================
 
 
-def slice_web_project_to_mtjob(
-    project: dict[str, Any],
-    *,
-    name: str = "web_order",
-    material: str = "3mm 椴木板",
-    thickness_mm: float = 3.0,
-    z_mode: str = "manual_thickness",
-    region_polygon: list[list[float]] | None = None,
-    timelapse_enabled: bool = False,
-    timelapse_interval_s: int = 5,
-) -> tuple[bytes, dict[str, Any]]:
-    """使用 PC 同源切片引擎将网页端 2D 工程编译为完整 `.mtjob` 二进制与元数据。"""
+def _compile_web_project(project: dict[str, Any]) -> tuple[list, dict[str, Any], list[SliceLayerSpec], float]:
+    """将网页端 2D 排版工程编译为真实光栅行列表与矢量图层列表（供 .mtjob 导出与切片预览共用）。"""
     objects = project.get("objects") if isinstance(project, dict) else None
     if not isinstance(objects, list) or not objects:
         raise ValueError("网页工程不包含任何画布对象")
@@ -460,6 +454,285 @@ def slice_web_project_to_mtjob(
 
     if not raster_rows and not layers:
         raise ValueError("当前工程未生成任何有效光栅行或矢量轨迹")
+    return raster_rows, raster_cfg, layers, max_z_step
+
+
+def _unpack_raster_row_levels(row: mt_job.RasterRow) -> np.ndarray:
+    """将单行 RasterRow 像素载荷高速解包为 0..255 的 uint8 一维数组。"""
+    n = int(row.npix)
+    if n <= 0:
+        return np.empty(0, dtype=np.uint8)
+    raw = np.frombuffer(row.pixels, dtype=np.uint8)
+    if row.fmt == mt_job.RASTER_FMT_GRAY8:
+        return raw[:n]
+    if row.fmt == mt_job.RASTER_FMT_BINARY:
+        return (np.unpackbits(raw)[:n] * 255).astype(np.uint8)
+    # RASTER_FMT_GRAY4：高 4 位=偶像素，低 4 位=奇像素
+    hi = ((raw >> 4) & 0x0F).astype(np.uint8) * 17
+    lo = (raw & 0x0F).astype(np.uint8) * 17
+    out = np.empty(raw.size * 2, dtype=np.uint8)
+    out[0::2] = hi
+    out[1::2] = lo
+    return out[:n]
+
+
+def _render_burn_effect_png(
+    segments: list,
+    raster_rows: list,
+    raster_cfg: dict[str, Any] | None,
+    bounds: dict[str, float],
+    region_polygon: list[list[float]] | None = None,
+    max_side_px: int = 920,
+) -> bytes:
+    """根据真实切片输出（raster_rows + segments）渲染高精度浅木板仿真烧灼预览图（自动聚焦作品区域）。"""
+    min_x = float(bounds.get("min_x", 0.0))
+    max_x = float(bounds.get("max_x", 60.0))
+    min_y = float(bounds.get("min_y", 0.0))
+    max_y = float(bounds.get("max_y", 60.0))
+    bw = max(6.0, max_x - min_x)
+    bh = max(6.0, max_y - min_y)
+    pad_mm = max(2.5, min(10.0, 0.06 * max(bw, bh)))
+    vx0 = max(0.0, min_x - pad_mm)
+    vy0 = max(0.0, min_y - pad_mm)
+    vx1 = min(mt_job.WORK_X_MAX_MM, max_x + pad_mm)
+    vy1 = min(mt_job.WORK_Y_MAX_MM, max_y + pad_mm)
+    vw = max(8.0, vx1 - vx0)
+    vh = max(8.0, vy1 - vy0)
+
+    # 等比例分配输出画布分辨率（长边最高 max_side_px，避免过扁或过大）
+    if vw >= vh:
+        w_px = int(max_side_px)
+        h_px = max(260, min(max_side_px, int(round(max_side_px * (vh / vw)))))
+    else:
+        h_px = int(max_side_px)
+        w_px = max(260, min(max_side_px, int(round(max_side_px * (vw / vh)))))
+    scale = min((w_px - 16) / vw, (h_px - 28) / vh)
+    ox = (w_px - vw * scale) * 0.5
+    oy = (h_px - 16 - vh * scale) * 0.5 + 14.0
+
+    # 1. 累积碳化深度阵（0..255），逐像素精确投影所有真实光栅行（零抽稀，还原 45°/抖动/256级细节）
+    burn = np.zeros((h_px, w_px), dtype=np.uint16)
+    if raster_rows:
+        rcfg = raster_cfg or {}
+        scan_axis = mt_job.normalize_raster_scan_axis(rcfg.get("scan_axis", mt_job.RASTER_AXIS_X))
+        pass1_rows = int(rcfg.get("pass1_rows", 0) or 0)
+        line_iv = max(0.05, float(rcfg.get("line_interval_mm", 0.15) or 0.15))
+        is_cross = scan_axis == mt_job.RASTER_AXIS_CROSS45
+
+        for r_idx, row in enumerate(raster_rows):
+            levels = _unpack_raster_row_levels(row)
+            nz = np.flatnonzero(levels)
+            if nz.size == 0:
+                continue
+            row_axis = mt_job.raster_row_axis_for_index(r_idx, scan_axis, pass1_rows)
+            ux, uy = mt_job.raster_axis_unit_vec(row_axis)
+            dist = (nz.astype(np.float32) + 0.5) * float(row.pw_mm)
+            xs = ox + (float(row.x0_mm) + dist * ux - vx0) * scale
+            ys = oy + (float(row.y_mm) + dist * uy - vy0) * scale
+            px = np.rint(xs).astype(np.int32)
+            py = np.rint(ys).astype(np.int32)
+            valid = (px >= 0) & (px < w_px) & (py >= 0) & (py < h_px)
+            if not np.any(valid):
+                continue
+            px = px[valid]
+            py = py[valid]
+            lv = levels[nz[valid]].astype(np.uint16)
+            # 按物理光斑/线距补足轻微点宽（单像素或 3x3 邻域），避免斜向扫描在放大画布出现锯齿空洞
+            dot_span = max(float(row.pw_mm), line_iv * 0.85) * scale
+            rad = 1 if dot_span >= 1.45 else 0
+            if is_cross and r_idx >= pass1_rows:
+                # 第二遍 135° 与第一遍 45° 交叉处真实叠加深色
+                add_lv = (lv * 75) // 100
+                if rad == 0:
+                    np.add.at(burn, (py, px), add_lv)
+                else:
+                    for dy in (-1, 0, 1):
+                        yy = np.clip(py + dy, 0, h_px - 1)
+                        for dx in (-1, 0, 1):
+                            xx = np.clip(px + dx, 0, w_px - 1)
+                            w_lv = add_lv if (dx == 0 and dy == 0) else (add_lv * 55) // 100
+                            burn[yy, xx] = np.minimum(255, burn[yy, xx] + w_lv)
+            else:
+                if rad == 0:
+                    np.maximum.at(burn, (py, px), lv)
+                else:
+                    for dy in (-1, 0, 1):
+                        yy = np.clip(py + dy, 0, h_px - 1)
+                        for dx in (-1, 0, 1):
+                            xx = np.clip(px + dx, 0, w_px - 1)
+                            w_lv = lv if (dx == 0 and dy == 0) else (lv * 72) // 100
+                            np.maximum.at(burn, (yy, xx), w_lv)
+
+    burn_u8 = np.clip(burn, 0, 255).astype(np.uint8)
+
+    # 2. 映射到浅暖椴木板碳化色调（带极柔和横向木纹，视觉直观分辨烧灼深浅）
+    y_idx = np.arange(h_px, dtype=np.float32)[:, None]
+    grain = (np.sin(y_idx * 0.27) * 2.5 + np.sin(y_idx * 0.83) * 1.5).astype(np.float32)
+    t = np.power(burn_u8.astype(np.float32) / 255.0, 0.86)
+    r_ch = np.clip(239.0 + grain - 213.0 * t, 14, 252).astype(np.uint8)
+    g_ch = np.clip(224.0 + grain * 0.85 - 205.0 * t, 12, 245).astype(np.uint8)
+    b_ch = np.clip(198.0 + grain * 0.7 - 183.0 * t, 10, 232).astype(np.uint8)
+    rgb = np.stack([r_ch, g_ch, b_ch], axis=2)
+
+    img = Image.fromarray(rgb, mode="RGB")
+    draw = ImageDraw.Draw(img)
+
+    def to_px(x_mm: float, y_mm: float) -> tuple[float, float]:
+        return (ox + (x_mm - vx0) * scale, oy + (y_mm - vy0) * scale)
+
+    # 3. 若绿色安全围栏穿过可视区域，叠加淡绿色参考边界线
+    if region_polygon and len(region_polygon) >= 3:
+        poly_px = [to_px(float(p[0]), float(p[1])) for p in region_polygon]
+        for i in range(len(poly_px)):
+            draw.line([poly_px[i], poly_px[(i + 1) % len(poly_px)]], fill=(34, 168, 96), width=2)
+
+    # 4. 叠加真实矢量出光轨迹（线雕焦棕 / 切割炭黑深槽）
+    px_prev, py_prev = 0.0, 0.0
+    for seg in segments:
+        x_cur, y_cur = seg.x_mm, seg.y_mm
+        if seg.laser_permille > 0 and (abs(x_cur - px_prev) > 1e-4 or abs(y_cur - py_prev) > 1e-4):
+            p0 = to_px(px_prev, py_prev)
+            p1 = to_px(x_cur, y_cur)
+            pwr_ratio = _clamp(seg.laser_permille / 1000.0, 0.15, 1.0)
+            col = (
+                int(95 - 75 * pwr_ratio),
+                int(58 - 44 * pwr_ratio),
+                int(32 - 22 * pwr_ratio),
+            )
+            lw = 2 if (seg.laser_permille >= 750 or scale >= 6.0) else 1
+            draw.line([p0, p1], fill=col, width=lw)
+        px_prev, py_prev = x_cur, y_cur
+
+    # 5. 顶部紧凑物理尺寸标尺条（纯 ASCII 避免缺少中文字体导致乱码）
+    _axis_codes = {
+        mt_job.RASTER_AXIS_X: "x",
+        mt_job.RASTER_AXIS_Y: "y",
+        mt_job.RASTER_AXIS_D45: "d45",
+        mt_job.RASTER_AXIS_D135: "d135",
+        mt_job.RASTER_AXIS_CROSS45: "cross45",
+    }
+    axis_id = mt_job.normalize_raster_scan_axis((raster_cfg or {}).get("scan_axis", mt_job.RASTER_AXIS_X))
+    axis_code = _axis_codes.get(axis_id, "x")
+    tag = f"SLICE BURN PREVIEW | {bw:.1f}x{bh:.1f}mm | RASTER:{len(raster_rows)} ({axis_code}) | VEC:{len(segments)}"
+    draw.rectangle([0, 0, w_px, 20], fill=(24, 28, 34))
+    draw.text((8, 5), tag[:96], fill=(240, 224, 190))
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def render_web_project_slice_preview(
+    project: dict[str, Any],
+    *,
+    name: str = "web_preview",
+    material: str = "3mm 椴木板",
+    thickness_mm: float = 3.0,
+    z_mode: str = "manual_thickness",
+    region_polygon: list[list[float]] | None = None,
+) -> dict[str, Any]:
+    """实时运行真实切片引擎并生成双视图切片预览图（雕刻烧灼放大图 + 全幅 280x180mm 刀路图）。"""
+    t0 = time.perf_counter()
+    raster_rows, raster_cfg, layers, max_z_step = _compile_web_project(project)
+    segments = build_segments_from_layers(layers)[0] if layers else []
+
+    val = mt_job.validate_job_content(
+        segments,
+        raster_rows=raster_rows if raster_rows else None,
+        region_polygon=region_polygon,
+        raster_cfg=raster_cfg if raster_rows else None,
+    )
+
+    seg_bounds, seg_est = mt_job.compute_segments_stats(segments) if segments else (None, 0.0)
+    ras_bounds, ras_est = (
+        mt_job.compute_raster_stats(raster_rows, raster_cfg) if raster_rows else (None, 0.0)
+    )
+
+    if seg_bounds and ras_bounds:
+        bounds = {
+            "min_x": round(min(seg_bounds["min_x"], ras_bounds["min_x"]), 2),
+            "max_x": round(max(seg_bounds["max_x"], ras_bounds["max_x"]), 2),
+            "min_y": round(min(seg_bounds["min_y"], ras_bounds["min_y"]), 2),
+            "max_y": round(max(seg_bounds["max_y"], ras_bounds["max_y"]), 2),
+        }
+    elif ras_bounds:
+        bounds = {k: round(float(v), 2) for k, v in ras_bounds.items()}
+    elif seg_bounds:
+        bounds = {k: round(float(v), 2) for k, v in seg_bounds.items()}
+    else:
+        bounds = {"min_x": 0.0, "max_x": 0.0, "min_y": 0.0, "max_y": 0.0}
+
+    bounds["width_mm"] = round(max(0.0, bounds["max_x"] - bounds["min_x"]), 2)
+    bounds["height_mm"] = round(max(0.0, bounds["max_y"] - bounds["min_y"]), 2)
+    est_seconds = round(max(1.0, float(seg_est) + float(ras_est)), 1)
+
+    burn_png = _render_burn_effect_png(
+        segments,
+        raster_rows,
+        raster_cfg if raster_rows else None,
+        bounds,
+        region_polygon=region_polygon,
+        max_side_px=920,
+    )
+    toolpath_png = mt_job.render_preview_png(
+        segments,
+        region_polygon=region_polygon,
+        width=960,
+        height=620,
+        raster_rows=raster_rows if raster_rows else None,
+        raster_cfg=raster_cfg if raster_rows else None,
+    )
+
+    scan_axis_id = mt_job.normalize_raster_scan_axis((raster_cfg or {}).get("scan_axis", mt_job.RASTER_AXIS_X))
+    _axis_code_map = {
+        mt_job.RASTER_AXIS_X: "x",
+        mt_job.RASTER_AXIS_Y: "y",
+        mt_job.RASTER_AXIS_D45: "d45",
+        mt_job.RASTER_AXIS_D135: "d135",
+        mt_job.RASTER_AXIS_CROSS45: "cross45",
+    }
+    scan_axis_code = _axis_code_map.get(scan_axis_id, "x")
+    scan_axis_label = mt_job.raster_axis_label(scan_axis_id)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    return {
+        "ok": True,
+        "burn_preview_data_url": "data:image/png;base64," + base64.b64encode(burn_png).decode("ascii"),
+        "toolpath_preview_data_url": "data:image/png;base64," + base64.b64encode(toolpath_png).decode("ascii"),
+        "meta": {
+            "name": str(name or "web_preview"),
+            "material": str(material or "3mm 椴木板"),
+            "thickness_mm": round(float(thickness_mm), 2),
+            "z_mode": str(z_mode or "manual_thickness"),
+            "max_z_step_mm": round(float(max_z_step), 2),
+            "total_raster_rows": len(raster_rows),
+            "total_segments": len(segments),
+            "scan_axis": scan_axis_code if raster_rows else "",
+            "scan_axis_label": scan_axis_label if raster_rows else "纯矢量路径",
+            "dither_mode": str((raster_cfg or {}).get("dither_mode", "")) if raster_rows else "",
+            "line_interval_mm": round(float((raster_cfg or {}).get("line_interval_mm", 0.0) or 0.0), 3) if raster_rows else 0.0,
+            "est_seconds": est_seconds,
+            "bounds": bounds,
+            "validation_ok": bool(val.ok),
+            "validation_summary": str(val.summary or ("安全围栏与物理行程校验通过" if val.ok else "存在越界轨迹")),
+            "elapsed_ms": elapsed_ms,
+        },
+    }
+
+
+def slice_web_project_to_mtjob(
+    project: dict[str, Any],
+    *,
+    name: str = "web_order",
+    material: str = "3mm 椴木板",
+    thickness_mm: float = 3.0,
+    z_mode: str = "manual_thickness",
+    region_polygon: list[list[float]] | None = None,
+    timelapse_enabled: bool = False,
+    timelapse_interval_s: int = 5,
+) -> tuple[bytes, dict[str, Any]]:
+    """使用 PC 同源切片引擎将网页端 2D 工程编译为完整 `.mtjob` 二进制与元数据。"""
+    raster_rows, raster_cfg, layers, max_z_step = _compile_web_project(project)
 
     clean_name = str(name or "web_order").strip()
     if clean_name.lower().endswith(".mtjob"):

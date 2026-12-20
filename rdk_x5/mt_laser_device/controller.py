@@ -287,6 +287,7 @@ class DeviceController:
             self._boot_home_marker_path is not None and self._boot_home_marker_path.exists()
         )
         self._boot_auto_home_due_at = None
+        self._job_session_active = False
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
                           z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=0,
@@ -451,6 +452,20 @@ class DeviceController:
                 and self.pending is None
                 and self.clock() - self.state["telemetry_at"] < self.TELEMETRY_LEASE)
 
+    def is_print_or_motion_active(self) -> bool:
+        """判断当前是否处于打印会话（含前置回零/调高/光栅/矢量/暂停/后置冷却）或轴运动中。"""
+        with self.lock:
+            if self._job_session_active:
+                return True
+            tel = self.state.get("telemetry") or {}
+            if tel.get("PR", "IDLE") in ("BUF", "RUN", "PAUSING", "PAUSED"):
+                return True
+            if tel.get("STATE", "IDLE") not in ("IDLE", ""):
+                return True
+            if tel.get("ZS", "IDLE") not in ("IDLE", ""):
+                return True
+            return False
+
     def enter_sleep(self, rgb_off=False):
         """Idle screen: keep the heartbeat and telemetry alive, lock motion.
 
@@ -462,22 +477,30 @@ class DeviceController:
         with self.lock:
             if self.state["sleeping"]:
                 return False
+            # 打印作业（含前置回零、暂停与冷却）或任意轴运动期间严禁进入休眠，防止置 inhibited=True/epoch+=1 导致停打
+            tel = self.state.get("telemetry") or {}
+            print_or_motion = (
+                self._job_session_active
+                or tel.get("PR", "IDLE") in ("BUF", "RUN", "PAUSING", "PAUSED")
+                or tel.get("STATE", "IDLE") not in ("IDLE", "")
+                or tel.get("ZS", "IDLE") not in ("IDLE", "")
+            )
+            if print_or_motion:
+                return False
             self.state["sleeping"] = True
             self.state["inhibited"] = True
             self.pending = self.hold = None
             self.epoch += 1
-            print_running = self.state["telemetry"].get("PR", "IDLE") in ("RUN", "PAUSING", "BUF")
             laser_active = (
                 self.state["connection"] == "ready"
                 and self.state["info"].get("LASER") == "1"
-                and self.state["telemetry"].get("LASER", "0") != "0"
-                and not print_running
+                and tel.get("LASER", "0") != "0"
             )
             want_rgb_off = (
                 bool(rgb_off)
                 and self.state["connection"] == "ready"
                 and self.state["info"].get("RGB") == "1"
-                and parse_rgb_telemetry(self.state["telemetry"].get("RGB", "")).get("mode") != "OFF"
+                and parse_rgb_telemetry(tel.get("RGB", "")).get("mode") != "OFF"
             )
             if laser_active and self.urgent not in ("ESTOP", "STOP", "HOLD=STOP", "Z_HOLD=STOP"):
                 self.urgent = "LASER=0"
@@ -598,25 +621,31 @@ class DeviceController:
         return self.execute_sync("HOME=XYZ")
 
     def job_session_start(self) -> dict:
-        """通知 STM32 开启整打印任务会话（响唯一 1 声开始音 + 灯光全程锁定作业态）。"""
+        """通知 STM32 开启整打印任务会话（响唯一 1 声开始音 + 灯光全程锁定作业态 + 禁止自动休眠）。"""
         with self.lock:
-            if self.state["info"].get("JOB") != "1":
-                return {}
+            self._job_session_active = True
             self._boot_auto_home_done = True
+            has_job = self.state["info"].get("JOB") == "1"
+        if not has_job:
+            return {}
         return self.execute_sync("JOB=START")
 
     def job_session_end(self) -> dict:
-        """通知 STM32 结束整打印任务会话（响唯一 1 声完成音 + 灯光退出作业态）。"""
+        """通知 STM32 结束整打印任务会话（响唯一 1 声完成音 + 灯光退出作业态 + 恢复空闲休眠）。"""
         with self.lock:
-            if self.state["info"].get("JOB") != "1":
-                return {}
+            self._job_session_active = False
+            has_job = self.state["info"].get("JOB") == "1"
+        if not has_job:
+            return {}
         return self.execute_sync("JOB=END", allow_inhibited=True)
 
     def job_session_abort(self) -> dict:
         """通知 STM32 异常中止整打印任务会话（静音并立即退出作业态灯光）。"""
         with self.lock:
-            if self.state["info"].get("JOB") != "1":
-                return {}
+            self._job_session_active = False
+            has_job = self.state["info"].get("JOB") == "1"
+        if not has_job:
+            return {}
         return self.execute_sync("JOB=ABORT", allow_inhibited=True)
 
     def home_z(self):
@@ -1092,6 +1121,7 @@ class DeviceController:
             if emergency:
                 self.state["inhibited"] = True
                 self._boot_auto_home_done = True
+                self._job_session_active = False
         self.wake_evt.set()
 
     def _ui_lease_limit(self):
@@ -1126,6 +1156,7 @@ class DeviceController:
                 done.set()
             self.pending = self.hold = self.urgent = None
             self.epoch += 1
+            self._job_session_active = False
             self.state.update(connection="disconnected", busy=False, inhibited=True,
                               telemetry_at=-math.inf)
         self.next_connect = self.clock() + 1

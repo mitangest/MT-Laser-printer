@@ -40,15 +40,16 @@ ANALYSIS_W = 80
 ANALYSIS_H = 45
 
 DEFAULT_VISION_CONFIG: dict[str, Any] = {
-    "enabled": True,
+    "enabled": False,                # 已关闭摄像头实时火灾/浓烟自动检测（避免光照与反光误报停机）
+    "drill_only_mode": True,         # 仅保留手动安全演练模式
     "fps": 2.5,
     "confirm_frames": 3,
     "fire_area_pct": 0.8,          # 明火暖色像素占比下限（%），0.8% ≈ 29 px @ 80x45
     "smoke_drop_ratio": 0.55,      # 清晰度相对基线跌落比例阈值
     "smoke_luma_rise": 16.0,       # 浓烟平均亮度抬升阈值
-    "auto_estop_on_fire": True,
-    "estop_only_when_active": True,  # 仅在激光加工/出光或刚停光 30s 风险窗口内执行自动急停，空闲态防误锁
-    "auto_fan_on_smoke": True,
+    "auto_estop_on_fire": False,   # 禁止实时视觉误判触发硬件急停
+    "estop_only_when_active": True,
+    "auto_fan_on_smoke": False,    # 禁止实时视觉误判自动开关风扇
     "cooldown_s": 15.0,
 }
 
@@ -58,11 +59,9 @@ def _clamp(v: float, lo: float, hi: float) -> float:
 
 
 def sanitize_vision_config(raw: dict[str, Any] | None, base: dict[str, Any] | None = None) -> dict[str, Any]:
-    """校验并钳位视觉安全哨兵配置参数。"""
+    """校验并钳位视觉演练配置参数（始终锁定仅演练模式，彻底关闭实时摄像头火灾误判）。"""
     cfg = dict(DEFAULT_VISION_CONFIG if base is None else base)
     if isinstance(raw, dict):
-        if "enabled" in raw:
-            cfg["enabled"] = bool(raw["enabled"])
         if "fps" in raw:
             try:
                 cfg["fps"] = round(_clamp(float(raw["fps"]), 0.5, 5.0), 2)
@@ -88,17 +87,16 @@ def sanitize_vision_config(raw: dict[str, Any] | None, base: dict[str, Any] | No
                 cfg["smoke_luma_rise"] = round(_clamp(float(raw["smoke_luma_rise"]), 5.0, 60.0), 1)
             except (TypeError, ValueError):
                 pass
-        if "auto_estop_on_fire" in raw:
-            cfg["auto_estop_on_fire"] = bool(raw["auto_estop_on_fire"])
-        if "estop_only_when_active" in raw:
-            cfg["estop_only_when_active"] = bool(raw["estop_only_when_active"])
-        if "auto_fan_on_smoke" in raw:
-            cfg["auto_fan_on_smoke"] = bool(raw["auto_fan_on_smoke"])
         if "cooldown_s" in raw:
             try:
                 cfg["cooldown_s"] = round(_clamp(float(raw["cooldown_s"]), 2.0, 120.0), 1)
             except (TypeError, ValueError):
                 pass
+    # 强制关闭实时摄像头自动监测与自动急停/风扇，仅保留手动安全演练，防止历史配置残留引发误报
+    cfg["enabled"] = False
+    cfg["drill_only_mode"] = True
+    cfg["auto_estop_on_fire"] = False
+    cfg["auto_fan_on_smoke"] = False
     return cfg
 
 
@@ -422,12 +420,9 @@ class EdgeVisionSentinel:
                 self._listeners.remove(cb)
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
+        """已关闭摄像头实时火灾轮询监测（仅保留演练），保持接口兼容不启动后台抓帧线程。"""
         self._stopping = False
         self._stop_ev.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="edge-vision")
-        self._thread.start()
 
     def stop(self) -> None:
         self._stopping = True
@@ -437,20 +432,8 @@ class EdgeVisionSentinel:
             self._thread = None
 
     def _loop(self) -> None:
-        while not self._stopping:
-            cfg = self.get_config()
-            interval = 1.0 / max(0.5, float(cfg.get("fps", 2.5)))
-            if cfg.get("enabled", True) and self.camera is not None:
-                try:
-                    frame = self.camera.latest_preview()
-                    if frame is not None:
-                        data, width, height, stamp = frame
-                        if stamp != self._last_cam_stamp and data and width > 0 and height > 0:
-                            self._last_cam_stamp = stamp
-                            self.analyze_rgb_frame(data, int(width), int(height))
-                except Exception:
-                    pass
-            self._stop_ev.wait(timeout=interval)
+        # 实时摄像头火灾监测已移除，避免误报停机；仅由 inject_demo_scenario 按需执行安全演练
+        return
 
     # ==================== 核心单帧视觉分析算法 ====================
 
@@ -703,7 +686,7 @@ class EdgeVisionSentinel:
         width: int,
         height: int,
         *,
-        drill_only: bool = False,
+        drill_only: bool = True,
         force_emit: bool = False,
         now_mono: float | None = None,
     ) -> dict[str, Any]:
@@ -955,7 +938,8 @@ class EdgeVisionSentinel:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "enabled": bool(self._config.get("enabled", True)),
+                "enabled": False,
+                "drill_only_mode": True,
                 "ai_backend": self._ai_backend,
                 "bpu_runtime_available": self._bpu_runtime_available,
                 "bpu_model_ready": self._bpu_model_ready,

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT Laser printer — 管理员全权控制与订单审核中心</title>
-  <link rel="stylesheet" href="css/style.css?v=20261219j" />
+  <link rel="stylesheet" href="css/style.css?v=20261220a" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -593,6 +593,7 @@
               </div>
               <div class="footer-btn-row">
                 <button class="btn-ghost-sm" id="btnExportProject" disabled>导出本地工程</button>
+                <button class="btn-secondary-sm" id="btnSlicePreview" disabled title="运行真实切片引擎预览雕刻烧灼效果与全幅刀路">预览切片图像</button>
                 <button class="btn-secondary" id="btnSendQueueOnly" disabled>仅加入队列</button>
                 <button class="btn-primary" id="btnSendAutoPrint" disabled>发送并自动打印</button>
               </div>
@@ -768,12 +769,12 @@
 
               <div class="group-card">
                 <div class="log-box-head">
-                  <span>端侧 AI 视觉安全哨兵（RDK X5 抗 450nm 蓝光误报明火/浓烟监测）</span>
-                  <span class="badge-xs ok" id="visionStateBadge">就绪</span>
+                  <span>端侧 AI 视觉安全演练（实时火灾检测已关闭 · 仅保留演练）</span>
+                  <span class="badge-xs ok" id="visionStateBadge">仅演练模式</span>
                 </div>
                 <div class="kv-grid-2">
-                  <div class="kv-cell"><span>推理后端与耗时</span><strong id="visionBackendVal">待同步…</strong></div>
-                  <div class="kv-cell"><span>累计分析与急停保护</span><strong id="visionStatsVal">0 帧 · 0 次保护</strong></div>
+                  <div class="kv-cell"><span>演练后端与耗时</span><strong id="visionBackendVal">待同步…</strong></div>
+                  <div class="kv-cell"><span>累计演练帧与记录</span><strong id="visionStatsVal">0 帧 · 仅演练不误停</strong></div>
                 </div>
                 <div class="row-flex" style="flex-wrap:wrap; gap:6px; margin-top:6px;">
                   <button class="btn-secondary-sm" id="btnVisionDemoFlame" title="向 RDK 注入 3 帧模拟明火测试（纯演练模式，不触发真机急停）">明火识别演练 (画框+告警)</button>
@@ -781,7 +782,7 @@
                   <button class="btn-ghost-sm" id="btnVisionDemoSmoke" title="注入浓烟雾化序列验证清晰度骤降预警">浓烟雾化预警演练</button>
                 </div>
                 <div class="hint-muted" id="visionDemoResult" style="margin-top:6px;">
-                  竞赛现场安全演练默认启用“演练模式（仅触发 AI 识别、红框存证抓拍与云端告警，不驱动硬件）”。
+                  已关闭摄像头实时火灾自动检测（杜绝光照/木板反光误报停机）；点击上方按钮可执行安全演练（红框存证抓拍与云端告警，不驱动硬件）。
                 </div>
               </div>
 
@@ -982,6 +983,7 @@
         <div class="info-grid" id="orderPreviewMeta"></div>
       </div>
       <div class="modal-footer">
+        <button class="btn-secondary" id="btnPreviewOrderSlice">查看真实切片图像</button>
         <button class="btn-secondary" id="btnPreviewLoadCanvas">载入到 2D 画布复查</button>
         <button class="btn-primary" data-close-modal="orderPreviewModal">关闭</button>
       </div>
@@ -1181,9 +1183,43 @@
     </div>
   </div>
 
+  <!-- ======================== 弹窗 8：切片后图像高清预览 ======================== -->
+  <div class="modal-backdrop hidden" id="slicePreviewModal" role="dialog" aria-modal="true" aria-labelledby="slicePreviewTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="slicePreviewTitle">切片后图像预览</h3>
+        <button class="modal-close" data-close-modal="slicePreviewModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="slice-preview-toolbar">
+          <div class="slice-preview-tabs">
+            <button type="button" class="filter-pill active" id="btnSliceTabBurn">雕刻烧灼效果（切片放大）</button>
+            <button type="button" class="filter-pill" id="btnSliceTabToolpath">全幅刀路与围栏（280×180mm）</button>
+          </div>
+          <div class="slice-preview-zoom">
+            <button type="button" class="filter-pill active" id="btnSliceZoomFit">适配</button>
+            <button type="button" class="filter-pill" id="btnSliceZoom100">100%</button>
+            <button type="button" class="filter-pill" id="btnSliceZoom150">150%</button>
+            <button type="button" class="filter-pill" id="btnSliceZoom200">200%</button>
+            <button type="button" class="btn-ghost-sm" id="btnSliceDownloadPng" disabled>保存 PNG</button>
+          </div>
+        </div>
+        <div class="slice-preview-banner hidden" id="slicePreviewBanner"></div>
+        <div class="slice-preview-stage" id="slicePreviewStage">
+          <div class="slice-preview-loading" id="slicePreviewLoading">正在生成切片预览…</div>
+          <img id="slicePreviewImg" class="slice-preview-img zoom-fit hidden" alt="切片后图像预览" />
+        </div>
+        <div class="info-grid" id="slicePreviewMeta"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-primary" data-close-modal="slicePreviewModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261219o"></script>
-  <script type="module" src="js/app.js?v=20261219o"></script>
+  <script src="js/config.js?v=20261220a"></script>
+  <script type="module" src="js/app.js?v=20261220a"></script>
 </body>
 </html>

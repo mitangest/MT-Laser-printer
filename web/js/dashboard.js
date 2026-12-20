@@ -490,10 +490,7 @@ function renderOverviewUI(ov) {
   const stBadge = $('kpiStateBadge');
   stBadge.textContent = stCode;
   stBadge.className = `badge-xs ${stCode === 'ESTOP' ? 'err' : (stCode === 'IDLE' ? 'ok' : 'warn')}`;
-  const vstate = st.vision_state || {};
   const warnParts = [];
-  if (vstate.fire_alert_active) warnParts.push('AI 明火告警');
-  else if (vstate.smoke_alert_active) warnParts.push('AI 浓烟预警');
   if (rstate.sensor_fault) warnParts.push('温湿度传感器故障');
   if (rstate.temp_estop_active) warnParts.push('严重过温');
   else if (rstate.temp_warn_active) warnParts.push('温度偏高');
@@ -504,8 +501,7 @@ function renderOverviewUI(ov) {
   } else if (motorAxes.length) {
     warnParts.push(`电机过载(${motorAxes.join(',')})`);
   }
-  const aiBrief = vstate.enabled ? ` · AI哨兵 ${Number(vstate.infer_ms || 0).toFixed(1)}ms` : '';
-  $('kpiHealthSub').textContent = warnParts.length ? `异常项：${warnParts.join(' · ')}` : `温湿度与闭环电机正常${aiBrief}`;
+  $('kpiHealthSub').textContent = warnParts.length ? `异常项：${warnParts.join(' · ')}` : '温湿度与闭环电机正常 · 视觉仅演练模式';
 
   // KPI 3: 激光工时与耗电
   const laserRaw = Number(tel.LASER ?? 0) || 0;

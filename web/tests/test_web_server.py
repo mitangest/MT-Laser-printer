@@ -250,8 +250,10 @@ class TestWebFrontendIntegrity(unittest.TestCase):
             ("index.html", "js/login.js"),
             ("user.html", "js/user_app.js"),
             ("user.html", "js/image_convert.js"),
+            ("user.html", "js/slice_preview.js"),
             ("admin.html", "js/app.js"),
             ("admin.html", "js/image_convert.js"),
+            ("admin.html", "js/slice_preview.js"),
             ("dashboard.html", "js/dashboard.js"),
         ]
         for html_rel, js_rel in pairs:

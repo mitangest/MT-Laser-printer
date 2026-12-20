@@ -535,9 +535,25 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(self.controller.enter_sleep())
         self.controller._cycle()
         self.assertEqual(p.decode_text(self.port.writes[-1])[2], "LASER=0")
-        # 旧固件未声明能力时明确拒绝
         self.controller.wake()
         self.controller.unlock_controls()
+        # 回归测试：打印运行中 / 打印会话期间严禁触发休眠（不置 inhibited、不递增 epoch、不关光）
+        epoch_before = self.controller.epoch
+        self.controller.state["telemetry"]["PR"] = "RUN"
+        self.controller.state["telemetry"]["LASER"] = "500"
+        self.assertFalse(self.controller.enter_sleep(rgb_off=True))
+        self.assertFalse(self.controller.snapshot()["sleeping"])
+        self.assertFalse(self.controller.snapshot()["inhibited"])
+        self.assertEqual(self.controller.epoch, epoch_before)
+        # 跨阶段 job_session 期间即使 PR 暂时为 IDLE（如前置回零/冷却）同样拦截休眠
+        self.controller.state["telemetry"]["PR"] = "IDLE"
+        self.controller._job_session_active = True
+        self.assertFalse(self.controller.enter_sleep(rgb_off=True))
+        self.assertFalse(self.controller.snapshot()["sleeping"])
+        self.assertFalse(self.controller.snapshot()["inhibited"])
+        self.controller._job_session_active = False
+        self.controller.state["telemetry"]["LASER"] = "0"
+        # 旧固件未声明能力时明确拒绝
         self.controller._update(info={"HW": "STM32F407VE", "USB": "1"})
         self.assertFalse(self.controller.set_fan(True))
         self.assertFalse(self.controller.set_laser(100))

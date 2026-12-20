@@ -1,11 +1,12 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261219o';
-import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261219o';
-import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261219o';
-import { bindImageConvertModal } from './image_convert.js?v=20261219o';
-import { renderQrSvg } from './qr_svg.js?v=20261219o';
+import { DeviceAPI } from './api.js?v=20261220a';
+import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220a';
+import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220a';
+import { bindImageConvertModal } from './image_convert.js?v=20261220a';
+import { renderQrSvg } from './qr_svg.js?v=20261220a';
+import { bindSlicePreviewModal } from './slice_preview.js?v=20261220a';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -749,26 +750,20 @@ function renderStatus(st) {
   if (m.rawFrame) $('rawTelemetryLine').textContent = m.rawFrame;
   renderMotorsLive(m, st.rulesState?.motors || {});
 
-  // 端侧 AI 视觉安全哨兵实时状态刷新 (M5)
+  // 端侧 AI 视觉安全演练状态刷新（实时火灾检测已关闭，仅保留演练）
   const vs = st.raw?.vision_state || {};
   const vBadge = $('visionStateBadge');
   if (vBadge) {
-    if (vs.fire_alert_active) {
-      vBadge.textContent = '明火告警!';
-      vBadge.className = 'badge-xs err';
-    } else if (vs.smoke_alert_active) {
-      vBadge.textContent = '浓烟预警';
-      vBadge.className = 'badge-xs warn';
-    } else if (vs.enabled) {
-      vBadge.textContent = vs.bpu_model_ready ? 'BPU 哨兵运行' : '端侧哨兵运行';
-      vBadge.className = 'badge-xs ok';
-    } else {
-      vBadge.textContent = '未启用/离线';
+    if (st.connection === 'offline' || st.source === 'rdk_offline') {
+      vBadge.textContent = '设备离线';
       vBadge.className = 'badge-xs';
+    } else {
+      vBadge.textContent = vs.bpu_model_ready ? '仅演练 (BPU)' : '仅演练模式';
+      vBadge.className = 'badge-xs ok';
     }
     const bpuTag = vs.bpu_runtime_available ? ' (BPU 运行时就绪)' : '';
     $('visionBackendVal').textContent = `${vs.ai_backend || 'multi_feature_cv'} · ${Number(vs.infer_ms || 0).toFixed(1)} ms${bpuTag}`;
-    $('visionStatsVal').textContent = `${vs.frames_processed || 0} 帧 · 明火 ${vs.fire_trigger_count || 0} / 浓烟 ${vs.smoke_trigger_count || 0} / 自治急停 ${vs.auto_estop_count || 0}`;
+    $('visionStatsVal').textContent = `演练 ${vs.frames_processed || 0} 帧 · 明火演练 ${vs.fire_trigger_count || 0} / 浓烟演练 ${vs.smoke_trigger_count || 0}（实时检测已关闭）`;
   }
 
   if (typeof st.unackedEvents === 'number') {
@@ -1830,6 +1825,39 @@ function bindEvents() {
     }
   });
 
+  const slicePreviewCtrl = bindSlicePreviewModal({
+    api,
+    openModal,
+    showToast,
+    setStatusMsg,
+  });
+
+  $('btnPreviewOrderSlice')?.addEventListener('click', async () => {
+    if (!appState.previewOrderId) return;
+    try {
+      const res = await api.getOrder(appState.previewOrderId);
+      if (!res?.ok || !res.order?.project) {
+        showToast('未找到订单工程数据，无法切片预览', 'warn');
+        return;
+      }
+      const o = res.order;
+      closeModal('orderPreviewModal');
+      await slicePreviewCtrl.openForProject(
+        {
+          name: o.title || o.order_id,
+          material: o.material,
+          thickness_mm: o.thickness_mm,
+          z_mode: o.z_mode,
+          region_polygon: canvas.regionPolygon,
+          project: o.project,
+        },
+        `订单切片预览 — ${o.title}（${o.username}）`
+      );
+    } catch (err) {
+      showToast(`读取订单工程失败：${err.serverMessage || err.message}`, 'error');
+    }
+  });
+
   $('btnPreviewLoadCanvas')?.addEventListener('click', async () => {
     if (!appState.previewOrderId) return;
     closeModal('orderPreviewModal');
@@ -2150,9 +2178,13 @@ function bindEvents() {
     });
   });
 
-  // 底部常驻导出与下发
+  // 底部常驻导出、切片预览与下发
   $('chkTimelapse').addEventListener('change', (ev) => { $('selTimelapseInterval').disabled = !ev.target.checked; });
   $('btnExportProject').addEventListener('click', exportProjectJson);
+  $('btnSlicePreview').addEventListener('click', () => {
+    const payload = buildProjectPayload();
+    slicePreviewCtrl.openForProject(payload, `切片后图像预览 — ${payload.name.replace(/\.mtjob$/i, '')}`);
+  });
   $('btnSendQueueOnly').addEventListener('click', () => sendWorkspaceToRdk(false));
   $('btnSendAutoPrint').addEventListener('click', () => sendWorkspaceToRdk(true));
 
@@ -2453,6 +2485,7 @@ async function bootstrap() {
       banner.textContent = ok ? `√ ${res.summary}` : (n ? `× ${res.summary}（越界路径已加粗标红，下发按钮已锁定）` : res.summary);
       banner.className = `oob-banner ${ok ? 'ok' : (n ? 'err' : '')}`;
       $('btnExportProject').disabled = !ok;
+      $('btnSlicePreview').disabled = n === 0;
       $('btnSendQueueOnly').disabled = !ok;
       $('btnSendAutoPrint').disabled = !ok;
       $('valCardSlice').textContent = n ? `${n} 对象 · ${ok ? '校验通过' : '越界拦截'}` : '0 对象 · 空台面';

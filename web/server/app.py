@@ -211,6 +211,7 @@ class CloudVirtualDevice:
             },
             "vision_state": {
                 "enabled": False,
+                "drill_only_mode": True,
                 "ai_backend": "multi_feature_cv",
                 "bpu_runtime_available": False,
                 "frames_processed": 0,
@@ -610,6 +611,7 @@ class CloudWebServer:
             },
             "vision_state": {
                 "enabled": False,
+                "drill_only_mode": True,
                 "fire_alert_active": False,
                 "smoke_alert_active": False,
             },
@@ -2215,8 +2217,8 @@ class CloudWebServer:
             body = {}
         did = self._resolve_device_id(request, explicit=str(body.get("device_id") or ""))
         scenario = str(body.get("scenario") or "flame_drill").strip().lower()
-        # 默认严格演练模式（drill_only=True，不触发物理急停）
-        drill_only = bool(body.get("drill_only", True))
+        # 实时火灾检测已停用，仅保留零风险演练模式（强制 drill_only=True，绝不触发真机物理急停）
+        drill_only = True
         image_b64 = body.get("image_b64")
         if not did or not self._bridge_is_online(did):
             return web.json_response({"ok": False, "error": "目标 RDK 设备未在线，无法执行端侧视觉演练"}, status=503)
@@ -3140,6 +3142,54 @@ class CloudWebServer:
         except Exception as exc:
             return web.json_response({"ok": False, "error": f"先勾后涂转换失败：{exc}"}, status=400)
 
+    async def handle_slice_preview(self, request: web.Request) -> web.Response:
+        """网页端实时切片预览接口（管理员与普通用户共用，纯计算零硬件控制）。"""
+        self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "无效的 JSON 请求"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须为 JSON 对象"}, status=400)
+
+        project = body.get("project") if isinstance(body.get("project"), dict) else body
+        if not isinstance(project, dict) or not project.get("objects"):
+            return web.json_response({"ok": False, "error": "当前画布为空，无可切片预览对象"}, status=400)
+
+        region_poly = body.get("region_polygon") or project.get("region_polygon")
+        if not region_poly:
+            try:
+                did = self._resolve_device_id(request, explicit=str(body.get("device_id") or ""))
+                st = await self._fetch_live_status(did or None)
+                reg = (st.get("calibration") or {}).get("region") or {}
+                if reg.get("enabled") and isinstance(reg.get("polygon"), list) and len(reg["polygon"]) >= 3:
+                    region_poly = reg["polygon"]
+            except Exception:
+                region_poly = None
+
+        z_pol = project.get("z_policy") if isinstance(project.get("z_policy"), dict) else {}
+        material = str(body.get("material") or project.get("material") or "3mm 椴木板")
+        thickness_mm = float(body.get("thickness_mm", z_pol.get("thickness_mm", 3.0)) or 3.0)
+        z_mode = str(body.get("z_mode") or z_pol.get("mode") or "manual_thickness")
+        name = str(body.get("name") or project.get("name") or "slice_preview")
+
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(
+                None,
+                lambda: web_slicer.render_web_project_slice_preview(
+                    project,
+                    name=name,
+                    material=material,
+                    thickness_mm=thickness_mm,
+                    z_mode=z_mode,
+                    region_polygon=region_poly,
+                ),
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"切片预览生成失败：{exc}"}, status=400)
+
     async def handle_admin_bridge_get(self, request: web.Request) -> web.Response:
         self._require_admin(request)
         info = self._bridge_summary()
@@ -3275,6 +3325,7 @@ class CloudWebServer:
         app.router.add_post("/api/v1/image/vectorize", self.handle_image_vectorize)
         app.router.add_post("/api/v1/image/cross_hatch", self.handle_image_cross_hatch)
         app.router.add_post("/api/v1/image/hybrid_comic", self.handle_image_hybrid_comic)
+        app.router.add_post("/api/v1/slice/preview", self.handle_slice_preview)
 
         # 多设备集群与设备影子（M1）
         app.router.add_get("/api/v1/devices", self.handle_devices_list)

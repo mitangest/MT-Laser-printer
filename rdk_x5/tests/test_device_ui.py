@@ -401,6 +401,34 @@ class UiTests(unittest.TestCase):
         # Motion stays locked until the operator confirms.
         self.assertTrue(self.controller.snapshot()["inhibited"])
 
+    def test_sleep_is_blocked_while_printing_or_job_session_active(self):
+        self.controller.unlock_controls()
+        self.window.set_camera_tier("T1", persist=False)
+        # 模拟打印运行态：触发休眠定时必须被拦截，不显示遮罩、不锁操作锁、不关摄像头
+        self.controller.state["telemetry"]["PR"] = "RUN"
+        self.window.enter_sleep()
+        self.app.processEvents()
+        self.assertFalse(self.window.overlay.isVisible())
+        self.assertFalse(self.controller.snapshot()["sleeping"])
+        self.assertFalse(self.controller.snapshot()["inhibited"])
+        self.assertEqual(self.camera.snapshot()["tier"], "T1")
+        # 模拟作业跨阶段（PR=IDLE 但 job_session_start 已激活）同样禁止休眠
+        self.controller.state["telemetry"]["PR"] = "IDLE"
+        self.controller.job_session_start()
+        self.window.enter_sleep()
+        self.app.processEvents()
+        self.assertFalse(self.window.overlay.isVisible())
+        self.assertFalse(self.controller.snapshot()["sleeping"])
+        self.assertFalse(self.controller.snapshot()["inhibited"])
+        # 作业结束后空闲态可正常进入休眠
+        self.controller.job_session_end()
+        self.window.enter_sleep()
+        self.app.processEvents()
+        self.assertTrue(self.window.overlay.isVisible())
+        self.assertTrue(self.controller.snapshot()["sleeping"])
+        self.window.note_activity()
+        self.app.processEvents()
+
     def test_sleep_minutes_are_applied_and_persisted(self):
         self.window.set_sleep_minutes(10)
         self.assertEqual(self.window.sleep_minutes, 10)
