@@ -398,8 +398,10 @@ def _compile_web_project(project: dict[str, Any]) -> tuple[list, dict[str, Any],
                 continue
             world_pts: list[tuple[float, float]] = []
             for pt in pts_raw:
-                wx = ox + float(pt[0])
-                wy = oy + float(pt[1])
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    continue
+                wx = ox + _safe_float(pt[0], 0.0)
+                wy = oy + _safe_float(pt[1], 0.0)
                 if abs(rot_deg) > 1e-4:
                     dx, dy = wx - cx, wy - cy
                     wx = cx + dx * cos_r - dy * sin_r
@@ -644,7 +646,7 @@ def render_web_project_slice_preview(
 
     val = mt_job.validate_job_content(
         segments,
-        raster_rows=raster_rows if raster_rows else None,
+        raster_rows=raster_rows,
         region_polygon=region_polygon,
         raster_cfg=raster_cfg if raster_rows else None,
     )

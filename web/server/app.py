@@ -23,6 +23,7 @@ import secrets
 import struct
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -3182,7 +3183,13 @@ class CloudWebServer:
 
         z_pol = project.get("z_policy") if isinstance(project.get("z_policy"), dict) else {}
         material = str(body.get("material") or project.get("material") or "3mm 椴木板")
-        thickness_mm = float(body.get("thickness_mm", z_pol.get("thickness_mm", 3.0)) or 3.0)
+        raw_thick = body.get("thickness_mm", z_pol.get("thickness_mm", 3.0))
+        try:
+            thickness_mm = float(raw_thick) if raw_thick not in (None, "") else 3.0
+            if not math.isfinite(thickness_mm):
+                thickness_mm = 3.0
+        except (TypeError, ValueError):
+            thickness_mm = 3.0
         z_mode = str(body.get("z_mode") or z_pol.get("mode") or "manual_thickness")
         name = str(body.get("name") or project.get("name") or "slice_preview")
 
@@ -3201,6 +3208,7 @@ class CloudWebServer:
             )
             return web.json_response(res)
         except Exception as exc:
+            traceback.print_exc()
             return web.json_response({"ok": False, "error": f"切片预览生成失败：{exc}"}, status=400)
 
     async def handle_admin_bridge_get(self, request: web.Request) -> web.Response:

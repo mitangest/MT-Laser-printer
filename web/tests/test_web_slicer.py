@@ -349,6 +349,61 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data["ok"])
         self.assertTrue(data["burn_preview_data_url"].startswith("data:image/jpeg;base64,"))
 
+    async def test_slice_preview_pure_vector_and_pure_raster_objects(self) -> None:
+        """回归验证：纯矢量画布（无位图对象）与纯位图画布（无矢量对象）切片预览均不触发 NoneType len() 异常。"""
+        pure_vec = {
+            "name": "纯矢量矩形切割",
+            "material": "3mm 椴木板",
+            "objects": [
+                {
+                    "id": "v_only",
+                    "kind": "vector",
+                    "name": "外框",
+                    "x": 40.0,
+                    "y": 40.0,
+                    "w": 50.0,
+                    "h": 35.0,
+                    "processType": "through_cut",
+                    "power": 900,
+                    "speed": 10.0,
+                    "passes": 1,
+                    "paths": [{"closed": True, "points": [[0, 0], [50, 0], [50, 35], [0, 35], [0, 0]]}],
+                }
+            ],
+        }
+        r_vec = await self.client.post("/api/v1/slice/preview", json={"project": pure_vec})
+        self.assertEqual(r_vec.status, 200)
+        d_vec = await r_vec.json()
+        self.assertTrue(d_vec["ok"])
+        self.assertEqual(d_vec["meta"]["total_raster_rows"], 0)
+        self.assertGreaterEqual(d_vec["meta"]["total_segments"], 4)
+        self.assertTrue(d_vec["burn_preview_data_url"].startswith("data:image/jpeg;base64,"))
+        self.assertTrue(d_vec["toolpath_preview_data_url"].startswith("data:image/png;base64,"))
+
+        pure_ras = {
+            "name": "纯位图雕刻",
+            "material": "3mm 椴木板",
+            "objects": [
+                {
+                    "id": "r_only",
+                    "kind": "raster",
+                    "name": "位图",
+                    "x": 40.0,
+                    "y": 40.0,
+                    "w": 30.0,
+                    "h": 30.0,
+                    "rasterDataUrl": self.img_url,
+                    "rasterParams": {"mode": "grayscale_256", "scanAxis": "d45", "lineInterval": 0.25, "power": 400, "speed": 40.0},
+                }
+            ],
+        }
+        r_ras = await self.client.post("/api/v1/slice/preview", json={"project": pure_ras})
+        self.assertEqual(r_ras.status, 200)
+        d_ras = await r_ras.json()
+        self.assertTrue(d_ras["ok"])
+        self.assertGreater(d_ras["meta"]["total_raster_rows"], 10)
+        self.assertEqual(d_ras["meta"]["total_segments"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

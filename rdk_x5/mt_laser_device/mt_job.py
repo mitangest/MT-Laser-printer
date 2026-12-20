@@ -1050,13 +1050,15 @@ def validate_raster_rows_against_region(
 
 
 def validate_job_content(
-    segments: Sequence[JobSegment],
-    raster_rows: Sequence[RasterRow] = (),
+    segments: Sequence[JobSegment] | None,
+    raster_rows: Sequence[RasterRow] | None = (),
     region_polygon: Sequence[Sequence[float]] | None = None,
     start_pos_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
     raster_cfg: dict | None = None,
 ) -> ValidationResult:
     """联合校验纯矢量、纯光栅或光栅+矢量混合任务的物理行程与多边形围栏。"""
+    segments = segments or ()
+    raster_rows = raster_rows or ()
     if not segments and not raster_rows:
         return ValidationResult(
             ok=False,
@@ -1181,7 +1183,7 @@ def render_preview_png(
 
     # 轨迹线（抽稀超大光栅避免慢速渲染，但完整覆盖外形）
     px_prev, py_prev = 0.0, 0.0
-    for seg in segments:
+    for seg in (segments or ()):
         x_cur, y_cur = seg.x_mm, seg.y_mm
         if abs(x_cur - px_prev) > 1e-4 or abs(y_cur - py_prev) > 1e-4:
             p0 = to_px(px_prev, py_prev)
@@ -1206,8 +1208,9 @@ def render_preview_png(
     return buf.getvalue()
 
 
-def compute_segments_stats(segments: Sequence[JobSegment]) -> tuple[dict, float]:
+def compute_segments_stats(segments: Sequence[JobSegment] | None) -> tuple[dict, float]:
     """计算轨迹加工包围盒与预估耗时（秒）。"""
+    segments = segments or ()
     min_x, max_x = math.inf, -math.inf
     min_y, max_y = math.inf, -math.inf
     any_laser = False
