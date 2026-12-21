@@ -260,6 +260,112 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(str(ev.get("title", "")).startswith("[补传]"))
         self.assertAlmostEqual(float(ev["ts"]), t_hist_1, delta=0.5)
 
+    async def test_one_click_fault_drill_inject_pdm_aps_and_instant_recovery(self) -> None:
+        """验证工业故障一键演练台：RBAC 403、4 类预设秒级联动 PdM/APS/告警、以及一键秒级归绿恢复。"""
+        did = "mt-laser-lab-01"
+
+        # 1. 普通用户调用演练接口必须被后端 RBAC 严格拦截返回 403
+        r_forbid_get = await self.user.get("/api/v1/iot/fault_drill")
+        self.assertEqual(r_forbid_get.status, 403)
+        r_forbid_post = await self.user.post("/api/v1/iot/fault_drill", json={"device_id": did, "fault_type": "xy_motor_mismatch"})
+        self.assertEqual(r_forbid_post.status, 403)
+
+        # 2. 管理员查询演练预设应包含全部 4 种工业无损故障模板
+        r_cfg = await self.admin.get("/api/v1/iot/fault_drill")
+        self.assertEqual(r_cfg.status, 200)
+        cfg_data = await r_cfg.json()
+        preset_types = {p["fault_type"] for p in cfg_data["presets"]}
+        self.assertEqual(preset_types, {"xy_motor_mismatch", "sht4x_disconnect", "cavity_overtemp", "edge_link_drop"})
+
+        # 3. 一键触发 CoreXY 双轴相电流失配 -> PdM 秒出 WO-PDM-XY，APS 自动避开 lab-01 改派 lab-02，手动下单到 lab-01 被 409 拦截
+        r_xy = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": did, "fault_type": "xy_motor_mismatch"})
+        self.assertEqual(r_xy.status, 200)
+        xy_res = await r_xy.json()
+        self.assertEqual(xy_res["action"], "injected")
+        self.assertIn(did, xy_res["active_drills"])
+
+        ov_xy = await (await self.admin.get(f"/api/v1/iot/overview?device_id={did}")).json()
+        self.assertEqual(ov_xy["pdm"]["overall_level"], "maintenance_required")
+        wo_codes = [w["code"] for w in ov_xy["pdm"]["work_orders"]]
+        self.assertIn("WO-PDM-XY", wo_codes)
+        self.assertIn(did, ov_xy["active_fault_drills"])
+
+        rec_xy = await (await self.admin.get("/api/v1/iiot/dispatch/recommend?prefer_real=1")).json()
+        self.assertTrue(rec_xy["ok"])
+        self.assertEqual(rec_xy["recommended_device_id"], "mt-laser-lab-02")
+        lab1_cand = next(c for c in rec_xy["candidates"] if c["device_id"] == did)
+        self.assertFalse(lab1_cand["eligible"])
+
+        r_block_ord = await self.user.post(
+            "/api/v1/orders",
+            json={
+                "title": "隔离测试单",
+                "device_id": did,
+                "dispatch_mode": "manual",
+                "object_count": 1,
+                "project": {"objects": [{"id": "v1", "kind": "vector", "x": 20, "y": 20, "w": 30, "h": 20}]},
+            },
+        )
+        self.assertEqual(r_block_ord.status, 409)
+
+        # 4. 依次切换触发 SHT4x 断线 / 腔体过温急停 / 边缘网关失联 LWT
+        for ftype, expect_level, expect_wo in (
+            ("sht4x_disconnect", "maintenance_required", "WO-PDM-ENV"),
+            ("cavity_overtemp", "maintenance_required", "WO-PDM-ENV"),
+            ("edge_link_drop", "offline", "WO-NET-OFFLINE"),
+        ):
+            r_inj = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": did, "fault_type": ftype})
+            self.assertEqual(r_inj.status, 200)
+            ov = await (await self.admin.get(f"/api/v1/iot/overview?device_id={did}")).json()
+            self.assertEqual(ov["pdm"]["overall_level"], expect_level, ftype)
+            self.assertIn(expect_wo, [w["code"] for w in ov["pdm"]["work_orders"]], ftype)
+            if ftype == "cavity_overtemp":
+                self.assertEqual(ov["status"]["device"]["telemetry"]["STATE"], "ESTOP")
+                self.assertEqual(ov["status"]["device"]["telemetry"]["FAN"], "1")
+            if ftype == "edge_link_drop":
+                r_jog = await self.admin.post("/api/v1/control/jog", json={"device_id": did, "action": "stop"})
+                self.assertEqual(r_jog.status, 503)
+
+        # 5. 一键清除恢复正常 -> PdM 必须 1 秒内彻底归绿 healthy，且演练告警自动归档不拖累健康分
+        r_clr = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": did, "fault_type": "clear"})
+        self.assertEqual(r_clr.status, 200)
+        clr_res = await r_clr.json()
+        self.assertEqual(clr_res["action"], "cleared")
+        self.assertEqual(clr_res["active_drills"], {})
+
+        ov_ok = await (await self.admin.get(f"/api/v1/iot/overview?device_id={did}")).json()
+        self.assertEqual(ov_ok["pdm"]["overall_level"], "healthy")
+        self.assertEqual(ov_ok["active_fault_drills"], {})
+        rec_ok = await (await self.admin.get("/api/v1/iiot/dispatch/recommend?prefer_real=1")).json()
+        lab1_after = next(c for c in rec_ok["candidates"] if c["device_id"] == did)
+        self.assertTrue(lab1_after["eligible"])
+
+        # 6. 验证对真实注册设备注入后清除时，演练异常采样不污染恢复后的 PdM 诊断
+        real_did = "mt-laser-real-drill"
+        self.srv.db.upsert_device(real_did, name="实机演练工位", online=True)
+        self.srv._bridge_sessions[real_did] = {
+            "device_id": real_did,
+            "ws": type("_W", (), {"closed": False})(),
+            "last_seen": time.monotonic(),
+            "meta": {"lan_ip": "10.42.0.101"},
+            "status": {
+                "device": {"connection": "ready", "telemetry": {"TEMP": "25.0", "RH": "48.0", "M1C": "140", "M2C": "142", "ZC": "65", "LASER": "0", "FAN": "0", "STATE": "IDLE"}},
+                "rules_state": {"health_score": 100},
+                "health_score": 100,
+            },
+        }
+        r_r1 = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": real_did, "fault_type": "xy_motor_mismatch"})
+        self.assertEqual(r_r1.status, 200)
+        ov_r1 = await (await self.admin.get(f"/api/v1/iot/overview?device_id={real_did}")).json()
+        self.assertEqual(ov_r1["pdm"]["overall_level"], "maintenance_required")
+        self.assertIn("WO-PDM-XY", [w["code"] for w in ov_r1["pdm"]["work_orders"]])
+
+        r_r2 = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": real_did, "fault_type": "clear"})
+        self.assertEqual(r_r2.status, 200)
+        ov_r2 = await (await self.admin.get(f"/api/v1/iot/overview?device_id={real_did}")).json()
+        self.assertEqual(ov_r2["pdm"]["overall_level"], "healthy")
+        self.assertGreaterEqual(ov_r2["pdm"]["overall_score"], 95)
+
 
 if __name__ == "__main__":
     unittest.main()

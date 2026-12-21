@@ -841,6 +841,18 @@ export class DeviceAPI {
     return this.request('GET', `${base}?limit=${encodeURIComponent(limit)}`);
   }
 
+  getFaultDrills() {
+    return this.request('GET', '/api/v1/iot/fault_drill');
+  }
+
+  triggerFaultDrill({ deviceId = '', faultType = 'clear', ttlS = 600 } = {}) {
+    return this.request('POST', '/api/v1/iot/fault_drill', {
+      device_id: deviceId || this.selectedDeviceId || '',
+      fault_type: faultType,
+      ttl_s: ttlS,
+    });
+  }
+
   /* ==================== 云端固件仓库与远程 FOTA (M4) ==================== */
 
   listFirmwareReleases() {

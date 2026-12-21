@@ -1,8 +1,9 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261220e';
+import { DeviceAPI } from './api.js?v=20261221a';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
+import { bindFaultDrillModal } from './fault_drill.js?v=20261221a';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
 import { bindNameplateModal } from './nameplate.js?v=20261220e';
@@ -54,6 +55,7 @@ const appState = {
 };
 
 let canvas = null;
+let faultDrillCtrl = null;
 
 /* ==================== 工具函数 ==================== */
 
@@ -553,6 +555,7 @@ async function refreshDevices() {
         demoBtn.classList.toggle('demo-on', appState.demoFleetEnabled);
       }
       renderDeviceSelector(appState.devices, res.default_device_id || '');
+      faultDrillCtrl?.syncActiveDrills(res.active_fault_drills || {});
     }
   } catch {}
 }
@@ -1906,6 +1909,16 @@ function bindEvents() {
     onInsertMeta: (meta) => {
       setStatusMsg(`已插入工业追溯铭牌 ${meta.product_handle}（批次 ${meta.batch_no}）`);
     },
+  });
+
+  faultDrillCtrl = bindFaultDrillModal({
+    api,
+    getDevices: () => appState.devices || [],
+    getCurrentDeviceId: () => api.selectedDeviceId || appState.status?.deviceId || '',
+    onChanged: async () => {
+      await Promise.all([refreshDevices(), refreshStatusOnce(true), refreshIotEvents(), refreshServerLogs()]);
+    },
+    showToast,
   });
 
   $('btnPreviewOrderSlice')?.addEventListener('click', async () => {

@@ -317,10 +317,12 @@ class TestWebFrontendIntegrity(unittest.TestCase):
             ("user.html", "js/slice_preview.js"),
             ("user.html", "js/nameplate.js"),
             ("admin.html", "js/app.js"),
+            ("admin.html", "js/fault_drill.js"),
             ("admin.html", "js/image_convert.js"),
             ("admin.html", "js/slice_preview.js"),
             ("admin.html", "js/nameplate.js"),
             ("dashboard.html", "js/dashboard.js"),
+            ("dashboard.html", "js/fault_drill.js"),
             ("passport.html", "js/passport.js"),
         ]
         for html_rel, js_rel in pairs:
@@ -348,6 +350,8 @@ class TestWebFrontendIntegrity(unittest.TestCase):
             "btnSendRawCmd",
             "btnSaveRegion",
             "btnClearRegion",
+            "btnFaultDrill",
+            "faultDrillModal",
         }
         leaked = sorted(user_ids & forbidden_ids)
         self.assertEqual(leaked, [], f"普通用户页 user.html 不得包含硬件操控控件: {leaked}")

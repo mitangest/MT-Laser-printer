@@ -44,6 +44,75 @@ STM32_APP_BASE = 0x08010000
 STM32_APP_MIN_BYTES = 512
 STM32_APP_MAX_BYTES = 448 * 1024  # 458752 B，与 STM32 双区 Bootloader 分区及 protocol.py 对齐
 
+# 工业故障一键演练台预设（硬件零损伤，仅在云端/本地平台数字孪生层注入并全链路联动 SCADA/PdM/APS/审计日志）
+FAULT_DRILL_DEFAULT_TTL_S = 600.0
+FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
+    "xy_motor_mismatch": {
+        "fault_type": "xy_motor_mismatch",
+        "title": "CoreXY 双轴相电流失配（M1 过载抖动）",
+        "short_label": "XY 电流失配",
+        "badge": "机电 / 闭环",
+        "severity": "critical",
+        "event_type": "motor_overload",
+        "pdm_code": "WO-PDM-XY",
+        "health_score": 38,
+        "fault_summary": "[故障演练] CoreXY M1 相电流过载/双轴失配（752 vs 194 mA）",
+        "detail": (
+            "演练注入：M1 相电流突升至 ~754 mA，与 M2 (~192 mA) 差值超 550 mA，"
+            "模拟同步带张力不均或 Emm42 位置环 PID 失配；系统联动 PdM 自动签发 WO-PDM-XY 维保工单并触发 APS 避障。"
+        ),
+        "playbook_hint": "现象：M1 曲线飙红破 650 mA 线 → 排查：核对 M1/M2 PID（18000/10/18000）与同步带张力 → 恢复：确认归绿。",
+    },
+    "sht4x_disconnect": {
+        "fault_type": "sht4x_disconnect",
+        "title": "SHT4x 温湿度传感断线（I2C 无应答）",
+        "short_label": "SHT4x 断线",
+        "badge": "感知 / 总线",
+        "severity": "critical",
+        "event_type": "sensor_fault",
+        "pdm_code": "WO-PDM-ENV",
+        "health_score": 46,
+        "fault_summary": "[故障演练] SHT4x 温湿度传感断线（I2C 读数 NA）",
+        "detail": (
+            "演练注入：PB8/PB9 I2C 总线 SHT4x 探头通信超时（TEMP/RH=NA），"
+            "平台立即将工位标为异常待维修、锁止派单并自动签发 WO-PDM-ENV 传感排查工单。"
+        ),
+        "playbook_hint": "现象：温湿度变为 NA / 传感告警 → 排查：检查 PB8/PB9 I2C 上拉与探头接插件 → 恢复：确认读数回归。",
+    },
+    "cavity_overtemp": {
+        "fault_type": "cavity_overtemp",
+        "title": "腔体严重过温 58.6°C（排烟 + 急停联锁）",
+        "short_label": "腔体过温急停",
+        "badge": "热安全 / 联锁",
+        "severity": "critical",
+        "event_type": "over_temp_estop",
+        "pdm_code": "WO-PDM-ENV",
+        "health_score": 28,
+        "fault_summary": "[故障演练] 腔体严重过温 58.6°C，已联动排烟并急停锁止",
+        "detail": (
+            "演练注入：光学腔体温度突破 55°C 急停红线达 58.6°C，安全联锁自动开启排烟风扇（FAN=1）、"
+            "锁存急停状态（ESTOP）并签发 WO-PDM-ENV 排烟风道维保工单。"
+        ),
+        "playbook_hint": "现象：温度冲破 55°C 红线且 ESTOP 锁止 → 排查：核查排烟风道与激光散热 → 恢复：降温解锁归绿。",
+    },
+    "edge_link_drop": {
+        "fault_type": "edge_link_drop",
+        "title": "边缘网关失联隔离（MQTT LWT 离线）",
+        "short_label": "网关失联 LWT",
+        "badge": "工业网络 / 高可用",
+        "severity": "critical",
+        "event_type": "device_offline",
+        "pdm_code": "WO-NET-OFFLINE",
+        "health_score": 0,
+        "fault_summary": "[故障演练] 边缘网关上行链路失联（MQTT LWT 离线隔离）",
+        "detail": (
+            "演练注入：模拟 RDK X5 上行链路中断并触发 MQTT LWT 离线遗嘱，"
+            "平台立刻将工位标灰离线、隔离远控通道、签发 WO-NET-OFFLINE 并由 APS 自动改派健康工位。"
+        ),
+        "playbook_hint": "现象：工位标灰离线且远控锁止 → 排查：核查有线/无线双网链路与 :8443 通道 → 恢复：重连上线。",
+    },
+}
+
 
 def validate_stm32_app_image(image: bytes) -> None:
     """严格校验 STM32F407 App 固件镜像大小与向量表（拒绝超大文件、Bootloader 或全量镜像）。"""
@@ -447,6 +516,10 @@ class CloudWebServer:
         self._series_last_write_mono: dict[str, float] = {}
         self._series_last_prune_mono: float = 0.0
         self.series_sample_interval_s: float = 5.0
+        # 工业故障一键演练台运行时状态（纯内存非持久化，带自动超时恢复兜底，绝不损伤物理硬件）
+        self._fault_drills: dict[str, dict[str, Any]] = {}
+        self._fault_drill_cleared_at: dict[str, float] = {}
+        self._fault_drill_event_ids: dict[str, list[int]] = {}
 
         # 多设备 WSS 视频/兼容桥接注册表（device_id -> session dict）
         self._bridge_sessions: dict[str, dict[str, Any]] = {}
@@ -926,6 +999,13 @@ class CloudWebServer:
         if not is_replayed:
             self._series_last_write_mono[did] = m_now
 
+        if not is_replayed:
+            drill = self._get_active_fault_drill(did)
+            if drill is not None:
+                if drill["fault_type"] == "edge_link_drop":
+                    return False
+                status_data = self._apply_fault_drill_to_status(did, status_data)
+
         dev = status_data.get("device") if isinstance(status_data.get("device"), dict) else {}
         tel = dev.get("telemetry") if isinstance(dev.get("telemetry"), dict) else {}
         rstate = status_data.get("rules_state") if isinstance(status_data.get("rules_state"), dict) else {}
@@ -1266,9 +1346,394 @@ class CloudWebServer:
             }
         )
 
+    # ==================== 工业故障一键演练引擎（硬件零损伤·全链路联动） ====================
+
+    def _get_active_fault_drill(self, device_id: str | None) -> dict[str, Any] | None:
+        did = str(device_id or "").strip()
+        if not did:
+            return None
+        rec = self._fault_drills.get(did)
+        if not rec:
+            return None
+        now = time.time()
+        if now >= float(rec.get("expires_at") or 0.0):
+            self._fault_drills.pop(did, None)
+            self._fault_drill_cleared_at[did] = now
+            for eid in self._fault_drill_event_ids.pop(did, []):
+                try:
+                    self.db.ack_device_event(eid)
+                except Exception:
+                    pass
+            self.db.append_log("INFO", "fault-drill", f"故障演练超时自动恢复正常：{did} ({rec.get('short_label', '')})")
+            return None
+        out = dict(rec)
+        out["remaining_s"] = max(0, int(round(float(rec["expires_at"]) - now)))
+        return out
+
+    def _list_active_fault_drills(self) -> dict[str, dict[str, Any]]:
+        active: dict[str, dict[str, Any]] = {}
+        for did in list(self._fault_drills.keys()):
+            d = self._get_active_fault_drill(did)
+            if d is not None:
+                active[did] = d
+        return active
+
+    def _apply_fault_drill_to_status(self, device_id: str | None, snap: dict[str, Any]) -> dict[str, Any]:
+        did = str(device_id or snap.get("device_id") or "").strip()
+        drill = self._get_active_fault_drill(did)
+        if not drill or not isinstance(snap, dict):
+            return snap
+        out = json.loads(json.dumps(snap))
+        ftype = drill["fault_type"]
+        preset = FAULT_DRILL_PRESETS[ftype]
+        out["fault_drill"] = drill
+        dev = out.setdefault("device", {})
+        tel = dev.setdefault("telemetry", {})
+        rstate = out.setdefault("rules_state", {})
+
+        if ftype == "edge_link_drop":
+            if not out.get("simulated"):
+                out["source"] = "rdk_offline"
+            out["protocol"] = "offline"
+            out["fleet_status"] = "offline"
+            out["fleet_label"] = "离线(演练)"
+            out["orderable"] = False
+            out["order_block_reason"] = f"机台 {did} 处于【故障演练·网关失联】隔离状态，暂无法接单"
+            out["fault_summary"] = preset["fault_summary"]
+            out["health_score"] = 0
+            dev["connection"] = "offline"
+            tel["TEMP"] = "NA"
+            tel["RH"] = "NA"
+            tel["M1C"] = "NA"
+            tel["M2C"] = "NA"
+            tel["ZC"] = "NA"
+            tel["LASER"] = "0"
+            tel["STATE"] = "OFFLINE"
+            tel["ST"] = "OFFLINE"
+            rstate["health_score"] = 0
+            return out
+
+        now = time.time()
+        wave = math.sin(now * 1.7)
+        if ftype == "xy_motor_mismatch":
+            m1_val = round(754.0 + 18.0 * wave, 1)
+            m2_val = round(192.0 + 6.0 * math.cos(now * 1.3), 1)
+            tel["M1C"] = f"{m1_val:.0f}"
+            tel["M2C"] = f"{m2_val:.0f}"
+            if self._parse_opt_float(tel.get("ZC")) is None:
+                tel["ZC"] = "84"
+            axes = list(rstate.get("motor_warn_axes") or [])
+            if "M1" not in axes:
+                axes.append("M1")
+            rstate["motor_warn_axes"] = axes
+            rstate["health_score"] = int(preset["health_score"])
+            out["health_score"] = int(preset["health_score"])
+        elif ftype == "sht4x_disconnect":
+            tel["TEMP"] = "NA"
+            tel["RH"] = "NA"
+            rstate["sensor_fault"] = True
+            rstate["temp_c"] = None
+            rstate["rh_pct"] = None
+            rstate["health_score"] = int(preset["health_score"])
+            out["health_score"] = int(preset["health_score"])
+        elif ftype == "cavity_overtemp":
+            t_val = round(58.6 + 0.3 * wave, 1)
+            tel["TEMP"] = f"{t_val:.1f}"
+            tel["RH"] = "36.2"
+            tel["FAN"] = "1"
+            tel["LASER"] = "0"
+            tel["STATE"] = "ESTOP"
+            tel["ST"] = "ESTOP"
+            rstate["temp_c"] = t_val
+            rstate["rh_pct"] = 36.2
+            rstate["temp_warn_active"] = True
+            rstate["temp_estop_active"] = True
+            rstate["health_score"] = int(preset["health_score"])
+            out["health_score"] = int(preset["health_score"])
+
+        out["fleet_status"] = "maintenance"
+        out["fleet_label"] = "异常待维修(演练)"
+        out["orderable"] = False
+        out["order_block_reason"] = f"机台 {did} 处于【故障演练·{preset['short_label']}】异常隔离状态，暂停接单"
+        out["fault_summary"] = preset["fault_summary"]
+        return out
+
+    def _apply_fault_drill_to_device_entry(self, device_id: str, entry: dict[str, Any]) -> dict[str, Any]:
+        drill = self._get_active_fault_drill(device_id)
+        if not drill:
+            return entry
+        ftype = drill["fault_type"]
+        preset = FAULT_DRILL_PRESETS[ftype]
+        entry["fault_drill"] = drill
+        if ftype == "edge_link_drop":
+            entry.update(
+                {
+                    "online": False,
+                    "mqtt_online": False,
+                    "wss_online": False,
+                    "protocol": "offline",
+                    "camera_ready": False,
+                    "fleet_status": "offline",
+                    "fleet_label": "离线(演练)",
+                    "orderable": False,
+                    "order_block_reason": f"机台 {device_id} 处于【故障演练·网关失联】隔离状态，暂无法接单",
+                    "fault_summary": preset["fault_summary"],
+                    "health_score": 0,
+                    "state": "OFFLINE",
+                    "temp_c": None,
+                    "rh_pct": None,
+                }
+            )
+            return entry
+
+        entry["fleet_status"] = "maintenance"
+        entry["fleet_label"] = "异常待维修(演练)"
+        entry["orderable"] = False
+        entry["order_block_reason"] = f"机台 {device_id} 处于【故障演练·{preset['short_label']}】异常隔离状态，暂无法接单"
+        entry["fault_summary"] = preset["fault_summary"]
+        entry["health_score"] = int(preset["health_score"])
+        if ftype == "sht4x_disconnect":
+            entry["temp_c"] = None
+            entry["rh_pct"] = None
+        elif ftype == "cavity_overtemp":
+            entry["temp_c"] = 58.6
+            entry["rh_pct"] = 36.2
+            entry["state"] = "ESTOP"
+        return entry
+
+    def _build_drill_synthetic_points(self, live_status: dict[str, Any], now_ts: float) -> list[dict[str, Any]]:
+        tel = ((live_status.get("device") or {}).get("telemetry")) or {}
+        rstate = live_status.get("rules_state") or {}
+        t_c = self._parse_opt_float(tel.get("TEMP"))
+        rh = self._parse_opt_float(tel.get("RH"))
+        if rh is None and rstate.get("rh_pct") is not None:
+            rh = self._parse_opt_float(rstate.get("rh_pct"))
+        m1 = self._parse_opt_float(tel.get("M1C"))
+        m2 = self._parse_opt_float(tel.get("M2C"))
+        zc = self._parse_opt_float(tel.get("ZC"))
+        laser_raw = self._parse_opt_float(tel.get("LASER")) or 0.0
+        laser_pct = round(laser_raw / 10.0, 1) if laser_raw > 100.0 else round(laser_raw, 1)
+        fan_on = str(tel.get("FAN") or "0") == "1"
+        state = str(tel.get("STATE") or tel.get("ST") or "IDLE").upper()
+        pts: list[dict[str, Any]] = []
+        for idx, delta in enumerate((-4.0, -2.0, 0.0)):
+            pts.append(
+                {
+                    "ts": round(now_ts + delta, 2),
+                    "temp_c": round(t_c + (idx - 1) * 0.15, 1) if t_c is not None else None,
+                    "rh_pct": rh,
+                    "m1_ma": round(m1 + (idx - 1) * 8.0, 1) if m1 is not None else None,
+                    "m2_ma": round(m2 + (1 - idx) * 3.0, 1) if m2 is not None else None,
+                    "z_ma": zc,
+                    "laser_pct": laser_pct,
+                    "fan_on": fan_on,
+                    "state": state,
+                }
+            )
+        return pts
+
+    async def _clear_single_fault_drill(self, did: str, actor: str) -> dict[str, Any] | None:
+        prev = self._fault_drills.pop(did, None)
+        now = time.time()
+        self._fault_drill_cleared_at[did] = now
+        acked_ids: list[int] = []
+        for eid in self._fault_drill_event_ids.pop(did, []):
+            try:
+                if self.db.ack_device_event(eid) is not None:
+                    acked_ids.append(eid)
+            except Exception:
+                pass
+        # 写入 1 条恢复后的健康基线采样点，使 SCADA 实时曲线直观呈现“飙升告警 → 排障归绿”
+        raw = await self._fetch_raw_live_status(did)
+        tel = ((raw.get("device") or {}).get("telemetry")) or {}
+        t_c = self._parse_opt_float(tel.get("TEMP"))
+        rh = self._parse_opt_float(tel.get("RH"))
+        m1 = self._parse_opt_float(tel.get("M1C"))
+        m2 = self._parse_opt_float(tel.get("M2C"))
+        zc = self._parse_opt_float(tel.get("ZC"))
+        if t_c is None and raw.get("source") != "rdk_offline":
+            t_c = 24.6
+        if rh is None and raw.get("source") != "rdk_offline":
+            rh = 48.2
+        if m1 is None and raw.get("source") != "rdk_offline":
+            m1 = 148.0
+        if m2 is None and raw.get("source") != "rdk_offline":
+            m2 = 146.0
+        if zc is None and raw.get("source") != "rdk_offline":
+            zc = 68.0
+        if not self.demo_fleet.is_demo_device(did):
+            self.db.insert_telemetry_point(
+                device_id=did,
+                temp_c=t_c,
+                rh_pct=rh,
+                m1_ma=m1,
+                m2_ma=m2,
+                z_ma=zc,
+                laser_pct=0.0,
+                fan_on=False,
+                state="IDLE",
+                ts=now + 0.05,
+            )
+        if prev is not None:
+            await self._record_and_notify_event(
+                device_id=did,
+                severity="info",
+                event_type="fault_drill_cleared",
+                title=f"[演练恢复] {did} 故障已排除（{prev.get('short_label', '')}）",
+                detail=f"管理员 {actor} 一键完成排障复原，已归档 {len(acked_ids)} 条演练告警，工位重新进入 APS 可调度健康态。",
+                category="alarm",
+                cooldown_key=f"drill_clear:{did}:{int(now)}",
+                ts=now + 0.05,
+            )
+            self.db.append_log("INFO", actor, f"一键恢复故障演练：{did}（解除 {prev.get('short_label', '')}）")
+        return prev
+
+    async def handle_iot_fault_drill_get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        return web.json_response(
+            {
+                "ok": True,
+                "presets": list(FAULT_DRILL_PRESETS.values()),
+                "active_drills": self._list_active_fault_drills(),
+                "default_device_id": self._resolve_device_id(request),
+            }
+        )
+
+    async def handle_iot_fault_drill_post(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON 对象"}, status=400)
+
+        ftype = str(body.get("fault_type") or body.get("action") or "").strip().lower()
+        req_did = str(body.get("device_id") or request.query.get("device_id") or "").strip()
+        did = self._resolve_device_id(request, explicit=req_did) or req_did or self.vdev.device_id
+
+        if ftype in ("clear_all", "reset_all"):
+            targets = list(self._fault_drills.keys())
+            for td in targets:
+                await self._clear_single_fault_drill(td, admin["username"])
+            await self._broadcast_status_once()
+            return web.json_response(
+                {
+                    "ok": True,
+                    "action": "cleared_all",
+                    "cleared_devices": targets,
+                    "active_drills": self._list_active_fault_drills(),
+                }
+            )
+
+        if ftype in ("clear", "reset", "recover", "none", ""):
+            prev = await self._clear_single_fault_drill(did, admin["username"])
+            await self._broadcast_status_once()
+            return web.json_response(
+                {
+                    "ok": True,
+                    "action": "cleared",
+                    "device_id": did,
+                    "had_active": prev is not None,
+                    "active_drills": self._list_active_fault_drills(),
+                }
+            )
+
+        preset = FAULT_DRILL_PRESETS.get(ftype)
+        if preset is None:
+            return web.json_response(
+                {"ok": False, "error": f"不支持的演练故障类型：{ftype}（可选：{', '.join(FAULT_DRILL_PRESETS.keys())} 或 clear）"},
+                status=400,
+            )
+
+        try:
+            ttl_s = _clamp(float(body.get("ttl_s", FAULT_DRILL_DEFAULT_TTL_S)), 60.0, 1800.0)
+        except (TypeError, ValueError):
+            ttl_s = FAULT_DRILL_DEFAULT_TTL_S
+
+        now = time.time()
+        drill_rec = {
+            "device_id": did,
+            "fault_type": ftype,
+            "title": preset["title"],
+            "short_label": preset["short_label"],
+            "badge": preset["badge"],
+            "pdm_code": preset["pdm_code"],
+            "fault_summary": preset["fault_summary"],
+            "playbook_hint": preset["playbook_hint"],
+            "triggered_by": admin["username"],
+            "triggered_at": now,
+            "expires_at": now + ttl_s,
+            "ttl_s": int(ttl_s),
+        }
+        self._fault_drills[did] = drill_rec
+        self._fault_drill_cleared_at.pop(did, None)
+
+        # 立即注入 2 个实时异常采样点，确保 SCADA 波形图 1 秒内直观跃变
+        if ftype != "edge_link_drop" and not self.demo_fleet.is_demo_device(did):
+            raw = await self._fetch_raw_live_status(did)
+            drilled = self._apply_fault_drill_to_status(did, raw)
+            for pt in self._build_drill_synthetic_points(drilled, now)[-2:]:
+                self.db.insert_telemetry_point(
+                    device_id=did,
+                    temp_c=pt["temp_c"],
+                    rh_pct=pt["rh_pct"],
+                    m1_ma=pt["m1_ma"],
+                    m2_ma=pt["m2_ma"],
+                    z_ma=pt["z_ma"],
+                    laser_pct=pt["laser_pct"],
+                    fan_on=pt["fan_on"],
+                    state=pt["state"],
+                    ts=pt["ts"],
+                )
+
+        ev = await self._record_and_notify_event(
+            device_id=did,
+            severity=preset["severity"],
+            event_type=preset["event_type"],
+            title=f"[故障演练] {preset['title']}",
+            detail=preset["detail"],
+            category="alarm",
+            cooldown_key=f"drill:{did}:{ftype}:{int(now)}",
+            ts=now,
+        )
+        if ev.get("id"):
+            self._fault_drill_event_ids.setdefault(did, []).append(int(ev["id"]))
+        self.db.append_log(
+            "WARN",
+            admin["username"],
+            f"一键触发工业故障演练 [{preset['short_label']}] -> {did}（{preset['pdm_code']}，{int(ttl_s)}s 自动兜底恢复）",
+        )
+        await self._broadcast_status_once()
+        return web.json_response(
+            {
+                "ok": True,
+                "action": "injected",
+                "device_id": did,
+                "drill": self._get_active_fault_drill(did),
+                "event": ev,
+                "active_drills": self._list_active_fault_drills(),
+            }
+        )
+
+    async def handle_iot_fault_drill_delete(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        req_did = request.query.get("device_id", "").strip()
+        if not req_did or req_did.lower() == "all":
+            targets = list(self._fault_drills.keys())
+            for td in targets:
+                await self._clear_single_fault_drill(td, admin["username"])
+            await self._broadcast_status_once()
+            return web.json_response({"ok": True, "action": "cleared_all", "cleared_devices": targets, "active_drills": {}})
+        await self._clear_single_fault_drill(req_did, admin["username"])
+        await self._broadcast_status_once()
+        return web.json_response(
+            {"ok": True, "action": "cleared", "device_id": req_did, "active_drills": self._list_active_fault_drills()}
+        )
+
     # ==================== 设备状态与摄像头（所有登录用户只读可见） ====================
 
-    async def _fetch_live_status(self, device_id: str | None = None) -> dict[str, Any]:
+    async def _fetch_raw_live_status(self, device_id: str | None = None) -> dict[str, Any]:
         did = self._resolve_device_id(explicit=device_id)
         if did and self.demo_fleet.is_demo_device(did):
             return self.demo_fleet.build_live_status(did)
@@ -1301,6 +1766,11 @@ class CloudWebServer:
         if device_id:
             sim["device_id"] = device_id
         return sim
+
+    async def _fetch_live_status(self, device_id: str | None = None) -> dict[str, Any]:
+        raw = await self._fetch_raw_live_status(device_id)
+        eff_did = str(device_id or raw.get("device_id") or "").strip()
+        return self._apply_fault_drill_to_status(eff_did, raw)
 
     async def handle_device_status(self, request: web.Request) -> web.Response:
         user = self._require_user(request)
@@ -1666,6 +2136,7 @@ class CloudWebServer:
                     "rh_pct": rh_pct,
                 }
             )
+            self._apply_fault_drill_to_device_entry(did, base)
             devices.append(base)
 
         existing_ids = {d["device_id"] for d in devices}
@@ -1674,6 +2145,7 @@ class CloudWebServer:
                 sim_copy = dict(sim_dev)
                 sim_copy.setdefault("device_handle", iiot_analytics.format_device_handle(sim_copy["device_id"]))
                 sim_copy.setdefault("queue_depth", 0)
+                self._apply_fault_drill_to_device_entry(sim_copy["device_id"], sim_copy)
                 devices.append(sim_copy)
 
         status_rank = {"normal": 0, "maintenance": 1, "offline": 2}
@@ -1701,6 +2173,7 @@ class CloudWebServer:
                 "default_device_id": default_id,
                 "demo_fleet_enabled": self.demo_fleet.is_enabled(),
                 "fleet_counts": fleet_counts,
+                "active_fault_drills": self._list_active_fault_drills(),
                 "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
             }
         )
@@ -1792,8 +2265,10 @@ class CloudWebServer:
         except ValueError:
             limit = 60
         if did and self.demo_fleet.is_demo_device(did):
-            events = self.demo_fleet.build_events(device_id=did, severity=sev, unacked_only=unacked_only)[:limit]
-            unacked = len(self.demo_fleet.build_events(device_id=did, unacked_only=True))
+            demo_evs = self.demo_fleet.build_events(device_id=did, severity=sev, unacked_only=unacked_only)
+            db_evs = self.db.list_device_events(device_id=did, severity=sev, unacked_only=unacked_only, limit=limit)
+            events = sorted(demo_evs + db_evs, key=lambda e: float(e.get("ts") or 0.0), reverse=True)[:limit]
+            unacked = len(self.demo_fleet.build_events(device_id=did, unacked_only=True)) + self.db.count_unacked_events(device_id=did)
             return web.json_response({"ok": True, "events": events, "unacked_count": unacked})
         events = self.db.list_device_events(device_id=did, severity=sev, unacked_only=unacked_only, limit=limit)
         unacked = self.db.count_unacked_events(device_id=did)
@@ -1930,12 +2405,20 @@ class CloudWebServer:
             "rh_warn_pct": float(rcfg.get("rh_warn_pct", 70.0)),
             "motor_warn_ma": float(rcfg.get("motor_warn_ma", 650.0)),
         }
+        active_drill_cur = self._get_active_fault_drill(eff_did)
         if is_demo_cur:
             pdm_pts = self.demo_fleet.build_timeseries(eff_did, window="15m", max_points=60)
             ord_counts = {"completed": int(summary.get("week_completed", 0)), "total": int(summary.get("week_orders", 0))}
         else:
             pdm_pts = self.db.query_timeseries(eff_did, time.time() - 900.0, max_points=90) if eff_did else []
             ord_counts = self.db.query_order_status_counts(device_id=eff_did or None)
+        # 演练活跃时用实时演练窗口驱动 PdM，确保 0 秒延迟签发对应维保工单；演练恢复后按清除时刻截断旧污染点，确保 1 秒归绿
+        if active_drill_cur is not None and active_drill_cur.get("fault_type") != "edge_link_drop":
+            pdm_pts = self._build_drill_synthetic_points(live_status, time.time())
+        else:
+            cleared_at = float(self._fault_drill_cleared_at.get(eff_did, 0.0) or 0.0)
+            if cleared_at > 0.0:
+                pdm_pts = [p for p in pdm_pts if float(p.get("ts") or 0.0) >= cleared_at]
         dev_state = str(((live_status.get("device") or {}).get("telemetry") or {}).get("STATE") or cur_dev_entry.get("state") or "IDLE")
         oee = iiot_analytics.compute_oee_metrics(
             online=cur_online,
@@ -1970,6 +2453,7 @@ class CloudWebServer:
                 "oee": oee,
                 "pdm": pdm,
                 "shadow": shadow,
+                "active_fault_drills": self._list_active_fault_drills(),
                 "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
             }
         )
@@ -2181,6 +2665,11 @@ class CloudWebServer:
 
         # 提取当前生效阈值线供前端图表叠加虚线参考
         live_status = await self._fetch_live_status(did or None)
+        active_drill_ts = self._get_active_fault_drill(did)
+        if active_drill_ts is not None and active_drill_ts.get("fault_type") != "edge_link_drop" and did and self.demo_fleet.is_demo_device(did):
+            points = list(points) + self._build_drill_synthetic_points(live_status, now)
+            if len(points) > max_pts:
+                points = points[-max_pts:]
         rcfg = live_status.get("rules_config") if isinstance(live_status.get("rules_config"), dict) else {}
         thresholds = {
             "temp_fan_on_c": float(rcfg.get("temp_fan_on_c", 42.0)),
@@ -2774,6 +3263,12 @@ class CloudWebServer:
             target_did = explicit_did or self._resolve_device_id()
 
         demo_prof = self.demo_fleet.get_profile(target_did)
+        active_drill = self._get_active_fault_drill(target_did)
+        if active_drill is not None and dispatch_mode != "auto":
+            return web.json_response(
+                {"ok": False, "error": f"机台 {target_did} 当前处于【故障演练·{active_drill['short_label']}】隔离状态，暂无法接单，请改用 APS 自动排产或选择其他健康工位"},
+                status=409,
+            )
         if demo_prof is not None and not demo_prof.get("orderable", True):
             return web.json_response(
                 {"ok": False, "error": demo_prof.get("order_block_reason") or "所选机台当前不可下单"},
@@ -2850,6 +3345,12 @@ class CloudWebServer:
         job_name = f"[{order['username']}] {order['title']}"
         target_did = self._resolve_device_id(request, explicit=str(body.get("device_id") or order.get("device_id") or ""))
         reassigned = bool(body.get("device_id") and str(body.get("device_id")).strip() != str(order.get("device_id") or "").strip())
+        active_drill_app = self._get_active_fault_drill(target_did)
+        if active_drill_app is not None:
+            return web.json_response(
+                {"ok": False, "error": f"目标机台 {target_did} 处于【故障演练·{active_drill_app['short_label']}】异常隔离状态，系统已安全锁止派单，请先排障恢复或改派健康工位"},
+                status=409,
+            )
         demo_prof = self.demo_fleet.get_profile(target_did)
         if demo_prof is not None:
             if not demo_prof.get("orderable", True):
@@ -3092,6 +3593,12 @@ class CloudWebServer:
         device_id: str | None = None,
     ):
         did = self._resolve_device_id(explicit=device_id)
+        drill_rpc = self._get_active_fault_drill(did)
+        if drill_rpc is not None and drill_rpc.get("fault_type") == "edge_link_drop":
+            return web.json_response(
+                {"ok": False, "error": f"机台 {did} 当前处于【故障演练·网关失联】状态，远控通道已安全隔离，请先恢复链路"},
+                status=503,
+            )
         if did and self.demo_fleet.is_demo_device(did):
             return web.json_response(
                 {"ok": False, "error": f"机台 {did} 为演示模拟节点，远程硬件控制仅对真实机台开放"},
@@ -3683,6 +4190,9 @@ class CloudWebServer:
         app.router.add_get("/api/v1/iot/overview", self.handle_iot_overview)
         app.router.add_get("/api/v1/iot/timeseries", self.handle_iot_timeseries)
         app.router.add_get("/api/v1/iot/mqtt_trace", self.handle_iot_mqtt_trace)
+        app.router.add_get("/api/v1/iot/fault_drill", self.handle_iot_fault_drill_get)
+        app.router.add_post("/api/v1/iot/fault_drill", self.handle_iot_fault_drill_post)
+        app.router.add_delete("/api/v1/iot/fault_drill", self.handle_iot_fault_drill_delete)
 
         # 云端固件仓库与远程 FOTA（M4）
         app.router.add_get("/api/v1/admin/firmware", self.handle_admin_firmware_list)

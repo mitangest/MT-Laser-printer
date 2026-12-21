@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>工业互联网 SCADA 数字孪生运维大屏 — MT-Laser IIoT</title>
-  <link rel="stylesheet" href="css/style.css?v=20261220e" />
-  <link rel="stylesheet" href="css/dashboard.css?v=20261220e" />
+  <link rel="stylesheet" href="css/style.css?v=20261221a" />
+  <link rel="stylesheet" href="css/dashboard.css?v=20261221a" />
 </head>
 <body class="dash-body">
   <!-- ======================== 大屏顶部导航栏 ======================== -->
@@ -43,6 +43,7 @@
         </select>
         <button class="btn-ghost-sm" id="btnExportCsv" title="导出标准 UTF-8 BOM CSV 台账">导出CSV</button>
       </div>
+      <button class="btn-ghost-sm btn-fault-drill" id="btnFaultDrill" title="一键触发/恢复工业互联网突发故障演练（硬件零损伤，支持电脑与手机同步遥控）">⚡ 故障演练</button>
       <button class="btn-ghost-sm dash-toggle-btn" id="btnToggleDemoFleet" title="一键开启/关闭 4 台虚拟演示工位（2 正常 / 1 异常待维修 / 1 离线）">产线演示群：关</button>
       <button class="btn-ghost-sm" id="btnDashRefresh" title="立即刷新全量遥测与曲线">刷新</button>
       <a class="topbar-link" href="/admin.html">返回 MES 调度台</a>
@@ -261,9 +262,41 @@
     </div>
   </div>
 
+  <!-- 工业故障一键演练台弹窗 -->
+  <div class="modal-backdrop hidden" id="faultDrillModal" role="dialog" aria-modal="true" aria-labelledby="faultDrillTitle">
+    <div class="modal-card modal-lg fault-drill-card">
+      <div class="modal-header">
+        <h3 id="faultDrillTitle">⚡ 工业故障一键演练台（硬件零损伤 · 全链路联动）</h3>
+        <button class="modal-close" id="btnCloseFaultDrill" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body fault-drill-body">
+        <div class="fault-drill-toolbar">
+          <label class="spin-chip wide flex-1">
+            <span>演练工位</span>
+            <select id="selFaultDrillDevice" aria-label="选择演练目标工位"></select>
+          </label>
+          <label class="mini-check">
+            <input type="checkbox" id="chkFaultDrillAutoClose" checked />
+            <span>触发后自动收起弹窗</span>
+          </label>
+        </div>
+        <div class="fault-drill-status idle" id="faultDrillStatusBanner">正在读取演练台状态…</div>
+        <div class="fault-preset-grid" id="faultDrillPresetGrid"></div>
+        <div class="fault-drill-recover-bar">
+          <button type="button" class="btn-fault-recover" id="btnFaultDrillClear">✅ 一键排除故障并恢复产线正常</button>
+          <button type="button" class="btn-secondary hidden" id="btnFaultDrillClearAll">恢复全部工位</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="hint-muted" style="margin-right:auto;">提示：队长可用手机打开本大屏随时隐蔽一键触发与一键恢复</span>
+        <button type="button" class="btn-secondary" id="btnCloseFaultDrillFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261220e"></script>
-  <script type="module" src="js/dashboard.js?v=20261220e"></script>
+  <script src="js/config.js?v=20261221a"></script>
+  <script type="module" src="js/dashboard.js?v=20261221a"></script>
 </body>
 </html>
