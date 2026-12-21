@@ -357,11 +357,17 @@ class TestWebFrontendIntegrity(unittest.TestCase):
 
     def test_dashboard_hides_fault_drill_controls_admin_only(self) -> None:
         dash_ids = self._extract_html_ids(WEB_ROOT / "dashboard.html")
+        admin_html = (WEB_ROOT / "admin.html").read_text(encoding="utf-8")
         admin_ids = self._extract_html_ids(WEB_ROOT / "admin.html")
         self.assertNotIn("btnFaultDrill", dash_ids, "SCADA 大屏 dashboard.html 不应显示故障演练按钮")
         self.assertNotIn("faultDrillModal", dash_ids, "SCADA 大屏 dashboard.html 不应包含故障演练弹窗")
         self.assertIn("btnFaultDrill", admin_ids, "管理员端 admin.html 必须保留故障演练按钮")
         self.assertIn("faultDrillModal", admin_ids, "管理员端 admin.html 必须保留故障演练弹窗")
+        # 顶栏收纳回归保护：故障演练已迁入右侧「设备状态与快捷设置」，运维工具收纳至下拉菜单，避免挤出退出按钮
+        topbar_block = admin_html.split("</header>", 1)[0]
+        self.assertNotIn('id="btnFaultDrill"', topbar_block, "故障演练按钮不应挤占顶栏，应置于设备状态与快捷设置卡片")
+        self.assertIn('id="btnOpsMenu"', topbar_block, "顶栏应保留运维工具下拉菜单入口")
+        self.assertIn('id="btnLogout"', topbar_block, "顶栏必须保留退出按钮")
 
 
 if __name__ == "__main__":

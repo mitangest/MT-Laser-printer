@@ -551,8 +551,12 @@ async function refreshDevices() {
       appState.demoFleetEnabled = Boolean(res.demo_fleet_enabled);
       const demoBtn = $('btnAdminDemoFleet');
       if (demoBtn) {
-        demoBtn.textContent = appState.demoFleetEnabled ? '演示集群:开' : '演示集群:关';
+        demoBtn.textContent = appState.demoFleetEnabled ? '产线演示群：开 (4台)' : '产线演示群：关';
         demoBtn.classList.toggle('demo-on', appState.demoFleetEnabled);
+      }
+      const opsBtn = $('btnOpsMenu');
+      if (opsBtn) {
+        opsBtn.classList.toggle('demo-on', appState.demoFleetEnabled);
       }
       renderDeviceSelector(appState.devices, res.default_device_id || '');
       faultDrillCtrl?.syncActiveDrills(res.active_fault_drills || {});
@@ -1494,8 +1498,12 @@ function restartPolling() {
 function bindEvents() {
   // 点击空白关闭所有下拉菜单
   document.addEventListener('click', (ev) => {
-    if (!ev.target.closest('#presetMenuWrap')) $('presetDropdown').classList.add('hidden');
-    if (!ev.target.closest('#quickShapeWrap')) $('quickShapeDropdown').classList.add('hidden');
+    if (!ev.target.closest('#presetMenuWrap')) $('presetDropdown')?.classList.add('hidden');
+    if (!ev.target.closest('#quickShapeWrap')) $('quickShapeDropdown')?.classList.add('hidden');
+    if (!ev.target.closest('#opsMenuWrap')) {
+      $('opsDropdown')?.classList.add('hidden');
+      $('btnOpsMenu')?.setAttribute('aria-expanded', 'false');
+    }
   });
 
   // 顶栏按钮与多设备切换
@@ -1543,8 +1551,22 @@ function bindEvents() {
     setStatusMsg('已触发全局急停 E-STOP！', 'ERROR');
     await refreshStatusOnce();
   });
-  $('btnOpenApiConfig').addEventListener('click', openApiConfigModal);
+  const closeOpsMenu = () => {
+    $('opsDropdown')?.classList.add('hidden');
+    $('btnOpsMenu')?.setAttribute('aria-expanded', 'false');
+  };
+  $('btnOpsMenu')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const dd = $('opsDropdown');
+    if (!dd) return;
+    const willOpen = dd.classList.contains('hidden');
+    $('presetDropdown')?.classList.add('hidden');
+    dd.classList.toggle('hidden', !willOpen);
+    $('btnOpsMenu')?.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  });
+  $('btnOpenApiConfig').addEventListener('click', () => { closeOpsMenu(); openApiConfigModal(); });
   $('btnAdminDemoFleet').addEventListener('click', async () => {
+    closeOpsMenu();
     const next = !appState.demoFleetEnabled;
     try {
       await api.setDemoFleet(next);
@@ -1558,11 +1580,11 @@ function bindEvents() {
       showToast(`切换演示集群失败：${err.serverMessage || err.message}`, 'error');
     }
   });
-  $('btnOpenQrModal').addEventListener('click', openDeviceQrModal);
-  $('btnOpenFotaModal').addEventListener('click', openFotaModal);
+  $('btnOpenQrModal').addEventListener('click', () => { closeOpsMenu(); openDeviceQrModal(); });
+  $('btnOpenFotaModal').addEventListener('click', () => { closeOpsMenu(); openFotaModal(); });
   $('btnDiagOpenFota').addEventListener('click', openFotaModal);
   $('btnConfigCameraQuick').addEventListener('click', openApiConfigModal);
-  $('btnOpenDeviceInfo').addEventListener('click', openDeviceInfoModal);
+  $('btnOpenDeviceInfo').addEventListener('click', () => { closeOpsMenu(); openDeviceInfoModal(); });
 
   $('btnCopyQrUrl').addEventListener('click', async () => {
     if (!currentQrTargetUrl) return;

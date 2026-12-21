@@ -164,6 +164,9 @@ body {
 .device-tab-badge {
   flex-shrink: 0;
 }
+@media (max-width: 1480px) {
+  .quick-telemetry-strip, .topbar-left .topbar-vsep { display: none; }
+}
 @media (max-width: 1180px) {
   .device-select { max-width: 140px; }
   .quick-telemetry-strip { display: none; }
@@ -312,6 +315,22 @@ body {
   background: var(--bg-subcard);
   color: var(--text-primary);
 }
+.topbar-link.ops-menu-btn {
+  border-color: var(--border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-primary);
+  padding: 0 9px;
+}
+.topbar-link.ops-menu-btn.demo-on {
+  color: #7DD3FC;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+}
+.topbar-link.logout-btn {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.03);
+  padding: 0 9px;
+}
 
 /* 下拉菜单 */
 .dropdown-wrap { position: relative; display: inline-flex; }
@@ -331,6 +350,9 @@ body {
   gap: 2px;
 }
 .dropdown-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   width: 100%;
   border: none;
   border-radius: 5px;
@@ -338,6 +360,7 @@ body {
   color: var(--text-primary);
   font-size: 12px;
   text-align: left;
+  text-decoration: none;
   padding: 6px 10px;
   cursor: pointer;
   white-space: nowrap;
@@ -345,6 +368,11 @@ body {
 .dropdown-item:hover {
   background: var(--accent-green-dim);
   color: var(--accent-green);
+}
+.dropdown-item.demo-on {
+  color: #7DD3FC;
+  background: rgba(56, 189, 248, 0.14);
+  font-weight: 600;
 }
 .dropdown-sep { height: 1px; background: var(--border-subtle); margin: 3px 6px; }
 
@@ -1398,7 +1426,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   .quick-telemetry-strip { display: none; }
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 1220px) {
   html, body { height: auto; min-height: 100vh; overflow: auto; }
   .topbar { flex-wrap: wrap; row-gap: 6px; }
   .topbar-left, .topbar-right { flex-wrap: wrap; }
