@@ -6,7 +6,6 @@
  * 3. 右侧实时协同：MQTT 标准物模型报文监视流、边缘告警抓拍时间线、设备影子对比与规则在线下发。
  */
 import { DeviceAPI } from './api.js?v=20261221a';
-import { bindFaultDrillModal } from './fault_drill.js?v=20261221a';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -24,7 +23,6 @@ const dashState = {
   rulesDirty: false,
   pollTimer: null,
 };
-let dashFaultDrillCtrl = null;
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -434,7 +432,6 @@ function renderOverviewUI(ov) {
 
   // 渲染多机台集群状态墙
   renderFleetWall(devices, dashState.deviceId, ov.fleet_counts || null);
-  dashFaultDrillCtrl?.syncActiveDrills(ov.active_fault_drills || {});
 
   const st = ov.status || {};
   const tel = st.device?.telemetry || {};
@@ -897,16 +894,6 @@ function bindEvents() {
   $('btnCloseSnapModal').addEventListener('click', closeSnap);
   $('btnCloseSnapFooter').addEventListener('click', closeSnap);
   $('dashSnapModal').addEventListener('click', (ev) => { if (ev.target === $('dashSnapModal')) closeSnap(); });
-
-  dashFaultDrillCtrl = bindFaultDrillModal({
-    api,
-    getDevices: () => dashState.overview?.devices || [],
-    getCurrentDeviceId: () => dashState.deviceId || dashState.overview?.device_id || '',
-    onChanged: async () => {
-      await refreshDashboardAll();
-    },
-    showToast,
-  });
 
   window.addEventListener('resize', () => renderAllCharts());
 }

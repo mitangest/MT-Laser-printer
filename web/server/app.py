@@ -44,7 +44,7 @@ STM32_APP_BASE = 0x08010000
 STM32_APP_MIN_BYTES = 512
 STM32_APP_MAX_BYTES = 448 * 1024  # 458752 B，与 STM32 双区 Bootloader 分区及 protocol.py 对齐
 
-# 工业故障一键演练台预设（硬件零损伤，仅在云端/本地平台数字孪生层注入并全链路联动 SCADA/PdM/APS/审计日志）
+# 工业故障一键演练台预设（仅管理员端 /admin.html 可见；触发后同步下发实机灯环/排烟风扇/RDK 触屏表现，绝不驱动电机或点亮激光）
 FAULT_DRILL_DEFAULT_TTL_S = 600.0
 FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
     "xy_motor_mismatch": {
@@ -56,10 +56,11 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "event_type": "motor_overload",
         "pdm_code": "WO-PDM-XY",
         "health_score": 38,
-        "fault_summary": "[故障演练] CoreXY M1 相电流过载/双轴失配（752 vs 194 mA）",
+        "fault_summary": "CoreXY M1 相电流过载/双轴失配（754 vs 192 mA）",
+        "device_effect": "实机表现：64珠顶灯环红橙闪烁 + RDK屏红底告警条与M1/M2失配读数",
         "detail": (
-            "演练注入：M1 相电流突升至 ~754 mA，与 M2 (~192 mA) 差值超 550 mA，"
-            "模拟同步带张力不均或 Emm42 位置环 PID 失配；系统联动 PdM 自动签发 WO-PDM-XY 维保工单并触发 APS 避障。"
+            "检测到 M1 相电流突升至 ~754 mA，与 M2 (~192 mA) 差值超 550 mA，"
+            "疑似同步带张力不均或 Emm42 位置环 PID 失配；系统联动 PdM 自动签发 WO-PDM-XY 维保工单并触发 APS 避障。"
         ),
         "playbook_hint": "现象：M1 曲线飙红破 650 mA 线 → 排查：核对 M1/M2 PID（18000/10/18000）与同步带张力 → 恢复：确认归绿。",
     },
@@ -72,10 +73,11 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "event_type": "sensor_fault",
         "pdm_code": "WO-PDM-ENV",
         "health_score": 46,
-        "fault_summary": "[故障演练] SHT4x 温湿度传感断线（I2C 读数 NA）",
+        "fault_summary": "SHT4x 温湿度传感断线（I2C 读数 NA）",
+        "device_effect": "实机表现：64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红显示“传感断线/NA”",
         "detail": (
-            "演练注入：PB8/PB9 I2C 总线 SHT4x 探头通信超时（TEMP/RH=NA），"
-            "平台立即将工位标为异常待维修、锁止派单并自动签发 WO-PDM-ENV 传感排查工单。"
+            "PB8/PB9 I2C 总线 SHT4x 探头通信超时（TEMP/RH=NA），"
+            "平台已将工位标为异常待维修、锁止派单并自动签发 WO-PDM-ENV 传感排查工单。"
         ),
         "playbook_hint": "现象：温湿度变为 NA / 传感告警 → 排查：检查 PB8/PB9 I2C 上拉与探头接插件 → 恢复：确认读数回归。",
     },
@@ -88,12 +90,13 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "event_type": "over_temp_estop",
         "pdm_code": "WO-PDM-ENV",
         "health_score": 28,
-        "fault_summary": "[故障演练] 腔体严重过温 58.6°C，已联动排烟并急停锁止",
+        "fault_summary": "腔体严重过温 58.6°C，已联动排烟并急停锁止",
+        "device_effect": "实机表现：64珠顶灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏58.6°C过温急停横幅",
         "detail": (
-            "演练注入：光学腔体温度突破 55°C 急停红线达 58.6°C，安全联锁自动开启排烟风扇（FAN=1）、"
+            "光学腔体温度突破 55°C 急停红线达 58.6°C，安全联锁自动开启排烟风扇（FAN=1）、"
             "锁存急停状态（ESTOP）并签发 WO-PDM-ENV 排烟风道维保工单。"
         ),
-        "playbook_hint": "现象：温度冲破 55°C 红线且 ESTOP 锁止 → 排查：核查排烟风道与激光散热 → 恢复：降温解锁归绿。",
+        "playbook_hint": "现象：温度冲破 55°C 红线且排烟自动开启 → 排查：核查排烟风道与激光散热 → 恢复：降温归绿停风。",
     },
     "edge_link_drop": {
         "fault_type": "edge_link_drop",
@@ -104,9 +107,10 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "event_type": "device_offline",
         "pdm_code": "WO-NET-OFFLINE",
         "health_score": 0,
-        "fault_summary": "[故障演练] 边缘网关上行链路失联（MQTT LWT 离线隔离）",
+        "fault_summary": "边缘网关上行链路失联（MQTT LWT 离线隔离）",
+        "device_effect": "实机表现：64珠顶灯环紫红呼吸 + RDK屏亮起“云端离线/边缘自治”告警条",
         "detail": (
-            "演练注入：模拟 RDK X5 上行链路中断并触发 MQTT LWT 离线遗嘱，"
+            "RDK X5 上行链路中断并触发 MQTT LWT 离线遗嘱，"
             "平台立刻将工位标灰离线、隔离远控通道、签发 WO-NET-OFFLINE 并由 APS 自动改派健康工位。"
         ),
         "playbook_hint": "现象：工位标灰离线且远控锁止 → 排查：核查有线/无线双网链路与 :8443 通道 → 恢复：重连上线。",
@@ -1365,6 +1369,8 @@ class CloudWebServer:
                 except Exception:
                     pass
             self.db.append_log("INFO", "fault-drill", f"故障演练超时自动恢复正常：{did} ({rec.get('short_label', '')})")
+            if not self.demo_fleet.is_demo_device(did) and self._bridge_is_online(did):
+                self._spawn_bg(self._push_fault_drill_to_device(did, {"fault_type": "clear"}))
             return None
         out = dict(rec)
         out["remaining_s"] = max(0, int(round(float(rec["expires_at"]) - now)))
@@ -1396,9 +1402,9 @@ class CloudWebServer:
                 out["source"] = "rdk_offline"
             out["protocol"] = "offline"
             out["fleet_status"] = "offline"
-            out["fleet_label"] = "离线(演练)"
+            out["fleet_label"] = "离线"
             out["orderable"] = False
-            out["order_block_reason"] = f"机台 {did} 处于【故障演练·网关失联】隔离状态，暂无法接单"
+            out["order_block_reason"] = f"机台 {did} 当前已【离线】，暂无法接单，请选择其他健康工位"
             out["fault_summary"] = preset["fault_summary"]
             out["health_score"] = 0
             dev["connection"] = "offline"
@@ -1452,9 +1458,9 @@ class CloudWebServer:
             out["health_score"] = int(preset["health_score"])
 
         out["fleet_status"] = "maintenance"
-        out["fleet_label"] = "异常待维修(演练)"
+        out["fleet_label"] = "异常待维修"
         out["orderable"] = False
-        out["order_block_reason"] = f"机台 {did} 处于【故障演练·{preset['short_label']}】异常隔离状态，暂停接单"
+        out["order_block_reason"] = f"机台 {did} 当前处于【异常待维修·{preset['short_label']}】隔离状态，暂停接单"
         out["fault_summary"] = preset["fault_summary"]
         return out
 
@@ -1474,9 +1480,9 @@ class CloudWebServer:
                     "protocol": "offline",
                     "camera_ready": False,
                     "fleet_status": "offline",
-                    "fleet_label": "离线(演练)",
+                    "fleet_label": "离线",
                     "orderable": False,
-                    "order_block_reason": f"机台 {device_id} 处于【故障演练·网关失联】隔离状态，暂无法接单",
+                    "order_block_reason": f"机台 {device_id} 当前已【离线】，暂无法接单",
                     "fault_summary": preset["fault_summary"],
                     "health_score": 0,
                     "state": "OFFLINE",
@@ -1487,9 +1493,9 @@ class CloudWebServer:
             return entry
 
         entry["fleet_status"] = "maintenance"
-        entry["fleet_label"] = "异常待维修(演练)"
+        entry["fleet_label"] = "异常待维修"
         entry["orderable"] = False
-        entry["order_block_reason"] = f"机台 {device_id} 处于【故障演练·{preset['short_label']}】异常隔离状态，暂无法接单"
+        entry["order_block_reason"] = f"机台 {device_id} 当前处于【异常待维修·{preset['short_label']}】隔离状态，暂停接单"
         entry["fault_summary"] = preset["fault_summary"]
         entry["health_score"] = int(preset["health_score"])
         if ftype == "sht4x_disconnect":
@@ -1532,8 +1538,33 @@ class CloudWebServer:
             )
         return pts
 
-    async def _clear_single_fault_drill(self, did: str, actor: str) -> dict[str, Any] | None:
+    async def _push_fault_drill_to_device(self, did: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """向真实在线 RDK X5 下发无损故障表现联动（64珠灯环警示 + 过温排烟风扇 + RDK 触屏红警横幅）。"""
+        if not did or self.demo_fleet.is_demo_device(did) or not self._bridge_is_online(did):
+            return {"synced": False, "effects": []}
+        try:
+            rpc_res = await self._bridge_rpc("fault_drill", payload, timeout_s=3.5, device_id=did)
+        except Exception as exc:
+            return {"synced": False, "effects": [], "error": str(exc)}
+        if not isinstance(rpc_res, dict):
+            return {"synced": False, "effects": []}
+        if not rpc_res.get("ok"):
+            return {
+                "synced": False,
+                "effects": [],
+                "rejected": True,
+                "status": int(rpc_res.get("_status", 409)),
+                "error": str(rpc_res.get("error") or "设备端拒绝故障表现下发"),
+            }
+        data = rpc_res.get("data") if isinstance(rpc_res.get("data"), dict) else rpc_res
+        return {
+            "synced": True,
+            "effects": list(data.get("effects") or []),
+        }
+
+    async def _clear_single_fault_drill(self, did: str, actor: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         prev = self._fault_drills.pop(did, None)
+        dev_sync = await self._push_fault_drill_to_device(did, {"fault_type": "clear"})
         now = time.time()
         self._fault_drill_cleared_at[did] = now
         acked_ids: list[int] = []
@@ -1579,14 +1610,14 @@ class CloudWebServer:
                 device_id=did,
                 severity="info",
                 event_type="fault_drill_cleared",
-                title=f"[演练恢复] {did} 故障已排除（{prev.get('short_label', '')}）",
-                detail=f"管理员 {actor} 一键完成排障复原，已归档 {len(acked_ids)} 条演练告警，工位重新进入 APS 可调度健康态。",
+                title=f"故障已排除：{did} 恢复健康运行（{prev.get('short_label', '')}）",
+                detail=f"管理员 {actor} 完成排障复原，已归档 {len(acked_ids)} 条历史告警，工位重新进入 APS 可调度健康态。",
                 category="alarm",
                 cooldown_key=f"drill_clear:{did}:{int(now)}",
                 ts=now + 0.05,
             )
-            self.db.append_log("INFO", actor, f"一键恢复故障演练：{did}（解除 {prev.get('short_label', '')}）")
-        return prev
+            self.db.append_log("INFO", actor, f"一键恢复故障演练：{did}（解除 {prev.get('short_label', '')}，实机同步={dev_sync.get('synced', False)}）")
+        return prev, dev_sync
 
     async def handle_iot_fault_drill_get(self, request: web.Request) -> web.Response:
         self._require_admin(request)
@@ -1614,20 +1645,23 @@ class CloudWebServer:
 
         if ftype in ("clear_all", "reset_all"):
             targets = list(self._fault_drills.keys())
+            any_synced = False
             for td in targets:
-                await self._clear_single_fault_drill(td, admin["username"])
+                _, ds = await self._clear_single_fault_drill(td, admin["username"])
+                any_synced = any_synced or bool(ds.get("synced"))
             await self._broadcast_status_once()
             return web.json_response(
                 {
                     "ok": True,
                     "action": "cleared_all",
                     "cleared_devices": targets,
+                    "device_synced": any_synced,
                     "active_drills": self._list_active_fault_drills(),
                 }
             )
 
         if ftype in ("clear", "reset", "recover", "none", ""):
-            prev = await self._clear_single_fault_drill(did, admin["username"])
+            prev, ds = await self._clear_single_fault_drill(did, admin["username"])
             await self._broadcast_status_once()
             return web.json_response(
                 {
@@ -1635,6 +1669,8 @@ class CloudWebServer:
                     "action": "cleared",
                     "device_id": did,
                     "had_active": prev is not None,
+                    "device_synced": bool(ds.get("synced")),
+                    "device_effects": ds.get("effects") or [],
                     "active_drills": self._list_active_fault_drills(),
                 }
             )
@@ -1651,6 +1687,22 @@ class CloudWebServer:
         except (TypeError, ValueError):
             ttl_s = FAULT_DRILL_DEFAULT_TTL_S
 
+        # 若目标为真实在线工位，先联动设备端声光屏表现（加工中时实机端主动拒绝对硬件造成干扰）
+        dev_sync = await self._push_fault_drill_to_device(
+            did,
+            {
+                "fault_type": ftype,
+                "ttl_s": int(ttl_s),
+                "title": preset["title"],
+                "short_label": preset["short_label"],
+                "pdm_code": preset["pdm_code"],
+                "fault_summary": preset["fault_summary"],
+                "playbook_hint": preset["playbook_hint"],
+            },
+        )
+        if dev_sync.get("rejected") and dev_sync.get("status") in (400, 409, 423):
+            return web.json_response({"ok": False, "error": dev_sync.get("error") or "实机正在作业中，暂不可触发故障表现"}, status=409)
+
         now = time.time()
         drill_rec = {
             "device_id": did,
@@ -1665,6 +1717,8 @@ class CloudWebServer:
             "triggered_at": now,
             "expires_at": now + ttl_s,
             "ttl_s": int(ttl_s),
+            "device_synced": bool(dev_sync.get("synced")),
+            "device_effects": list(dev_sync.get("effects") or []),
         }
         self._fault_drills[did] = drill_rec
         self._fault_drill_cleared_at.pop(did, None)
@@ -1691,7 +1745,7 @@ class CloudWebServer:
             device_id=did,
             severity=preset["severity"],
             event_type=preset["event_type"],
-            title=f"[故障演练] {preset['title']}",
+            title=preset["title"],
             detail=preset["detail"],
             category="alarm",
             cooldown_key=f"drill:{did}:{ftype}:{int(now)}",
@@ -1702,7 +1756,7 @@ class CloudWebServer:
         self.db.append_log(
             "WARN",
             admin["username"],
-            f"一键触发工业故障演练 [{preset['short_label']}] -> {did}（{preset['pdm_code']}，{int(ttl_s)}s 自动兜底恢复）",
+            f"一键触发工业故障演练 [{preset['short_label']}] -> {did}（{preset['pdm_code']}，实机联动={dev_sync.get('synced', False)}，{int(ttl_s)}s 自动兜底）",
         )
         await self._broadcast_status_once()
         return web.json_response(
@@ -1711,6 +1765,8 @@ class CloudWebServer:
                 "action": "injected",
                 "device_id": did,
                 "drill": self._get_active_fault_drill(did),
+                "device_synced": bool(dev_sync.get("synced")),
+                "device_effects": list(dev_sync.get("effects") or []),
                 "event": ev,
                 "active_drills": self._list_active_fault_drills(),
             }

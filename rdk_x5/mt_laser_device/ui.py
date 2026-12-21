@@ -118,6 +118,10 @@ QPushButton#stepBtn { min-height: 28px; max-height: 30px; min-width: 30px; max-w
 #zLiveBar { background: #101c21; border: 1px solid #2b4249; border-radius: 11px; }
 #zLiveVal { color: #ffffff; font-size: 14px; font-weight: 700; }
 #zLiveSub { color: #9eb7bb; font-size: 12px; }
+#faultBanner { background: #b91c1c; border-bottom: 2px solid #fca5a5; }
+#faultBannerTitle { color: #ffffff; font-size: 16px; font-weight: 800; }
+#faultBannerSub { color: #fee2e2; font-size: 12px; font-weight: 600; }
+#faultBannerCode { color: #991b1b; background: #fef2f2; border-radius: 8px; padding: 3px 10px; font-size: 13px; font-weight: 800; }
 #zStepVal { font-size: 13px; font-weight: 700; color: #1b4c53; }
 QPushButton#zStepValBtn {
     min-height: 28px; max-height: 30px;
@@ -1597,6 +1601,26 @@ class MainWindow(QMainWindow):
         self.badge.setAlignment(Qt.AlignCenter)
         h.addWidget(self.badge, 0, Qt.AlignVCenter)
         content.addWidget(header)
+        # 顶部全宽工业故障告警横幅（默认隐藏；设备故障表现激活时自动唤醒并醒目警示）
+        self.fault_banner = QFrame()
+        self.fault_banner.setObjectName("faultBanner")
+        self.fault_banner.setFixedHeight(58)
+        fb = QHBoxLayout(self.fault_banner)
+        fb.setContentsMargins(18, 6, 18, 6)
+        fb.setSpacing(12)
+        fb_txt = QVBoxLayout()
+        fb_txt.setSpacing(1)
+        self.fault_banner_title = label("", "faultBannerTitle")
+        self.fault_banner_sub = label("", "faultBannerSub")
+        fb_txt.addWidget(self.fault_banner_title)
+        fb_txt.addWidget(self.fault_banner_sub)
+        fb.addLayout(fb_txt, 1)
+        self.fault_banner_code = label("", "faultBannerCode")
+        self.fault_banner_code.setAlignment(Qt.AlignCenter)
+        fb.addWidget(self.fault_banner_code, 0, Qt.AlignVCenter)
+        self.fault_banner.setVisible(False)
+        self._fault_banner_key = None
+        content.addWidget(self.fault_banner)
         self.pages = QStackedWidget()
         content.addWidget(self.pages, 1)
         self.print_page = PrintPageWidget(self.hub, self.controller, camera=self.camera)
@@ -2706,7 +2730,42 @@ class MainWindow(QMainWindow):
             else:
                 self.release_hold()
         state = self.controller.snapshot()
-        tel = state["telemetry"]
+        tel = dict(state["telemetry"])
+        drill = self.hub.get_active_fault_drill() if (self.hub is not None and hasattr(self.hub, "get_active_fault_drill")) else None
+        drill_type = str(drill.get("fault_type") or "") if isinstance(drill, dict) else ""
+        if drill:
+            if self.overlay.isVisible():
+                self.overlay.hide()
+                if self.camera is not None:
+                    self.camera.set_tier(self.camera_tier)
+            self.reset_idle()
+            b_bg = str(drill.get("banner_bg") or "#b91c1c")
+            b_title = f"🚨 工业故障告警 · {drill.get('banner_title', '')}"
+            b_sub = str(drill.get("banner_sub") or "")
+            b_code = str(drill.get("pdm_code") or "ALARM")
+            b_key = (b_bg, b_title, b_sub, b_code)
+            if b_key != self._fault_banner_key:
+                self._fault_banner_key = b_key
+                self.fault_banner.setStyleSheet(f"#faultBanner {{ background: {b_bg}; border-bottom: 2px solid #fca5a5; }}")
+                self.fault_banner_title.setText(b_title)
+                self.fault_banner_sub.setText(b_sub)
+                self.fault_banner_code.setText(b_code)
+            if not self.fault_banner.isVisible():
+                self.fault_banner.setVisible(True)
+            now_wave = time.time()
+            if drill_type == "xy_motor_mismatch":
+                tel["M1C"] = str(int(round(754.0 + 18.0 * math.sin(now_wave * 1.7))))
+                tel["M2C"] = str(int(round(192.0 + 6.0 * math.cos(now_wave * 1.3))))
+            elif drill_type == "sht4x_disconnect":
+                tel["TEMP"] = "NA"
+                tel["RH"] = "NA"
+            elif drill_type == "cavity_overtemp":
+                tel["TEMP"] = f"{58.6 + 0.3 * math.sin(now_wave * 1.7):.1f}"
+                tel["RH"] = "36.2"
+        else:
+            if self.fault_banner.isVisible():
+                self.fault_banner.setVisible(False)
+                self._fault_banner_key = None
         ready = state["connection"] == "ready" and state["fresh"]
         allowed = ready and not state["inhibited"] and not state["busy"]
         try:
@@ -2775,6 +2834,14 @@ class MainWindow(QMainWindow):
                 temp_css = "background: #fff1db; color: #86521e; border: 1px solid #edd0a0; font-weight: 700;"
             else:
                 temp_css = ""
+        if drill_type == "sht4x_disconnect":
+            temp_text = "传感断线"
+            temp_css = "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 800;"
+            temp_zone = "fault_na"
+        elif drill_type == "cavity_overtemp":
+            temp_text = f"{tel.get('TEMP', '58.6')}°C"
+            temp_css = "background: #dc2626; color: #ffffff; border: 1px solid #f87171; font-weight: 800;"
+            temp_zone = "fault_hot"
         temp_key = (temp_text, temp_zone)
         if temp_key != self._temp_pill_key:
             self._temp_pill_key = temp_key
@@ -2821,6 +2888,10 @@ class MainWindow(QMainWindow):
                 rh_css = "background: #fff1db; color: #86521e; border: 1px solid #edd0a0; font-weight: 700;"
             else:
                 rh_css = ""
+        if drill_type == "sht4x_disconnect":
+            rh_text = "NA"
+            rh_css = "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 800;"
+            rh_zone = "fault_na"
         rh_key = (rh_text, rh_zone)
         if rh_key != self._rh_pill_key:
             self._rh_pill_key = rh_key
@@ -2891,6 +2962,9 @@ class MainWindow(QMainWindow):
             dev_text, dev_css = "设备空闲", "color: #28755f; background: #e2f3eb;"
         else:
             dev_text, dev_css = "设备运动中", "color: #0369a1; background: #e0f2fe;"
+        if drill:
+            dev_text = str(drill.get("badge_text") or "设备故障")
+            dev_css = "color: #ffffff; background: #dc2626; font-weight: 800;"
         badge_text = ("预览 · " if self.preview else "") + dev_text
         badge_key = (badge_text, dev_css)
         if badge_key != self._badge_pill_key:
@@ -2942,7 +3016,7 @@ class MainWindow(QMainWindow):
             peak_xy = max(m1_ma or 0, m2_ma or 0)
             self.xy_current_badge.setText(f"M1 {m1_s} / M2 {m2_s} mA")
             self.xy_cfg_cur_label.setText(f"XY：M1 {m1_s} / M2 {m2_s} mA")
-            if peak_xy >= xy_oc_ma:
+            if peak_xy >= xy_oc_ma or drill_type == "xy_motor_mismatch":
                 self.xy_current_badge.setStyleSheet(
                     "background: #fde8e8; color: #b33d42; border: 1px solid #e5a3a6; font-weight: 700;"
                 )
@@ -3069,7 +3143,7 @@ class MainWindow(QMainWindow):
         self.fan_button.setEnabled(ready and has_fan and not state["busy"] and not state["sleeping"] and (fan_on or not state["inhibited"]))
         self.unlock.setVisible(state["inhibited"] and state["connection"] != "upgrading")
         self.unlock.setEnabled(ready and not state["busy"])
-        self.message.setText(state["message"])
+        self.message.setText(f"🚨 {drill.get('banner_title', '')}" if drill else state["message"])
         self.device_info.setText(f"{state['info'].get('HW', 'STM32')}   ·   固件 {state['info'].get('FW', '—')}   ·   USB v3\n{state['port'] or '未连接'}   ·   序列号 {state['serial'] or '—'}")
         log_text = "\n".join(state["logs"][-60:])
         if self.logs.toPlainText() != log_text:

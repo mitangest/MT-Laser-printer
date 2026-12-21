@@ -322,7 +322,6 @@ class TestWebFrontendIntegrity(unittest.TestCase):
             ("admin.html", "js/slice_preview.js"),
             ("admin.html", "js/nameplate.js"),
             ("dashboard.html", "js/dashboard.js"),
-            ("dashboard.html", "js/fault_drill.js"),
             ("passport.html", "js/passport.js"),
         ]
         for html_rel, js_rel in pairs:
@@ -355,6 +354,14 @@ class TestWebFrontendIntegrity(unittest.TestCase):
         }
         leaked = sorted(user_ids & forbidden_ids)
         self.assertEqual(leaked, [], f"普通用户页 user.html 不得包含硬件操控控件: {leaked}")
+
+    def test_dashboard_hides_fault_drill_controls_admin_only(self) -> None:
+        dash_ids = self._extract_html_ids(WEB_ROOT / "dashboard.html")
+        admin_ids = self._extract_html_ids(WEB_ROOT / "admin.html")
+        self.assertNotIn("btnFaultDrill", dash_ids, "SCADA 大屏 dashboard.html 不应显示故障演练按钮")
+        self.assertNotIn("faultDrillModal", dash_ids, "SCADA 大屏 dashboard.html 不应包含故障演练弹窗")
+        self.assertIn("btnFaultDrill", admin_ids, "管理员端 admin.html 必须保留故障演练按钮")
+        self.assertIn("faultDrillModal", admin_ids, "管理员端 admin.html 必须保留故障演练弹窗")
 
 
 if __name__ == "__main__":

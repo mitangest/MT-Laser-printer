@@ -513,6 +513,8 @@ def execute_hub_rpc(hub: DeviceHubService, method: str, payload: dict[str, Any])
             raise ValueError("当前设备未挂载端侧视觉安全哨兵")
         cfg = hub.edge_vision.update_config(payload, persist=True)
         return {"ok": True, "vision_config": cfg}
+    if method == "fault_drill":
+        return hub.apply_fault_drill(payload)
     raise ValueError(f"未知的云端桥接 RPC 方法：{method}")
 
 

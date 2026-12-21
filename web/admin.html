@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT-Laser 工业互联网 — 产线调度与设备运维台 (MES-Lite)</title>
-  <link rel="stylesheet" href="css/style.css?v=20261221a" />
+  <link rel="stylesheet" href="css/style.css?v=20261221b" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -1264,7 +1264,7 @@
   <div class="modal-backdrop hidden" id="faultDrillModal" role="dialog" aria-modal="true" aria-labelledby="faultDrillTitle">
     <div class="modal-card modal-lg fault-drill-card">
       <div class="modal-header">
-        <h3 id="faultDrillTitle">⚡ 工业故障一键演练台（硬件零损伤 · 全链路联动）</h3>
+        <h3 id="faultDrillTitle">⚡ 工业故障一键演练台（仅管理员可见 · 同步实机灯环/风扇/触屏表现）</h3>
         <button class="modal-close" id="btnCloseFaultDrill" aria-label="关闭">×</button>
       </div>
       <div class="modal-body fault-drill-body">
@@ -1286,7 +1286,7 @@
         </div>
       </div>
       <div class="modal-footer">
-        <span class="hint-muted" style="margin-right:auto;">提示：队长可用手机打开管理员页随时隐蔽一键触发与一键恢复</span>
+        <span class="hint-muted" style="margin-right:auto;">提示：SCADA 大屏不显示此入口；触发后同步联动实机灯环、排烟风扇与 RDK 触屏告警（绝不驱动电机或激光）</span>
         <button type="button" class="btn-secondary" id="btnCloseFaultDrillFooter">关闭</button>
       </div>
     </div>
@@ -1294,7 +1294,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261221a"></script>
-  <script type="module" src="js/app.js?v=20261221a"></script>
+  <script src="js/config.js?v=20261221b"></script>
+  <script type="module" src="js/app.js?v=20261221b"></script>
 </body>
 </html>

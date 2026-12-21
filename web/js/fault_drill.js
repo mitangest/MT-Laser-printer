@@ -16,6 +16,7 @@ const FALLBACK_PRESETS = [
     short_label: 'XY 电流失配',
     badge: '机电 / 闭环',
     pdm_code: 'WO-PDM-XY',
+    device_effect: '实机表现：64珠顶灯环红橙闪烁 + RDK屏红底告警条与M1/M2失配读数',
     playbook_hint: '现象：M1 曲线飙红破 650 mA 线 → 排查：核对 M1/M2 PID（18000/10/18000）与同步带张力 → 恢复：确认归绿。',
   },
   {
@@ -24,6 +25,7 @@ const FALLBACK_PRESETS = [
     short_label: 'SHT4x 断线',
     badge: '感知 / 总线',
     pdm_code: 'WO-PDM-ENV',
+    device_effect: '实机表现：64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红显示“传感断线/NA”',
     playbook_hint: '现象：温湿度变为 NA / 传感告警 → 排查：检查 PB8/PB9 I2C 上拉与探头接插件 → 恢复：确认读数回归。',
   },
   {
@@ -32,7 +34,8 @@ const FALLBACK_PRESETS = [
     short_label: '腔体过温急停',
     badge: '热安全 / 联锁',
     pdm_code: 'WO-PDM-ENV',
-    playbook_hint: '现象：温度冲破 55°C 红线且 ESTOP 锁止 → 排查：核查排烟风道与激光散热 → 恢复：降温解锁归绿。',
+    device_effect: '实机表现：64珠顶灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏58.6°C过温急停横幅',
+    playbook_hint: '现象：温度冲破 55°C 红线且排烟自动开启 → 排查：核查排烟风道与激光散热 → 恢复：降温归绿停风。',
   },
   {
     fault_type: 'edge_link_drop',
@@ -40,6 +43,7 @@ const FALLBACK_PRESETS = [
     short_label: '网关失联 LWT',
     badge: '工业网络 / 高可用',
     pdm_code: 'WO-NET-OFFLINE',
+    device_effect: '实机表现：64珠顶灯环紫红呼吸 + RDK屏亮起“云端离线/边缘自治”告警条',
     playbook_hint: '现象：工位标灰离线且远控锁止 → 排查：核查有线/无线双网链路与 :8443 通道 → 恢复：重连上线。',
   },
 ];
@@ -156,7 +160,7 @@ export function bindFaultDrillModal({
         statusBanner.className = 'fault-drill-status idle';
         statusBanner.innerHTML = `
           <div class="fault-drill-status-title"><span>✅ 当前产线无演练故障 · 全工位处于正常实时采集态</span></div>
-          <div class="fault-drill-status-meta">硬件零损伤：仅在云端/本地数字孪生层注入并联动 SCADA 波形、PdM 维保工单、APS 排产避障与审计日志；600 秒自动恢复兜底。</div>
+          <div class="fault-drill-status-meta">硬件零损伤：触发后同步联动 SCADA 大屏与实机声光屏表现（64珠灯环警示、排烟风扇、RDK 触屏红警横幅），绝不驱动电机或点亮激光；600 秒自动恢复兜底。</div>
         `;
       }
     }
@@ -181,6 +185,7 @@ export function bindFaultDrillModal({
             <span class="fault-preset-code">${escapeHtml(p.pdm_code || '')}</span>
           </div>
           <div class="fault-preset-title">${escapeHtml(p.title)}</div>
+          <div class="fault-preset-effect">${escapeHtml(p.device_effect || '')}</div>
           <div class="fault-preset-hint">${escapeHtml(p.playbook_hint || '')}</div>
           <div class="fault-preset-cta">${isThis ? '● 当前演练生效中（点击可重触发）' : '⚡ 一键触发此故障'}</div>
         </button>
@@ -223,11 +228,15 @@ export function bindFaultDrillModal({
       if (res?.ok) {
         updateTriggerButton(res.active_drills || {});
         if (faultType === 'clear' || faultType === 'clear_all') {
-          showToast(`已一键恢复 ${faultType === 'clear_all' ? '全部工位' : targetDid} 至健康运行态`);
+          const syncNote = res.device_synced ? '（实机灯环/风扇/触屏已同步恢复）' : '';
+          showToast(`已一键恢复 ${faultType === 'clear_all' ? '全部工位' : targetDid} 至健康运行态${syncNote}`);
         } else {
           const lbl = res.drill?.short_label || faultType;
           const wo = res.drill?.pdm_code || 'PdM';
-          showToast(`⚡ 已注入故障演练 [${lbl}] -> ${targetDid}（自动签发 ${wo}）`, 'error');
+          const effects = Array.isArray(res.device_effects) && res.device_effects.length
+            ? ` · 实机：${res.device_effects.join(' + ')}`
+            : '';
+          showToast(`⚡ 已注入故障 [${lbl}] -> ${targetDid}（${wo}${effects}）`, 'error');
           if (autoCloseChk?.checked) {
             close();
           }

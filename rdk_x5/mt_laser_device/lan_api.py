@@ -175,6 +175,11 @@ class DeviceHubService:
         self._jpeg_cache_lock = threading.Lock()
         self._jpeg_cache_key: tuple[float, int] | None = None
         self._jpeg_cache_bytes: bytes = b""
+        # 设备端无损故障表现联动状态（仅允许操作 RGB 灯环、排烟风扇与本地触屏横幅，绝不驱动电机或激光）
+        self._fault_drill_lock = threading.RLock()
+        self._fault_drill: dict | None = None
+        self._fault_drill_rgb_changed: bool = False
+        self._fault_drill_fan_opened: bool = False
 
     def set_lan_port(self, port: int) -> None:
         self._lan_port = int(port)
@@ -233,6 +238,202 @@ class DeviceHubService:
             "vision_config": vision_cfg,
             "health_score": health_score,
             "fota": self.fota_manager.snapshot() if self.fota_manager is not None else {"active": False, "task": None},
+            "fault_drill": self.get_active_fault_drill(),
+        }
+
+    # ==================== 设备端无损故障声光屏表现（绝不驱动电机或点亮激光） ====================
+
+    def _send_safe_fault_indicator_cmd(self, cmd: str) -> bool:
+        """仅放行安全警示外设指令（RGB 灯环与排烟风扇），严格禁止任何运动或激光命令。"""
+        clean = str(cmd or "").strip().upper()
+        if not (clean.startswith("RGB=") or clean in ("FAN=0", "FAN=1")):
+            return False
+        ctrl = self.controller
+        if ctrl is None:
+            return False
+        if hasattr(ctrl, "execute_sync"):
+            for attempt in range(2):
+                try:
+                    ctrl.execute_sync(clean, timeout=1.5, allow_inhibited=True)
+                    return True
+                except Exception as exc:
+                    if attempt == 0 and "正在执行" in str(exc):
+                        time.sleep(0.15)
+                        continue
+                    break
+        # 兼容未实现 execute_sync 的预览/单测桩控制器
+        try:
+            if clean in ("FAN=0", "FAN=1") and hasattr(ctrl, "set_fan"):
+                return bool(ctrl.set_fan(clean == "FAN=1"))
+            if clean.startswith("RGB=") and hasattr(ctrl, "set_rgb"):
+                parts = clean[4:].split(",")
+                mode = parts[0]
+                if mode in ("AUTO", "OFF", "RESUME"):
+                    return bool(ctrl.set_rgb(mode))
+                if len(parts) >= 4:
+                    bri = int(parts[4]) if len(parts) >= 5 else None
+                    return bool(ctrl.set_rgb(mode, int(parts[1]), int(parts[2]), int(parts[3]), brightness=bri))
+        except Exception:
+            return False
+        return False
+
+    def get_active_fault_drill(self) -> dict | None:
+        expired = False
+        with self._fault_drill_lock:
+            rec = self._fault_drill
+            if rec is None:
+                return None
+            rem = float(rec.get("expires_mono", 0.0)) - time.monotonic()
+            if rem <= 0.0:
+                expired = True
+            else:
+                out = {k: v for k, v in rec.items() if k != "expires_mono"}
+                out["remaining_s"] = max(0, int(round(rem)))
+                return out
+        if expired:
+            self.clear_fault_drill(reason="ttl_expired")
+        return None
+
+    def clear_fault_drill(self, reason: str = "manual") -> dict:
+        with self._fault_drill_lock:
+            had_drill = self._fault_drill is not None
+            need_rgb = self._fault_drill_rgb_changed
+            need_fan = self._fault_drill_fan_opened
+            self._fault_drill = None
+            self._fault_drill_rgb_changed = False
+            self._fault_drill_fan_opened = False
+        effects: list[str] = []
+        if need_rgb and self._send_safe_fault_indicator_cmd("RGB=AUTO"):
+            effects.append("64珠灯环恢复绿光")
+        if need_fan and self._send_safe_fault_indicator_cmd("FAN=0"):
+            effects.append("排烟风扇已停转")
+        if had_drill:
+            effects.append("RDK 触屏告警横幅已清除")
+        return {"ok": True, "action": "cleared", "reason": reason, "had_active": had_drill, "effects": effects}
+
+    def apply_fault_drill(self, payload: dict | None) -> dict:
+        body = payload if isinstance(payload, dict) else {}
+        ftype = str(body.get("fault_type") or body.get("action") or "").strip().lower()
+        if ftype in ("clear", "clear_all", "reset", "recover", "none", ""):
+            return self.clear_fault_drill(reason="remote_clear")
+
+        profiles = {
+            "xy_motor_mismatch": {
+                "rgb_cmd": "RGB=BREATH,255,35,0,235",
+                "rgb_label": "64珠灯环红橙警示闪烁",
+                "need_fan": False,
+                "pdm_code": "WO-PDM-XY",
+                "badge_text": "XY 电流失配",
+                "banner_bg": "#b91c1c",
+                "banner_title": "CoreXY M1 相电流过载/双轴失配（754 vs 192 mA）",
+                "banner_sub": "工单 WO-PDM-XY · 请核查同步带张力与 Emm42 位置环 PID (18000/10/18000)",
+            },
+            "sht4x_disconnect": {
+                "rgb_cmd": "RGB=BREATH,255,140,0,220",
+                "rgb_label": "64珠灯环琥珀橙警示闪烁",
+                "need_fan": False,
+                "pdm_code": "WO-PDM-ENV",
+                "badge_text": "传感断线",
+                "banner_bg": "#c2410c",
+                "banner_title": "SHT4x 温湿度传感断线（I2C 无应答 · TEMP/RH=NA）",
+                "banner_sub": "工单 WO-PDM-ENV · 请核查 PB8/PB9 I2C 上拉与腔体探头接插件",
+            },
+            "cavity_overtemp": {
+                "rgb_cmd": "RGB=SOLID,255,10,10,250",
+                "rgb_label": "64珠灯环高亮全红警示",
+                "need_fan": True,
+                "pdm_code": "WO-PDM-ENV",
+                "badge_text": "过温急停",
+                "banner_bg": "#991b1b",
+                "banner_title": "腔体严重过温 58.6°C（突破 55°C 急停红线）",
+                "banner_sub": "工单 WO-PDM-ENV · 已联动开启物理排烟风扇并锁止出光，请核查散热风道",
+            },
+            "edge_link_drop": {
+                "rgb_cmd": "RGB=BREATH,168,40,255,210",
+                "rgb_label": "64珠灯环紫红呼吸警示",
+                "need_fan": False,
+                "pdm_code": "WO-NET-OFFLINE",
+                "badge_text": "云端离线",
+                "banner_bg": "#6b21a8",
+                "banner_title": "工业云上行链路中断（MQTT LWT 离线隔离）",
+                "banner_sub": "工单 WO-NET-OFFLINE · 边缘 100ms 安全规则自治运行中，请核查双网链路",
+            },
+        }
+        prof = profiles.get(ftype)
+        if prof is None:
+            raise ValueError(f"不支持的设备端故障表现类型：{ftype}")
+
+        # 安全硬拦截：激光出光或运动加工期间严禁注入设备端演练状态
+        dev_snap = self.controller.snapshot() if self.controller is not None else {}
+        tel = dev_snap.get("telemetry") if isinstance(dev_snap.get("telemetry"), dict) else {}
+        st_code = str(tel.get("STATE") or "IDLE").upper()
+        zs_code = str(tel.get("ZS") or "IDLE").upper()
+        try:
+            laser_pm = float(tel.get("LASER") or 0)
+        except (TypeError, ValueError):
+            laser_pm = 0.0
+        jq_snap = self.job_queue.snapshot() if self.job_queue is not None else {}
+        strm_st = str(((jq_snap.get("streamer") or {}).get("status")) or "idle").lower()
+        if laser_pm > 0.0 or st_code in ("PRINT", "RUN", "HOMING", "DEMO") or zs_code == "HOME" or strm_st in ("preparing", "prefilling", "running"):
+            raise ValueError("设备正在激光加工或运动中，请等待空闲后再启动设备端故障表现")
+
+        if self.controller is not None and hasattr(self.controller, "wake"):
+            try:
+                self.controller.wake()
+            except Exception:
+                pass
+
+        try:
+            ttl_s = max(60.0, min(1800.0, float(body.get("ttl_s", 600.0))))
+        except (TypeError, ValueError):
+            ttl_s = 600.0
+
+        with self._fault_drill_lock:
+            prev_fan_opened = self._fault_drill_fan_opened
+
+        effects: list[str] = []
+        rgb_ok = self._send_safe_fault_indicator_cmd(prof["rgb_cmd"])
+        if rgb_ok:
+            effects.append(prof["rgb_label"])
+
+        fan_opened_now = prev_fan_opened
+        if prof["need_fan"]:
+            already_on = str(tel.get("FAN") or "0") == "1"
+            if already_on:
+                effects.append("物理排烟风扇运行中")
+            elif self._send_safe_fault_indicator_cmd("FAN=1"):
+                fan_opened_now = True
+                effects.append("物理排烟风扇已自动启动")
+        elif prev_fan_opened:
+            if self._send_safe_fault_indicator_cmd("FAN=0"):
+                fan_opened_now = False
+
+        effects.append("RDK 触屏红警横幅已点亮")
+
+        rec = {
+            "fault_type": ftype,
+            "pdm_code": str(body.get("pdm_code") or prof["pdm_code"]),
+            "badge_text": prof["badge_text"],
+            "banner_bg": prof["banner_bg"],
+            "banner_title": str(body.get("fault_summary") or prof["banner_title"]),
+            "banner_sub": prof["banner_sub"],
+            "effects": list(effects),
+            "triggered_at": time.time(),
+            "ttl_s": int(ttl_s),
+            "expires_mono": time.monotonic() + ttl_s,
+        }
+        with self._fault_drill_lock:
+            self._fault_drill = rec
+            if rgb_ok:
+                self._fault_drill_rgb_changed = True
+            self._fault_drill_fan_opened = fan_opened_now
+
+        return {
+            "ok": True,
+            "action": "injected",
+            "fault_type": ftype,
+            "effects": effects,
+            "drill": self.get_active_fault_drill(),
         }
 
     def _require_remote_allowed(self, allow_when_locked: bool = False) -> None:

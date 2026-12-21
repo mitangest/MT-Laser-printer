@@ -360,8 +360,34 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ov_r1["pdm"]["overall_level"], "maintenance_required")
         self.assertIn("WO-PDM-XY", [w["code"] for w in ov_r1["pdm"]["work_orders"]])
 
-        r_r2 = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": real_did, "fault_type": "clear"})
-        self.assertEqual(r_r2.status, 200)
+        # 7. 验证云端触发/恢复故障时会同步通过 _bridge_rpc 向在线实机下发 fault_drill 指令
+        sent_rpcs: list[tuple[str, dict]] = []
+
+        async def _fake_bridge_rpc(method: str, payload: dict, timeout_s: float = 4.0, device_id: str | None = None):
+            sent_rpcs.append((method, dict(payload)))
+            if payload.get("fault_type") == "clear":
+                return {"ok": True, "data": {"ok": True, "effects": ["64珠灯环恢复绿光", "RDK 触屏告警横幅已清除"]}}
+            return {"ok": True, "data": {"ok": True, "effects": ["64珠灯环高亮全红警示", "物理排烟风扇已自动启动"]}}
+
+        orig_rpc = self.srv._bridge_rpc
+        self.srv._bridge_rpc = _fake_bridge_rpc  # type: ignore[method-assign]
+        try:
+            r_sync = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": real_did, "fault_type": "cavity_overtemp"})
+            self.assertEqual(r_sync.status, 200)
+            sync_j = await r_sync.json()
+            self.assertTrue(sync_j["device_synced"])
+            self.assertIn("物理排烟风扇已自动启动", sync_j["device_effects"])
+            self.assertEqual(sent_rpcs[-1][0], "fault_drill")
+            self.assertEqual(sent_rpcs[-1][1]["fault_type"], "cavity_overtemp")
+
+            r_r2 = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": real_did, "fault_type": "clear"})
+            self.assertEqual(r_r2.status, 200)
+            clr_j = await r_r2.json()
+            self.assertTrue(clr_j["device_synced"])
+            self.assertEqual(sent_rpcs[-1][1]["fault_type"], "clear")
+        finally:
+            self.srv._bridge_rpc = orig_rpc  # type: ignore[method-assign]
+
         ov_r2 = await (await self.admin.get(f"/api/v1/iot/overview?device_id={real_did}")).json()
         self.assertEqual(ov_r2["pdm"]["overall_level"], "healthy")
         self.assertGreaterEqual(ov_r2["pdm"]["overall_score"], 95)
