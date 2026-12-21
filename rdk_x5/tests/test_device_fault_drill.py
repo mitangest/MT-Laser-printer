@@ -155,12 +155,13 @@ class TestDeviceFaultDrillEffects(unittest.TestCase):
         self.assertEqual(self.ctrl.commands, [])
 
     def test_rpc_inject_all_four_presets_motor_lock_and_clean_recovery(self) -> None:
-        # 1. CoreXY 电流失配：先急停锁定电机与激光，再点亮红橙呼吸灯环，不启动风扇
+        # 1. CoreXY 电流失配：先急停锁定电机与激光，再点亮红橙呼吸灯环并拉响蜂鸣器警报，不启动风扇
         r1 = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "xy_motor_mismatch", "ttl_s": 120})
         self.assertEqual(r1["action"], "injected")
         self.assertTrue(r1["motor_locked"])
         self.assertTrue(self.ctrl.is_fault_drill_locked())
-        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=BREATH,255,35,0,235"])
+        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=BREATH,255,35,0,235", "BUZZ=ALARM"])
+        self.assertIn("蜂鸣器急促警报已拉响", r1["effects"])
         self.assertIsNotNone(self.hub.get_active_fault_drill())
         self.assertEqual(self.hub.get_active_fault_drill()["pdm_code"], "WO-PDM-XY")
 
@@ -179,40 +180,47 @@ class TestDeviceFaultDrillEffects(unittest.TestCase):
         self.assertTrue(self.hub.handle_jog({"action": "stop"})["ok"])
         self.assertTrue(self.hub.handle_jog({"action": "laser", "permille": 0})["ok"])
 
-        # 2. 切换为腔体过温：硬件急停锁定 + 纯红常亮灯环 + 开启真实排烟风扇
+        # 2. 切换为腔体过温：硬件急停锁定 + 纯红常亮灯环 + 蜂鸣器警报 + 开启真实排烟风扇
         self.ctrl.commands.clear()
         r2 = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "cavity_overtemp", "ttl_s": 120})
         self.assertTrue(r2["motor_locked"])
         self.assertTrue(self.ctrl.is_fault_drill_locked())
-        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=SOLID,255,10,10,250", "FAN=1"])
+        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=SOLID,255,10,10,250", "BUZZ=ALARM", "FAN=1"])
         self.assertIn("物理排烟风扇已自动启动", r2["effects"])
 
-        # 3. 切换为 SHT4x 断线：硬件急停锁定 + 琥珀呼吸灯 + 自动关闭刚才因过温开启的排烟风扇
+        # 3. 切换为 SHT4x 断线：硬件急停锁定 + 琥珀呼吸灯 + 蜂鸣器警报 + 自动关闭刚才因过温开启的排烟风扇
         self.ctrl.commands.clear()
         r3 = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "sht4x_disconnect", "ttl_s": 120})
         self.assertTrue(r3["motor_locked"])
         self.assertTrue(self.ctrl.is_fault_drill_locked())
-        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=BREATH,255,140,0,220", "FAN=0"])
+        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=BREATH,255,140,0,220", "BUZZ=ALARM", "FAN=0"])
         self.assertEqual(r3["fault_type"], "sht4x_disconnect")
 
-        # 4. 切换为网关失联 LWT：不触发急停、解除本地电机急停锁（边缘自治），仅亮紫红呼吸灯
+        # 4. 切换为网关失联 LWT：不触发急停、解除本地电机急停锁（边缘自治）、自动关闭蜂鸣器，仅亮紫红呼吸灯
         self.ctrl.commands.clear()
         r4 = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "edge_link_drop", "ttl_s": 120})
         self.assertFalse(r4["motor_locked"])
         self.assertFalse(self.ctrl.is_fault_drill_locked())
-        self.assertEqual(self.ctrl.commands, ["RGB=BREATH,168,40,255,210"])
+        self.assertEqual(self.ctrl.commands, ["RGB=BREATH,168,40,255,210", "BUZZ=OFF"])
+        self.assertNotIn("BUZZ=ALARM", self.ctrl.commands)
         self.assertEqual(r4["drill"]["pdm_code"], "WO-NET-OFFLINE")
         # 失联故障期间本地仍可正常操作（不锁电机）
         self.assertTrue(self.hub.handle_jog({"action": "step", "dx": 2, "dy": 0, "rpm": 30})["ok"])
         self.assertEqual(self.ctrl.moved, 1)
 
-        # 5. 一键恢复：灯环回归 RGB=AUTO，故障态清空
+        # 5. 一键恢复：灯环回归 RGB=AUTO，故障态清空（此前已静音不再重复发 BUZZ=OFF）
         self.ctrl.commands.clear()
         rc = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "clear"})
         self.assertEqual(rc["action"], "cleared")
         self.assertFalse(self.ctrl.is_fault_drill_locked())
         self.assertEqual(self.ctrl.commands, ["RGB=AUTO"])
         self.assertIsNone(self.hub.get_active_fault_drill())
+
+    def test_edge_link_drop_direct_never_sounds_buzzer(self) -> None:
+        r = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "edge_link_drop", "ttl_s": 120})
+        self.assertFalse(r["motor_locked"])
+        self.assertEqual(self.ctrl.commands, ["RGB=BREATH,168,40,255,210"])
+        self.assertNotIn("BUZZ=ALARM", self.ctrl.commands)
 
     def test_active_job_triggers_immediate_estop_abort_for_non_link_faults(self) -> None:
         self.ctrl.telemetry["LASER"] = "400"
@@ -232,7 +240,7 @@ class TestDeviceFaultDrillEffects(unittest.TestCase):
         self.hub._fault_drill["expires_mono"] = time.monotonic() - 1.0
         self.assertIsNone(self.hub.get_active_fault_drill())
         self.assertFalse(self.ctrl.is_fault_drill_locked())
-        self.assertEqual(self.ctrl.commands, ["RGB=AUTO", "FAN=0"])
+        self.assertEqual(self.ctrl.commands, ["BUZZ=OFF", "RGB=AUTO", "FAN=0"])
 
     def test_real_device_controller_enforces_fault_drill_lock(self) -> None:
         from mt_laser_device.controller import DeviceController
@@ -255,6 +263,11 @@ class TestDeviceFaultDrillEffects(unittest.TestCase):
         self.assertFalse(ctrl.begin_hold("XY", "R", 40))
         with self.assertRaises(Rejected):
             ctrl.execute_sync("GOTO=10.0,10.0,40", allow_inhibited=True)
+        # 安全白名单应放行 BUZZ= 与 RGB=，不因急停锁拦截
+        from mt_laser_device.controller import _is_cmd_allowed_under_fault_drill_lock
+        self.assertTrue(_is_cmd_allowed_under_fault_drill_lock("BUZZ=ALARM"))
+        self.assertTrue(_is_cmd_allowed_under_fault_drill_lock("BUZZ=OFF"))
+        self.assertFalse(_is_cmd_allowed_under_fault_drill_lock("GOTO=10,10,40"))
 
         # 解除锁定后还原为原先未锁定态
         ctrl.set_fault_drill_lock(False)

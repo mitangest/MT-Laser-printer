@@ -278,9 +278,9 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     FormatFixed(s_pitch, sizeof(s_pitch), Z_LEAD_MM_PER_REV, 1U);
     FormatFixed(s_mx,    sizeof(s_mx),    COREXY_MAX_X_MM,   1U);
     FormatFixed(s_my,    sizeof(s_my),    COREXY_MAX_Y_MM,   1U);
-    char extra[300];
+    char extra[320];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1,BUZZ=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    s_pitch,
@@ -322,6 +322,7 @@ static void Cmd_OtaEnter(uint32_t seq, const char *arg, uint32_t now)
     /* 1. 最高安全优先级：中止打印、强制关光、急停三台电机并冲刷串口确保停稳 */
     (void)BspReservedIO_SetLaserDuty(0U);
     HostLink_ClearJobSession();
+    AppBuzzer_NotifyStop();
     Motion_PrintAbort();
     MotionCmd_t estop_cmd = { .type = MOTION_CMD_ESTOP, .from_remote = 1U };
     (void)Motion_DispatchCmd(&estop_cmd, now);
@@ -551,6 +552,30 @@ static void Cmd_Rgb(uint32_t seq, const char *arg, uint32_t now)
                    AppRgb_OverrideName(rs.override_state));
     Telemetry_RequestUrgent();
     HostLink_SendAck(seq, "RGB", extra);
+}
+
+static void Cmd_Buzz(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    if ((strcmp(arg, "ALARM") == 0) || (strcmp(arg, "ON") == 0) || (strcmp(arg, "1") == 0))
+    {
+        AppBuzzer_NotifyAlarm();
+        HostLink_SendAck(seq, "BUZZ", "MODE=ALARM");
+    }
+    else if ((strcmp(arg, "BEEP") == 0) || (strcmp(arg, "SHORT") == 0))
+    {
+        AppBuzzer_NotifyShortBeep();
+        HostLink_SendAck(seq, "BUZZ", "MODE=BEEP");
+    }
+    else if ((strcmp(arg, "OFF") == 0) || (strcmp(arg, "0") == 0) || (strcmp(arg, "STOP") == 0))
+    {
+        AppBuzzer_NotifyStop();
+        HostLink_SendAck(seq, "BUZZ", "MODE=OFF");
+    }
+    else
+    {
+        HostLink_SendNak(seq, "BUZZ", HOST_ERR_BAD_ARG, "EXPECT_ALARM_BEEP_OFF");
+    }
 }
 
 static void Cmd_Enable(uint32_t seq, const char *arg, uint32_t now)
@@ -2278,6 +2303,7 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     { "LASER=",      0U, Cmd_Laser         },
     { "AIM=",        0U, Cmd_Aim           },
     { "RGB=",        0U, Cmd_Rgb           },
+    { "BUZZ=",       0U, Cmd_Buzz          },
 
     /* XY 连续/摇杆移动与 Z 轴丝杆（含向上碰撞回零、精准定位与在线参数） */
     { "HOLD=",       0U, Cmd_Hold          },
@@ -2330,6 +2356,7 @@ static void StopHostMotion(void)
 {
     (void)BspReservedIO_SetLaserDuty(0U);
     HostLink_ClearJobSession();
+    AppBuzzer_NotifyStop();
     AppRgb_SetEstopActive(1U);
     Motion_ClearAim();
     if (Motion_PrintIsActive() != 0U)

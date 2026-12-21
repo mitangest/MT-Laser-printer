@@ -38,7 +38,7 @@ _FAULT_DRILL_LOCK_SAFE_CMDS = frozenset({
     "MPID",
     "MDRV",
 })
-_FAULT_DRILL_LOCK_SAFE_PREFIXES = ("RGB=",)
+_FAULT_DRILL_LOCK_SAFE_PREFIXES = ("RGB=", "BUZZ=")
 
 
 def _is_cmd_allowed_under_fault_drill_lock(command: str) -> bool:

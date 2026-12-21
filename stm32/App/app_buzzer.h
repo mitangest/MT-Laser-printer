@@ -17,6 +17,11 @@ extern "C" {
 #define APP_BUZZER_SHORT_BEEP_FREQ_HZ    2700U   /* 业务短鸣频率 (Hz) */
 #define APP_BUZZER_SHORT_BEEP_MS         500U    /* 业务短鸣时长：0.5 秒 (500 ms) */
 
+/* 故障演练/安全联锁持续警报参数：2700 Hz 急促间歇鸣叫（响 200 ms / 停 400 ms，辨识度高且不刺耳） */
+#define APP_BUZZER_ALARM_FREQ_HZ         2700U   /* 故障警报频率 (Hz) */
+#define APP_BUZZER_ALARM_ON_MS           200U    /* 警报每周期发声时长 (ms) */
+#define APP_BUZZER_ALARM_PERIOD_MS       600U    /* 警报脉冲总周期 (ms) */
+
 #define APP_BUZZER_MAX_SEQ_NOTES         8U      /* 多音符序列最大步数（预留扩展） */
 
 typedef enum
@@ -48,7 +53,8 @@ void AppBuzzer_NotifyBootReady(void);               /* 上电启动完成后：0
 void AppBuzzer_NotifyCalibDone(void);               /* 校准完成时：0.5 秒短鸣 */
 void AppBuzzer_NotifyPrintStart(void);              /* 收到打印任务开始打印时：0.5 秒短鸣 */
 void AppBuzzer_NotifyPrintDone(void);               /* 打印任务完成时：0.5 秒短鸣 */
-void AppBuzzer_NotifyStop(void);                    /* 急停/中止/故障：立即静音 */
+void AppBuzzer_NotifyAlarm(void);                   /* 故障演练/安全警报：持续 200ms/600ms 间歇鸣叫直至静音 */
+void AppBuzzer_NotifyStop(void);                    /* 急停/中止/故障恢复：立即静音 */
 
 /* 周期驱动入口（在 ledTask 25 ms 周期调用，统一消费待处理事件并驱动硬件 PWM） */
 void AppBuzzer_Tick(uint32_t now_ms);

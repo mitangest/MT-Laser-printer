@@ -17,7 +17,7 @@ const FALLBACK_PRESETS = [
     badge: '机电 / 闭环',
     pdm_code: 'WO-PDM-XY',
     lock_motors: true,
-    device_effect: '实机表现：硬件急停锁定电机与激光 + 64珠顶灯环红橙闪烁 + RDK屏红底告警条',
+    device_effect: '实机表现：硬件急停锁定电机与激光 + 蜂鸣器急促警报 + 64珠顶灯环红橙闪烁 + RDK屏红底告警条',
     playbook_hint: '现象：设备急停锁机且 M1 飙红破 650 mA → 排查：核对 M1/M2 PID（18000/10/18000）与同步带张力 → 恢复：排障解锁归绿。',
   },
   {
@@ -27,7 +27,7 @@ const FALLBACK_PRESETS = [
     badge: '感知 / 总线',
     pdm_code: 'WO-PDM-ENV',
     lock_motors: true,
-    device_effect: '实机表现：硬件急停锁定电机与激光 + 64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红',
+    device_effect: '实机表现：硬件急停锁定电机与激光 + 蜂鸣器急促警报 + 64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红',
     playbook_hint: '现象：设备急停锁机且温湿度变为 NA → 排查：检查 PB8/PB9 I2C 上拉与探头接插件 → 恢复：排障解锁回归。',
   },
   {
@@ -37,7 +37,7 @@ const FALLBACK_PRESETS = [
     badge: '热安全 / 联锁',
     pdm_code: 'WO-PDM-ENV',
     lock_motors: true,
-    device_effect: '实机表现：硬件急停锁定电机与激光 + 64珠灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏红警横幅',
+    device_effect: '实机表现：硬件急停锁定电机与激光 + 蜂鸣器急促警报 + 64珠灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏红警横幅',
     playbook_hint: '现象：温度冲破 55°C 红线、设备急停锁机且排烟自动开启 → 排查：核查排烟风道与激光散热 → 恢复：降温解锁停风。',
   },
   {
@@ -47,7 +47,7 @@ const FALLBACK_PRESETS = [
     badge: '工业网络 / 高可用',
     pdm_code: 'WO-NET-OFFLINE',
     lock_motors: false,
-    device_effect: '实机表现：64珠顶灯环紫红呼吸 + RDK屏“云端离线/边缘自治”横幅（仅隔离云端，不锁本地电机）',
+    device_effect: '实机表现：64珠顶灯环紫红呼吸 + RDK屏“云端离线/边缘自治”横幅（仅隔离云端，不锁本地电机、不响蜂鸣器）',
     playbook_hint: '现象：工位标灰离线且云端远控隔离（本地仍自治）→ 排查：核查有线/无线双网链路与 :8443 通道 → 恢复：重连上线。',
   },
 ];

@@ -180,6 +180,7 @@ class DeviceHubService:
         self._fault_drill: dict | None = None
         self._fault_drill_rgb_changed: bool = False
         self._fault_drill_fan_opened: bool = False
+        self._fault_drill_buzzer_on: bool = False
         self._fault_drill_locked_motors: bool = False
 
     def set_lan_port(self, port: int) -> None:
@@ -245,9 +246,9 @@ class DeviceHubService:
     # ==================== 设备端无损故障声光屏表现（绝不驱动电机或点亮激光） ====================
 
     def _send_safe_fault_indicator_cmd(self, cmd: str) -> bool:
-        """仅放行安全警示外设指令（RGB 灯环与排烟风扇），严格禁止任何运动或激光命令。"""
+        """仅放行安全警示外设指令（RGB 灯环、排烟风扇与蜂鸣器警报），严格禁止任何运动或激光命令。"""
         clean = str(cmd or "").strip().upper()
-        if not (clean.startswith("RGB=") or clean in ("FAN=0", "FAN=1")):
+        if not (clean.startswith("RGB=") or clean in ("FAN=0", "FAN=1", "BUZZ=ALARM", "BUZZ=OFF", "BUZZ=BEEP")):
             return False
         ctrl = self.controller
         if ctrl is None:
@@ -340,10 +341,12 @@ class DeviceHubService:
             had_drill = self._fault_drill is not None
             need_rgb = self._fault_drill_rgb_changed
             need_fan = self._fault_drill_fan_opened
+            need_buzzer = self._fault_drill_buzzer_on
             was_locked = self._fault_drill_locked_motors
             self._fault_drill = None
             self._fault_drill_rgb_changed = False
             self._fault_drill_fan_opened = False
+            self._fault_drill_buzzer_on = False
             self._fault_drill_locked_motors = False
         effects: list[str] = []
         ctrl = self.controller
@@ -353,6 +356,8 @@ class DeviceHubService:
                 effects.append("电机急停锁定已解除")
         elif was_locked:
             effects.append("电机急停锁定已解除")
+        if need_buzzer and self._send_safe_fault_indicator_cmd("BUZZ=OFF"):
+            effects.append("蜂鸣器警报已静音")
         if need_rgb and self._send_safe_fault_indicator_cmd("RGB=AUTO"):
             effects.append("64珠灯环恢复绿光")
         if need_fan and self._send_safe_fault_indicator_cmd("FAN=0"):
@@ -379,6 +384,7 @@ class DeviceHubService:
                 "rgb_cmd": "RGB=BREATH,255,35,0,235",
                 "rgb_label": "64珠灯环红橙警示闪烁",
                 "need_fan": False,
+                "need_buzzer": True,
                 "lock_motors": True,
                 "pdm_code": "WO-PDM-XY",
                 "badge_text": "XY 电流失配·急停锁",
@@ -390,6 +396,7 @@ class DeviceHubService:
                 "rgb_cmd": "RGB=BREATH,255,140,0,220",
                 "rgb_label": "64珠灯环琥珀橙警示闪烁",
                 "need_fan": False,
+                "need_buzzer": True,
                 "lock_motors": True,
                 "pdm_code": "WO-PDM-ENV",
                 "badge_text": "传感断线·急停锁",
@@ -401,6 +408,7 @@ class DeviceHubService:
                 "rgb_cmd": "RGB=SOLID,255,10,10,250",
                 "rgb_label": "64珠灯环高亮全红警示",
                 "need_fan": True,
+                "need_buzzer": True,
                 "lock_motors": True,
                 "pdm_code": "WO-PDM-ENV",
                 "badge_text": "过温急停·已锁机",
@@ -412,6 +420,7 @@ class DeviceHubService:
                 "rgb_cmd": "RGB=BREATH,168,40,255,210",
                 "rgb_label": "64珠灯环紫红呼吸警示",
                 "need_fan": False,
+                "need_buzzer": False,
                 "lock_motors": False,
                 "pdm_code": "WO-NET-OFFLINE",
                 "badge_text": "云端离线",
@@ -455,6 +464,7 @@ class DeviceHubService:
 
         with self._fault_drill_lock:
             prev_fan_opened = self._fault_drill_fan_opened
+            prev_buzzer_on = self._fault_drill_buzzer_on
             prev_locked_motors = self._fault_drill_locked_motors
 
         effects: list[str] = []
@@ -483,6 +493,17 @@ class DeviceHubService:
             rgb_ok = self._send_safe_fault_indicator_cmd(prof["rgb_cmd"])
             if rgb_ok:
                 effects.append(prof["rgb_label"])
+
+        # 非失联故障：必须在 ESTOP 之后下发 BUZZ=ALARM（防止被 ESTOP 内部的 AppBuzzer_NotifyStop 覆盖）；失联故障不响并关闭旧警报
+        buzzer_on_now = prev_buzzer_on
+        if prof["need_buzzer"]:
+            if self._send_safe_fault_indicator_cmd("BUZZ=ALARM"):
+                buzzer_on_now = True
+                effects.append("蜂鸣器急促警报已拉响")
+        elif prev_buzzer_on:
+            if self._send_safe_fault_indicator_cmd("BUZZ=OFF"):
+                buzzer_on_now = False
+                effects.append("蜂鸣器警报已静音")
 
         fan_opened_now = prev_fan_opened
         if prof["need_fan"]:
@@ -516,6 +537,7 @@ class DeviceHubService:
             if rgb_ok or lock_motors:
                 self._fault_drill_rgb_changed = True
             self._fault_drill_fan_opened = fan_opened_now
+            self._fault_drill_buzzer_on = buzzer_on_now
             self._fault_drill_locked_motors = lock_motors
 
         return {

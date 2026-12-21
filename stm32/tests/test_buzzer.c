@@ -225,6 +225,21 @@ static void Test_StopRetriggerAndFoundationApis(void)
 
     AppBuzzer_Tick(20250U);
     assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE && AppBuzzer_IsSounding() == 0U);
+
+    /* 5. 验证故障警报跨任务通知 (AppBuzzer_NotifyAlarm)：200ms 响 / 400ms 停周期鸣叫，收到 Stop 立即静音 */
+    AppBuzzer_NotifyAlarm();
+    AppBuzzer_Tick(30000U);
+    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_REPEAT);
+    assert(AppBuzzer_IsSounding() == 1U && AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_ALARM_FREQ_HZ);
+    AppBuzzer_Tick(30175U);
+    assert(AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(30200U);
+    assert(AppBuzzer_IsSounding() == 0U && test_tim2.CCR4 == 0U);
+    AppBuzzer_Tick(30600U);
+    assert(AppBuzzer_IsSounding() == 1U && AppBuzzer_GetCurrentFreqHz() == APP_BUZZER_ALARM_FREQ_HZ);
+    AppBuzzer_NotifyStop();
+    AppBuzzer_Tick(30625U);
+    assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE && AppBuzzer_IsSounding() == 0U && test_tim2.CCR4 == 0U);
 }
 
 int main(void)

@@ -30,6 +30,7 @@ static AppBuzzerCtx_t s_bz;
 
 /* 跨任务轻量化事件邮箱：由 motionTask / commTask 置位，ledTask 的 AppBuzzer_Tick 独占消费并操作 TIM2 */
 static volatile uint8_t s_pending_short_beep = 0U;
+static volatile uint8_t s_pending_alarm      = 0U;
 static volatile uint8_t s_pending_stop       = 0U;
 
 static void ApplyOutput(uint8_t want_on, uint16_t want_freq_hz)
@@ -104,6 +105,7 @@ void AppBuzzer_Init(void)
 {
     memset(&s_bz, 0, sizeof(s_bz));
     s_pending_short_beep = 0U;
+    s_pending_alarm      = 0U;
     s_pending_stop       = 0U;
     BspBuzzer_Off();
 }
@@ -111,6 +113,7 @@ void AppBuzzer_Init(void)
 void AppBuzzer_Stop(void)
 {
     s_pending_short_beep = 0U;
+    s_pending_alarm      = 0U;
     s_pending_stop       = 0U;
     ResetToIdle();
 }
@@ -118,6 +121,7 @@ void AppBuzzer_Stop(void)
 void AppBuzzer_PlayTone(uint16_t freq_hz, uint32_t duration_ms, uint32_t now_ms)
 {
     s_pending_stop       = 0U;
+    s_pending_alarm      = 0U;
     s_pending_short_beep = 0U;
     StartOneshotInternal(freq_hz, duration_ms, now_ms);
 }
@@ -125,6 +129,7 @@ void AppBuzzer_PlayTone(uint16_t freq_hz, uint32_t duration_ms, uint32_t now_ms)
 void AppBuzzer_PlayRepeat(uint16_t freq_hz, uint32_t on_ms, uint32_t period_ms, uint32_t now_ms)
 {
     s_pending_stop       = 0U;
+    s_pending_alarm      = 0U;
     s_pending_short_beep = 0U;
     StartRepeatInternal(freq_hz, on_ms, period_ms, now_ms);
 }
@@ -132,6 +137,7 @@ void AppBuzzer_PlayRepeat(uint16_t freq_hz, uint32_t on_ms, uint32_t period_ms, 
 void AppBuzzer_PlaySequence(const AppBuzzerNote_t *notes, uint8_t count, uint32_t now_ms)
 {
     s_pending_stop       = 0U;
+    s_pending_alarm      = 0U;
     s_pending_short_beep = 0U;
     if ((notes == NULL) || (count == 0U))
     {
@@ -153,6 +159,7 @@ void AppBuzzer_PlaySequence(const AppBuzzerNote_t *notes, uint8_t count, uint32_
 void AppBuzzer_NotifyShortBeep(void)
 {
     s_pending_stop       = 0U;
+    s_pending_alarm      = 0U;
     s_pending_short_beep = 1U;
 }
 
@@ -176,19 +183,35 @@ void AppBuzzer_NotifyPrintDone(void)
     AppBuzzer_NotifyShortBeep();
 }
 
+void AppBuzzer_NotifyAlarm(void)
+{
+    s_pending_stop       = 0U;
+    s_pending_short_beep = 0U;
+    s_pending_alarm      = 1U;
+}
+
 void AppBuzzer_NotifyStop(void)
 {
     s_pending_short_beep = 0U;
+    s_pending_alarm      = 0U;
     s_pending_stop       = 1U;
 }
 
 void AppBuzzer_Tick(uint32_t now_ms)
 {
-    /* 1. 优先消费跨任务停止或 0.5 秒短鸣事件 */
+    /* 1. 优先消费跨任务停止、警报或 0.5 秒短鸣事件 */
     if (s_pending_stop != 0U)
     {
         s_pending_stop = 0U;
         ResetToIdle();
+    }
+    else if (s_pending_alarm != 0U)
+    {
+        s_pending_alarm = 0U;
+        StartRepeatInternal(APP_BUZZER_ALARM_FREQ_HZ,
+                            APP_BUZZER_ALARM_ON_MS,
+                            APP_BUZZER_ALARM_PERIOD_MS,
+                            now_ms);
     }
     else if (s_pending_short_beep != 0U)
     {

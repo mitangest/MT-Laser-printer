@@ -332,7 +332,7 @@ int main(void) {
     /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
     PrintControl_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1") && strlen(output) < HOST_FRAME_CAPACITY);
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1,BUZZ=1") && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -392,7 +392,22 @@ int main(void) {
     }
     send_command(64,"HELLO"); send_command(65,"FAN=1"); send_command(66,"LASER=150");
     assert(laser_duty==150 && fan_state==1);
-    disconnect_event=1; HostLink_ProcessRx(tick); assert(laser_duty==0 && fan_state==0 && !s_session_ready);
+    /* 故障警报蜂鸣器安全指令：支持 ALARM / BEEP / OFF，且可被 ESTOP 与 USB 断连自动静音 */
+    AppBuzzer_Init();
+    clear_output(); send_command(67,"BUZZ=ALARM"); assert(strstr(output,"ACK,67,BUZZ,MODE=ALARM"));
+    AppBuzzer_Tick(100U); assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_REPEAT && AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(300U); assert(AppBuzzer_IsSounding() == 0U);
+    AppBuzzer_Tick(700U); assert(AppBuzzer_IsSounding() == 1U);
+    clear_output(); send_command(68,"BUZZ=OFF"); assert(strstr(output,"ACK,68,BUZZ,MODE=OFF"));
+    AppBuzzer_Tick(725U); assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_IDLE && AppBuzzer_IsSounding() == 0U);
+    clear_output(); send_command(69,"BUZZ=BEEP"); assert(strstr(output,"ACK,69,BUZZ,MODE=BEEP"));
+    AppBuzzer_Tick(800U); assert(AppBuzzer_GetMode() == APP_BUZZER_MODE_ONESHOT && AppBuzzer_IsSounding() == 1U);
+    AppBuzzer_Tick(1300U); assert(AppBuzzer_IsSounding() == 0U);
+    clear_output(); send_command(70,"BUZZ=BAD"); assert(strstr(output,"NAK,70,BUZZ,3,EXPECT_ALARM_BEEP_OFF"));
+    clear_output(); send_command(71,"BUZZ=ALARM"); AppBuzzer_Tick(1400U); assert(AppBuzzer_IsSounding() == 1U);
+    clear_output(); send_command(72,"ESTOP"); AppBuzzer_Tick(1425U); assert(AppBuzzer_IsSounding() == 0U);
+    clear_output(); send_command(73,"BUZZ=ALARM"); AppBuzzer_Tick(1500U); assert(AppBuzzer_IsSounding() == 1U);
+    disconnect_event=1; HostLink_ProcessRx(tick); AppBuzzer_Tick(1525U); assert(laser_duty==0 && fan_state==0 && !s_session_ready && AppBuzzer_IsSounding()==0U);
 
     /* AIM 5% 弱光瞄准、Z_GOTO、PRINT_* 3 段批解析、打印期互斥与 OTA_ENTER 优先中止打印 */
     connect_event=1; HostLink_ProcessRx(tick);

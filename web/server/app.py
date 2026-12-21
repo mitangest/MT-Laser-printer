@@ -58,7 +58,7 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "health_score": 38,
         "lock_motors": True,
         "fault_summary": "CoreXY M1 相电流过载/双轴失配（754 vs 192 mA），已急停锁定电机",
-        "device_effect": "实机表现：硬件急停锁定电机与激光 + 64珠顶灯环红橙闪烁 + RDK屏红底告警条",
+        "device_effect": "实机表现：硬件急停锁定电机与激光 + 蜂鸣器急促警报 + 64珠顶灯环红橙闪烁 + RDK屏红底告警条",
         "detail": (
             "检测到 M1 相电流突升至 ~754 mA，与 M2 (~192 mA) 差值超 550 mA，"
             "系统已立即执行硬件急停（ESTOP）锁定三轴电机与激光、签发 WO-PDM-XY 维保工单并触发 APS 避障。"
@@ -76,7 +76,7 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "health_score": 46,
         "lock_motors": True,
         "fault_summary": "SHT4x 温湿度传感断线（I2C 读数 NA），已急停锁定电机",
-        "device_effect": "实机表现：硬件急停锁定电机与激光 + 64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红",
+        "device_effect": "实机表现：硬件急停锁定电机与激光 + 蜂鸣器急促警报 + 64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红",
         "detail": (
             "PB8/PB9 I2C 总线 SHT4x 探头通信超时（TEMP/RH=NA），安全联锁立即执行硬件急停（ESTOP）锁定电机与激光、"
             "锁止派单并自动签发 WO-PDM-ENV 传感排查工单。"
@@ -94,7 +94,7 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "health_score": 28,
         "lock_motors": True,
         "fault_summary": "腔体严重过温 58.6°C，已联动排烟并急停锁定电机",
-        "device_effect": "实机表现：硬件急停锁定电机与激光 + 64珠灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏红警横幅",
+        "device_effect": "实机表现：硬件急停锁定电机与激光 + 蜂鸣器急促警报 + 64珠灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏红警横幅",
         "detail": (
             "光学腔体温度突破 55°C 急停红线达 58.6°C，安全联锁自动执行硬件急停（ESTOP）锁定三轴电机、"
             "开启排烟风扇（FAN=1）并签发 WO-PDM-ENV 排烟风道维保工单。"
@@ -112,7 +112,7 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "health_score": 0,
         "lock_motors": False,
         "fault_summary": "边缘网关上行链路失联（MQTT LWT 离线隔离）",
-        "device_effect": "实机表现：64珠顶灯环紫红呼吸 + RDK屏“云端离线/边缘自治”横幅（仅隔离云端，不锁本地电机）",
+        "device_effect": "实机表现：64珠顶灯环紫红呼吸 + RDK屏“云端离线/边缘自治”横幅（仅隔离云端，不锁本地电机、不响蜂鸣器）",
         "detail": (
             "RDK X5 上行链路中断并触发 MQTT LWT 离线遗嘱，"
             "平台立刻将工位标灰离线、隔离远控通道、签发 WO-NET-OFFLINE 并由 APS 自动改派健康工位（本地边缘自治不锁电机）。"
