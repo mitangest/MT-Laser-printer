@@ -12,30 +12,33 @@ const $ = (id) => document.getElementById(id);
 const FALLBACK_PRESETS = [
   {
     fault_type: 'xy_motor_mismatch',
-    title: 'CoreXY 双轴相电流失配（M1 过载抖动）',
+    title: 'CoreXY 双轴相电流失配（M1 过载抖动 · 急停锁机）',
     short_label: 'XY 电流失配',
     badge: '机电 / 闭环',
     pdm_code: 'WO-PDM-XY',
-    device_effect: '实机表现：64珠顶灯环红橙闪烁 + RDK屏红底告警条与M1/M2失配读数',
-    playbook_hint: '现象：M1 曲线飙红破 650 mA 线 → 排查：核对 M1/M2 PID（18000/10/18000）与同步带张力 → 恢复：确认归绿。',
+    lock_motors: true,
+    device_effect: '实机表现：硬件急停锁定电机与激光 + 64珠顶灯环红橙闪烁 + RDK屏红底告警条',
+    playbook_hint: '现象：设备急停锁机且 M1 飙红破 650 mA → 排查：核对 M1/M2 PID（18000/10/18000）与同步带张力 → 恢复：排障解锁归绿。',
   },
   {
     fault_type: 'sht4x_disconnect',
-    title: 'SHT4x 温湿度传感断线（I2C 无应答）',
+    title: 'SHT4x 温湿度传感断线（I2C 无应答 · 急停锁机）',
     short_label: 'SHT4x 断线',
     badge: '感知 / 总线',
     pdm_code: 'WO-PDM-ENV',
-    device_effect: '实机表现：64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红显示“传感断线/NA”',
-    playbook_hint: '现象：温湿度变为 NA / 传感告警 → 排查：检查 PB8/PB9 I2C 上拉与探头接插件 → 恢复：确认读数回归。',
+    lock_motors: true,
+    device_effect: '实机表现：硬件急停锁定电机与激光 + 64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红',
+    playbook_hint: '现象：设备急停锁机且温湿度变为 NA → 排查：检查 PB8/PB9 I2C 上拉与探头接插件 → 恢复：排障解锁回归。',
   },
   {
     fault_type: 'cavity_overtemp',
-    title: '腔体严重过温 58.6°C（排烟 + 急停联锁）',
+    title: '腔体严重过温 58.6°C（排烟 + 急停锁机）',
     short_label: '腔体过温急停',
     badge: '热安全 / 联锁',
     pdm_code: 'WO-PDM-ENV',
-    device_effect: '实机表现：64珠顶灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏58.6°C过温急停横幅',
-    playbook_hint: '现象：温度冲破 55°C 红线且排烟自动开启 → 排查：核查排烟风道与激光散热 → 恢复：降温归绿停风。',
+    lock_motors: true,
+    device_effect: '实机表现：硬件急停锁定电机与激光 + 64珠灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏红警横幅',
+    playbook_hint: '现象：温度冲破 55°C 红线、设备急停锁机且排烟自动开启 → 排查：核查排烟风道与激光散热 → 恢复：降温解锁停风。',
   },
   {
     fault_type: 'edge_link_drop',
@@ -43,8 +46,9 @@ const FALLBACK_PRESETS = [
     short_label: '网关失联 LWT',
     badge: '工业网络 / 高可用',
     pdm_code: 'WO-NET-OFFLINE',
-    device_effect: '实机表现：64珠顶灯环紫红呼吸 + RDK屏亮起“云端离线/边缘自治”告警条',
-    playbook_hint: '现象：工位标灰离线且远控锁止 → 排查：核查有线/无线双网链路与 :8443 通道 → 恢复：重连上线。',
+    lock_motors: false,
+    device_effect: '实机表现：64珠顶灯环紫红呼吸 + RDK屏“云端离线/边缘自治”横幅（仅隔离云端，不锁本地电机）',
+    playbook_hint: '现象：工位标灰离线且云端远控隔离（本地仍自治）→ 排查：核查有线/无线双网链路与 :8443 通道 → 恢复：重连上线。',
   },
 ];
 
@@ -160,7 +164,7 @@ export function bindFaultDrillModal({
         statusBanner.className = 'fault-drill-status idle';
         statusBanner.innerHTML = `
           <div class="fault-drill-status-title"><span>✅ 当前产线无演练故障 · 全工位处于正常实时采集态</span></div>
-          <div class="fault-drill-status-meta">硬件零损伤：触发后同步联动 SCADA 大屏与实机声光屏表现（64珠灯环警示、排烟风扇、RDK 触屏红警横幅），绝不驱动电机或点亮激光；600 秒自动恢复兜底。</div>
+          <div class="fault-drill-status-meta">安全联锁：除网关失联外，触发后同步下发硬件急停（ESTOP）锁定电机与激光，并联动 64 珠灯环、排烟风扇与 RDK 触屏告警横幅；600 秒自动恢复兜底。</div>
         `;
       }
     }
@@ -228,7 +232,7 @@ export function bindFaultDrillModal({
       if (res?.ok) {
         updateTriggerButton(res.active_drills || {});
         if (faultType === 'clear' || faultType === 'clear_all') {
-          const syncNote = res.device_synced ? '（实机灯环/风扇/触屏已同步恢复）' : '';
+          const syncNote = res.device_synced ? '（实机已解除急停锁并恢复灯环/风扇/触屏）' : '';
           showToast(`已一键恢复 ${faultType === 'clear_all' ? '全部工位' : targetDid} 至健康运行态${syncNote}`);
         } else {
           const lbl = res.drill?.short_label || faultType;

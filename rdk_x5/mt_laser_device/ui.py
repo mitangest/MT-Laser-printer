@@ -2441,6 +2441,10 @@ class MainWindow(QMainWindow):
         self.controller.goto(x, y, self.rpm)
 
     def unlock_controls(self):
+        if getattr(self.controller, "is_fault_drill_locked", lambda: False)():
+            reason = getattr(self.controller, "fault_drill_lock_reason", lambda: "")() or "工业故障演练"
+            self.notify("故障急停锁定中", f"当前存在未排除的工业故障（{reason}），电机与激光已急停锁定；请先在管理员端排除故障后再操作。")
+            return
         if self.confirm("允许本地操作", "确认设备与当前位置后，重新允许操作。不会恢复之前的移动。"):
             self.controller.unlock_controls()
 
@@ -3141,8 +3145,14 @@ class MainWindow(QMainWindow):
         self.fan_button.setText("风扇：开" if (ready and fan_on) else "风扇：关")
         self.fan_button.blockSignals(False)
         self.fan_button.setEnabled(ready and has_fan and not state["busy"] and not state["sleeping"] and (fan_on or not state["inhibited"]))
-        self.unlock.setVisible(state["inhibited"] and state["connection"] != "upgrading")
-        self.unlock.setEnabled(ready and not state["busy"])
+        fault_locked = bool(state.get("fault_drill_locked"))
+        self.unlock.setVisible((state["inhibited"] or fault_locked) and state["connection"] != "upgrading")
+        if fault_locked:
+            self.unlock.setText("故障急停锁定中")
+            self.unlock.setEnabled(False)
+        else:
+            self.unlock.setText("允许操作")
+            self.unlock.setEnabled(ready and not state["busy"])
         self.message.setText(f"🚨 {drill.get('banner_title', '')}" if drill else state["message"])
         self.device_info.setText(f"{state['info'].get('HW', 'STM32')}   ·   固件 {state['info'].get('FW', '—')}   ·   USB v3\n{state['port'] or '未连接'}   ·   序列号 {state['serial'] or '—'}")
         log_text = "\n".join(state["logs"][-60:])

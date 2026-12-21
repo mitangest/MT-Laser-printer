@@ -44,59 +44,62 @@ STM32_APP_BASE = 0x08010000
 STM32_APP_MIN_BYTES = 512
 STM32_APP_MAX_BYTES = 448 * 1024  # 458752 B，与 STM32 双区 Bootloader 分区及 protocol.py 对齐
 
-# 工业故障一键演练台预设（仅管理员端 /admin.html 可见；触发后同步下发实机灯环/排烟风扇/RDK 触屏表现，绝不驱动电机或点亮激光）
+# 工业故障一键演练台预设（仅管理员端 /admin.html 可见；除网关失联外均触发硬件急停锁定电机与激光，并联动灯环/风扇/触屏表现）
 FAULT_DRILL_DEFAULT_TTL_S = 600.0
 FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
     "xy_motor_mismatch": {
         "fault_type": "xy_motor_mismatch",
-        "title": "CoreXY 双轴相电流失配（M1 过载抖动）",
+        "title": "CoreXY 双轴相电流失配（M1 过载抖动 · 急停锁机）",
         "short_label": "XY 电流失配",
         "badge": "机电 / 闭环",
         "severity": "critical",
         "event_type": "motor_overload",
         "pdm_code": "WO-PDM-XY",
         "health_score": 38,
-        "fault_summary": "CoreXY M1 相电流过载/双轴失配（754 vs 192 mA）",
-        "device_effect": "实机表现：64珠顶灯环红橙闪烁 + RDK屏红底告警条与M1/M2失配读数",
+        "lock_motors": True,
+        "fault_summary": "CoreXY M1 相电流过载/双轴失配（754 vs 192 mA），已急停锁定电机",
+        "device_effect": "实机表现：硬件急停锁定电机与激光 + 64珠顶灯环红橙闪烁 + RDK屏红底告警条",
         "detail": (
             "检测到 M1 相电流突升至 ~754 mA，与 M2 (~192 mA) 差值超 550 mA，"
-            "疑似同步带张力不均或 Emm42 位置环 PID 失配；系统联动 PdM 自动签发 WO-PDM-XY 维保工单并触发 APS 避障。"
+            "系统已立即执行硬件急停（ESTOP）锁定三轴电机与激光、签发 WO-PDM-XY 维保工单并触发 APS 避障。"
         ),
-        "playbook_hint": "现象：M1 曲线飙红破 650 mA 线 → 排查：核对 M1/M2 PID（18000/10/18000）与同步带张力 → 恢复：确认归绿。",
+        "playbook_hint": "现象：设备急停锁机且 M1 飙红破 650 mA → 排查：核对 M1/M2 PID（18000/10/18000）与同步带张力 → 恢复：排障解锁归绿。",
     },
     "sht4x_disconnect": {
         "fault_type": "sht4x_disconnect",
-        "title": "SHT4x 温湿度传感断线（I2C 无应答）",
+        "title": "SHT4x 温湿度传感断线（I2C 无应答 · 急停锁机）",
         "short_label": "SHT4x 断线",
         "badge": "感知 / 总线",
         "severity": "critical",
         "event_type": "sensor_fault",
         "pdm_code": "WO-PDM-ENV",
         "health_score": 46,
-        "fault_summary": "SHT4x 温湿度传感断线（I2C 读数 NA）",
-        "device_effect": "实机表现：64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红显示“传感断线/NA”",
+        "lock_motors": True,
+        "fault_summary": "SHT4x 温湿度传感断线（I2C 读数 NA），已急停锁定电机",
+        "device_effect": "实机表现：硬件急停锁定电机与激光 + 64珠顶灯环琥珀橙闪烁 + RDK屏温湿度翻红",
         "detail": (
-            "PB8/PB9 I2C 总线 SHT4x 探头通信超时（TEMP/RH=NA），"
-            "平台已将工位标为异常待维修、锁止派单并自动签发 WO-PDM-ENV 传感排查工单。"
+            "PB8/PB9 I2C 总线 SHT4x 探头通信超时（TEMP/RH=NA），安全联锁立即执行硬件急停（ESTOP）锁定电机与激光、"
+            "锁止派单并自动签发 WO-PDM-ENV 传感排查工单。"
         ),
-        "playbook_hint": "现象：温湿度变为 NA / 传感告警 → 排查：检查 PB8/PB9 I2C 上拉与探头接插件 → 恢复：确认读数回归。",
+        "playbook_hint": "现象：设备急停锁机且温湿度变为 NA → 排查：检查 PB8/PB9 I2C 上拉与探头接插件 → 恢复：排障解锁回归。",
     },
     "cavity_overtemp": {
         "fault_type": "cavity_overtemp",
-        "title": "腔体严重过温 58.6°C（排烟 + 急停联锁）",
+        "title": "腔体严重过温 58.6°C（排烟 + 急停锁机）",
         "short_label": "腔体过温急停",
         "badge": "热安全 / 联锁",
         "severity": "critical",
         "event_type": "over_temp_estop",
         "pdm_code": "WO-PDM-ENV",
         "health_score": 28,
-        "fault_summary": "腔体严重过温 58.6°C，已联动排烟并急停锁止",
-        "device_effect": "实机表现：64珠顶灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏58.6°C过温急停横幅",
+        "lock_motors": True,
+        "fault_summary": "腔体严重过温 58.6°C，已联动排烟并急停锁定电机",
+        "device_effect": "实机表现：硬件急停锁定电机与激光 + 64珠灯环高亮全红 + 物理排烟风扇自动启动 + RDK屏红警横幅",
         "detail": (
-            "光学腔体温度突破 55°C 急停红线达 58.6°C，安全联锁自动开启排烟风扇（FAN=1）、"
-            "锁存急停状态（ESTOP）并签发 WO-PDM-ENV 排烟风道维保工单。"
+            "光学腔体温度突破 55°C 急停红线达 58.6°C，安全联锁自动执行硬件急停（ESTOP）锁定三轴电机、"
+            "开启排烟风扇（FAN=1）并签发 WO-PDM-ENV 排烟风道维保工单。"
         ),
-        "playbook_hint": "现象：温度冲破 55°C 红线且排烟自动开启 → 排查：核查排烟风道与激光散热 → 恢复：降温归绿停风。",
+        "playbook_hint": "现象：温度冲破 55°C 红线、设备急停锁机且排烟自动开启 → 排查：核查排烟风道与激光散热 → 恢复：降温解锁停风。",
     },
     "edge_link_drop": {
         "fault_type": "edge_link_drop",
@@ -107,13 +110,14 @@ FAULT_DRILL_PRESETS: dict[str, dict[str, Any]] = {
         "event_type": "device_offline",
         "pdm_code": "WO-NET-OFFLINE",
         "health_score": 0,
+        "lock_motors": False,
         "fault_summary": "边缘网关上行链路失联（MQTT LWT 离线隔离）",
-        "device_effect": "实机表现：64珠顶灯环紫红呼吸 + RDK屏亮起“云端离线/边缘自治”告警条",
+        "device_effect": "实机表现：64珠顶灯环紫红呼吸 + RDK屏“云端离线/边缘自治”横幅（仅隔离云端，不锁本地电机）",
         "detail": (
             "RDK X5 上行链路中断并触发 MQTT LWT 离线遗嘱，"
-            "平台立刻将工位标灰离线、隔离远控通道、签发 WO-NET-OFFLINE 并由 APS 自动改派健康工位。"
+            "平台立刻将工位标灰离线、隔离远控通道、签发 WO-NET-OFFLINE 并由 APS 自动改派健康工位（本地边缘自治不锁电机）。"
         ),
-        "playbook_hint": "现象：工位标灰离线且远控锁止 → 排查：核查有线/无线双网链路与 :8443 通道 → 恢复：重连上线。",
+        "playbook_hint": "现象：工位标灰离线且云端远控隔离（本地仍自治）→ 排查：核查有线/无线双网链路与 :8443 通道 → 恢复：重连上线。",
     },
 }
 
@@ -1447,9 +1451,6 @@ class CloudWebServer:
             tel["TEMP"] = f"{t_val:.1f}"
             tel["RH"] = "36.2"
             tel["FAN"] = "1"
-            tel["LASER"] = "0"
-            tel["STATE"] = "ESTOP"
-            tel["ST"] = "ESTOP"
             rstate["temp_c"] = t_val
             rstate["rh_pct"] = 36.2
             rstate["temp_warn_active"] = True
@@ -1457,10 +1458,17 @@ class CloudWebServer:
             rstate["health_score"] = int(preset["health_score"])
             out["health_score"] = int(preset["health_score"])
 
+        # 除网关失联外，全部设备本体/传感/热安全故障均强制急停锁定电机与激光
+        tel["LASER"] = "0"
+        tel["STATE"] = "ESTOP"
+        tel["ST"] = "ESTOP"
+        dev["inhibited"] = True
+        dev["fault_drill_locked"] = True
+        dev["fault_drill_lock_reason"] = preset["short_label"]
         out["fleet_status"] = "maintenance"
         out["fleet_label"] = "异常待维修"
         out["orderable"] = False
-        out["order_block_reason"] = f"机台 {did} 当前处于【异常待维修·{preset['short_label']}】隔离状态，暂停接单"
+        out["order_block_reason"] = f"机台 {did} 当前处于【急停锁定·{preset['short_label']}】异常隔离状态，暂停接单"
         out["fault_summary"] = preset["fault_summary"]
         return out
 
@@ -1486,6 +1494,7 @@ class CloudWebServer:
                     "fault_summary": preset["fault_summary"],
                     "health_score": 0,
                     "state": "OFFLINE",
+                    "motor_locked": False,
                     "temp_c": None,
                     "rh_pct": None,
                 }
@@ -1495,16 +1504,17 @@ class CloudWebServer:
         entry["fleet_status"] = "maintenance"
         entry["fleet_label"] = "异常待维修"
         entry["orderable"] = False
-        entry["order_block_reason"] = f"机台 {device_id} 当前处于【异常待维修·{preset['short_label']}】隔离状态，暂停接单"
+        entry["order_block_reason"] = f"机台 {device_id} 当前处于【急停锁定·{preset['short_label']}】异常隔离状态，暂停接单"
         entry["fault_summary"] = preset["fault_summary"]
         entry["health_score"] = int(preset["health_score"])
+        entry["state"] = "ESTOP"
+        entry["motor_locked"] = True
         if ftype == "sht4x_disconnect":
             entry["temp_c"] = None
             entry["rh_pct"] = None
         elif ftype == "cavity_overtemp":
             entry["temp_c"] = 58.6
             entry["rh_pct"] = 36.2
-            entry["state"] = "ESTOP"
         return entry
 
     def _build_drill_synthetic_points(self, live_status: dict[str, Any], now_ts: float) -> list[dict[str, Any]]:
@@ -1565,6 +1575,9 @@ class CloudWebServer:
     async def _clear_single_fault_drill(self, did: str, actor: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         prev = self._fault_drills.pop(did, None)
         dev_sync = await self._push_fault_drill_to_device(did, {"fault_type": "clear"})
+        if prev is not None and prev.get("motor_locked") and did == self.vdev.device_id and not self._bridge_is_online(did):
+            if self.vdev.state == "ESTOP":
+                self.vdev.jog("unlock", {})
         now = time.time()
         self._fault_drill_cleared_at[did] = now
         acked_ids: list[int] = []
@@ -1704,9 +1717,16 @@ class CloudWebServer:
             return web.json_response({"ok": False, "error": dev_sync.get("error") or "实机正在作业中，暂不可触发故障表现"}, status=409)
 
         now = time.time()
+        lock_motors = bool(preset.get("lock_motors", ftype != "edge_link_drop"))
+        if did == self.vdev.device_id and not self._bridge_is_online(did):
+            if lock_motors:
+                self.vdev.jog("estop", {})
+            elif self.vdev.state == "ESTOP":
+                self.vdev.jog("unlock", {})
         drill_rec = {
             "device_id": did,
             "fault_type": ftype,
+            "motor_locked": lock_motors,
             "title": preset["title"],
             "short_label": preset["short_label"],
             "badge": preset["badge"],
@@ -3638,6 +3658,52 @@ class CloudWebServer:
 
     # ==================== 管理员专属设备控制与配置接口（普通用户一律 403） ====================
 
+    def _check_fault_drill_control_block(
+        self,
+        did: str | None,
+        *,
+        method: str,
+        payload: dict[str, Any] | None = None,
+    ) -> web.Response | None:
+        """故障演练激活期间拦截远控：失联故障 503 隔离远控；其余 3 类故障 423 急停锁定电机与激光。"""
+        drill = self._get_active_fault_drill(did)
+        if drill is None:
+            return None
+        ftype = str(drill.get("fault_type") or "")
+        if ftype == "edge_link_drop":
+            return web.json_response(
+                {"ok": False, "error": f"机台 {did} 当前处于【故障演练·网关失联】状态，远控通道已安全隔离，请先恢复链路"},
+                status=503,
+            )
+        body = payload if isinstance(payload, dict) else {}
+        if method == "jog":
+            act = str(body.get("action") or "").lower()
+            if act in ("estop", "stop", "release", "fan"):
+                return None
+            if act == "laser":
+                try:
+                    if int(body.get("permille", 0)) == 0:
+                        return None
+                except (TypeError, ValueError):
+                    pass
+        elif method == "cal_region_post":
+            if str(body.get("action") or "").lower() == "aim_off":
+                return None
+        elif method == "job_action":
+            if str(body.get("action") or "").lower() in ("abort", "cancel", "pause"):
+                return None
+        elif method == "raw_cmd":
+            cmd = str(body.get("command") or "").strip().upper()
+            if cmd in ("ESTOP", "STOP", "LASER=0", "AIM=OFF", "FAN=0", "FAN=1") or cmd.startswith("RGB="):
+                return None
+        return web.json_response(
+            {
+                "ok": False,
+                "error": f"机台 {did} 当前处于【故障演练急停锁定·{drill.get('short_label', ftype)}】状态，已锁定电机与激光，请先在管理员端故障演练台排除故障",
+            },
+            status=423,
+        )
+
     async def _dispatch_admin_rpc(
         self,
         method: str,
@@ -3649,12 +3715,9 @@ class CloudWebServer:
         device_id: str | None = None,
     ):
         did = self._resolve_device_id(explicit=device_id)
-        drill_rpc = self._get_active_fault_drill(did)
-        if drill_rpc is not None and drill_rpc.get("fault_type") == "edge_link_drop":
-            return web.json_response(
-                {"ok": False, "error": f"机台 {did} 当前处于【故障演练·网关失联】状态，远控通道已安全隔离，请先恢复链路"},
-                status=503,
-            )
+        blocked_resp = self._check_fault_drill_control_block(did, method=method, payload=payload)
+        if blocked_resp is not None:
+            return blocked_resp
         if did and self.demo_fleet.is_demo_device(did):
             return web.json_response(
                 {"ok": False, "error": f"机台 {did} 为演示模拟节点，远程硬件控制仅对真实机台开放"},
@@ -3752,6 +3815,9 @@ class CloudWebServer:
             body = await request.json()
             auto_start = bool(body.get("auto_start", auto_start))
             did = self._resolve_device_id(request, explicit=str(body.get("device_id") or req_did))
+            blocked_resp = self._check_fault_drill_control_block(did, method="job_upload_b64", payload=body)
+            if blocked_resp is not None:
+                return blocked_resp
             if self._bridge_is_online(did or None):
                 loop = asyncio.get_running_loop()
                 reg_poly = self._get_live_region_polygon(did or None)
@@ -3805,6 +3871,9 @@ class CloudWebServer:
         else:
             raw = await request.read()
             did = self._resolve_device_id(request, explicit=req_did)
+            blocked_resp = self._check_fault_drill_control_block(did, method="job_upload_b64", payload={})
+            if blocked_resp is not None:
+                return blocked_resp
             if self._bridge_is_online(did or None):
                 rpc_res = await self._bridge_rpc(
                     "job_upload_b64",
@@ -3850,6 +3919,10 @@ class CloudWebServer:
         body = await request.json()
         cmd = str(body.get("command") or "").strip().upper()
         did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
+        resolved_did = self._resolve_device_id(request, explicit=did)
+        blocked_resp = self._check_fault_drill_control_block(resolved_did, method="raw_cmd", payload={"command": cmd})
+        if blocked_resp is not None:
+            return blocked_resp
         self.db.append_log("INFO", admin["username"], f"透传指令：{cmd}")
         if self._bridge_is_online(did or None):
             rpc_res = await self._bridge_rpc("raw_cmd", {"command": cmd}, device_id=did or None)

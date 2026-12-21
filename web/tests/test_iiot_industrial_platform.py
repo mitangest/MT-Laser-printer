@@ -309,18 +309,29 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_block_ord.status, 409)
 
         # 4. 依次切换触发 SHT4x 断线 / 腔体过温急停 / 边缘网关失联 LWT
-        for ftype, expect_level, expect_wo in (
-            ("sht4x_disconnect", "maintenance_required", "WO-PDM-ENV"),
-            ("cavity_overtemp", "maintenance_required", "WO-PDM-ENV"),
-            ("edge_link_drop", "offline", "WO-NET-OFFLINE"),
+        # 除失联故障外全部应标记 ESTOP + motor_locked=True，且拦截一切运动/解锁/开光指令返回 423
+        for ftype, expect_level, expect_wo, expect_locked in (
+            ("sht4x_disconnect", "maintenance_required", "WO-PDM-ENV", True),
+            ("cavity_overtemp", "maintenance_required", "WO-PDM-ENV", True),
+            ("edge_link_drop", "offline", "WO-NET-OFFLINE", False),
         ):
             r_inj = await self.admin.post("/api/v1/iot/fault_drill", json={"device_id": did, "fault_type": ftype})
             self.assertEqual(r_inj.status, 200)
+            inj_j = await r_inj.json()
+            self.assertEqual(bool(inj_j["drill"]["motor_locked"]), expect_locked, ftype)
             ov = await (await self.admin.get(f"/api/v1/iot/overview?device_id={did}")).json()
             self.assertEqual(ov["pdm"]["overall_level"], expect_level, ftype)
             self.assertIn(expect_wo, [w["code"] for w in ov["pdm"]["work_orders"]], ftype)
+            if expect_locked:
+                self.assertEqual(ov["status"]["device"]["telemetry"]["STATE"], "ESTOP", ftype)
+                self.assertTrue(ov["status"]["device"].get("fault_drill_locked"), ftype)
+                r_step = await self.admin.post("/api/v1/control/jog", json={"device_id": did, "action": "step", "dx": 5, "dy": 0})
+                self.assertEqual(r_step.status, 423, ftype)
+                r_unlk = await self.admin.post("/api/v1/control/jog", json={"device_id": did, "action": "unlock"})
+                self.assertEqual(r_unlk.status, 423, ftype)
+                r_cmd = await self.admin.post("/api/v1/command", json={"device_id": did, "command": "HOME=XY"})
+                self.assertEqual(r_cmd.status, 423, ftype)
             if ftype == "cavity_overtemp":
-                self.assertEqual(ov["status"]["device"]["telemetry"]["STATE"], "ESTOP")
                 self.assertEqual(ov["status"]["device"]["telemetry"]["FAN"], "1")
             if ftype == "edge_link_drop":
                 r_jog = await self.admin.post("/api/v1/control/jog", json={"device_id": did, "action": "stop"})
@@ -358,7 +369,13 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_r1.status, 200)
         ov_r1 = await (await self.admin.get(f"/api/v1/iot/overview?device_id={real_did}")).json()
         self.assertEqual(ov_r1["pdm"]["overall_level"], "maintenance_required")
+        self.assertEqual(ov_r1["status"]["device"]["telemetry"]["STATE"], "ESTOP")
         self.assertIn("WO-PDM-XY", [w["code"] for w in ov_r1["pdm"]["work_orders"]])
+        # 在线真机触发 XY 故障后，云端远控运动/解锁/提交任务全部返回 423 急停锁定，仅安全停机/风扇放行
+        r_r1_jog = await self.admin.post("/api/v1/control/jog", json={"device_id": real_did, "action": "home_all"})
+        self.assertEqual(r_r1_jog.status, 423)
+        r_r1_job = await self.admin.post("/api/v1/jobs", json={"device_id": real_did, "name": "blocked.mtjob"})
+        self.assertEqual(r_r1_job.status, 423)
 
         # 7. 验证云端触发/恢复故障时会同步通过 _bridge_rpc 向在线实机下发 fault_drill 指令
         sent_rpcs: list[tuple[str, dict]] = []

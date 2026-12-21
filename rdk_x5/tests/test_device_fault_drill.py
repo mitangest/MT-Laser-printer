@@ -18,6 +18,12 @@ class _FakeController:
     def __init__(self) -> None:
         self.commands: list[str] = []
         self.woke = 0
+        self.estop_calls = 0
+        self.inhibited = False
+        self.fault_locked = False
+        self.fault_reason = ""
+        self._prev_inhibited = None
+        self.moved = 0
         self.telemetry = {"STATE": "IDLE", "ZS": "IDLE", "LASER": "0", "FAN": "0", "TEMP": "24.5", "RH": "48.0"}
 
     def snapshot(self) -> dict:
@@ -25,7 +31,9 @@ class _FakeController:
             "connection": "ready",
             "busy": False,
             "sleeping": False,
-            "inhibited": True,
+            "inhibited": self.inhibited,
+            "fault_drill_locked": self.fault_locked,
+            "fault_drill_lock_reason": self.fault_reason,
             "info": {"RGB": "1", "FAN": "1", "LASER": "1"},
             "telemetry": dict(self.telemetry),
             "logs": [],
@@ -35,13 +43,69 @@ class _FakeController:
         self.woke += 1
         return True
 
+    def is_fault_drill_locked(self) -> bool:
+        return self.fault_locked
+
+    def fault_drill_lock_reason(self) -> str:
+        return self.fault_reason
+
+    def set_fault_drill_lock(self, locked: bool, reason: str = "") -> dict:
+        was = self.fault_locked
+        if locked:
+            if not was:
+                self._prev_inhibited = self.inhibited
+            self.fault_locked = True
+            self.fault_reason = reason or "故障急停"
+            self.inhibited = True
+            return {"locked": True, "was_locked": was}
+        self.fault_locked = False
+        self.fault_reason = ""
+        if was and self._prev_inhibited is False:
+            self.inhibited = False
+        self._prev_inhibited = None
+        return {"locked": False, "was_locked": was}
+
+    def stop_motion(self, emergency: bool = False) -> None:
+        if emergency:
+            self.estop_calls += 1
+            self.inhibited = True
+            self.telemetry["LASER"] = "0"
+            self.commands.append("ESTOP")
+
     def execute_sync(self, command: str, timeout: float = 2.0, allow_inhibited: bool = False) -> dict:
-        assert allow_inhibited is True, "安全警示外设指令必须在操作锁状态下也能生效"
+        assert allow_inhibited is True, "安全停机与警示外设指令必须在操作锁状态下也能生效"
         self.commands.append(command)
-        if command == "FAN=1":
+        if command == "ESTOP":
+            self.estop_calls += 1
+            self.telemetry["LASER"] = "0"
+        elif command == "FAN=1":
             self.telemetry["FAN"] = "1"
         elif command == "FAN=0":
             self.telemetry["FAN"] = "0"
+        return {"OK": "1"}
+
+    def step(self, dx: float, dy: float, rpm: int) -> bool:
+        self.moved += 1
+        return True
+
+    def home_all(self) -> bool:
+        self.moved += 1
+        return True
+
+    def unlock_controls(self) -> bool:
+        if self.fault_locked:
+            return False
+        self.inhibited = False
+        return True
+
+    def set_fan_sync(self, enabled: bool) -> dict:
+        self.telemetry["FAN"] = "1" if enabled else "0"
+        self.commands.append("FAN=1" if enabled else "FAN=0")
+        return {"OK": "1"}
+
+    def aim(self, enabled: bool, permille: int = 50, sync: bool = False) -> dict:
+        self.telemetry["LASER"] = str(permille if enabled else 0)
+        self.commands.append(f"AIM={'ON' if enabled else 'OFF'}")
         return {"OK": "1"}
 
     def is_local_maintenance_locked(self) -> bool:
@@ -52,13 +116,26 @@ class _FakeCalib:
     def snapshot(self) -> dict:
         return {"height": {}, "region": {"enabled": False}}
 
+    def aim_on(self, *args, **kwargs):
+        return {"ok": True}
+
+    def aim_off(self, *args, **kwargs):
+        return {"ok": True}
+
 
 class _FakeQueue:
     def __init__(self) -> None:
         self.status = "idle"
+        self.aborted_emergency = 0
 
     def snapshot(self) -> dict:
         return {"streamer": {"status": self.status}, "jobs": []}
+
+    def abort_active(self, emergency: bool = False) -> bool:
+        if emergency:
+            self.aborted_emergency += 1
+        self.status = "idle"
+        return True
 
 
 class TestDeviceFaultDrillEffects(unittest.TestCase):
@@ -77,56 +154,112 @@ class TestDeviceFaultDrillEffects(unittest.TestCase):
             self.assertFalse(self.hub._send_safe_fault_indicator_cmd(forbidden))
         self.assertEqual(self.ctrl.commands, [])
 
-    def test_rpc_inject_all_four_presets_and_clean_recovery(self) -> None:
-        # 1. CoreXY 电流失配：仅点亮红橙呼吸灯环，不启动风扇
+    def test_rpc_inject_all_four_presets_motor_lock_and_clean_recovery(self) -> None:
+        # 1. CoreXY 电流失配：先急停锁定电机与激光，再点亮红橙呼吸灯环，不启动风扇
         r1 = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "xy_motor_mismatch", "ttl_s": 120})
         self.assertEqual(r1["action"], "injected")
-        self.assertEqual(self.ctrl.commands, ["RGB=BREATH,255,35,0,235"])
+        self.assertTrue(r1["motor_locked"])
+        self.assertTrue(self.ctrl.is_fault_drill_locked())
+        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=BREATH,255,35,0,235"])
         self.assertIsNotNone(self.hub.get_active_fault_drill())
         self.assertEqual(self.hub.get_active_fault_drill()["pdm_code"], "WO-PDM-XY")
 
-        # 2. 切换为腔体过温：点亮纯红常亮灯环 + 开启真实排烟风扇
+        # 急停锁定期间：运动/回零/解锁/开弱光/巡边全部被拒绝，仅安全停机与风扇/关光放行
+        for blocked_jog in (
+            {"action": "step", "dx": 5, "dy": 0, "rpm": 40},
+            {"action": "home_all"},
+            {"action": "unlock"},
+            {"action": "laser", "permille": 20},
+        ):
+            with self.assertRaises(PermissionError):
+                self.hub.handle_jog(blocked_jog)
+        with self.assertRaises(PermissionError):
+            self.hub.handle_calibration_region({"action": "aim_on", "permille": 30})
+        self.assertEqual(self.ctrl.moved, 0)
+        self.assertTrue(self.hub.handle_jog({"action": "stop"})["ok"])
+        self.assertTrue(self.hub.handle_jog({"action": "laser", "permille": 0})["ok"])
+
+        # 2. 切换为腔体过温：硬件急停锁定 + 纯红常亮灯环 + 开启真实排烟风扇
         self.ctrl.commands.clear()
         r2 = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "cavity_overtemp", "ttl_s": 120})
-        self.assertEqual(self.ctrl.commands, ["RGB=SOLID,255,10,10,250", "FAN=1"])
+        self.assertTrue(r2["motor_locked"])
+        self.assertTrue(self.ctrl.is_fault_drill_locked())
+        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=SOLID,255,10,10,250", "FAN=1"])
         self.assertIn("物理排烟风扇已自动启动", r2["effects"])
 
-        # 3. 切换为 SHT4x 断线：自动关闭刚才因过温开启的排烟风扇 + 琥珀呼吸灯
+        # 3. 切换为 SHT4x 断线：硬件急停锁定 + 琥珀呼吸灯 + 自动关闭刚才因过温开启的排烟风扇
         self.ctrl.commands.clear()
         r3 = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "sht4x_disconnect", "ttl_s": 120})
-        self.assertEqual(self.ctrl.commands, ["RGB=BREATH,255,140,0,220", "FAN=0"])
+        self.assertTrue(r3["motor_locked"])
+        self.assertTrue(self.ctrl.is_fault_drill_locked())
+        self.assertEqual(self.ctrl.commands, ["ESTOP", "RGB=BREATH,255,140,0,220", "FAN=0"])
         self.assertEqual(r3["fault_type"], "sht4x_disconnect")
 
-        # 4. 切换为网关失联 LWT：紫红呼吸灯
+        # 4. 切换为网关失联 LWT：不触发急停、解除本地电机急停锁（边缘自治），仅亮紫红呼吸灯
         self.ctrl.commands.clear()
         r4 = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "edge_link_drop", "ttl_s": 120})
+        self.assertFalse(r4["motor_locked"])
+        self.assertFalse(self.ctrl.is_fault_drill_locked())
         self.assertEqual(self.ctrl.commands, ["RGB=BREATH,168,40,255,210"])
         self.assertEqual(r4["drill"]["pdm_code"], "WO-NET-OFFLINE")
+        # 失联故障期间本地仍可正常操作（不锁电机）
+        self.assertTrue(self.hub.handle_jog({"action": "step", "dx": 2, "dy": 0, "rpm": 30})["ok"])
+        self.assertEqual(self.ctrl.moved, 1)
 
         # 5. 一键恢复：灯环回归 RGB=AUTO，故障态清空
         self.ctrl.commands.clear()
         rc = execute_hub_rpc(self.hub, "fault_drill", {"fault_type": "clear"})
         self.assertEqual(rc["action"], "cleared")
+        self.assertFalse(self.ctrl.is_fault_drill_locked())
         self.assertEqual(self.ctrl.commands, ["RGB=AUTO"])
         self.assertIsNone(self.hub.get_active_fault_drill())
 
-    def test_refuses_injection_while_printing_or_laser_active(self) -> None:
+    def test_active_job_triggers_immediate_estop_abort_for_non_link_faults(self) -> None:
         self.ctrl.telemetry["LASER"] = "400"
-        with self.assertRaises(ValueError):
-            self.hub.apply_fault_drill({"fault_type": "xy_motor_mismatch"})
-        self.ctrl.telemetry["LASER"] = "0"
         self.jq.status = "running"
-        with self.assertRaises(ValueError):
-            self.hub.apply_fault_drill({"fault_type": "cavity_overtemp"})
-        self.assertEqual(self.ctrl.commands, [])
+        res = self.hub.apply_fault_drill({"fault_type": "cavity_overtemp", "ttl_s": 120})
+        self.assertTrue(res["motor_locked"])
+        self.assertEqual(self.jq.aborted_emergency, 1)
+        self.assertGreaterEqual(self.ctrl.estop_calls, 1)
+        self.assertTrue(self.ctrl.is_fault_drill_locked())
+        self.assertEqual(self.ctrl.telemetry["LASER"], "0")
 
-    def test_ttl_auto_expiry_restores_rgb_and_fan(self) -> None:
+    def test_ttl_auto_expiry_unlocks_motors_and_restores_rgb_and_fan(self) -> None:
         self.hub.apply_fault_drill({"fault_type": "cavity_overtemp", "ttl_s": 60})
+        self.assertTrue(self.ctrl.is_fault_drill_locked())
         self.ctrl.commands.clear()
         # 模拟超时到期
         self.hub._fault_drill["expires_mono"] = time.monotonic() - 1.0
         self.assertIsNone(self.hub.get_active_fault_drill())
+        self.assertFalse(self.ctrl.is_fault_drill_locked())
         self.assertEqual(self.ctrl.commands, ["RGB=AUTO", "FAN=0"])
+
+    def test_real_device_controller_enforces_fault_drill_lock(self) -> None:
+        from mt_laser_device.controller import DeviceController
+        from mt_laser_device.usb_link import Rejected
+
+        ctrl = DeviceController(lambda **kw: None, lambda d: None, clock=lambda: 100.0)
+        ctrl.state.update(
+            connection="ready",
+            telemetry={"STATE": "IDLE", "ZS": "IDLE", "LASER": "0"},
+            telemetry_at=100.0,
+            inhibited=False,
+            info={"LIM": "1", "Z_CUR": "1", "LASER": "1", "RGB": "1", "FAN": "1"},
+        )
+        ctrl.set_fault_drill_lock(True, reason="XY 电流失配")
+        self.assertTrue(ctrl.is_fault_drill_locked())
+        self.assertTrue(ctrl.snapshot()["inhibited"])
+        self.assertFalse(ctrl.unlock_controls())
+        self.assertFalse(ctrl.step(5.0, 0.0, 40))
+        self.assertFalse(ctrl.home_all())
+        self.assertFalse(ctrl.begin_hold("XY", "R", 40))
+        with self.assertRaises(Rejected):
+            ctrl.execute_sync("GOTO=10.0,10.0,40", allow_inhibited=True)
+
+        # 解除锁定后还原为原先未锁定态
+        ctrl.set_fault_drill_lock(False)
+        self.assertFalse(ctrl.is_fault_drill_locked())
+        self.assertFalse(ctrl.snapshot()["inhibited"])
 
 
 if __name__ == "__main__":

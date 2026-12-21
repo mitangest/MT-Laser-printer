@@ -3,7 +3,7 @@
  */
 import { DeviceAPI } from './api.js?v=20261221c';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
-import { bindFaultDrillModal } from './fault_drill.js?v=20261221b';
+import { bindFaultDrillModal } from './fault_drill.js?v=20261221d';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
 import { bindNameplateModal } from './nameplate.js?v=20261220e';

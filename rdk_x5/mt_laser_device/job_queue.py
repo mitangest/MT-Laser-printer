@@ -185,6 +185,9 @@ class JobQueueManager:
                 return
             jid = nxt["job_id"]
             is_remote = nxt.get("source") != "local"
+            if self.controller is not None and getattr(self.controller, "is_fault_drill_locked", lambda: False)():
+                self._set_job_message(jid, "等待排障恢复：设备处于故障急停锁定状态")
+                return
             if is_remote and self.controller is not None and self.controller.is_local_maintenance_locked():
                 self._set_job_message(jid, "等待手动启动：设备处于本地维护锁")
                 return
@@ -222,6 +225,9 @@ class JobQueueManager:
         skip_revalidation: bool,
     ) -> tuple[bool, str]:
         """尝试立即启动刚入队的自动打印任务（支持自动唤醒单纯屏幕休眠 + 短等待消除瞬时运动竞态）。"""
+        if self.controller is not None and getattr(self.controller, "is_fault_drill_locked", lambda: False)():
+            reason = getattr(self.controller, "fault_drill_lock_reason", lambda: "")() or "故障急停锁定"
+            return False, f"故障急停锁定中（{reason}），已禁止自动启动打印"
         if is_remote and self.controller is not None and self.controller.is_local_maintenance_locked():
             return False, "设备已开启本地维护锁定，暂不允许远端自动启动打印"
         if self.streamer is not None and self.streamer.is_active():
@@ -407,6 +413,9 @@ class JobQueueManager:
         skip_cooldown_for_test: bool = False,
         skip_revalidation: bool = False,
     ) -> dict:
+        if self.controller is not None and getattr(self.controller, "is_fault_drill_locked", lambda: False)():
+            reason = getattr(self.controller, "fault_drill_lock_reason", lambda: "")() or "故障演练"
+            raise PermissionError(f"故障急停锁定中（{reason}），已锁定电机与激光，请先在管理员端排除故障")
         if remote and self.controller is not None and self.controller.is_local_maintenance_locked():
             raise PermissionError("设备已开启本地维护锁定，暂不允许远端启动打印")
         with self.lock:
@@ -456,6 +465,8 @@ class JobQueueManager:
         return bool(self.streamer and self.streamer.pause())
 
     def resume_active(self) -> bool:
+        if self.controller is not None and getattr(self.controller, "is_fault_drill_locked", lambda: False)():
+            return False
         return bool(self.streamer and self.streamer.resume())
 
     def abort_active(self, emergency: bool = False) -> bool:

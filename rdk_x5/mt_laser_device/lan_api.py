@@ -175,11 +175,12 @@ class DeviceHubService:
         self._jpeg_cache_lock = threading.Lock()
         self._jpeg_cache_key: tuple[float, int] | None = None
         self._jpeg_cache_bytes: bytes = b""
-        # 设备端无损故障表现联动状态（仅允许操作 RGB 灯环、排烟风扇与本地触屏横幅，绝不驱动电机或激光）
+        # 设备端故障声光屏与急停互锁联动状态（非失联故障触发硬件急停并锁定电机与激光；失联故障仅云端离线隔离，边缘自治不锁本地电机）
         self._fault_drill_lock = threading.RLock()
         self._fault_drill: dict | None = None
         self._fault_drill_rgb_changed: bool = False
         self._fault_drill_fan_opened: bool = False
+        self._fault_drill_locked_motors: bool = False
 
     def set_lan_port(self, port: int) -> None:
         self._lan_port = int(port)
@@ -277,6 +278,46 @@ class DeviceHubService:
             return False
         return False
 
+    def _send_fault_estop_cmd(self, was_active: bool = False) -> bool:
+        """向控制器与 STM32 下发安全急停（仅停机关光抱闸，绝不驱动电机移动或点亮激光）。"""
+        ctrl = self.controller
+        if ctrl is None:
+            return False
+        if was_active and hasattr(ctrl, "stop_motion"):
+            try:
+                ctrl.stop_motion(emergency=True)
+                time.sleep(0.12)
+                return True
+            except Exception:
+                pass
+        if hasattr(ctrl, "execute_sync"):
+            for attempt in range(2):
+                try:
+                    ctrl.execute_sync("ESTOP", timeout=1.5, allow_inhibited=True)
+                    return True
+                except Exception as exc:
+                    if attempt == 0 and "正在执行" in str(exc):
+                        time.sleep(0.15)
+                        continue
+                    break
+        if hasattr(ctrl, "stop_motion"):
+            try:
+                ctrl.stop_motion(emergency=True)
+                return True
+            except Exception:
+                return False
+        return False
+
+    def _require_fault_drill_unlocked(self, action_label: str = "电机与激光控制") -> None:
+        """非失联故障演练激活期间严格阻断一切电机运动、出光与手动解锁操作。"""
+        drill = self.get_active_fault_drill()
+        if drill is not None and bool(drill.get("motor_locked", drill.get("fault_type") != "edge_link_drop")):
+            label = str(drill.get("badge_text") or drill.get("fault_type") or "故障急停")
+            raise PermissionError(f"故障演练急停锁定中（{label}），已禁止{action_label}，请先在管理员端排除故障")
+        if self.controller is not None and getattr(self.controller, "is_fault_drill_locked", lambda: False)():
+            reason = getattr(self.controller, "fault_drill_lock_reason", lambda: "")() or "故障急停"
+            raise PermissionError(f"故障演练急停锁定中（{reason}），已禁止{action_label}，请先在管理员端排除故障")
+
     def get_active_fault_drill(self) -> dict | None:
         expired = False
         with self._fault_drill_lock:
@@ -299,17 +340,33 @@ class DeviceHubService:
             had_drill = self._fault_drill is not None
             need_rgb = self._fault_drill_rgb_changed
             need_fan = self._fault_drill_fan_opened
+            was_locked = self._fault_drill_locked_motors
             self._fault_drill = None
             self._fault_drill_rgb_changed = False
             self._fault_drill_fan_opened = False
+            self._fault_drill_locked_motors = False
         effects: list[str] = []
+        ctrl = self.controller
+        if ctrl is not None and hasattr(ctrl, "set_fault_drill_lock"):
+            lock_res = ctrl.set_fault_drill_lock(False)
+            if was_locked or lock_res.get("was_locked"):
+                effects.append("电机急停锁定已解除")
+        elif was_locked:
+            effects.append("电机急停锁定已解除")
         if need_rgb and self._send_safe_fault_indicator_cmd("RGB=AUTO"):
             effects.append("64珠灯环恢复绿光")
         if need_fan and self._send_safe_fault_indicator_cmd("FAN=0"):
             effects.append("排烟风扇已停转")
         if had_drill:
             effects.append("RDK 触屏告警横幅已清除")
-        return {"ok": True, "action": "cleared", "reason": reason, "had_active": had_drill, "effects": effects}
+        return {
+            "ok": True,
+            "action": "cleared",
+            "reason": reason,
+            "had_active": had_drill,
+            "motor_unlocked": bool(was_locked),
+            "effects": effects,
+        }
 
     def apply_fault_drill(self, payload: dict | None) -> dict:
         body = payload if isinstance(payload, dict) else {}
@@ -322,48 +379,52 @@ class DeviceHubService:
                 "rgb_cmd": "RGB=BREATH,255,35,0,235",
                 "rgb_label": "64珠灯环红橙警示闪烁",
                 "need_fan": False,
+                "lock_motors": True,
                 "pdm_code": "WO-PDM-XY",
-                "badge_text": "XY 电流失配",
+                "badge_text": "XY 电流失配·急停锁",
                 "banner_bg": "#b91c1c",
                 "banner_title": "CoreXY M1 相电流过载/双轴失配（754 vs 192 mA）",
-                "banner_sub": "工单 WO-PDM-XY · 请核查同步带张力与 Emm42 位置环 PID (18000/10/18000)",
+                "banner_sub": "【电机已急停锁定】工单 WO-PDM-XY · 请核查同步带张力与 Emm42 位置环 PID (18000/10/18000)",
             },
             "sht4x_disconnect": {
                 "rgb_cmd": "RGB=BREATH,255,140,0,220",
                 "rgb_label": "64珠灯环琥珀橙警示闪烁",
                 "need_fan": False,
+                "lock_motors": True,
                 "pdm_code": "WO-PDM-ENV",
-                "badge_text": "传感断线",
+                "badge_text": "传感断线·急停锁",
                 "banner_bg": "#c2410c",
                 "banner_title": "SHT4x 温湿度传感断线（I2C 无应答 · TEMP/RH=NA）",
-                "banner_sub": "工单 WO-PDM-ENV · 请核查 PB8/PB9 I2C 上拉与腔体探头接插件",
+                "banner_sub": "【电机已急停锁定】工单 WO-PDM-ENV · 请核查 PB8/PB9 I2C 上拉与腔体探头接插件",
             },
             "cavity_overtemp": {
                 "rgb_cmd": "RGB=SOLID,255,10,10,250",
                 "rgb_label": "64珠灯环高亮全红警示",
                 "need_fan": True,
+                "lock_motors": True,
                 "pdm_code": "WO-PDM-ENV",
-                "badge_text": "过温急停",
+                "badge_text": "过温急停·已锁机",
                 "banner_bg": "#991b1b",
                 "banner_title": "腔体严重过温 58.6°C（突破 55°C 急停红线）",
-                "banner_sub": "工单 WO-PDM-ENV · 已联动开启物理排烟风扇并锁止出光，请核查散热风道",
+                "banner_sub": "【电机已急停锁定】工单 WO-PDM-ENV · 已联动开启物理排烟风扇并锁止出光，请核查散热风道",
             },
             "edge_link_drop": {
                 "rgb_cmd": "RGB=BREATH,168,40,255,210",
                 "rgb_label": "64珠灯环紫红呼吸警示",
                 "need_fan": False,
+                "lock_motors": False,
                 "pdm_code": "WO-NET-OFFLINE",
                 "badge_text": "云端离线",
                 "banner_bg": "#6b21a8",
                 "banner_title": "工业云上行链路中断（MQTT LWT 离线隔离）",
-                "banner_sub": "工单 WO-NET-OFFLINE · 边缘 100ms 安全规则自治运行中，请核查双网链路",
+                "banner_sub": "工单 WO-NET-OFFLINE · 本地边缘自治不锁电机，云端远控已安全隔离，请核查双网链路",
             },
         }
         prof = profiles.get(ftype)
         if prof is None:
             raise ValueError(f"不支持的设备端故障表现类型：{ftype}")
 
-        # 安全硬拦截：激光出光或运动加工期间严禁注入设备端演练状态
+        lock_motors = bool(prof["lock_motors"])
         dev_snap = self.controller.snapshot() if self.controller is not None else {}
         tel = dev_snap.get("telemetry") if isinstance(dev_snap.get("telemetry"), dict) else {}
         st_code = str(tel.get("STATE") or "IDLE").upper()
@@ -374,8 +435,12 @@ class DeviceHubService:
             laser_pm = 0.0
         jq_snap = self.job_queue.snapshot() if self.job_queue is not None else {}
         strm_st = str(((jq_snap.get("streamer") or {}).get("status")) or "idle").lower()
-        if laser_pm > 0.0 or st_code in ("PRINT", "RUN", "HOMING", "DEMO") or zs_code == "HOME" or strm_st in ("preparing", "prefilling", "running"):
-            raise ValueError("设备正在激光加工或运动中，请等待空闲后再启动设备端故障表现")
+        is_active_motion = bool(
+            laser_pm > 0.0
+            or st_code in ("PRINT", "RUN", "HOMING", "DEMO")
+            or zs_code == "HOME"
+            or strm_st in ("preparing", "prefilling", "running", "pausing", "paused")
+        )
 
         if self.controller is not None and hasattr(self.controller, "wake"):
             try:
@@ -390,11 +455,34 @@ class DeviceHubService:
 
         with self._fault_drill_lock:
             prev_fan_opened = self._fault_drill_fan_opened
+            prev_locked_motors = self._fault_drill_locked_motors
 
         effects: list[str] = []
-        rgb_ok = self._send_safe_fault_indicator_cmd(prof["rgb_cmd"])
-        if rgb_ok:
-            effects.append(prof["rgb_label"])
+        # 非失联故障：先中止活动打印并下发硬件急停 ESTOP，再锁死本地与远端全部电机/出光入口
+        if lock_motors:
+            if is_active_motion and self.job_queue is not None and hasattr(self.job_queue, "abort_active"):
+                try:
+                    self.job_queue.abort_active(emergency=True)
+                except Exception:
+                    pass
+            if self.controller is not None and hasattr(self.controller, "set_fault_drill_lock"):
+                self.controller.set_fault_drill_lock(True, reason=prof["badge_text"])
+            estop_ok = self._send_fault_estop_cmd(was_active=is_active_motion)
+            effects.append("硬件急停已触发，电机与激光已锁定" if estop_ok else "电机与激光已急停锁定")
+        elif prev_locked_motors or (
+            self.controller is not None and getattr(self.controller, "is_fault_drill_locked", lambda: False)()
+        ):
+            # 切换为“网关失联 LWT”时，不锁本地电机（边缘自治）
+            if self.controller is not None and hasattr(self.controller, "set_fault_drill_lock"):
+                self.controller.set_fault_drill_lock(False)
+            effects.append("本地电机急停锁已解除（边缘自治运行）")
+
+        # 仅在空闲态或已急停锁定时切换灯环，避免失联演练干扰正在运行的作业灯光
+        rgb_ok = False
+        if lock_motors or (not is_active_motion):
+            rgb_ok = self._send_safe_fault_indicator_cmd(prof["rgb_cmd"])
+            if rgb_ok:
+                effects.append(prof["rgb_label"])
 
         fan_opened_now = prev_fan_opened
         if prof["need_fan"]:
@@ -412,6 +500,7 @@ class DeviceHubService:
 
         rec = {
             "fault_type": ftype,
+            "motor_locked": lock_motors,
             "pdm_code": str(body.get("pdm_code") or prof["pdm_code"]),
             "badge_text": prof["badge_text"],
             "banner_bg": prof["banner_bg"],
@@ -424,14 +513,16 @@ class DeviceHubService:
         }
         with self._fault_drill_lock:
             self._fault_drill = rec
-            if rgb_ok:
+            if rgb_ok or lock_motors:
                 self._fault_drill_rgb_changed = True
             self._fault_drill_fan_opened = fan_opened_now
+            self._fault_drill_locked_motors = lock_motors
 
         return {
             "ok": True,
             "action": "injected",
             "fault_type": ftype,
+            "motor_locked": lock_motors,
             "effects": effects,
             "drill": self.get_active_fault_drill(),
         }
@@ -454,6 +545,18 @@ class DeviceHubService:
         if action == "stop":
             self.controller.stop_motion(emergency=False)
             return {"ok": True, "action": "stop"}
+        if action == "release":
+            self.controller.release_hold()
+            return {"ok": True}
+        if action == "fan":
+            en = bool(body.get("enabled", False))
+            self.controller.set_fan_sync(en)
+            return {"ok": True, "enabled": en}
+        if action == "laser" and int(body.get("permille", 0)) == 0:
+            self.controller.aim(False, 0, sync=True)
+            return {"ok": True, "permille": 0}
+        # 其余全部运动、回零、点动、开弱光及解锁动作在故障演练急停锁定期间严格拦截
+        self._require_fault_drill_unlocked("电机与激光操控")
         if action == "unlock":
             return {"ok": bool(self.controller.unlock_controls()), "action": "unlock"}
         if action == "home_all":
@@ -467,15 +570,8 @@ class DeviceHubService:
             return {"ok": bool(self.controller.home_z()), "action": "home_z"}
         if action == "probe_z":
             raise ValueError("自动接触测高功能已取消，请使用手动调焦或按板厚推算")
-        if action == "fan":
-            en = bool(body.get("enabled", False))
-            self.controller.set_fan_sync(en)
-            return {"ok": True, "enabled": en}
         if action == "laser":
             pm = int(body.get("permille", 0))
-            if pm == 0:
-                self.controller.aim(False, 0, sync=True)
-                return {"ok": True, "permille": 0}
             if 5 <= pm <= 50:
                 self.controller.aim(True, pm, sync=True)
                 return {"ok": True, "permille": pm}
@@ -517,9 +613,6 @@ class DeviceHubService:
         if action == "renew":
             self.controller.renew_hold()
             return {"ok": True}
-        if action == "release":
-            self.controller.release_hold()
-            return {"ok": True}
         raise ValueError(f"不支持的操控动作：{action}")
 
     def handle_calibration_height(self, body: dict) -> dict:
@@ -546,6 +639,8 @@ class DeviceHubService:
         action = str(body.get("action", "")).lower()
         if action != "aim_off":
             self._require_remote_allowed()
+            if action in ("aim_on", "trace_boundary"):
+                self._require_fault_drill_unlocked("弱光瞄准与边界巡检")
         if action == "aim_on":
             return self.calibration.aim_on(
                 self.controller,

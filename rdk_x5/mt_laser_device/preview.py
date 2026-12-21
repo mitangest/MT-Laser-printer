@@ -355,6 +355,18 @@ class PreviewController(DeviceController):
         self._message(f"预览操作：WS2812B 灯光 {mode_up}")
         return True
 
+    def set_fault_drill_lock(self, locked: bool, reason: str = "") -> dict:
+        res = super().set_fault_drill_lock(locked, reason=reason)
+        with self.lock:
+            if locked:
+                self.state["telemetry"]["LASER"] = "0"
+                self._rgb_estop = True
+                self._rgb_job = False
+            else:
+                self._rgb_estop = False
+            self._sync_preview_rgb()
+        return res
+
     def unlock_controls(self):
         ok = super().unlock_controls()
         if ok:

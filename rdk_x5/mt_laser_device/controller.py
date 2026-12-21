@@ -19,6 +19,34 @@ Z_MAX_DOWN_MM = 56.0
 Z_IDLE_PARK_MM = -1.0  # Z 轴常态待机停靠位（1 mm 下离顶零，避免在 0.0 mm 处周期性电流过高）
 Z_IDLE_PARK_RPM = 35
 
+# 故障演练急停锁定期间仅放行的安全停机/警示外设/只读查询指令白名单（严禁一切电机运动与激光出光）
+_FAULT_DRILL_LOCK_SAFE_CMDS = frozenset({
+    "ESTOP",
+    "STOP",
+    "HOLD=STOP",
+    "Z_HOLD=STOP",
+    "LASER=0",
+    "AIM=OFF",
+    "FAN=0",
+    "FAN=1",
+    "PRINT_ABORT",
+    "JOB=ABORT",
+    "PRINT_STAT",
+    "PING",
+    "INFO",
+    "Z_CFG",
+    "MPID",
+    "MDRV",
+})
+_FAULT_DRILL_LOCK_SAFE_PREFIXES = ("RGB=",)
+
+
+def _is_cmd_allowed_under_fault_drill_lock(command: str) -> bool:
+    clean = str(command or "").strip().upper()
+    if clean in _FAULT_DRILL_LOCK_SAFE_CMDS:
+        return True
+    return any(clean.startswith(prefix) for prefix in _FAULT_DRILL_LOCK_SAFE_PREFIXES)
+
 DEFAULT_Z_CONFIG = {
     "HRPM": 40,
     "HMA": 300,
@@ -293,13 +321,15 @@ class DeviceController:
         self._pending_z_park_at = None
         self._job_session_active = False
         self._sleep_only_inhibited = False
+        self._fault_drill_prev_inhibited = None
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
                           serial="", info={}, telemetry={}, telemetry_at=-math.inf,
                           z_config=dict(DEFAULT_Z_CONFIG), z_config_seq=0,
                           motor_pid=dict(DEFAULT_MOTOR_PID), motor_pid_seq=0,
                           motor_drv=dict(DEFAULT_MOTOR_DRV), motor_drv_seq=0,
                           inhibited=False, busy=False, progress=0, upgrade_done=False,
-                          sleeping=False, local_maintenance_lock=False)
+                          sleeping=False, local_maintenance_lock=False,
+                          fault_drill_locked=False, fault_drill_lock_reason="")
         self.log = deque(maxlen=300)
 
     def start(self):
@@ -466,9 +496,51 @@ class DeviceController:
 
     def _can_control(self):
         return (self.state["connection"] == "ready" and not self.state["inhibited"]
+                and not self.state.get("fault_drill_locked")
                 and not self.state["busy"] and not self.state["sleeping"]
                 and self.pending is None
                 and self.clock() - self.state["telemetry_at"] < self.TELEMETRY_LEASE)
+
+    def is_fault_drill_locked(self) -> bool:
+        """返回当前是否处于故障演练急停锁定态（非失联故障触发，锁定所有电机与激光）。"""
+        with self.lock:
+            return bool(self.state.get("fault_drill_locked", False))
+
+    def fault_drill_lock_reason(self) -> str:
+        with self.lock:
+            return str(self.state.get("fault_drill_lock_reason") or "")
+
+    def set_fault_drill_lock(self, locked: bool, reason: str = "") -> dict:
+        """进入或解除故障演练急停锁（锁定期间禁止任何电机运动、激光出光及手动解锁）。"""
+        flag = bool(locked)
+        clean_reason = str(reason or "").strip() or "故障演练急停锁定"
+        with self.lock:
+            was_locked = bool(self.state.get("fault_drill_locked", False))
+            if flag:
+                if not was_locked:
+                    self._fault_drill_prev_inhibited = bool(self.state.get("inhibited", False))
+                self.pending = None
+                self.hold = None
+                self._pending_z_park_at = None
+                self._job_session_active = False
+                self._sleep_only_inhibited = False
+                self._boot_auto_home_done = True
+                self.state["inhibited"] = True
+                self.state["fault_drill_locked"] = True
+                self.state["fault_drill_lock_reason"] = clean_reason
+                self._message(f"故障演练已急停锁定电机与激光：{clean_reason}")
+                return {"locked": True, "was_locked": was_locked, "reason": clean_reason}
+
+            prev_inh = self._fault_drill_prev_inhibited
+            self._fault_drill_prev_inhibited = None
+            self.state["fault_drill_locked"] = False
+            self.state["fault_drill_lock_reason"] = ""
+            if was_locked and prev_inh is False:
+                self.state["inhibited"] = False
+                self._sleep_only_inhibited = False
+            if was_locked:
+                self._message("故障演练急停锁定已解除，设备恢复待机")
+            return {"locked": False, "was_locked": was_locked, "inhibited": bool(self.state["inhibited"])}
 
     def is_print_or_motion_active(self) -> bool:
         """判断当前是否处于打印会话（含前置回零/调高/光栅/矢量/暂停/后置冷却）或轴运动中。"""
@@ -543,6 +615,8 @@ class DeviceController:
     def wake_for_authorized_print(self) -> bool:
         """管理员显式批准/下发打印时，若仅因无操作自动休眠锁定（无急停/断连等硬安全锁），自动唤醒并解除休眠锁。"""
         with self.lock:
+            if self.state.get("fault_drill_locked"):
+                return False
             if self.state["connection"] != "ready" or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE:
                 return False
             if self.state["busy"] or self.urgent or self.hold:
@@ -562,6 +636,10 @@ class DeviceController:
 
     def unlock_controls(self):
         with self.lock:
+            if self.state.get("fault_drill_locked"):
+                reason = self.state.get("fault_drill_lock_reason") or "故障演练"
+                self._message(f"故障急停锁定中（{reason}），请先在管理员端排除故障后再解除锁定")
+                return False
             if self.state["connection"] != "ready" or self.clock() - self.state["telemetry_at"] >= self.TELEMETRY_LEASE:
                 return False
             if self.state["busy"] or self.urgent or self.hold:
@@ -577,6 +655,10 @@ class DeviceController:
 
     def _submit(self, command):
         with self.lock:
+            if self.state.get("fault_drill_locked"):
+                reason = self.state.get("fault_drill_lock_reason") or "故障演练"
+                self._message(f"故障急停锁定中（{reason}），已禁止电机运动与出光操作")
+                return False
             if not self._can_control() or self.hold or self.urgent:
                 self._message("当前不可操作，或上一条指令尚未完成")
                 return False
@@ -986,6 +1068,9 @@ class DeviceController:
                 raise LinkError("STM32 USB 未就绪")
             if self.state["busy"] and self.upgrade is not None:
                 raise LinkError("设备正在升级固件")
+            if self.state.get("fault_drill_locked") and not _is_cmd_allowed_under_fault_drill_lock(command):
+                reason = self.state.get("fault_drill_lock_reason") or "故障演练"
+                raise Rejected(f"故障急停锁定中（{reason}），已禁止执行 {command.split('=', 1)[0]}")
             if not allow_inhibited and self.state["inhibited"]:
                 raise Rejected("设备处于操作锁状态")
             if self.sync_req is not None:
@@ -1093,6 +1178,10 @@ class DeviceController:
         if axis not in ("XY", "Z") or not 8 <= rpm <= (220 if axis == "XY" else 300):
             return False
         with self.lock:
+            if self.state.get("fault_drill_locked"):
+                reason = self.state.get("fault_drill_lock_reason") or "故障演练"
+                self._message(f"故障急停锁定中（{reason}），已禁止点动电机")
+                return False
             if not self._can_control() or self.urgent or self.hold:
                 return False
             tel = self.state["telemetry"]
@@ -1492,6 +1581,7 @@ class DeviceController:
             if (self._pending_z_park_at is not None and now >= self._pending_z_park_at
                     and self.state["connection"] == "ready"
                     and self.state["telemetry"]
+                    and not self.state.get("fault_drill_locked")
                     and not self.state["busy"] and not self.state["sleeping"]
                     and not self._job_session_active
                     and self.pending is None and self.hold is None and self.urgent is None and self.sync_req is None):

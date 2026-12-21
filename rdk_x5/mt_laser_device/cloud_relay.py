@@ -491,6 +491,8 @@ def execute_hub_rpc(hub: DeviceHubService, method: str, payload: dict[str, Any])
         if cmd == "STOP":
             return hub.handle_jog({"action": "stop"})
         hub._require_remote_allowed()
+        if cmd not in ("LASER=0", "AIM=OFF", "FAN=0", "FAN=1") and not cmd.startswith("RGB="):
+            hub._require_fault_drill_unlocked(f"透传指令 {cmd}")
         if hasattr(hub.controller, "send_command"):
             hub.controller.send_command(cmd)
             return {"ok": True, "command": cmd}
