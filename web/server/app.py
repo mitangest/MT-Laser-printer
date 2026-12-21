@@ -449,7 +449,7 @@ class CloudVirtualDevice:
                 self.xh = True
                 self.yh = True
             if action in ("home_all", "home_z"):
-                self.z_mm = 0.0
+                self.z_mm = -1.0
                 self.zh = True
             return {"ok": True}
         if action == "fan":

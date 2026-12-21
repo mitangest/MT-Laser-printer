@@ -487,11 +487,12 @@ int main(void)
     /* Z 回零期间 XY 绝不提前启动 */
     step_all(100U);
     assert(fabsf(phys_x - 18.0f) < 0.01f && fabsf(phys_y - 12.0f) < 0.01f);
-    /* 等待 Z(2 轮轻触确认) + X + Y 全部完成 */
-    step_all(9500U);
+    /* 等待 Z(2 轮轻触确认 + 停靠 -1.0 mm) + X + Y 全部完成 */
+    step_all(10000U);
     Motion_GetSnapshot(&snap);
     assert(strcmp(snap.state_code, "IDLE") == 0 && snap.z_op_mode == Z_OP_IDLE);
     assert(snap.origin_valid == 1U && snap.x_homed_ok == 1U && snap.y_homed_ok == 1U && snap.z_homed_ok == 1U);
+    assert(fabsf(snap.z_mm - (-1.0f)) < 0.05f);
     assert(strstr(evt_log, "HOME_START:XYZ;") != NULL);
     assert(strstr(evt_log, "Z_HOME_DONE:") != NULL && strstr(evt_log, "N=2") != NULL);
     assert(strstr(evt_log, "HOME_DONE:XYZ;") != NULL);
@@ -520,11 +521,13 @@ int main(void)
     assert(Motion_DispatchCmd(&step_past, sim_tick) == HAL_ERROR);
     assert(strstr(evt_log, "SOFT_LIMIT:X_MIN;") != NULL);
 
-    /* Z 在 0.0 mm 时尝试向上越界 -> 立即拦截保护 */
+    /* Z 从回零停靠位 -1.0 mm 持续按住向上移动（每 100 ms 续保远程长按）-> 到达 0.0 mm 原点立即拦截保护 */
     evt_log[0] = '\0';
     MotionCmd_t z_up = { .type = MOTION_CMD_Z_HOLD_SET, .z_dir = Z_HOLD_UP, .rpm = 60U, .from_remote = 1U };
-    assert(Motion_DispatchCmd(&z_up, sim_tick) == HAL_OK);
-    step_all(80U);
+    for (uint32_t k = 0U; k < 20U && strstr(evt_log, "SOFT_LIMIT:Z_ORIGIN;") == NULL; ++k) {
+        assert(Motion_DispatchCmd(&z_up, sim_tick) == HAL_OK);
+        step_all(100U);
+    }
     Motion_GetSnapshot(&snap);
     assert(snap.z_mm <= 0.001f);
     assert(strstr(evt_log, "SOFT_LIMIT:Z_ORIGIN;") != NULL);

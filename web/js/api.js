@@ -371,7 +371,7 @@ function createMockBackend(machineCfg) {
       }
       if (action === 'home_all' || action === 'home_xy' || action === 'home_z') {
         if (action === 'home_z') {
-          m.zMm = 0.0; m.zHomed = true;
+          m.zMm = -1.0; m.zHomed = true;
           m.originValid = m.xHomed && m.yHomed && m.zHomed;
           return { ok: true };
         }
@@ -379,7 +379,7 @@ function createMockBackend(machineCfg) {
           tx: 0, ty: 0, rpm: 60, stateName: 'HOMING',
           onDone: () => {
             m.xHomed = true; m.yHomed = true;
-            if (action === 'home_all') { m.zMm = 0.0; m.zHomed = true; }
+            if (action === 'home_all') { m.zMm = -1.0; m.zHomed = true; }
             m.originValid = m.xHomed && m.yHomed && m.zHomed;
           },
         };

@@ -393,8 +393,20 @@ class PrintStreamer:
         self._execute_home_all(phase_label="打印前", status_str="preparing", strict_fail=True)
 
     def _home_all_after_job(self) -> bool:
-        """每个打印任务正常完成后自动执行一次 XYZ 回零归位，移开激光头方便安全取料。"""
-        return self._execute_home_all(phase_label="打印完成后", status_str="cooldown", strict_fail=False)
+        """每个打印任务正常完成后自动执行一次 XYZ 回零归位，并将 Z 轴停靠至 -1.0 mm 防过流待机位。"""
+        ok = self._execute_home_all(phase_label="打印完成后", status_str="cooldown", strict_fail=False)
+        if ok and not self._abort_req:
+            try:
+                tel = (self.controller.snapshot() or {}).get("telemetry") or {}
+                cur_zm = None
+                if "ZM" in tel or "ZT" in tel:
+                    cur_zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
+                if cur_zm is None or cur_zm > -0.85:
+                    self._set_state(status="cooldown", message="打印完成回零后，Z 轴正在停靠至 -1.0 mm 防过流待机位…")
+                    self._move_z_and_verify(-1.0)
+            except Exception:
+                pass
+        return ok
 
     def _move_z_and_verify(self, z_cmd: float) -> None:
         """下发 Z_GOTO 并通过新鲜遥测 ZM 闭环核验到达目标焦面，若首帧未到位则自动重试一次。"""

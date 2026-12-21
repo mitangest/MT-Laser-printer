@@ -102,6 +102,8 @@ extern "C" {
 #define Z_HOME_DEFAULT_BACKOFF_MM   2.0f    /* 触顶完成后向下回退释放应力距离 (mm) */
 #define Z_HOME_MAX_BACKOFF_MM       20.0f
 #define Z_HOME_BACKOFF_RPM          25U     /* 回退释放转速 (5.0 mm/s) */
+#define Z_IDLE_PARK_MM              (-1.0f) /* 回零建零 (Z=0.0 mm) 后常态停靠位 (-1.0 mm)，避免 Z 轴在 0.0 mm 处周期性电流过高 */
+#define Z_HOME_PARK_RPM             30U     /* 回零后停靠至 -1.0 mm 转速 (6.0 mm/s) */
 #define Z_HOME_FINE_RPM             12U     /* 二次轻触精校顶零转速 (12 RPM = 2.4 mm/s) */
 #define Z_HOME_FINE_MAX_MS          30U     /* 二次轻触精校确认时间上限 (<=30 ms，极低过冲) */
 #define Z_HOME_RETOUCH_MM           3.0f    /* 首触后微退重测距离 (mm)，释放顶部机械应力 */

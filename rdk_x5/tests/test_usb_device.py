@@ -886,6 +886,41 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(self.controller.wake_for_authorized_print())
         self.assertTrue(self.controller.state["inhibited"])
 
+    def test_auto_park_z_to_minus_1mm_after_homing_when_at_zero(self):
+        """验证回零后若 Z 轴仍停在 0.0 mm，RDK 自动发 Z_GOTO=-1.00 停靠防过流；若固件已在 -1.0 mm 则不重复下发。"""
+        # 1. 旧固件场景：回零结束后 ZM=0.0 mm -> 0.15 s 后自动下发 Z_GOTO=-1.00,35
+        self.port.writes.clear()
+        self.controller.state["telemetry"].update({"ZM": "0.0", "ZT": "0.0", "ZH": "1", "STATE": "IDLE", "ZS": "IDLE", "PR": "IDLE"})
+        self.controller._frame(["EVT", "HOME_START", "XYZ"])
+        self.controller._frame(["EVT", "Z_HOME_DONE", "Z=0.0", "MA=220", "N=2"])
+        # XYZ 回零中间态 Z_HOME_DONE 不提前触发停靠
+        self.clock.now += 0.3
+        self.controller.pulse()
+        self.controller.state["telemetry_at"] = self.clock()
+        self.controller._cycle()
+        self.assertFalse(any("Z_GOTO=-1.00" in ",".join(p.decode_text(w)[2:]) for w in self.port.writes))
+
+        # XYZ 全部回零完成后触发一次 Z_GOTO=-1.00,35
+        self.controller._frame(["EVT", "HOME_DONE", "XYZ"])
+        self.controller.state["telemetry"].update({"ZM": "0.0", "ZT": "0.0", "ZH": "1", "STATE": "IDLE", "ZS": "IDLE", "PR": "IDLE"})
+        self.clock.now += 0.2
+        self.controller.pulse()
+        self.controller.state["telemetry_at"] = self.clock()
+        self.controller._cycle()
+        cmds = [",".join(p.decode_text(w)[2:]) for w in self.port.writes]
+        self.assertTrue(any("Z_GOTO=-1.00,35" in c for c in cmds), f"Expected Z_GOTO=-1.00,35 in {cmds}")
+
+        # 2. 新固件场景：回零完成后已在 ZM=-1.0 mm -> 绝不重复发 Z_GOTO
+        self.port.writes.clear()
+        self.controller.state["telemetry"].update({"ZM": "-1.0", "ZT": "-0.083", "ZH": "1", "STATE": "IDLE", "ZS": "IDLE"})
+        self.controller._frame(["EVT", "Z_HOME_DONE", "Z=-1.0", "MA=220", "N=2"])
+        self.clock.now += 0.25
+        self.controller.pulse()
+        self.controller.state["telemetry_at"] = self.clock()
+        self.controller._cycle()
+        cmds2 = [",".join(p.decode_text(w)[2:]) for w in self.port.writes]
+        self.assertFalse(any("Z_GOTO" in c for c in cmds2), f"Should not double-move when already at -1.0 mm: {cmds2}")
+
 
 if __name__ == "__main__":
     unittest.main()

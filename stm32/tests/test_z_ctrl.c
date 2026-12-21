@@ -460,15 +460,16 @@ int main(void)
     assert(last_4c_frame[3] == 0x00U); /* svF=0 不擦写 Flash */
     assert(last_4c_frame[4] == EMM_ORIGIN_MODE_SENLESS);
     assert(last_4c_frame[5] == 0x00U); /* MOTOR3_DIR_INVERT=1 -> 向上(logical=1)映射为 hw_dir=0(CW) */
-    step_sim(3500U);
+    step_sim(4200U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE);
     assert(ZAxis_IsHomed() == 1U);
-    assert(fabsf(ZAxis_GetCurrentMm()) < 0.05f);
-    assert(fabsf(phys_z_mm - (-2.0f)) < 0.2f); /* 终触顶后单次连续 0xFD 向下回退 2.0 mm 释放应力 */
+    assert(fabsf(ZAxis_GetCurrentMm() - Z_IDLE_PARK_MM) < 0.05f); /* 建立 Z=0.0 原点后自动停靠至 -1.0 mm 待机防过流位 */
+    assert(fabsf(phys_z_mm - (-3.0f)) < 0.2f); /* 终触顶后向下回退 2.0 mm 设零 + 1.0 mm 待机停靠 */
     assert(strcmp(last_evt_code, "Z_HOME_DONE") == 0);
+    assert(strstr(last_evt_detail, "Z=-1.0") != NULL);
     assert(strstr(last_evt_detail, "N=2") != NULL);
-    /* 验证 2 轮碰撞回零：第 1 轮 40 RPM / 60 ms，第 2 轮自动降为 12 RPM / 30 ms 轻触精校，2 次单帧曲线回退 */
-    assert(cnt_4c == 2U && cnt_9a == 2U && cnt_3b >= 4U && cnt_27 >= 2U && cnt_fd == 2U);
+    /* 验证 2 轮碰撞回零：第 1 轮 40 RPM / 60 ms，第 2 轮自动降为 12 RPM / 30 ms 轻触精校，3 次单帧曲线移动（微退+释压+停靠 -1mm） */
+    assert(cnt_4c == 2U && cnt_9a == 2U && cnt_3b >= 4U && cnt_27 >= 2U && cnt_fd == 3U);
     assert(round_4c_rpm[0] == Z_HOME_DEFAULT_RPM && round_4c_ms[0] == Z_HOME_DEFAULT_SL_MS);
     assert(round_4c_rpm[1] == Z_HOME_FINE_RPM && round_4c_ms[1] == Z_HOME_FINE_MAX_MS);
     assert_z_min_fd_27_gap(4U);
@@ -477,10 +478,11 @@ int main(void)
     reset_env();
     drv_homing_dur_round2_ms = 2600U; /* 12 RPM 走 3mm 预期 1250ms，2600ms > 1250+1000ms -> 判定首触误触 */
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(7000U);
+    step_sim(7500U);
     assert(ZAxis_GetOpMode() == Z_OP_IDLE && ZAxis_IsHomed() == 1U);
+    assert(fabsf(ZAxis_GetCurrentMm() - Z_IDLE_PARK_MM) < 0.05f);
     assert(strcmp(last_evt_code, "Z_HOME_DONE") == 0 && strstr(last_evt_detail, "N=3") != NULL);
-    assert(cnt_4c == 3U && cnt_9a == 3U && cnt_fd == 3U);
+    assert(cnt_4c == 3U && cnt_9a == 3U && cnt_fd == 4U);
     assert(round_4c_rpm[2] == Z_HOME_FINE_RPM && round_4c_ms[2] == Z_HOME_FINE_MAX_MS);
 
     /* 3. 向上回零中断：必须发送 0x9C + >=3ms IDLE + 0xFE 并发出 Z_HOME_ABORT，且 45ms 后自动 0x0A 重锚定 */
@@ -522,9 +524,10 @@ int main(void)
      *    (c) 超出 -56.0 mm 下限严格拒绝返回 HAL_ERROR */
     reset_env();
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(3500U);
+    step_sim(4200U);
     assert(ZAxis_IsHomed() == 1U);
-    phys_z_mm        = 0.0f;
+    assert(fabsf(ZAxis_GetCurrentMm() - (-1.0f)) < 0.05f);
+    phys_z_mm        = -1.0f;
     anchor_phys_z_mm = 0.0f;
     assert(ZAxis_GotoMm(-56.1f, 45U, sim_tick) == HAL_ERROR);
     assert(ZAxis_GotoMm(0.1f, 45U, sim_tick) == HAL_ERROR);
@@ -606,11 +609,14 @@ int main(void)
     uint16_t live_ma = 0U;
     assert(ZAxis_GetLiveCurrentMa(sim_tick, &live_ma) == 1U && live_ma == 175U);
 
-    /* 8. Z 轴顶部校准原点防越界保护（禁止 Z > 0.0 mm） */
+    /* 8. Z 轴顶部校准原点防越界保护（回零后默认停靠 -1.0 mm，允许回升至 0.0 mm 但严禁 Z > 0.0 mm） */
     reset_env();
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(3500U);
-    assert(ZAxis_IsHomed() == 1U && fabsf(ZAxis_GetCurrentMm()) < 0.05f);
+    step_sim(4200U);
+    assert(ZAxis_IsHomed() == 1U && fabsf(ZAxis_GetCurrentMm() - Z_IDLE_PARK_MM) < 0.05f);
+    assert(ZAxis_GotoMm(0.0f, 30U, sim_tick) == HAL_OK);
+    step_sim(800U);
+    assert(fabsf(ZAxis_GetCurrentMm()) < 0.05f);
     unsigned fd_before = cnt_fd;
     last_evt_code[0] = last_evt_detail[0] = '\0';
     /* 已在顶部 0.0 mm 时按住上升：必须立即拦截并上报 SOFT_LIMIT,Z_ORIGIN，严禁发送上升脉冲 */
@@ -646,9 +652,10 @@ int main(void)
      *    25 ms 前瞻缓冲、松手零回抽零漂移收口、回顶绝不越过 Z=0.0 mm */
     reset_env();
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(3500U);
-    assert(ZAxis_IsHomed() == 1U);
-    phys_z_mm = 0.0f;
+    step_sim(4200U);
+    assert(ZAxis_IsHomed() == 1U && fabsf(ZAxis_GetCurrentMm() - Z_IDLE_PARK_MM) < 0.05f);
+    phys_z_mm        = -1.0f;
+    anchor_phys_z_mm = 0.0f;
     z_clear_tx_log();
 
     assert(ZAxis_SetRemoteHold(Z_HOLD_DOWN, 60U, sim_tick) == HAL_OK);
@@ -686,7 +693,7 @@ int main(void)
         assert(max_rpm == 60U); /* 精确 60 RPM，无 1.12x+2 (69 RPM) 超速 */
         assert_z_min_fd_27_gap(4U);
         /* 运动中硬件前瞻目标应领先当前规划位置（向下更负） */
-        float hw_target_mm = ((float)drv_target_p / (float)MOTOR_PULSES_PER_REV) * Z_LEAD_MM_PER_REV;
+        float hw_target_mm = anchor_phys_z_mm + ((float)drv_target_p / (float)MOTOR_PULSES_PER_REV) * Z_LEAD_MM_PER_REV;
         assert(hw_target_mm < ZAxis_GetCurrentMm() - 0.15f);
     }
 
@@ -701,7 +708,8 @@ int main(void)
     }
     assert(max_phys_z_after_rel <= phys_z_at_rel + 0.001f); /* 向下松手零上抽 */
     {
-        int32_t exp_p3 = CoreXYKin_RoundToInt32(ZAxis_GetCurrentTurns() * (float)MOTOR_PULSES_PER_REV);
+        float rel_turns = ZAxis_GetCurrentTurns() - (anchor_phys_z_mm / Z_LEAD_MM_PER_REV);
+        int32_t exp_p3 = CoreXYKin_RoundToInt32(rel_turns * (float)MOTOR_PULSES_PER_REV);
         assert(drv_target_p == exp_p3);
         assert(fabsf(phys_z_mm - ZAxis_GetCurrentMm()) < 0.05f);
     }
@@ -761,9 +769,9 @@ int main(void)
      *    (b) 触底状态下尝试再次下行立即拦截，向上脱离立即放行 */
     reset_env();
     assert(ZAxis_StartHome(sim_tick) == HAL_OK);
-    step_sim(3500U);
-    assert(ZAxis_IsHomed() == 1U && fabsf(ZAxis_GetCurrentMm()) < 0.05f);
-    phys_z_mm        = 0.0f;
+    step_sim(4200U);
+    assert(ZAxis_IsHomed() == 1U && fabsf(ZAxis_GetCurrentMm() - Z_IDLE_PARK_MM) < 0.05f);
+    phys_z_mm        = -1.0f;
     anchor_phys_z_mm = 0.0f;
     z_clear_tx_log();
     last_evt_code[0] = last_evt_detail[0] = '\0';

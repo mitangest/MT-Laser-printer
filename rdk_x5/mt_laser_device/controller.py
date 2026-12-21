@@ -16,6 +16,8 @@ from .usb_link import UsbLink, BootLink, discover, open_device, fields, LinkErro
 
 
 Z_MAX_DOWN_MM = 56.0
+Z_IDLE_PARK_MM = -1.0  # Z 轴常态待机停靠位（1 mm 下离顶零，避免在 0.0 mm 处周期性电流过高）
+Z_IDLE_PARK_RPM = 35
 
 DEFAULT_Z_CONFIG = {
     "HRPM": 40,
@@ -287,6 +289,8 @@ class DeviceController:
             self._boot_home_marker_path is not None and self._boot_home_marker_path.exists()
         )
         self._boot_auto_home_due_at = None
+        self._home_all_active = False
+        self._pending_z_park_at = None
         self._job_session_active = False
         self._sleep_only_inhibited = False
         self.state = dict(connection="disconnected", message="等待 USB 设备", port="",
@@ -367,15 +371,22 @@ class DeviceController:
             detail = ",".join(frame[2:])
             if code == "HOME_START":
                 if detail == "XYZ":
+                    self._home_all_active = True
+                    self._pending_z_park_at = None
                     self._message("正在执行一键回零校准（先 Z 向上回零 → 再 XY 限位回零）…")
                 else:
                     self._message(f"正在执行 {detail or 'XY'} 自动回零（左上角）…")
             elif code == "HOME_DONE":
                 if detail == "XYZ":
+                    self._home_all_active = False
+                    if not self._job_session_active:
+                        self._pending_z_park_at = self.clock() + 0.15
                     self._message("一键回零校准完成，XYZ 工作原点与防越界保护已激活")
                 else:
                     self._message(f"{detail or 'XY'} 自动回零完成，工作原点已校准")
             elif code == "HOME_FAIL":
+                self._home_all_active = False
+                self._pending_z_park_at = None
                 home_fail_map = {
                     "XY_OVERCURRENT": "XY 触发过流保护（请检查 PB1/PB0 限位开关是否失效或卡阻）",
                     "M1_NO_ACK": "M1 电机未应答回零运动指令（请检查 USART6 串口接线与电机供电）",
@@ -390,6 +401,8 @@ class DeviceController:
                 }
                 self._message(f"自动回零失败：{home_fail_map.get(detail, detail or '请检查限位开关与电机参数')}")
             elif code == "HOME_ABORT":
+                self._home_all_active = False
+                self._pending_z_park_at = None
                 self._message(f"自动回零已中止（{detail or 'STOP'}）")
             elif code == "HARD_LIMIT":
                 self._message(f"触发硬件限位保护（{detail or 'XY'}），已停机")
@@ -422,10 +435,14 @@ class DeviceController:
                 if "MA" in kv:
                     parts.append(f"峰值 {kv['MA']} mA")
                 tag = f"（{'，'.join(parts)}）" if parts else ""
+                if (not self._home_all_active) and (not self._job_session_active):
+                    self._pending_z_park_at = self.clock() + 0.15
                 self._message(f"Z 轴向上回零完成，已设顶部零点{tag}")
             elif code == "Z_HOME_FAIL":
+                self._pending_z_park_at = None
                 self._message(f"Z 轴向上回零失败：{detail or '请检查电机与碰撞阈值'}")
             elif code == "Z_HOME_ABORT":
+                self._pending_z_park_at = None
                 self._message(f"Z 轴向上回零已中止（{detail or 'STOP'}）")
             elif code == "Z_GOTO_FAIL":
                 self._message(f"Z 轴精准定位失败：{detail or '驱动无应答，请检查电机连线与使能状态'}")
@@ -1471,6 +1488,25 @@ class DeviceController:
                         self._mark_boot_auto_home_done()
                         self.pending = ("HOME=XYZ", now)
                         self._message("首次上电连接就绪，正在自动执行一键回零校准 (XYZ)…")
+            # 回零完成后若 Z 轴仍停在 0.0 mm（如旧版 STM32 固件），自动下移至 -1.0 mm 待机位防止周期性过流
+            if (self._pending_z_park_at is not None and now >= self._pending_z_park_at
+                    and self.state["connection"] == "ready"
+                    and self.state["telemetry"]
+                    and not self.state["busy"] and not self.state["sleeping"]
+                    and not self._job_session_active
+                    and self.pending is None and self.hold is None and self.urgent is None and self.sync_req is None):
+                tel = self.state.get("telemetry") or {}
+                if (tel.get("STATE") == "IDLE" and tel.get("ZS") == "IDLE"
+                        and tel.get("ZH") == "1"
+                        and tel.get("PR", "IDLE") in ("IDLE", "DONE", "ABORT", "")):
+                    self._pending_z_park_at = None
+                    try:
+                        cur_zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
+                    except (KeyError, ValueError, TypeError):
+                        cur_zm = None
+                    if cur_zm is not None and cur_zm > (Z_IDLE_PARK_MM + 0.15):
+                        self.pending = (format_z_goto_command(Z_IDLE_PARK_MM, Z_IDLE_PARK_RPM), now)
+                        self._message(f"回零完成，Z 轴自动停靠至 {Z_IDLE_PARK_MM:.1f} mm 防过流待机位")
             pending = self.pending
             self.pending = None
             hold = self.hold

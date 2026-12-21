@@ -22,7 +22,7 @@
 typedef enum
 {
     Z_PH_IDLE = 0U,
-    /* 向上碰撞回零（Emm42 内置 0x9A 模式 2：粗触顶 -> 微退 -> 慢速二次轻触精校 -> 释放设零） */
+    /* 向上碰撞回零（Emm42 内置 0x9A 模式 2：粗触顶 -> 微退 -> 慢速二次轻触精校 -> 释放设零 -> 自动停靠 -1.0 mm 待机防过流位） */
     Z_PH_HOME_CFG_WAIT,
     Z_PH_HOME_WAIT,
     Z_PH_HOME_SETTLE,
@@ -30,6 +30,8 @@ typedef enum
     Z_PH_HOME_RETOUCH_SETTLE,
     Z_PH_HOME_BACKOFF,
     Z_PH_HOME_FINAL_SETTLE,
+    Z_PH_HOME_PARK,
+    Z_PH_HOME_PARK_SETTLE,
     /* 精准毫米绝对定位（单次曲线 0xFD + 0x02 应答确认重试 + 稳态窗） */
     Z_PH_GOTO,
     Z_PH_GOTO_SETTLE
@@ -172,7 +174,7 @@ static void EnsureEnabledAndAnchored(void)
 
 static uint8_t IsHomePhase(ZPhase_t ph)
 {
-    return ((ph >= Z_PH_HOME_CFG_WAIT) && (ph <= Z_PH_HOME_FINAL_SETTLE)) ? 1U : 0U;
+    return ((ph >= Z_PH_HOME_CFG_WAIT) && (ph <= Z_PH_HOME_PARK_SETTLE)) ? 1U : 0U;
 }
 
 static uint8_t IsGotoPhase(ZPhase_t ph)
@@ -499,17 +501,46 @@ static uint16_t GetHomeRoundSlMs(uint8_t round)
 
 static void CompleteHome(void)
 {
-    s_z.cur_turns   = 0.0f;
-    s_z.z_homed_ok  = 1U;
-    ZAxis_SyncZeroAnchorHere();
+    s_z.z_homed_ok = 1U;
     (void)BspUart_FlushTx(BSP_UART_M3, 5U);
     s_z.phase = Z_PH_IDLE;
 
+    float z_mm = s_z.cur_turns * Z_LEAD_MM_PER_REV;
     char detail[56];
-    (void)snprintf(detail, sizeof(detail), "Z=0.0,MA=%u,N=%u",
-                   (unsigned)s_z.peak_ma, (unsigned)s_z.home_round);
+    (void)snprintf(detail, sizeof(detail), "Z=%.1f,MA=%u,N=%u",
+                   (double)z_mm, (unsigned)s_z.peak_ma, (unsigned)s_z.home_round);
     NotifyEvent("Z_HOME_DONE", detail);
     NotifyUrgent();
+}
+
+static void BeginHomePark(uint32_t now)
+{
+    /* 在回退释放位精准建立 Z=0.0 mm 原点与编码器锚定（保持 -56.0 mm 空底板标定零偏移） */
+    s_z.cur_turns  = 0.0f;
+    s_z.z_homed_ok = 1U;
+    ZAxis_SyncZeroAnchorHere();
+    (void)BspUart_FlushTx(BSP_UART_M3, 5U);
+    now = MonotonicNow(now);
+
+    if (Z_IDLE_PARK_MM < -0.05f)
+    {
+        float park_dist_mm    = -Z_IDLE_PARK_MM;
+        s_z.phase             = Z_PH_HOME_PARK;
+        s_z.phase_start_ms    = now;
+        s_z.stage_cmd_sent    = 0U;
+        s_z.stage_start_turns = 0.0f;
+        s_z.stage_target_mm   = park_dist_mm;
+        s_z.stage_expected_ms = CalcZCurveMoveTimeMs(park_dist_mm, Z_HOME_PARK_RPM, HOME_CURVE_ACC);
+        if (s_z.stage_expected_ms < 10U)
+        {
+            s_z.stage_expected_ms = 10U;
+        }
+        s_z.traveled_mm = 0.0f;
+    }
+    else
+    {
+        CompleteHome();
+    }
 }
 
 static void UpdateHomeStateMachine(uint32_t now)
@@ -685,7 +716,7 @@ static void UpdateHomeStateMachine(uint32_t now)
             }
             else
             {
-                CompleteHome();
+                BeginHomePark(now);
             }
         }
         return;
@@ -694,7 +725,7 @@ static void UpdateHomeStateMachine(uint32_t now)
     {
         if (s_z.stage_cmd_sent == 0U)
         {
-            if (ElapsedMs(now, s_z.phase_start_ms) >= 5U)
+            if (ElapsedMs(now, s_z.phase_start_ms) >= Z_GOTO_CLEAR_GAP_MS)
             {
                 float target_turns = -(s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
                 if (MoveToAbsTargetTurns(target_turns, Z_HOME_BACKOFF_RPM, HOME_CURVE_ACC, 1U, now) == HAL_OK)
@@ -749,7 +780,7 @@ static void UpdateHomeStateMachine(uint32_t now)
     {
         if (s_z.stage_cmd_sent == 0U)
         {
-            if (ElapsedMs(now, s_z.phase_start_ms) >= 5U)
+            if (ElapsedMs(now, s_z.phase_start_ms) >= Z_GOTO_CLEAR_GAP_MS)
             {
                 float target_turns = -(s_z.stage_target_mm / Z_LEAD_MM_PER_REV);
                 if (MoveToAbsTargetTurns(target_turns, Z_HOME_BACKOFF_RPM, HOME_CURVE_ACC, 1U, now) == HAL_OK)
@@ -780,6 +811,47 @@ static void UpdateHomeStateMachine(uint32_t now)
     }
 
     case Z_PH_HOME_FINAL_SETTLE:
+        if (ElapsedMs(now, s_z.phase_start_ms) >= Z_HOME_SETTLE_MS)
+        {
+            BeginHomePark(now);
+        }
+        return;
+
+    case Z_PH_HOME_PARK:
+    {
+        if (s_z.stage_cmd_sent == 0U)
+        {
+            if (ElapsedMs(now, s_z.phase_start_ms) >= Z_GOTO_CLEAR_GAP_MS)
+            {
+                float target_turns = Z_IDLE_PARK_MM / Z_LEAD_MM_PER_REV;
+                if (MoveToAbsTargetTurns(target_turns, Z_HOME_PARK_RPM, HOME_CURVE_ACC, 1U, now) == HAL_OK)
+                {
+                    s_z.stage_cmd_sent = 1U;
+                    s_z.stage_cmd_ms   = now;
+                }
+            }
+            return;
+        }
+        float elapsed_ms = (float)ElapsedMs(now, s_z.stage_cmd_ms);
+        float traveled   = CalcZAccelCruiseDistMM(elapsed_ms, Z_HOME_PARK_RPM, HOME_CURVE_ACC);
+        if (traveled > s_z.stage_target_mm)
+        {
+            traveled = s_z.stage_target_mm;
+        }
+        s_z.traveled_mm = traveled;
+        s_z.cur_turns   = -(traveled / Z_LEAD_MM_PER_REV);
+
+        if (ElapsedMs(now, s_z.stage_cmd_ms) >= s_z.stage_expected_ms)
+        {
+            s_z.cur_turns      = Z_IDLE_PARK_MM / Z_LEAD_MM_PER_REV;
+            s_z.stage_cmd_sent = 0U;
+            s_z.phase          = Z_PH_HOME_PARK_SETTLE;
+            s_z.phase_start_ms = now;
+        }
+        return;
+    }
+
+    case Z_PH_HOME_PARK_SETTLE:
         if (ElapsedMs(now, s_z.phase_start_ms) >= Z_HOME_SETTLE_MS)
         {
             CompleteHome();

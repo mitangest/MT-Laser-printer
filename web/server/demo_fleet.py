@@ -207,7 +207,7 @@ class DemoFleetManager:
             laser_pm = 0
             fan = "0"
             inhibited = False
-            x_mm, y_mm, z_mm = 0.0, 0.0, 0.0
+            x_mm, y_mm, z_mm = 0.0, 0.0, -1.0
             streamer = {
                 "status": "idle",
                 "job_name": "",
@@ -236,7 +236,7 @@ class DemoFleetManager:
             laser_pm = 0
             fan = "0"
             inhibited = False
-            x_mm, y_mm, z_mm = 0.0, 0.0, 0.0
+            x_mm, y_mm, z_mm = 0.0, 0.0, -1.0
             streamer = {
                 "status": "idle",
                 "job_name": "",
@@ -296,7 +296,7 @@ class DemoFleetManager:
             laser_pm = 0
             fan = "0"
             inhibited = True
-            x_mm, y_mm, z_mm = 0.0, 0.0, 0.0
+            x_mm, y_mm, z_mm = 0.0, 0.0, -1.0
             streamer = {
                 "status": "idle",
                 "job_name": "",
