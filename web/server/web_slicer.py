@@ -311,14 +311,14 @@ def _compile_web_project(project: dict[str, Any]) -> tuple[list, dict[str, Any],
                 origin_x_mm=ox,
                 origin_y_mm=oy,
                 scan_axis=str(pp.get("scanAxis") or "x"),
-                speed_mm_s=_clamp(_safe_float(pp.get("speed"), 40.0), 5.0, 100.0),
+                speed_mm_s=_clamp(_safe_float(pp.get("speed"), 40.0), 5.0, 140.0),
                 power_permille=int(_clamp(_safe_int(pp.get("power"), 300), 1, 1000)),
                 overscan_mm=_clamp(_safe_float(pp.get("overscan"), 6.0), 1.0, 15.0),
             )
             preset_rows.extend(p_rows)
             preset_cfg = p_cfg
             if label_paths:
-                key = ("vector_engrave", int(_clamp(_safe_int(pp.get("power"), 300), 1, 1000)), _clamp(_safe_float(pp.get("speed"), 40.0), 5.0, 100.0), 0, 1, 0.0)
+                key = ("vector_engrave", int(_clamp(_safe_int(pp.get("power"), 300), 1, 1000)), _clamp(_safe_float(pp.get("speed"), 40.0), 5.0, 140.0), 0, 1, 0.0)
                 typed_groups.setdefault(key, []).extend(label_paths)
             continue
 
@@ -360,7 +360,7 @@ def _compile_web_project(project: dict[str, Any]) -> tuple[list, dict[str, Any],
                         "overscan_mm": _clamp(_safe_float(rp.get("overscan"), 6.0), 1.0, 15.0),
                         "backlash_mm": _clamp(_safe_float(rp.get("backlash"), 0.0), 0.0, 3.0),
                         "power_permille": int(_clamp(_safe_int(rp.get("power"), 550), 1, 1000)),
-                        "speed_mm_s": _clamp(_safe_float(rp.get("speed"), 30.0), 5.0, 100.0),
+                        "speed_mm_s": _clamp(_safe_float(rp.get("speed"), 30.0), 5.0, 140.0),
                         "sweep_mode": 0,
                         "bidirectional": bool(rp.get("bidirectional", False)),
                         "scan_axis": scan_axis,
@@ -382,7 +382,7 @@ def _compile_web_project(project: dict[str, Any]) -> tuple[list, dict[str, Any],
             ctype = "vector_engrave"
         pwr = int(_clamp(_safe_int(obj.get("power"), 650), 0, 1000))
         min_pwr = int(_clamp(_safe_int(obj.get("minPower"), 0), 0, pwr))
-        spd = _clamp(_safe_float(obj.get("speed"), 35.0), 0.5, 100.0)
+        spd = _clamp(_safe_float(obj.get("speed"), 35.0), 0.5, 140.0)
         passes = max(1, min(50, _safe_int(obj.get("passes"), 1)))
         z_step = _clamp(_safe_float(obj.get("zStep"), 0.0), 0.0, 10.0)
         if passes > 1:

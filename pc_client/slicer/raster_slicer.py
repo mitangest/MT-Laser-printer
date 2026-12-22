@@ -536,7 +536,7 @@ def slice_raster_rows(
             pass1_rows = 0
             eff_max_pm = full_pwr
 
-        rpm = max(15, min(220, int(round(float(speed_mm_s) * 60.0 / 40.0))))
+        rpm = max(15, min(300, int(round(float(speed_mm_s) * 60.0 / 40.0))))
         raster_cfg = {
             "rpm": rpm,
             "max_permille": eff_max_pm,
@@ -694,7 +694,7 @@ def slice_raster_rows(
                 )
                 scan_idx += 1
 
-    rpm = max(15, min(220, int(round(float(speed_mm_s) * 60.0 / 40.0))))
+    rpm = max(15, min(300, int(round(float(speed_mm_s) * 60.0 / 40.0))))
     raster_cfg = {
         "rpm": rpm,
         "max_permille": max(1, min(1000, int(power_permille))),
@@ -951,7 +951,7 @@ def _extract_item_raster_params(item: dict, defaults: dict) -> dict:
         "overscan_mm": max(1.0, min(15.0, float(_get("overscan_mm", defaults["overscan_mm"])))),
         "backlash_mm": max(0.0, min(3.0, float(_get("backlash_mm", defaults["backlash_mm"])))),
         "power_permille": max(1, min(1000, int(_get("power_permille", defaults["power_permille"])))),
-        "speed_mm_s": max(5.0, min(100.0, float(_get("speed_mm_s", defaults["speed_mm_s"])))),
+        "speed_mm_s": max(5.0, min(140.0, float(_get("speed_mm_s", defaults["speed_mm_s"])))),
         "sweep_mode": 1 if int(_get("sweep_mode", defaults["sweep_mode"])) == 1 else 0,
         "bidirectional": bool(_get("bidirectional", defaults["bidirectional"])),
         "scan_axis": str(_get("scan_axis", defaults["scan_axis"]) or "x").strip().lower(),
@@ -1174,7 +1174,7 @@ def slice_multi_param_raster_items(
         if r.fmt == mt_job.RASTER_FMT_GRAY4:
             max_bits = max(max_bits, 4)
 
-    rpm = max(15, min(220, int(round(float(eff_speed) * 60.0 / 40.0))))
+    rpm = max(15, min(300, int(round(float(eff_speed) * 60.0 / 40.0))))
     full_max_pm = max(1, min(1000, int(eff_max_pwr)))
     merged_cfg = {
         "rpm": rpm,

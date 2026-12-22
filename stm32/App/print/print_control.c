@@ -29,6 +29,8 @@
 #define PRINT_LASER_CUTOFF_MM_S     1.5f    /* 低于阈值速度时瞬时关光防起止点过烧 */
 #define PRINT_RAPID_Y_MAX_MMS       45.0f   /* 含 Y 分量空移最大线速度 (mm/s)，防重型 X 横梁激起 Y 向悬臂共振 */
 #define PRINT_RAPID_Y_SETTLE_TH_MM  0.8f    /* Y 向位移 >= 0.8 mm 触发 Y 向阻尼稳定窗的行程门槛 */
+#define PRINT_MICRO_RAPID_DIST_MM   2.0f    /* 微空移判定总距阈值 (mm，极低动能无需 100 ms 悬臂大阻尼) */
+#define PRINT_MICRO_RAPID_DY_MM     1.2f    /* 微空移判定 Y 向分量上限 (mm) */
 #define PRINT_CORNER_Y_DAMP_V_MMS   15.0f   /* 竖边雕刻 Y 速 >= 15 mm/s 拐角转向横线时启用完整 100 ms Y 阻尼窗 */
 #define PRINT_MIN_MOVE_V_MM_S       1.5f    /* 连续微曲线段逼近终点最低速度 */
 #define PRINT_SMOOTH_COS_TH         0.9063f /* cos(25°) — 小于 25° 视为平滑微曲线可连续衔接 */
@@ -108,6 +110,7 @@ typedef struct {
     uint8_t             prev_was_laser_on;
     float               prev_ux;
     float               prev_uy;
+    float               prev_dist_mm;
     float               prev_abs_dy_mm;
     float               prev_abs_vy_mms;
 
@@ -207,7 +210,7 @@ float PrintControl_GetMechBacklashMm(void)
 }
 
 #define PRINT_LAG_MIN_SPEED_MMS     10.0f  /* 自适应缩放速度下限，防止极低速 1/v 发散 */
-#define PRINT_LAG_MAX_SPEED_MMS     100.0f /* 自适应缩放速度上限 */
+#define PRINT_LAG_MAX_SPEED_MMS     140.0f /* 自适应缩放速度上限 (覆盖 10..140 mm/s 高精高速域) */
 #define PRINT_LAG_EFF_MAX_MS        40.0f  /* 合成有效相位延迟上限 (ms) */
 
 float PrintControl_GetPhaseLagMs(void)
@@ -936,6 +939,13 @@ static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
     uint32_t y_settle_ms = CalcAdaptiveYSettleMs();
     if (s_p.prev_was_laser_on == 0U)
     {
+        /* 极短微空移 (<=2.0 mm 且 |dy|<=1.2 mm，如平行版画斜纹行间跳步)：电机峰值速极低、动能不足长空移 5%，
+         * 采用 15 ms 轻量稳态窗；中长距含 Y 空移仍严格守住 100 ms 完整 10 Hz 阻尼周期防波浪。 */
+        if ((s_p.prev_dist_mm <= PRINT_MICRO_RAPID_DIST_MM) &&
+            (s_p.prev_abs_dy_mm <= PRINT_MICRO_RAPID_DY_MM))
+        {
+            return PRINT_MICRO_RAPID_SETTLE_MS;
+        }
         return (s_p.prev_abs_dy_mm >= PRINT_RAPID_Y_SETTLE_TH_MM)
                    ? y_settle_ms
                    : PRINT_RAPID_SETTLE_MS;
@@ -1013,8 +1023,11 @@ static uint8_t SelectZvShapedCurveAcc(float motor_dist_mm, uint16_t dom_rpm,
         if (t_target < 20.0f) t_target = 20.0f;
         float delta_f = t_target / (0.05f * (float)dom_rpm);
         int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
+        /* 中低速与短段严格守住 acc <= 244 防暴力加速激振；高转速段 (dom_rpm > 180) 且仍为完整 1.0*T0 零振斜坡时，
+         * 允许按真实 T0 上浮至 acc <= 249 (使 255~297 RPM 精准锁定 100 ms 零振点，不落入 150 ms 1.5*T0 共振峰)。 */
+        int32_t max_acc = ((dom_rpm > 180U) && (t_target >= (0.90f * t0_ms))) ? 249 : 244;
         if (acc < 150) acc = 150;
-        if (acc > 244) acc = 244;
+        if (acc > max_acc) acc = max_acc;
         return (uint8_t)acc;
     }
 }
@@ -1140,6 +1153,7 @@ static void CompleteActiveXYSegment(uint32_t now_ms, uint8_t keep_beam_running)
     s_p.prev_was_laser_on = (s_p.active.seg.laser_permille > 0U) ? 1U : 0U;
     s_p.prev_ux           = s_p.active.ux;
     s_p.prev_uy           = s_p.active.uy;
+    s_p.prev_dist_mm      = s_p.active.length_mm;
     s_p.prev_abs_dy_mm    = fabsf(s_p.active.end_y_mm - s_p.active.start_y_mm);
     s_p.prev_abs_vy_mms   = ((s_p.ss_actual_v_mms > 0.0f) ? s_p.ss_actual_v_mms : s_p.active.nominal_v_mms) *
                             fabsf(s_p.active.uy);

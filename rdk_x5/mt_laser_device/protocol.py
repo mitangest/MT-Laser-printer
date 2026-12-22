@@ -157,8 +157,8 @@ def format_eng_begin(
     """构建 STM32 硬件光栅引擎 ENG_BEGIN 会话启动命令（scan_axis: 0=X横向, 1=Y纵向, 2=45°斜扫, 3=135°斜扫）。"""
     if job_id <= 0 or total_rows <= 0:
         raise ValueError("job_id and total_rows must be positive")
-    if not 15 <= int(rpm) <= 220:
-        raise ValueError("raster rpm must be in 15..220")
+    if not 15 <= int(rpm) <= 300:
+        raise ValueError("raster rpm must be in 15..300")
     if not 1 <= int(max_permille) <= 1000:
         raise ValueError("raster max_permille must be in 1..1000")
     if not 1000 <= int(overscan_um) <= 15000:

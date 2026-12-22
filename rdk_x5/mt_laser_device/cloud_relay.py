@@ -289,8 +289,8 @@ def compile_web_project_to_mtjob(
                             )
                         )
                     if raster_rows and raster_cfg is None:
-                        spd_mm_s = _clamp(float(rp.get("speed", 30.0)), 5.0, 100.0)
-                        rpm = int(_clamp(round(spd_mm_s * 60.0 / 40.0), 15, 180))
+                        spd_mm_s = _clamp(float(rp.get("speed", 30.0)), 5.0, 140.0)
+                        rpm = int(_clamp(round(spd_mm_s * 60.0 / 40.0), 15, 300))
                         raster_cfg = {
                             "rpm": rpm,
                             "max_permille": int(_clamp(float(rp.get("power", 550)), 10, 1000)),

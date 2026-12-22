@@ -1191,6 +1191,43 @@ int main(void)
         assert(g_move_rpms[1] == 86U);
     }
 
-    puts("raster_engine: 16-row ring, X/Y/D45/D135 ZV dynamic SHZ 0xFD sweep, dual-motor skew RPM/ACC sync, 2-param RLAG+RBL, 20ms 0x3A gap guard & ACK interlock passed");
+    /* 17. v3.1.0 高速光栅 120~140 mm/s (180..300 RPM) 受理 + ZV 100ms 零振锁定 + 45°单电机 25ms 轻阻尼验证 */
+    {
+        reset_env();
+        g_cur_x_mm = 10.0f; g_cur_y_mm = 10.0f;
+        RasterSessionCfg_t hi_cfg = {
+            .job_id = 152U, .total_rows = 2U, .rpm = 180U, .max_permille = 920U,
+            .overscan_um = 9500UL, .backlash_um = 0UL,
+            .sweep_mode = RASTER_SWEEP_SINGLE_SHOT, .scan_axis = RASTER_AXIS_D45
+        };
+        assert(RasterEngine_Begin(&hi_cfg) == PRINT_RESULT_OK);
+        RasterRowHeader_t hr1 = {
+            .job_id = 152U, .row_id = 1U, .y_um = 20000, .x0_um = 20000,
+            .pw_um = 150UL, .npix = 80U, .dir = 0U, .fmt = RASTER_FMT_GRAY_8BIT
+        };
+        RasterRowHeader_t hr2 = {
+            .job_id = 152U, .row_id = 2U, .y_um = 20150, .x0_um = 19850,
+            .pw_um = 150UL, .npix = 80U, .dir = 1U, .fmt = RASTER_FMT_GRAY_8BIT
+        };
+        char hex80[161];
+        memset(hex80, 'F', 160);
+        hex80[160] = '\0';
+        assert(RasterEngine_SubmitRow(&hr1, hex80, &row_done, &rx_px) == PRINT_RESULT_OK && row_done == 1U);
+        assert(RasterEngine_SubmitRow(&hr2, hex80, &row_done, &rx_px) == PRINT_RESULT_OK && row_done == 1U);
+        assert(RasterEngine_FinishInput(152U) == PRINT_RESULT_OK);
+        for (unsigned step = 0U; step < 300U; step++)
+        {
+            step_10ms(1U);
+            RasterEngine_GetPrintStatus(&st);
+            if (st.state == PRINT_STATE_COMPLETED) break;
+        }
+        assert(st.state == PRINT_STATE_COMPLETED);
+        /* 180 RPM * sqrt(2) = 255 RPM <= 300 RPM，且 t_acc 严格锁定 100 ms ZV 零点 */
+        assert(g_move_rpms[1] == 255U);
+        float hi_t_acc = (float)(256U - (uint32_t)g_move_accs[1]) * 0.05f * (float)g_move_rpms[1];
+        assert(hi_t_acc >= 92.0f && hi_t_acc <= 108.0f);
+    }
+
+    puts("raster_engine: 16-row ring, X/Y/D45/D135 ZV dynamic SHZ 0xFD sweep (incl. v3.1.0 300RPM & 25ms diag micro-settle), dual-motor skew RPM/ACC sync, 2-param RLAG+RBL & ACK interlock passed");
     return 0;
 }

@@ -182,9 +182,9 @@ float RasterEngine_GetMechBacklashMm(void)
 }
 
 #define RASTER_LAG_MIN_SPEED_MMS    10.0f  /* 自适应缩放速度下限，防止极低速 1/v 发散 */
-#define RASTER_LAG_MAX_SPEED_MMS    100.0f /* 自适应缩放速度上限 */
+#define RASTER_LAG_MAX_SPEED_MMS    150.0f /* 自适应缩放速度上限 (覆盖高速光栅与精密二维码标刻) */
 #define RASTER_LAG_EFF_MAX_MS       40.0f  /* 合成有效相位延迟上限 (ms) */
-#define RASTER_INPOS_REPOLL_MS      20U    /* 0x3A 到位状态复询周期 (ms)，避免首次未到位死等超时 */
+#define RASTER_INPOS_REPOLL_MS      10U    /* 0x3A 到位状态复询周期 (ms，缩短行末等待延迟) */
 #define RASTER_INPOS_TX_GUARD_MS    5U     /* 末次 0x3A 与下条 0xFD 间的最小纯空闲间隔 (ms)，杜绝粘包 */
 #define RASTER_POS_ACK_RETRY_MS     30U    /* 0xFD 空移未收到双电机 02 应答的重发间隔 (ms) */
 #define RASTER_POS_ACK_MAX_RETRY    2U     /* 0xFD 空移最大自动重发次数 */
@@ -846,7 +846,8 @@ static uint8_t SelectSweepCurveAccDual(float avail_margin_mm, uint16_t dom_rpm, 
 
     float delta_f  = t_target / (0.05f * (float)dom_rpm);
     int32_t base_d = (int32_t)(delta_f + 0.5f);
-    if (base_d < 8)   base_d = 8;   /* acc <= 248 */
+    /* 高速 240..300 RPM 需 base_d=6..8 才能精准锁定 100 ms ZV 零振点 */
+    if (base_d < 6)   base_d = 6;   /* acc <= 250 */
     if (base_d > 106) base_d = 106; /* acc >= 150 */
 
     if (dual_asym == 0U)
@@ -858,7 +859,7 @@ static uint8_t SelectSweepCurveAccDual(float avail_margin_mm, uint16_t dom_rpm, 
 
     int32_t d_lo = base_d - 3;
     int32_t d_hi = base_d + 5;
-    if (d_lo < 8)   d_lo = 8;
+    if (d_lo < 6)   d_lo = 6;
     if (d_hi > 106) d_hi = 106;
 
     uint8_t best_acc1 = (uint8_t)(256 - base_d);
@@ -1031,9 +1032,19 @@ static uint8_t StartRowRapid(uint32_t now_ms)
 
     s_r.phase_start_ms = now_ms;
     s_r.inpos_polled   = 0U;
-    s_r.row_settle_ms  = ((dist >= 1.5f) || (fabsf(dy) >= 0.8f))
-                             ? CalcAdaptiveBigSettleMs()
-                             : RASTER_SETTLE_MS;
+    if ((dist >= 1.5f) || (fabsf(dy) >= 0.8f))
+    {
+        s_r.row_settle_ms = CalcAdaptiveBigSettleMs();
+    }
+    else if ((IsDiagAxisScan() != 0U) && (dist <= 0.40f))
+    {
+        /* 45°/135° 单电机极微步换行（仅 25 RPM 挪动 0.15~0.25 mm），25 ms 阻尼即稳且每行省 40 ms */
+        s_r.row_settle_ms = RASTER_DIAG_MICRO_SETTLE_MS;
+    }
+    else
+    {
+        s_r.row_settle_ms = RASTER_SETTLE_MS;
+    }
 
     if (dist < 0.01f)
     {

@@ -1217,7 +1217,7 @@ class WorkspaceCanvas(QGraphicsView):
         if power_permille is not None:
             sel.power_permille = max(0, min(1000, int(power_permille)))
         if speed_mm_s is not None:
-            sel.speed_mm_s = max(0.5, min(100.0, float(speed_mm_s)))
+            sel.speed_mm_s = max(0.5, min(140.0, float(speed_mm_s)))
         if min_power_permille is not None:
             sel.min_power_permille = max(0, min(1000, int(min_power_permille)))
         if passes is not None:
@@ -1597,7 +1597,7 @@ class WorkspaceCanvas(QGraphicsView):
             process_type=eff_ptype,
             custom_process=bool(custom_process),
             power_permille=(None if power_permille is None else max(0, min(1000, int(power_permille)))),
-            speed_mm_s=(None if speed_mm_s is None else max(0.5, min(100.0, float(speed_mm_s)))),
+            speed_mm_s=(None if speed_mm_s is None else max(0.5, min(140.0, float(speed_mm_s)))),
             min_power_permille=(None if min_power_permille is None else max(0, min(1000, int(min_power_permille)))),
             passes=(None if passes is None else max(1, min(50, int(passes)))),
             z_step_mm=(None if z_step_mm is None else max(0.0, min(10.0, float(z_step_mm)))),
@@ -1771,7 +1771,7 @@ class WorkspaceCanvas(QGraphicsView):
             elif "max_permille" in raster_cfg:
                 preset_rp.power_permille = max(60, min(1000, int(raster_cfg["max_permille"])))
             if "rpm" in raster_cfg:
-                preset_rp.speed_mm_s = round(max(10.0, min(100.0, float(raster_cfg["rpm"]) * 40.0 / 60.0)), 1)
+                preset_rp.speed_mm_s = round(max(10.0, min(140.0, float(raster_cfg["rpm"]) * 40.0 / 60.0)), 1)
             if "overscan_mm" in raster_cfg:
                 preset_rp.overscan_mm = float(raster_cfg["overscan_mm"])
             if "scan_axis" in raster_cfg:
@@ -2299,7 +2299,7 @@ class WorkspaceCanvas(QGraphicsView):
             eff_pwr = pobj.raster_params.power_permille if use_object_params else power_permille
             eff_over = pobj.raster_params.overscan_mm if use_object_params else overscan_mm
             eff_pwr = max(60, min(1000, int(eff_pwr)))
-            rpm = max(15, min(220, int(round(float(eff_spd) * 60.0 / 40.0))))
+            rpm = max(15, min(300, int(round(float(eff_spd) * 60.0 / 40.0))))
             cfg["rpm"] = rpm
             cfg["max_permille"] = eff_pwr
             cfg["overscan_mm"] = round(max(1.0, min(15.0, float(eff_over))), 2)

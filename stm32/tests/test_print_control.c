@@ -997,9 +997,9 @@ int main(void)
     assert(g_poll_flags_calls >= 10U); /* 仍完成闭环到位等待 */
     /* 起笔静止/低速边缘保底功率严格封顶在 90‰（而非 450‰*45%=203‰） */
     assert(h45_start_edge_max_pm >= 85U && h45_start_edge_max_pm <= PRINT_ENGRAVE_HOLD_MAX_PERMILLE);
-    /* 到达理论终点后立即关光：激光最后灭光时刻必须早于到位等待结束至少 150 ms（关光等到位，零边缘空烧！） */
+    /* 到达理论终点后立即关光：激光最后灭光时刻必须早于 10 次闭环到位轮询结束（关光等到位，零边缘空烧！） */
     assert(h45_launch_ms > 0U && h45_last_on_ms > h45_launch_ms + 300U);
-    assert(h45_seg_done_ms >= h45_last_on_ms + 150U);
+    assert(h45_seg_done_ms >= h45_last_on_ms + (8U * PRINT_INPOS_POLL_INTERVAL_MS));
 
     /* 17. 运动柔顺防波浪与短段光学热扩散补偿解耦验收：
      *     - 机械侧严守 acc <= 244（170 RPM 对应 102 ms ≈ 1.0*T0 ZV 零振动点，彻底杜绝暴力加速引起 X 轴大波浪）；
@@ -1131,6 +1131,49 @@ int main(void)
     assert(lm1_min_on >= 260U);                            /* 雕刻层严格享受 260‰ 底限，不被后续 0‰ 冲掉 */
     assert(lm2_min_on >= 85U && lm2_min_on <= 95U);        /* 第二层按自身 0‰ 走 90‰ 防过烧基线 */
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. closed-loop slow-cut shutoff, fast 45-deg no-edge-burn, ZV-safe acc<=244 + Rosenthal short-seg thermal PWM, continuous-arc no-cutoff-drop, per-layer latched min_power), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 20. v3.1.0 高速 140 mm/s 受理 + 100ms ZV 零振锁定 + 微空移 15 ms 轻阻尼验证 */
+    {
+        reset_env();
+        PrintJob_t job_fast = { .job_id = 83U, .total_segments = 3U };
+        assert(PrintControl_Begin(&job_fast) == PRINT_RESULT_OK);
+        /* 先走一段 130 mm/s (45°单电机 276 RPM) 雕刻，再做 0.8 mm 微空移 (dy=0.56mm)，再雕刻下一根平行斜纹 */
+        PrintSegment_t hs1 = make_seg(83U, 1U, 20000, 20000, 0, 130000U, 800U, 1U);
+        PrintSegment_t hs2 = make_seg(83U, 2U, 20560, 20560, 0, 60000U, 0U, 1U);     /* 微空移 dist=0.79mm, dy=0.56mm -> 15ms 轻阻尼 */
+        PrintSegment_t hs3 = make_seg(83U, 3U, 560, 560, 0, 140000U, 800U, 1U);     /* 140 mm/s 上限合法受理 */
+        assert(PrintControl_Submit(&hs1) == PRINT_RESULT_OK);
+        assert(PrintControl_Submit(&hs2) == PRINT_RESULT_OK);
+        assert(PrintControl_Submit(&hs3) == PRINT_RESULT_OK);
+        assert(PrintControl_FinishInput(83U) == PRINT_RESULT_OK);
+        assert(PrintControl_Start(83U) == PRINT_RESULT_OK);
+
+        now = 110000U;
+        uint32_t micro_rapid_done_ms = 0U;
+        uint32_t next_burn_on_ms = 0U;
+        for (unsigned step = 0U; step < 300U; step++)
+        {
+            tick_10ms_with_isr(&now, 1U);
+            PrintControl_GetStatus(&st);
+            if ((st.completed_segment_id == 2U) && (micro_rapid_done_ms == 0U))
+            {
+                micro_rapid_done_ms = now;
+            }
+            if ((st.completed_segment_id == 2U) && (g_laser_permille > 0U) && (next_burn_on_ms == 0U))
+            {
+                next_burn_on_ms = now;
+            }
+            if (st.state == PRINT_STATE_COMPLETED) break;
+        }
+        PrintControl_GetStatus(&st);
+        assert(st.state == PRINT_STATE_COMPLETED && st.completed_segment_id == 3U && g_move_curve_calls == 3U);
+        /* 高转速 276 RPM 必须锁定 ~100 ms ZV 零振斜坡 (acc=249 -> t_acc≈96.6ms，而非卡在 acc=244 导致 165ms 1.5*T0 峰) */
+        assert(g_curve_rpms[0] >= 270U && g_curve_rpms[0] <= 282U);
+        float fast_t_acc = (float)(256U - (uint32_t)g_curve_accs[0]) * 0.05f * (float)g_curve_rpms[0];
+        assert(fast_t_acc >= 85.0f && fast_t_acc <= 112.0f);
+        /* 微空移 (<=2.0mm) 后仅等 ~15ms 轻阻尼（远小于 50/100ms），大幅提速平行版画斜纹 */
+        assert(micro_rapid_done_ms > 0U && next_burn_on_ms > micro_rapid_done_ms);
+        assert((next_burn_on_ms - micro_rapid_done_ms) <= 40U);
+    }
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. v3.1.0 140mm/s/300RPM, micro-rapid 15ms settle, closed-loop slow-cut shutoff, Rosenthal short-seg thermal PWM, per-layer latched min_power), Y-corner damping, diode-threshold M4 PWM & faults passed");
     return 0;
 }

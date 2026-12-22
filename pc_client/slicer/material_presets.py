@@ -108,7 +108,7 @@ def resolve_process(
     min_pwr = base.min_power_permille if min_power_override is None else int(min_power_override)
     min_pwr = max(0, min(pwr, min_pwr))
     spd = base.speed_mm_s if speed_override is None else float(speed_override)
-    spd = max(0.5, min(100.0, spd))
+    spd = max(0.5, min(140.0, spd))
     passes = base.passes if passes_override is None else max(1, min(50, int(passes_override)))
     z_step = base.z_step_mm if z_step_override is None else max(0.0, min(10.0, float(z_step_override)))
 

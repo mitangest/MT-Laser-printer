@@ -24,13 +24,14 @@ extern "C" {
 #define RASTER_MAX_ROW_PX         2240U   /* 单行最大像素数（0.125 mm/px 覆盖 280 mm 全幅面，0.05 mm/px 覆盖 112 mm） */
 #define RASTER_ROW_PIXEL_BYTES    RASTER_MAX_ROW_PX /* 2240 B/行，每字节存 1 个 8-bit 256 级灰度像素 (0..255) */
 #define RASTER_MIN_RPM            15U
-#define RASTER_MAX_RPM            220U
+#define RASTER_MAX_RPM            300U
 #define RASTER_MIN_PW_UM          50UL    /* 0.05 mm 最小像素步距 */
 #define RASTER_MAX_PW_UM          1000UL  /* 1.00 mm 最大像素步距 */
 #define RASTER_MIN_OVERSCAN_UM    1000UL  /* 1.0 mm 最小过冲 */
 #define RASTER_MAX_OVERSCAN_UM    15000UL /* 15.0 mm 最大过冲 */
 #define RASTER_MAX_BACKLASH_UM    3000UL  /* 3.0 mm 最大双向回差补偿 */
-#define RASTER_SETTLE_MS             65U     /* 常规微步换行后的机械阻尼稳定窗 (ms，完整覆盖 15 Hz 周期并抑制 10 Hz 余振) */
+#define RASTER_SETTLE_MS             45U     /* X/Y 常规微步换行后的机械阻尼稳定窗 (ms，兼顾防振与高速二维码精雕效率) */
+#define RASTER_DIAG_MICRO_SETTLE_MS  25U     /* 45°/135° 单电机极微步换行 (<=0.40 mm) 轻量阻尼窗 (ms，零双轴激振) */
 #define RASTER_RAPID_BIG_SETTLE_MS   100U    /* 跨区/大跳变空移后的完整周期阻尼窗 (ms，覆盖 ~1 个 10 Hz 周期) */
 #define RASTER_FINAL_SETTLE_MS       60U     /* 末行完成后机械到位稳态窗 (ms) */
 #define RASTER_INPOS_WAIT_MAX_MS     250U    /* 单次 0xFD 到位确认上限超时 (ms，适配 64 细分重载整定) */

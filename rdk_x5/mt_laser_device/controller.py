@@ -145,8 +145,8 @@ def calc_phase_lag_two_speed(v1_mms, d1_mm, v2_mms, d2_mm, base_rlag_ms=0.0, bas
     b_lag, b_bl = float(base_rlag_ms), float(base_rbl_mm)
     if not all(math.isfinite(x) for x in (v1, d1, v2, d2, b_lag, b_bl)):
         raise ValueError("输入数值必须为有效数字")
-    if v1 < 10.0 or v2 < 10.0 or v1 > 100.0 or v2 > 100.0:
-        raise ValueError("标定速度须在 10..100 mm/s 范围内")
+    if v1 < 10.0 or v2 < 10.0 or v1 > 150.0 or v2 > 150.0:
+        raise ValueError("标定速度须在 10..150 mm/s 范围内")
     if abs(v2 - v1) < 5.0:
         raise ValueError("两组标定速度差须至少 5 mm/s（推荐 30 与 60 mm/s）")
 
@@ -672,7 +672,7 @@ class DeviceController:
             return True
 
     def step(self, dx, dy, rpm):
-        if not all(math.isfinite(v) for v in (dx, dy)) or not 8 <= rpm <= 220:
+        if not all(math.isfinite(v) for v in (dx, dy)) or not 8 <= rpm <= 300:
             return False
         with self.lock:
             tel = self.state["telemetry"]
@@ -706,7 +706,7 @@ class DeviceController:
             if self.state["telemetry"].get("ORG") != "1":
                 self._message("请先设置 XY 工作原点")
                 return False
-        if not all(math.isfinite(v) for v in (x, y)) or not (0 <= x <= 280 and 0 <= y <= 180 and 8 <= rpm <= 220):
+        if not all(math.isfinite(v) for v in (x, y)) or not (0 <= x <= 280 and 0 <= y <= 180 and 8 <= rpm <= 300):
             self._message("目标超出工作范围")
             return False
         return self._submit(f"GOTO={x:.3f},{y:.3f},{int(rpm)}")
@@ -1176,7 +1176,7 @@ class DeviceController:
         return self.execute_sync("FAN=1" if enabled else "FAN=0", allow_inhibited=not enabled)
 
     def goto_sync(self, x: float, y: float, rpm: int = 80) -> dict:
-        if not (0.0 <= x <= 280.0 and 0.0 <= y <= 180.0 and 8 <= rpm <= 220):
+        if not (0.0 <= x <= 280.0 and 0.0 <= y <= 180.0 and 8 <= rpm <= 300):
             raise ValueError("GOTO coordinates out of bounds")
         return self.execute_sync(f"GOTO={x:.3f},{y:.3f},{int(rpm)}")
 
@@ -1184,7 +1184,7 @@ class DeviceController:
         xy_dirs = ("U", "D", "L", "R", "UL", "UR", "DL", "DR")
         if (axis == "XY" and direction not in xy_dirs) or (axis == "Z" and direction not in ("U", "D")):
             return False
-        if axis not in ("XY", "Z") or not 8 <= rpm <= (220 if axis == "XY" else 300):
+        if axis not in ("XY", "Z") or not 8 <= rpm <= 300:
             return False
         eff_lease = self.HOLD_LEASE
         if lease_s is not None:

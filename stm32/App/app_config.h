@@ -133,7 +133,7 @@ extern "C" {
 /* ======================== 4. 基础定位与 XY 自动回零参数 ======================== */
 
 #define GOTO_STEP_DT_MS           20U     /* 轨迹插补周期 20 ms (50 Hz) */
-#define MOTION_MAX_RPM              220U    /* 插补单步转速上限 */
+#define MOTION_MAX_RPM              300U    /* 插补与高速曲线单步转速上限 (300 RPM = 200 mm/s 皮带, 45°单电机 141 mm/s) */
 
 /* XY 轴双电机（M1/M2）实时相电流 (0x27) 过流防撞保护参数（防止限位开关失效） */
 #define XY_CUR_POLL_IDLE_MS         250U    /* 空闲状态 4 Hz 轮询 M1/M2 相电流 */
@@ -168,7 +168,7 @@ extern "C" {
 /* 左上角常开限位（PB1=X、PB0=Y，低电平触发）双段自动回零参数 */
 #define HOME_LIMIT_DEBOUNCE_MS      5U      /* 限位 1 kHz 采样连续 5 ms 消抖 */
 #define HOME_STEP_DT_MS             10U     /* 回零步进周期 10 ms (100 Hz) */
-#define HOME_FAST_RPM               45U     /* 一段粗寻零转速 (30.0 mm/s) */
+#define HOME_FAST_RPM               75U     /* 一段粗寻零转速 (50.0 mm/s，提速回零且二段精寻零仍严守 12 RPM 零精度损失) */
 #define HOME_BACKOFF_RPM            20U     /* 退离与回零释放转速 (13.3 mm/s) */
 #define HOME_SLOW_RPM               12U     /* 二段慢速精准触发转速 (8.0 mm/s) */
 #define HOME_SETTLE_MS              100U    /* 触发急停/换向后的机械稳定延时 */
@@ -197,12 +197,12 @@ extern "C" {
 
 /* 固件版本与 USB 主机通信协议版本 */
 #define APP_FW_VER_MAJOR            3U
-#define APP_FW_VER_MINOR            0U
+#define APP_FW_VER_MINOR            1U
 #define APP_FW_VER_PATCH            0U
 #define APP_FW_VERSION_U32          (((uint32_t)APP_FW_VER_MAJOR << 16) | \
                                      ((uint32_t)APP_FW_VER_MINOR << 8)  | \
                                      ((uint32_t)APP_FW_VER_PATCH))
-#define APP_FW_VERSION_STR          "3.0.0"
+#define APP_FW_VERSION_STR          "3.1.0"
 
 #define HOST_TELEM_INTERVAL_MS       80U
 #define HOST_TELEM_MOTION_MS         55U

@@ -81,7 +81,7 @@ def parse_gcode_string(text: str, s_max: float = 1000.0) -> list[VectorPath]:
                 s_val = max(0.0, val)
             elif code == "F":
                 if val > 0:
-                    feed_mm_s = max(0.5, min(100.0, (val * unit_scale) / 60.0))
+                    feed_mm_s = max(0.5, min(140.0, (val * unit_scale) / 60.0))
             elif code == "X":
                 nx = (val * unit_scale) if absolute else (cur_x + val * unit_scale)
                 has_xy = True

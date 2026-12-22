@@ -2704,10 +2704,25 @@ class CloudWebServer:
         rec = iiot_analytics.recommend_dispatch_device(devices, prefer_real=prefer_real)
         return web.json_response(rec)
 
+    def _resolve_public_passport_order(self, sn: str) -> dict[str, Any] | None:
+        """解析产品数字护照订单：支持精确短码/工单号，并支持超短别名 1 / LATEST 指向最新真实工单（严禁造假）。"""
+        key = str(sn or "").strip()
+        if not key:
+            return None
+        order = self.db.get_order_by_sn(key, include_project=False)
+        if order:
+            return order
+        if key.upper() in ("1", "LATEST"):
+            for st in ("completed", "printing", "approved", None):
+                rows = self.db.list_orders(status=st, limit=1)
+                if rows:
+                    return rows[0]
+        return None
+
     async def handle_public_passport_get(self, request: web.Request) -> web.Response:
         """免登录只读脱敏产品数字质量护照 API（绝不返回操作员账号、IP、Token 或控制接口）。"""
         sn = str(request.match_info.get("sn") or "").strip()
-        order = self.db.get_order_by_sn(sn, include_project=False)
+        order = self._resolve_public_passport_order(sn)
         if not order:
             return web.json_response({"ok": False, "error": f"未找到工业标识 {sn} 对应的产品数字质量护照"}, status=404)
 
@@ -2753,7 +2768,7 @@ class CloudWebServer:
     async def handle_public_passport_timelapse(self, request: web.Request) -> web.StreamResponse:
         """免登录只读单件工艺追溯延时视频流（仅放行已完成且绑定合法 sn 的 MP4）。"""
         sn = str(request.match_info.get("sn") or "").strip()
-        order = self.db.get_order_by_sn(sn, include_project=False)
+        order = self._resolve_public_passport_order(sn)
         if not order or order["status"] != "completed":
             return web.json_response({"ok": False, "error": "该产品追溯视频尚未归档或不存在"}, status=404)
         tl_name = str(order.get("timelapse_path") or "").strip()

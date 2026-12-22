@@ -2255,7 +2255,7 @@ function bindEvents() {
     canvas.render();
   });
   bindRasterParam('inpRasPower', (_, rp) => { rp.power = Math.max(0, Math.min(1000, Number($('inpRasPower').value) || 0)); rp.customLocked = true; });
-  bindRasterParam('inpRasSpeed', (_, rp) => { rp.speed = Math.max(5, Math.min(100, Number($('inpRasSpeed').value) || 30)); rp.customLocked = true; });
+  bindRasterParam('inpRasSpeed', (_, rp) => { rp.speed = Math.max(5, Math.min(140, Number($('inpRasSpeed').value) || 30)); rp.customLocked = true; });
   bindRasterParam('selRasMode', (_, rp) => { rp.mode = $('selRasMode').value; });
   bindRasterParam('inpRasGamma', (_, rp) => { rp.gamma = Number($('inpRasGamma').value) || 1.0; });
   bindRasterParam('inpRasDotGain', (_, rp) => { rp.dotGain = Number($('inpRasDotGain').value) || 0; });
@@ -2305,7 +2305,7 @@ function bindEvents() {
   });
   bindVecParam('inpVecPower', (o) => { o.power = Math.max(0, Math.min(1000, Number($('inpVecPower').value) || 0)); o.customLocked = true; });
   bindVecParam('inpVecMinPower', (o) => { o.minPower = Math.max(0, Math.min(1000, Number($('inpVecMinPower').value) || 0)); o.customLocked = true; });
-  bindVecParam('inpVecSpeed', (o) => { o.speed = Math.max(0.5, Math.min(100, Number($('inpVecSpeed').value) || 30)); o.customLocked = true; });
+  bindVecParam('inpVecSpeed', (o) => { o.speed = Math.max(0.5, Math.min(140, Number($('inpVecSpeed').value) || 30)); o.customLocked = true; });
   bindVecParam('inpVecPasses', (o) => { o.passes = Math.max(1, Math.min(50, Math.round(Number($('inpVecPasses').value) || 1))); o.customLocked = true; });
   bindVecParam('inpVecZStep', (o) => { o.zStep = Math.max(0, Math.min(10, Number($('inpVecZStep').value) || 0)); o.customLocked = true; });
   bindVecParam('chkVecCustomLock', (o) => { o.customLocked = $('chkVecCustomLock').checked; });
