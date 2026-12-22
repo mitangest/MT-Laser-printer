@@ -562,6 +562,122 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
             self.srv._bridge_is_online = orig_online
             self.srv._bridge_rpc = orig_rpc
 
+    async def test_import_mtjob_live_parameter_overrides_and_hole_first_repack(self) -> None:
+        """验证导入 .mtjob 实时参数调节：修改雕刻功率/速度/底限、切割遍数/Z下沉、XY平移及强制先开孔再切外框。"""
+        import json
+        from urllib.parse import quote
+        from mt_laser_device import mt_job as mtj
+
+        # 构造含雕刻勾线 + 内部挂孔 + 外部轮廓的 .mtjob（外框故意排在内孔前，3遍切割）
+        proj = {
+            "name": "调参测试吊牌",
+            "material": "3mm 椴木板",
+            "objects": [
+                {
+                    "id": "eng_1",
+                    "kind": "vector",
+                    "x": 40.0,
+                    "y": 40.0,
+                    "w": 60.0,
+                    "h": 40.0,
+                    "processType": "vector_engrave",
+                    "power": 700,
+                    "minPower": 0,
+                    "speed": 80.0,
+                    "passes": 1,
+                    "paths": [{"closed": False, "points": [[15, 10], [50, 10], [50, 30]]}],
+                },
+                {
+                    "id": "cut_1",
+                    "kind": "vector",
+                    "x": 40.0,
+                    "y": 40.0,
+                    "w": 60.0,
+                    "h": 40.0,
+                    "processType": "through_cut",
+                    "power": 850,
+                    "minPower": 0,
+                    "speed": 10.0,
+                    "passes": 3,
+                    "zStep": 0.2,
+                    "paths": [
+                        {"closed": True, "points": [[0, 0], [60, 0], [60, 40], [0, 40], [0, 0]]},
+                        {"closed": True, "points": [[5, 17], [10, 17], [10, 22], [5, 22], [5, 17]]},
+                    ],
+                },
+            ],
+        }
+        orig_bytes, _ = web_slicer.slice_web_project_to_mtjob(proj, name="调参测试吊牌", material="3mm 椴木板", thickness_mm=3.0)
+
+        # 1. 初次解析应自动回显真实可调参数 editable_params
+        r0 = await self.client.post(
+            "/api/v1/slice/inspect_mtjob?filename=tune.mtjob",
+            data=orig_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(r0.status, 200)
+        d0 = await r0.json()
+        ep = d0["editable_params"]
+        self.assertTrue(ep["has_engrave"] and ep["has_cut"])
+        self.assertEqual(ep["engrave_power"], 700)
+        self.assertEqual(ep["engrave_speed"], 80.0)
+        self.assertEqual(ep["cut_power"], 850)
+        self.assertEqual(ep["cut_passes"], 3)
+
+        # 2. 用户实时调参：雕刻 760‰ @ 50mm/s (底限 280‰)，切割 900‰ @ 8mm/s × 6遍 + 下沉 0.35mm + 先孔后框 + ΔX=+12mm
+        ov = {
+            "engrave_power": 760,
+            "engrave_speed": 50.0,
+            "engrave_min_power": 280,
+            "cut_power": 900,
+            "cut_speed": 8.0,
+            "cut_min_power": 100,
+            "cut_passes": 6,
+            "cut_z_step": 0.35,
+            "cut_holes_first": True,
+            "thickness_mm": 3.5,
+            "offset_x_mm": 12.0,
+            "offset_y_mm": 5.0,
+        }
+        q_ov = quote(json.dumps(ov))
+        r_ins = await self.client.post(
+            f"/api/v1/slice/inspect_mtjob?filename=tune.mtjob&overrides={q_ov}",
+            data=orig_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(r_ins.status, 200)
+        d_ins = await r_ins.json()
+        self.assertTrue(d_ins["ok"] and d_ins["meta"]["validation_ok"])
+        self.assertEqual(d_ins["meta"]["passes"], 6)
+        self.assertAlmostEqual(d_ins["meta"]["bounds"]["min_x"], 52.0, places=1)
+        self.assertAlmostEqual(d_ins["meta"]["bounds"]["min_y"], 45.0, places=1)
+        self.assertIn("760‰ @ 50mm/s(底280‰)", d_ins["meta"]["process_summary"])
+        self.assertIn("900‰ @ 8mm/s(底100‰)", d_ins["meta"]["process_summary"])
+
+        # 3. 下载调参后 .mtjob 并解包逐段核查 SHA-256、雕刻底限、以及先切完挂孔全部 6 遍再切外框 6 遍
+        r_dl = await self.client.post(
+            f"/api/v1/slice/repack_mtjob?filename=tune.mtjob&overrides={q_ov}",
+            data=orig_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(r_dl.status, 200)
+        tuned_bytes = await r_dl.read()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "tuned.mtjob"
+            p.write_bytes(tuned_bytes)
+            meta = mtj.read_mtjob_meta(p, verify_sha256=True)
+            self.assertEqual(meta["passes"], 6)
+            self.assertAlmostEqual(meta["z_policy"]["thickness_mm"], 3.5, places=1)
+            segs = [s for _, s in mtj.iter_mtjob_segments(p)]
+        eng_segs = [s for s in segs if s.laser_permille == 760]
+        cut_segs = [s for s in segs if s.laser_permille == 900]
+        self.assertGreaterEqual(len(eng_segs), 2)
+        self.assertTrue(all(s.min_power_permille == 280 for s in eng_segs))
+        self.assertEqual(len(cut_segs), 4 * 6 + 4 * 6)
+        # 前 24 段必须全部在平移后的内孔内 (x ∈ [57..62])，后 24 段才切平移后的外框 (max_x = 112)
+        self.assertTrue(all(s.x_mm <= 62.1 for s in cut_segs[:24]))
+        self.assertTrue(any(s.x_mm >= 111.9 for s in cut_segs[24:]))
+
 
 if __name__ == "__main__":
     unittest.main()

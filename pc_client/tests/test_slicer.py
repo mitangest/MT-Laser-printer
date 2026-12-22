@@ -381,6 +381,30 @@ class SlicerTests(unittest.TestCase):
         self.assertEqual(z_only[0].z_um, -56000)
         self.assertTrue(all(s.z_um >= -56000 for s in mp_segs))
 
+        # 2B. 多遍切割先内孔全遍再外框全遍（绝不交替切割导致外框提前掉落偏心）
+        outer_box = VectorPath(points=[(40, 40), (120, 40), (120, 84), (40, 84), (40, 40)], closed=True)
+        inner_hole = VectorPath(points=[(45, 58), (50, 58), (50, 63), (45, 63), (45, 58)], closed=True)
+        hf_layer = SliceLayerSpec(
+            layer_id="cut_hole_first",
+            content_type="through_cut",
+            paths=[outer_box, inner_hole],  # 故意外框排前，验证自动先切内孔全3遍再切外框全3遍
+            power_override=850,
+            speed_override=10.0,
+            passes_override=3,
+            z_step_override=0.4,
+        )
+        hf_segs, _ = build_segments_from_layers([hf_layer], material_name="3mm 椴木板", z_focus_mm=0.0)
+        firing = [s for s in hf_segs if s.laser_permille == 850]
+        self.assertEqual(len(firing), 4 * 3 + 4 * 3)
+        # 前 12 段必须全部在内孔范围内 (x <= 50.1)，后 12 段必须为外框（含 x=120）
+        self.assertTrue(all(s.x_mm <= 50.1 for s in firing[:12]), "内孔全部 3 遍必须在外框第 1 遍之前切完")
+        self.assertTrue(any(s.x_mm >= 119.9 for s in firing[12:]), "外框应在所有内孔切完后再切")
+        # 切完内孔后、切外框第 1 遍前 Z 必须关光复位回 0.0 mm
+        self.assertEqual(firing[0].z_um, 0)
+        self.assertEqual(firing[11].z_um, -800)
+        self.assertEqual(firing[12].z_um, 0)
+        self.assertEqual(firing[23].z_um, -800)
+
         # 3. 凹 L 型围栏越界严格拒绝导出 + 合法图稿完整往返且默认延时摄影关闭
         l_poly = [[10, 10], [110, 10], [110, 50], [50, 50], [50, 110], [10, 110]]
         with tempfile.TemporaryDirectory() as tmp:

@@ -3419,16 +3419,31 @@ class CloudWebServer:
         if mtjob_raw is not None:
             loop = asyncio.get_running_loop()
             reg_poly = self._get_live_region_polygon(target_did or None) if demo_prof is None else None
+            mtjob_ov = body.get("mtjob_overrides") if isinstance(body.get("mtjob_overrides"), dict) else None
             try:
-                ins = await loop.run_in_executor(
-                    None,
-                    lambda: web_slicer.inspect_mtjob_bytes(
-                        mtjob_raw,
-                        filename=mtjob_filename,
-                        region_polygon=reg_poly,
-                        render_previews=not bool(preview_url),
-                    ),
-                )
+                if mtjob_ov:
+                    mtjob_raw, ins = await loop.run_in_executor(
+                        None,
+                        lambda: web_slicer.repack_mtjob_bytes(
+                            mtjob_raw,
+                            mtjob_ov,
+                            filename=mtjob_filename,
+                            region_polygon=reg_poly,
+                            render_previews=True,
+                        ),
+                    )
+                    if ins.get("burn_preview_data_url"):
+                        preview_url = str(ins["burn_preview_data_url"])
+                else:
+                    ins = await loop.run_in_executor(
+                        None,
+                        lambda: web_slicer.inspect_mtjob_bytes(
+                            mtjob_raw,
+                            filename=mtjob_filename,
+                            region_polygon=reg_poly,
+                            render_previews=not bool(preview_url),
+                        ),
+                    )
             except Exception as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=422)
             ins_meta = ins["meta"]
@@ -4032,16 +4047,29 @@ class CloudWebServer:
 
             loop = asyncio.get_running_loop()
             reg_poly = self._get_live_region_polygon(did or None) if demo_prof is None else None
+            overrides_obj = self._parse_overrides_query(request.query.get("overrides"))
             try:
-                ins = await loop.run_in_executor(
-                    None,
-                    lambda: web_slicer.inspect_mtjob_bytes(
-                        raw,
-                        filename=req_fname,
-                        region_polygon=reg_poly,
-                        render_previews=False,
-                    ),
-                )
+                if overrides_obj:
+                    raw, ins = await loop.run_in_executor(
+                        None,
+                        lambda: web_slicer.repack_mtjob_bytes(
+                            raw,
+                            overrides_obj,
+                            filename=req_fname,
+                            region_polygon=reg_poly,
+                            render_previews=False,
+                        ),
+                    )
+                else:
+                    ins = await loop.run_in_executor(
+                        None,
+                        lambda: web_slicer.inspect_mtjob_bytes(
+                            raw,
+                            filename=req_fname,
+                            region_polygon=reg_poly,
+                            render_previews=False,
+                        ),
+                    )
             except Exception as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=422)
             ins_meta = ins["meta"]
@@ -4350,8 +4378,18 @@ class CloudWebServer:
             traceback.print_exc()
             return web.json_response({"ok": False, "error": f"切片预览生成失败：{exc}"}, status=400)
 
+    @staticmethod
+    def _parse_overrides_query(raw_val: str | None) -> dict[str, Any] | None:
+        if not raw_val or not str(raw_val).strip():
+            return None
+        try:
+            obj = json.loads(str(raw_val))
+            return obj if isinstance(obj, dict) and obj else None
+        except Exception:
+            return None
+
     async def handle_slice_inspect_mtjob(self, request: web.Request) -> web.Response:
-        """导入并强校验本地 `.mtjob` 切片文件，实时渲染烧灼图与全幅刀路围栏预览（管理员与普通用户共用，纯计算零硬件控制）。"""
+        """导入并强校验本地 `.mtjob` 切片文件（支持附带 overrides 参数实时调参重打包并预览）。"""
         self._require_user(request)
         raw = await request.read()
         if not raw:
@@ -4360,6 +4398,7 @@ class CloudWebServer:
             return web.json_response({"ok": False, "error": "切片文件体积超过 25 MB 限制"}, status=413)
 
         filename = Path(str(request.query.get("filename") or "imported.mtjob")).name or "imported.mtjob"
+        overrides_obj = self._parse_overrides_query(request.query.get("overrides"))
         region_poly = None
         try:
             did = self._resolve_device_id(request, explicit=str(request.query.get("device_id") or ""))
@@ -4372,18 +4411,61 @@ class CloudWebServer:
 
         loop = asyncio.get_running_loop()
         try:
-            res = await loop.run_in_executor(
-                None,
-                lambda: web_slicer.inspect_mtjob_bytes(
-                    raw,
-                    filename=filename,
-                    region_polygon=region_poly,
-                    render_previews=True,
-                ),
-            )
+            if overrides_obj:
+                _repacked, res = await loop.run_in_executor(
+                    None,
+                    lambda: web_slicer.repack_mtjob_bytes(
+                        raw,
+                        overrides_obj,
+                        filename=filename,
+                        region_polygon=region_poly,
+                        render_previews=True,
+                    ),
+                )
+            else:
+                res = await loop.run_in_executor(
+                    None,
+                    lambda: web_slicer.inspect_mtjob_bytes(
+                        raw,
+                        filename=filename,
+                        region_polygon=region_poly,
+                        render_previews=True,
+                    ),
+                )
             return web.json_response(res)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=422)
+
+    async def handle_slice_repack_mtjob(self, request: web.Request) -> web.Response:
+        """按用户调节参数重打包 `.mtjob` 并直接作为二进制切片包下载。"""
+        self._require_user(request)
+        raw = await request.read()
+        if not raw:
+            return web.json_response({"ok": False, "error": "缺少 .mtjob 原始数据"}, status=400)
+        filename = Path(str(request.query.get("filename") or "tuned.mtjob")).name or "tuned.mtjob"
+        if not filename.lower().endswith(".mtjob"):
+            filename = f"{filename}.mtjob"
+        overrides_obj = self._parse_overrides_query(request.query.get("overrides")) or {}
+        loop = asyncio.get_running_loop()
+        try:
+            new_bytes, _ins = await loop.run_in_executor(
+                None,
+                lambda: web_slicer.repack_mtjob_bytes(
+                    raw,
+                    overrides_obj,
+                    filename=filename,
+                    region_polygon=None,
+                    render_previews=False,
+                ),
+            )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
+        dl_name = f"{Path(filename).stem}_tuned.mtjob"
+        return web.Response(
+            body=new_bytes,
+            content_type="application/octet-stream",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(dl_name)}"},
+        )
 
     async def handle_admin_bridge_get(self, request: web.Request) -> web.Response:
         self._require_admin(request)
@@ -4561,6 +4643,7 @@ class CloudWebServer:
         app.router.add_post("/api/v1/image/hybrid_comic", self.handle_image_hybrid_comic)
         app.router.add_post("/api/v1/slice/preview", self.handle_slice_preview)
         app.router.add_post("/api/v1/slice/inspect_mtjob", self.handle_slice_inspect_mtjob)
+        app.router.add_post("/api/v1/slice/repack_mtjob", self.handle_slice_repack_mtjob)
 
         # 多设备集群与设备影子（M1）
         app.router.add_get("/api/v1/devices", self.handle_devices_list)

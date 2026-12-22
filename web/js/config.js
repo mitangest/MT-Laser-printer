@@ -56,6 +56,7 @@ window.APP_CONFIG = {
     adminVisionTestFrame: '/api/v1/admin/vision/test_frame',
     slicePreview:    '/api/v1/slice/preview',
     sliceInspectMtjob: '/api/v1/slice/inspect_mtjob',
+    sliceRepackMtjob: '/api/v1/slice/repack_mtjob',
     devices:         '/api/v1/devices',
     pair:            '/api/v1/pair',
     deviceInfo:      '/api/v1/device/info',

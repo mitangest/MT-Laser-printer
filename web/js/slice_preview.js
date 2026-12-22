@@ -121,9 +121,11 @@ export function bindSlicePreviewModal({
   }
 
   function setMtjobUiMode(mode, { valid = false, busy = false, defaultTitle = '' } = {}) {
+    const tuningPanel = optEl('sliceMtjobTuningPanel');
     const userBox = optEl('sliceMtjobUserForm');
     const adminOps = optEl('sliceMtjobAdminOps');
     const userOps = optEl('sliceMtjobUserOps');
+    if (tuningPanel) tuningPanel.classList.toggle('hidden', mode === 'none');
     if (userBox) userBox.classList.toggle('hidden', mode !== 'user');
     if (adminOps) adminOps.classList.toggle('hidden', mode !== 'admin');
     if (userOps) userOps.classList.toggle('hidden', mode !== 'user');
@@ -136,9 +138,13 @@ export function bindSlicePreviewModal({
     }
 
     const canSubmit = Boolean(valid && !busy);
+    const btnApply = optEl('btnMtjobApplyParams');
+    const btnDlJob = optEl('btnMtjobDownloadTuned');
     const btnQueue = optEl('btnMtjobQueueOnly');
     const btnPrint = optEl('btnMtjobAutoPrint');
     const btnOrder = optEl('btnMtjobSubmitOrder');
+    if (btnApply) btnApply.disabled = busy;
+    if (btnDlJob) btnDlJob.disabled = busy || !lastData;
     if (btnQueue) {
       btnQueue.disabled = !canSubmit;
       btnQueue.textContent = busy ? '正在上传…' : '仅加入队列';
@@ -151,6 +157,67 @@ export function bindSlicePreviewModal({
       btnOrder.disabled = !canSubmit;
       btnOrder.textContent = busy ? '正在提交工单…' : '提交切片打印订单';
     }
+  }
+
+  function fillTuningPanel(ep) {
+    if (!ep) return;
+    const rowEng = optEl('mtjobRowEngrave');
+    const rowRas = optEl('mtjobRowRaster');
+    const rowCut = optEl('mtjobRowCut');
+    if (rowEng) rowEng.classList.toggle('hidden', !ep.has_engrave);
+    if (rowRas) rowRas.classList.toggle('hidden', !ep.has_raster);
+    if (rowCut) rowCut.classList.toggle('hidden', !ep.has_cut);
+
+    const setVal = (id, v) => { const el = optEl(id); if (el && v !== undefined && v !== null) el.value = String(v); };
+    setVal('inpMtjobEngPower', ep.engrave_power);
+    setVal('inpMtjobEngSpeed', ep.engrave_speed);
+    setVal('inpMtjobEngMinPower', ep.engrave_min_power);
+    setVal('inpMtjobRasPower', ep.raster_power);
+    setVal('inpMtjobRasSpeed', ep.raster_speed);
+    setVal('inpMtjobCutPower', ep.cut_power);
+    setVal('inpMtjobCutSpeed', ep.cut_speed);
+    setVal('inpMtjobCutMinPower', ep.cut_min_power);
+    setVal('inpMtjobCutPasses', ep.cut_passes);
+    setVal('inpMtjobCutZStep', ep.cut_z_step);
+    const chkHoles = optEl('chkMtjobHolesFirst');
+    if (chkHoles) chkHoles.checked = ep.cut_holes_first !== false;
+    setVal('inpMtjobThickness', ep.thickness_mm);
+    setVal('inpMtjobOffX', ep.offset_x_mm ?? 0);
+    setVal('inpMtjobOffY', ep.offset_y_mm ?? 0);
+  }
+
+  function collectTuningOverrides() {
+    const ep = lastData?.editable_params || {};
+    const num = (id, fallback) => {
+      const el = optEl(id);
+      if (!el || el.value === '') return fallback;
+      const v = Number(el.value);
+      return Number.isFinite(v) ? v : fallback;
+    };
+    const ov = {
+      thickness_mm: num('inpMtjobThickness', ep.thickness_mm ?? 3.0),
+      offset_x_mm: num('inpMtjobOffX', 0),
+      offset_y_mm: num('inpMtjobOffY', 0),
+    };
+    if (ep.has_engrave) {
+      ov.engrave_power = Math.round(num('inpMtjobEngPower', ep.engrave_power ?? 700));
+      ov.engrave_speed = num('inpMtjobEngSpeed', ep.engrave_speed ?? 60);
+      ov.engrave_min_power = Math.round(num('inpMtjobEngMinPower', ep.engrave_min_power ?? 0));
+    }
+    if (ep.has_raster) {
+      ov.raster_power = Math.round(num('inpMtjobRasPower', ep.raster_power ?? 500));
+      ov.raster_speed = num('inpMtjobRasSpeed', ep.raster_speed ?? 40);
+    }
+    if (ep.has_cut) {
+      ov.cut_power = Math.round(num('inpMtjobCutPower', ep.cut_power ?? 850));
+      ov.cut_speed = num('inpMtjobCutSpeed', ep.cut_speed ?? 10);
+      ov.cut_min_power = Math.round(num('inpMtjobCutMinPower', ep.cut_min_power ?? 0));
+      ov.cut_passes = Math.round(num('inpMtjobCutPasses', ep.cut_passes ?? 1));
+      ov.cut_z_step = num('inpMtjobCutZStep', ep.cut_z_step ?? 0);
+      const chkHoles = optEl('chkMtjobHolesFirst');
+      ov.cut_holes_first = chkHoles ? Boolean(chkHoles.checked) : true;
+    }
+    return ov;
   }
 
   function applyZoom() {
@@ -277,6 +344,59 @@ export function bindSlicePreviewModal({
     }
   }
 
+  async function runMtjobInspect({ overrides = null, isRefresh = false } = {}) {
+    if (!activeMtjobCtx) return;
+    const { file, role, deviceId } = activeMtjobCtx;
+    reqSeq += 1;
+    const mySeq = reqSeq;
+    activeMtjobCtx.busy = true;
+    setMtjobUiMode(role, { valid: false, busy: true });
+
+    $('slicePreviewLoading').textContent = isRefresh
+      ? '正在按新参数重打包 .mtjob、校验安全围栏并刷新烧灼预览…'
+      : '正在执行 .mtjob SHA-256 完整性与当前机台安全围栏校验…';
+    $('slicePreviewLoading').classList.remove('hidden');
+    if (!isRefresh) {
+      $('slicePreviewImg').classList.add('hidden');
+      $('slicePreviewImg').removeAttribute('src');
+      $('slicePreviewBanner').classList.add('hidden');
+      $('slicePreviewMeta').innerHTML = '';
+      $('btnSliceDownloadPng').disabled = true;
+    }
+    $('btnSliceRetry').classList.add('hidden');
+
+    try {
+      const res = await api.inspectMtjobFile(file, { deviceId, overrides });
+      if (mySeq !== reqSeq) return;
+      if (!res?.ok) {
+        throw new Error(res?.error || '切片文件校验失败');
+      }
+      lastData = res;
+      activeMtjobCtx.appliedOverrides = overrides;
+      activeMtjobCtx.busy = false;
+      $('slicePreviewLoading').classList.add('hidden');
+      $('btnSliceDownloadPng').disabled = false;
+      $('btnSliceRetry').classList.add('hidden');
+      renderMeta(res.meta);
+      if (res.editable_params) fillTuningPanel(res.editable_params);
+      renderActiveImage();
+      const validOk = Boolean(res.meta?.validation_ok);
+      setMtjobUiMode(role, { valid: validOk, busy: false });
+      const brief = `${res.meta?.total_raster_rows || 0} 行光栅 / ${res.meta?.total_segments || 0} 段矢量 · ${formatDurationText(res.meta?.est_seconds)}`;
+      setStatusMsg?.(`${isRefresh ? '参数已更新' : '已解析切片包'} ${file.name}：${brief}`);
+      if (isRefresh) showToast(`参数已应用并刷新预览（${formatDurationText(res.meta?.est_seconds)}）`);
+    } catch (err) {
+      if (mySeq !== reqSeq) return;
+      activeMtjobCtx.busy = false;
+      const rawMsg = err?.serverMessage || err?.message || '解析切片文件失败';
+      const msg = err?.name === 'AbortError' ? '网络响应超时，请点击「重新生成」重试' : rawMsg;
+      $('slicePreviewLoading').textContent = `切片文件校验失败：${msg}`;
+      $('btnSliceRetry').classList.remove('hidden');
+      setMtjobUiMode(role, { valid: false, busy: false });
+      showToast(`导入切片失败：${msg}`, 'error');
+    }
+  }
+
   async function openForMtjobFile(file, {
     role = 'admin',
     deviceId = '',
@@ -290,52 +410,17 @@ export function bindSlicePreviewModal({
     }
 
     const baseTitle = String(file.name || 'imported').replace(/\.mtjob$/i, '');
-    activeMtjobCtx = { file, role, deviceId, onAdminSubmit, onUserSubmit, busy: false };
+    activeMtjobCtx = { file, role, deviceId, onAdminSubmit, onUserSubmit, busy: false, appliedOverrides: null };
     setMtjobUiMode(role, { valid: false, busy: false, defaultTitle: baseTitle });
     lastArgs = { kind: 'mtjob', file, opts: { role, deviceId, onAdminSubmit, onUserSubmit } };
-    reqSeq += 1;
-    const mySeq = reqSeq;
     lastData = null;
     activeTab = 'burn';
     zoomMode = 'fit';
 
-    $('slicePreviewTitle').textContent = `导入切片文件 — ${file.name}`;
-    $('slicePreviewImg').classList.add('hidden');
-    $('slicePreviewImg').removeAttribute('src');
-    $('slicePreviewLoading').textContent = '正在执行 .mtjob SHA-256 完整性与当前机台安全围栏校验…';
-    $('slicePreviewLoading').classList.remove('hidden');
-    $('slicePreviewBanner').classList.add('hidden');
-    $('slicePreviewMeta').innerHTML = '';
-    $('btnSliceDownloadPng').disabled = true;
-    $('btnSliceRetry').classList.add('hidden');
+    $('slicePreviewTitle').textContent = `导入切片文件（可调参） — ${file.name}`;
     renderActiveImage();
     openModal('slicePreviewModal');
-
-    try {
-      const res = await api.inspectMtjobFile(file, { deviceId });
-      if (mySeq !== reqSeq) return;
-      if (!res?.ok) {
-        throw new Error(res?.error || '切片文件校验失败');
-      }
-      lastData = res;
-      $('slicePreviewLoading').classList.add('hidden');
-      $('btnSliceDownloadPng').disabled = false;
-      $('btnSliceRetry').classList.add('hidden');
-      renderMeta(res.meta);
-      renderActiveImage();
-      const validOk = Boolean(res.meta?.validation_ok);
-      setMtjobUiMode(role, { valid: validOk, busy: false });
-      const brief = `${res.meta?.total_raster_rows || 0} 行光栅 / ${res.meta?.total_segments || 0} 段矢量 · ${formatDurationText(res.meta?.est_seconds)}`;
-      setStatusMsg?.(`已解析切片包 ${file.name}：${brief}`);
-    } catch (err) {
-      if (mySeq !== reqSeq) return;
-      const rawMsg = err?.serverMessage || err?.message || '解析切片文件失败';
-      const msg = err?.name === 'AbortError' ? '网络响应超时，请点击「重新生成」重试' : rawMsg;
-      $('slicePreviewLoading').textContent = `切片文件校验失败：${msg}`;
-      $('btnSliceRetry').classList.remove('hidden');
-      setMtjobUiMode(role, { valid: false, busy: false });
-      showToast(`导入切片失败：${msg}`, 'error');
-    }
+    await runMtjobInspect({ overrides: null, isRefresh: false });
   }
 
   $('btnSliceTabBurn').addEventListener('click', () => {
@@ -359,12 +444,35 @@ export function bindSlicePreviewModal({
     }
   });
 
+  optEl('btnMtjobApplyParams')?.addEventListener('click', () => {
+    if (!activeMtjobCtx || activeMtjobCtx.busy) return;
+    runMtjobInspect({ overrides: collectTuningOverrides(), isRefresh: true });
+  });
+
+  optEl('btnMtjobDownloadTuned')?.addEventListener('click', async () => {
+    if (!activeMtjobCtx || activeMtjobCtx.busy) return;
+    try {
+      const overrides = collectTuningOverrides();
+      const blob = await api.repackMtjobBlob(activeMtjobCtx.file, { overrides });
+      const base = String(activeMtjobCtx.file.name || 'slice').replace(/\.mtjob$/i, '');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${base}_tuned.mtjob`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      showToast(`已下载调参后的切片包：${base}_tuned.mtjob`);
+    } catch (err) {
+      showToast(`下载失败：${err?.message || err}`, 'error');
+    }
+  });
+
   async function runAdminMtjobAction(autoStart) {
     if (!activeMtjobCtx || activeMtjobCtx.busy || !lastData?.meta?.validation_ok) return;
     activeMtjobCtx.busy = true;
     setMtjobUiMode('admin', { valid: true, busy: true });
     try {
-      await activeMtjobCtx.onAdminSubmit?.(activeMtjobCtx.file, lastData, { autoStart });
+      const overrides = collectTuningOverrides();
+      await activeMtjobCtx.onAdminSubmit?.(activeMtjobCtx.file, lastData, { autoStart, overrides });
       closeModal?.('slicePreviewModal');
     } catch (err) {
       showToast(`下发切片失败：${err?.serverMessage || err?.message || err}`, 'error');
@@ -385,7 +493,8 @@ export function bindSlicePreviewModal({
     try {
       const title = (optEl('inpMtjobOrderTitle')?.value || '').trim() || String(activeMtjobCtx.file.name || '切片打印订单').replace(/\.mtjob$/i, '');
       const notes = (optEl('inpMtjobOrderNotes')?.value || '').trim();
-      await activeMtjobCtx.onUserSubmit?.(activeMtjobCtx.file, lastData, { title, notes });
+      const overrides = collectTuningOverrides();
+      await activeMtjobCtx.onUserSubmit?.(activeMtjobCtx.file, lastData, { title, notes, overrides });
       closeModal?.('slicePreviewModal');
     } catch (err) {
       showToast(`提交切片订单失败：${err?.serverMessage || err?.message || err}`, 'error');

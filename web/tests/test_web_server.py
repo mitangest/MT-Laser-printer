@@ -416,10 +416,40 @@ class TestWebFrontendIntegrity(unittest.TestCase):
     def test_frontend_import_mtjob_controls_present_and_rbac_isolated(self) -> None:
         admin_ids = self._extract_html_ids(WEB_ROOT / "admin.html")
         user_ids = self._extract_html_ids(WEB_ROOT / "user.html")
-        for eid in ("inpImportMtjob", "actImportMtjob", "sliceMtjobAdminOps", "btnMtjobQueueOnly", "btnMtjobAutoPrint"):
-            self.assertIn(eid, admin_ids, f"admin.html 缺少导入切片控件: {eid}")
-        for eid in ("inpImportMtjob", "actImportMtjob", "sliceMtjobUserForm", "sliceMtjobUserOps", "btnMtjobSubmitOrder"):
-            self.assertIn(eid, user_ids, f"user.html 缺少导入切片下单控件: {eid}")
+        for eid in (
+            "inpImportMtjob",
+            "actImportMtjob",
+            "inpImportProject",
+            "actImportProject",
+            "sliceMtjobTuningPanel",
+            "inpMtjobEngPower",
+            "inpMtjobEngSpeed",
+            "inpMtjobEngMinPower",
+            "inpMtjobCutPower",
+            "inpMtjobCutSpeed",
+            "inpMtjobCutPasses",
+            "chkMtjobHolesFirst",
+            "btnMtjobApplyParams",
+            "btnMtjobDownloadTuned",
+            "sliceMtjobAdminOps",
+            "btnMtjobQueueOnly",
+            "btnMtjobAutoPrint",
+        ):
+            self.assertIn(eid, admin_ids, f"admin.html 缺少导入切片/调参控件: {eid}")
+        for eid in (
+            "inpImportMtjob",
+            "actImportMtjob",
+            "inpImportProject",
+            "actImportProject",
+            "sliceMtjobTuningPanel",
+            "inpMtjobEngMinPower",
+            "inpMtjobCutPasses",
+            "chkMtjobHolesFirst",
+            "sliceMtjobUserForm",
+            "sliceMtjobUserOps",
+            "btnMtjobSubmitOrder",
+        ):
+            self.assertIn(eid, user_ids, f"user.html 缺少导入切片/调参下单控件: {eid}")
         # 严格权限隔离：普通用户页不得出现管理员直发打印按钮
         for forbidden in ("sliceMtjobAdminOps", "btnMtjobQueueOnly", "btnMtjobAutoPrint"):
             self.assertNotIn(forbidden, user_ids, f"user.html 不得泄漏管理员切片直发控件: {forbidden}")

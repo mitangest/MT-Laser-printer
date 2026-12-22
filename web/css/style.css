@@ -2201,6 +2201,49 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   gap: 8px;
   margin-right: auto;
 }
+.slice-mtjob-tuning {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: rgba(15, 23, 42, 0.62);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.slice-mtjob-tuning-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.slice-mtjob-tuning-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #7DD3FC;
+}
+.slice-mtjob-tuning-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.slice-mtjob-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.slice-mtjob-row-tag {
+  min-width: 72px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.slice-mtjob-hint {
+  font-size: 11px;
+  color: #FCD34D;
+}
 @media (max-width: 720px) {
   .slice-mtjob-user-form {
     grid-template-columns: 1fr;

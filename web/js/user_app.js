@@ -1108,10 +1108,16 @@ function bindEvents() {
     if (file) openUserMtjobImportFlow(file);
     ev.target.value = '';
   });
+  $('inpImportProject')?.addEventListener('change', async (ev) => {
+    const file = ev.target.files?.[0];
+    if (file) await handleUserImportProjectJson(file);
+    ev.target.value = '';
+  });
   $('btnPresetMenu').addEventListener('click', (ev) => { ev.stopPropagation(); $('presetDropdown').classList.toggle('hidden'); });
   $('actImportSvg').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportSvg').click(); });
   $('actImportGcode').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportGcode').click(); });
   $('actImportMtjob')?.addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportMtjob')?.click(); });
+  $('actImportProject')?.addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportProject')?.click(); });
 
   // 视图切换与缩放
   $('btnViewCanvas').addEventListener('click', () => switchViewport('canvas'));
@@ -1429,6 +1435,36 @@ function bindEvents() {
     return btoa(bin);
   }
 
+  async function handleUserImportProjectJson(file) {
+    try {
+      const text = await file.text();
+      const raw = JSON.parse(text);
+      const proj = (raw && typeof raw.project === 'object') ? raw.project : raw;
+      const items = Array.isArray(proj?.objects) ? proj.objects : [];
+      if (!items.length) {
+        showToast('工程文件不包含任何画布对象', 'warn');
+        return;
+      }
+      if (proj.material && $('selMaterial')) {
+        const opts = Array.from($('selMaterial').options).map((o) => o.value);
+        if (opts.includes(proj.material)) $('selMaterial').value = proj.material;
+      }
+      if (proj.z_policy?.thickness_mm !== undefined && $('inpThickness')) {
+        $('inpThickness').value = String(proj.z_policy.thickness_mm);
+      }
+      if (proj.name && $('inpOrderTitle') && !$('inpOrderTitle').value.trim()) {
+        $('inpOrderTitle').value = String(proj.name).replace(/\.mtjob$/i, '');
+      }
+      await canvas.loadProjectObjects(items, getCurrentMaterialPreset().preset);
+      switchViewport('canvas');
+      canvas.fitBed();
+      showToast(`已导入可调排版工程：${proj.name || file.name}（共 ${items.length} 层，可逐层自由调节参数）`);
+      setStatusMsg(`已加载工程 ${proj.name || file.name}（${items.length} 个独立图层对象）`);
+    } catch (err) {
+      showToast(`导入工程 JSON 失败：${err?.message || err}`, 'error');
+    }
+  }
+
   function openUserMtjobImportFlow(file) {
     const autoDispatch = Boolean($('chkAutoDispatch')?.checked);
     const previewDid = autoDispatch
@@ -1437,7 +1473,7 @@ function bindEvents() {
     slicePreviewCtrl.openForMtjobFile(file, {
       role: 'user',
       deviceId: previewDid,
-      onUserSubmit: async (mtjobFile, inspected, { title, notes }) => {
+      onUserSubmit: async (mtjobFile, inspected, { title, notes, overrides }) => {
         const block = getOrderBlockInfo();
         if (block.blocked) {
           throw new Error(block.reason);
@@ -1452,13 +1488,14 @@ function bindEvents() {
           title,
           notes,
           material: meta.material || $('selMaterial')?.value || '3mm 椴木板',
-          thickness_mm: Number(meta.thickness_mm || $('inpThickness')?.value || 3.0),
+          thickness_mm: Number(overrides?.thickness_mm ?? meta.thickness_mm ?? $('inpThickness')?.value ?? 3.0),
           z_mode: meta.z_mode || $('selZMode')?.value || 'manual_thickness',
           timelapse_enabled: wantTl,
           timelapse_interval_s: 5,
           preview_data_url: inspected?.burn_preview_data_url || '',
           mtjob_b64: mtjobB64,
           mtjob_filename: mtjobFile.name || `${title}.mtjob`,
+          mtjob_overrides: overrides || null,
         });
         if (!res?.ok || !res.order) {
           throw new Error(res?.error || '提交切片打印订单失败');

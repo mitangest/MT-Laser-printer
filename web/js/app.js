@@ -1535,11 +1535,17 @@ function bindEvents() {
     if (file) openMtjobImportFlow(file);
     ev.target.value = '';
   });
+  $('inpImportProject')?.addEventListener('change', async (ev) => {
+    const file = ev.target.files?.[0];
+    if (file) await handleImportProjectJsonFile(file);
+    ev.target.value = '';
+  });
 
   $('btnPresetMenu').addEventListener('click', (ev) => { ev.stopPropagation(); $('presetDropdown').classList.toggle('hidden'); });
   $('actImportSvg').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportSvg').click(); });
   $('actImportGcode').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportGcode').click(); });
   $('actImportMtjob')?.addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportMtjob')?.click(); });
+  $('actImportProject')?.addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportProject')?.click(); });
   $('actLoadTestGrid').addEventListener('click', () => {
     $('presetDropdown').classList.add('hidden');
     canvas.addTestGrid(getCurrentMaterialPreset().preset);
@@ -1930,15 +1936,43 @@ function bindEvents() {
     setStatusMsg,
   });
 
+  async function handleImportProjectJsonFile(file) {
+    try {
+      const text = await file.text();
+      const raw = JSON.parse(text);
+      const proj = (raw && typeof raw.project === 'object') ? raw.project : raw;
+      const items = Array.isArray(proj?.objects) ? proj.objects : [];
+      if (!items.length) {
+        showToast('工程文件不包含任何画布对象', 'warn');
+        return;
+      }
+      if (proj.material && $('selMaterial')) {
+        const opts = Array.from($('selMaterial').options).map((o) => o.value);
+        if (opts.includes(proj.material)) $('selMaterial').value = proj.material;
+      }
+      if (proj.z_policy?.thickness_mm !== undefined && $('inpThickness')) {
+        $('inpThickness').value = String(proj.z_policy.thickness_mm);
+      }
+      await canvas.loadProjectObjects(items, getCurrentMaterialPreset().preset);
+      switchViewport('canvas');
+      canvas.fitBed();
+      showToast(`已导入可调排版工程：${proj.name || file.name}（共 ${items.length} 层，可逐层自由调节参数）`);
+      setStatusMsg(`已加载工程 ${proj.name || file.name}（${items.length} 个独立图层对象）`);
+    } catch (err) {
+      showToast(`导入工程 JSON 失败：${err?.message || err}`, 'error');
+    }
+  }
+
   function openMtjobImportFlow(file) {
     slicePreviewCtrl.openForMtjobFile(file, {
       role: 'admin',
       deviceId: api.selectedDeviceId || appState.status?.deviceId || '',
-      onAdminSubmit: async (mtjobFile, inspected, { autoStart }) => {
+      onAdminSubmit: async (mtjobFile, inspected, { autoStart, overrides }) => {
         const res = await api.uploadMtjobBinary(mtjobFile, {
           autoStart,
           timelapseEnabled: Boolean($('chkTimelapse')?.checked),
           timelapseIntervalS: Number($('selTimelapseInterval')?.value || 5),
+          overrides,
         });
         if (res && res.ok === false) {
           throw new Error(res.error || '下发切片包失败');

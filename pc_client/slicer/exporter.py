@@ -7,7 +7,7 @@ from typing import Sequence
 
 from pc_client import ensure_shared_mt_job
 from .material_presets import CONTENT_TYPES, MaterialProcess, resolve_process
-from .path_opt import optimize_vector_paths
+from .path_opt import group_vector_paths_by_depth, optimize_vector_paths
 from .svg_parser import VectorPath
 
 
@@ -94,49 +94,69 @@ def build_segments_from_layers(
         max_passes = max(max_passes, proc.passes)
         min_powers.append(proc.min_power_permille)
 
-        opt_paths = optimize_vector_paths(
-            lyr.paths,
-            start_xy=(cur_x_um * 0.001, cur_y_um * 0.001),
-            inner_holes_first=(lyr.content_type in ("through_cut", "score_halfcut")),
-        )
+        is_cut_layer = lyr.content_type in ("through_cut", "score_halfcut")
         travel_feed = int(round(proc.travel_speed_mm_s * 1000.0))
 
-        for pass_idx in range(proc.passes):
-            target_z_mm = max(mt_job.WORK_Z_MIN_MM, min(mt_job.WORK_Z_MAX_MM, base_z - pass_idx * proc.z_step_mm))
-            target_z_um = _um(target_z_mm)
-            if target_z_um != cur_z_um:
-                # 多遍切割换层：强制关光、独立 Z 定位段
-                _emit(cur_x_um, cur_y_um, target_z_um, 6000, 0, 0, pass_idx, mt_job.SEG_FLAG_Z_ONLY)
+        def _emit_path(vp: VectorPath, pass_idx: int) -> None:
+            if len(vp.points) < 2:
+                return
+            # 路径已显式指定功率（如功率×速度测试网格或 G-code S 值）时仅受硬件 0..1000‰ 上限约束，
+            # 绝不用当前图层单一工艺的 p_cap_permille 静默压扁高功率测试列
+            eff_pwr = proc.power_permille if vp.power_permille is None else max(0, min(1000, int(vp.power_permille)))
+            eff_min = proc.min_power_permille if vp.min_power_permille is None else max(0, min(eff_pwr, int(vp.min_power_permille)))
+            eff_spd = proc.speed_mm_s if vp.speed_mm_s is None else float(vp.speed_mm_s)
+            if eff_pwr > 0:
+                emitted_min_powers.append(eff_min)
+            cut_feed = int(round(eff_spd * 1000.0))
+            flags = mt_job.SEG_FLAG_DYNAMIC_PWM | (mt_job.SEG_FLAG_RASTER_RLE if vp.is_raster else 0)
 
-            for vp in opt_paths:
-                if len(vp.points) < 2:
-                    continue
-                # 路径已显式指定功率（如功率×速度测试网格或 G-code S 值）时仅受硬件 0..1000‰ 上限约束，
-                # 绝不用当前图层单一工艺的 p_cap_permille 静默压扁高功率测试列
-                eff_pwr = proc.power_permille if vp.power_permille is None else max(0, min(1000, int(vp.power_permille)))
-                eff_min = proc.min_power_permille if vp.min_power_permille is None else max(0, min(eff_pwr, int(vp.min_power_permille)))
-                eff_spd = proc.speed_mm_s if vp.speed_mm_s is None else float(vp.speed_mm_s)
-                if eff_pwr > 0:
-                    emitted_min_powers.append(eff_min)
-                cut_feed = int(round(eff_spd * 1000.0))
-                flags = mt_job.SEG_FLAG_DYNAMIC_PWM | (mt_job.SEG_FLAG_RASTER_RLE if vp.is_raster else 0)
+            # 位图 Overscan 行首加减速引导段（关光空移）
+            over_in = vp.meta.get("overscan_in_x")
+            sx, sy = vp.points[0]
+            if over_in is not None:
+                _emit(_um(over_in), _um(sy), cur_z_um, travel_feed, 0, 0, pass_idx, 0)
+                _emit(_um(sx), _um(sy), cur_z_um, cut_feed, 0, 0, pass_idx, flags)
+            else:
+                _emit(_um(sx), _um(sy), cur_z_um, travel_feed, 0, 0, pass_idx, 0)
 
-                # 位图 Overscan 行首加减速引导段（关光空移）
-                over_in = vp.meta.get("overscan_in_x")
-                sx, sy = vp.points[0]
-                if over_in is not None:
-                    _emit(_um(over_in), _um(sy), cur_z_um, travel_feed, 0, 0, pass_idx, 0)
-                    _emit(_um(sx), _um(sy), cur_z_um, cut_feed, 0, 0, pass_idx, flags)
-                else:
-                    _emit(_um(sx), _um(sy), cur_z_um, travel_feed, 0, 0, pass_idx, 0)
+            for px, py in vp.points[1:]:
+                _emit(_um(px), _um(py), cur_z_um, cut_feed, eff_pwr, eff_min, pass_idx, flags)
 
-                for px, py in vp.points[1:]:
-                    _emit(_um(px), _um(py), cur_z_um, cut_feed, eff_pwr, eff_min, pass_idx, flags)
+            # 位图 Overscan 行尾减速引导段（关光空移）
+            over_out = vp.meta.get("overscan_out_x")
+            if over_out is not None:
+                _emit(_um(over_out), _um(vp.points[-1][1]), cur_z_um, cut_feed, 0, 0, pass_idx, flags)
 
-                # 位图 Overscan 行尾减速引导段（关光空移）
-                over_out = vp.meta.get("overscan_out_x")
-                if over_out is not None:
-                    _emit(_um(over_out), _um(vp.points[-1][1]), cur_z_um, cut_feed, 0, 0, pass_idx, flags)
+        if is_cut_layer and proc.passes > 1:
+            # 工业切割铁律：按“最深内孔 -> 次内孔 -> 整体外框”逐条切完全部 N 遍再切下一条，
+            # 彻底杜绝外框提前切穿掉落/移位导致内孔尚未切完偏心的问题。
+            depth_groups = group_vector_paths_by_depth(
+                lyr.paths,
+                start_xy=(cur_x_um * 0.001, cur_y_um * 0.001),
+            )
+            for grp in depth_groups:
+                for vp in grp:
+                    for pass_idx in range(proc.passes):
+                        target_z_mm = max(mt_job.WORK_Z_MIN_MM, min(mt_job.WORK_Z_MAX_MM, base_z - pass_idx * proc.z_step_mm))
+                        target_z_um = _um(target_z_mm)
+                        if target_z_um != cur_z_um:
+                            # 多遍切割换层 / 切下一轮廓前重置焦面：强制关光、独立 Z 定位段
+                            _emit(cur_x_um, cur_y_um, target_z_um, 6000, 0, 0, pass_idx, mt_job.SEG_FLAG_Z_ONLY)
+                        _emit_path(vp, pass_idx)
+        else:
+            opt_paths = optimize_vector_paths(
+                lyr.paths,
+                start_xy=(cur_x_um * 0.001, cur_y_um * 0.001),
+                inner_holes_first=is_cut_layer,
+            )
+            for pass_idx in range(proc.passes):
+                target_z_mm = max(mt_job.WORK_Z_MIN_MM, min(mt_job.WORK_Z_MAX_MM, base_z - pass_idx * proc.z_step_mm))
+                target_z_um = _um(target_z_mm)
+                if target_z_um != cur_z_um:
+                    # 多遍切割换层：强制关光、独立 Z 定位段
+                    _emit(cur_x_um, cur_y_um, target_z_um, 6000, 0, 0, pass_idx, mt_job.SEG_FLAG_Z_ONLY)
+                for vp in opt_paths:
+                    _emit_path(vp, pass_idx)
 
     summary = {
         "material": {"name": material_name, "thickness_mm": thickness_mm},

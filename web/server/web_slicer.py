@@ -44,6 +44,7 @@ def _ensure_slicer_paths() -> None:
 _ensure_slicer_paths()
 
 from mt_laser_device import mt_job  # noqa: E402
+from pc_client.slicer.path_opt import group_vector_paths_by_depth  # noqa: E402
 from pc_client.slicer import (  # noqa: E402
     CONTENT_TYPES,
     CrossHatchConfig,
@@ -457,7 +458,7 @@ def _compile_web_project(project: dict[str, Any]) -> tuple[list, dict[str, Any],
         ctype, pwr, spd, min_pwr, passes, z_step = key
         layers.append(
             SliceLayerSpec(
-                layer_id=f"web_{ctype}_{idx}",
+                layer_id=f"web_{ctype}_{idx:03d}",
                 content_type=ctype,
                 paths=plist,
                 power_override=pwr,
@@ -785,8 +786,9 @@ def _summarize_segment_processes(segments: list) -> str:
         if pwr <= 0:
             continue
         spd = round(float(getattr(seg, "feed_um_s", 0) or 0) / 1000.0, 1)
+        min_p = int(getattr(seg, "min_power_permille", 0) or 0)
         spd_txt = f"{int(spd)}" if abs(spd - round(spd)) < 0.05 else f"{spd:.1f}"
-        tag = f"{pwr}‰ @ {spd_txt}mm/s"
+        tag = f"{pwr}‰ @ {spd_txt}mm/s" + (f"(底{min_p}‰)" if min_p > 0 else "")
         if not seen or seen[-1] != tag:
             if tag not in seen:
                 seen.append(tag)
@@ -795,12 +797,344 @@ def _summarize_segment_processes(segments: list) -> str:
     return " → ".join(seen)
 
 
+def _extract_polylines_and_groups(segments: list) -> dict[str, Any]:
+    """从 JobSegment 流中还原连续出光矢量路径，并精准区分雕刻层(engrave)与切割层(cut)。"""
+    polylines: list[dict[str, Any]] = []
+    cur_pts: list[tuple[float, float]] = []
+    cur_meta: dict[str, Any] | None = None
+    px, py, pz = 0.0, 0.0, 0.0
+
+    def _flush() -> None:
+        nonlocal cur_pts, cur_meta
+        if cur_meta is not None and len(cur_pts) >= 2:
+            closed = len(cur_pts) >= 4 and math.hypot(cur_pts[0][0] - cur_pts[-1][0], cur_pts[0][1] - cur_pts[-1][1]) < 0.08
+            polylines.append({
+                "points": list(cur_pts),
+                "closed": closed,
+                **cur_meta,
+            })
+        cur_pts = []
+        cur_meta = None
+
+    for seg in segments:
+        x, y, z = seg.x_mm, seg.y_mm, seg.z_mm
+        is_z_only = bool(seg.flags & mt_job.SEG_FLAG_Z_ONLY)
+        pwr = int(seg.laser_permille)
+        if pwr > 0 and not is_z_only:
+            spd = round(seg.feed_um_s * 0.001, 2)
+            min_p = int(seg.min_power_permille)
+            pa = int(seg.pass_idx)
+            sig = (pwr, min_p, spd, pa, round(z, 3))
+            if cur_meta is None or cur_meta["sig"] != sig:
+                _flush()
+                cur_pts = [(px, py), (x, y)]
+                cur_meta = {
+                    "sig": sig,
+                    "power": pwr,
+                    "min_power": min_p,
+                    "speed": spd,
+                    "pass_idx": pa,
+                    "z_mm": round(z, 3),
+                    "flags": int(seg.flags),
+                }
+            else:
+                cur_pts.append((x, y))
+        else:
+            _flush()
+        px, py, pz = x, y, z
+    _flush()
+
+    if not polylines:
+        return {"engrave": [], "cut": [], "cut_unique": [], "cut_passes": 1, "cut_z_step": 0.0}
+
+    # 识别切割层 vs 雕刻层：
+    # 1) 存在多遍(pass_idx > 0)的同速度功率组，或
+    # 2) 同时存在高低速档时，慢速档(<= 22 mm/s)为切割、高速档(> 22 mm/s)为雕刻，或
+    # 3) 单一档位时，<= 20 mm/s 且均为闭合轮廓则判为切割，否则判为雕刻
+    multipass_sigs = {(p["power"], p["speed"]) for p in polylines if p["pass_idx"] > 0}
+    speeds = sorted({p["speed"] for p in polylines})
+    has_fast = any(s > 22.0 for s in speeds)
+    has_slow = any(s <= 22.0 for s in speeds)
+
+    engrave_list: list[dict[str, Any]] = []
+    cut_list: list[dict[str, Any]] = []
+    for pl in polylines:
+        key = (pl["power"], pl["speed"])
+        if key in multipass_sigs:
+            is_cut = True
+        elif has_fast and has_slow:
+            is_cut = pl["speed"] <= 22.0
+        elif pl["speed"] <= 20.0 and pl["closed"]:
+            is_cut = True
+        else:
+            is_cut = False
+        if is_cut:
+            cut_list.append(pl)
+        else:
+            engrave_list.append(pl)
+
+    # 去重还原切割层唯一几何轮廓（剥离多遍重复，以便重设遍数或强制先内孔后外框重排）
+    cut_unique: list[dict[str, Any]] = []
+    seen_fp: set[tuple] = set()
+    z_levels: set[float] = set()
+    max_pass_idx = 0
+    for pl in cut_list:
+        max_pass_idx = max(max_pass_idx, int(pl["pass_idx"]))
+        z_levels.add(round(float(pl["z_mm"]), 2))
+        fp = tuple((round(pt[0], 1), round(pt[1], 1)) for pt in pl["points"])
+        fp_rev = tuple(reversed(fp))
+        if fp not in seen_fp and fp_rev not in seen_fp:
+            seen_fp.add(fp)
+            cut_unique.append(pl)
+
+    cut_passes = max(1, max_pass_idx + 1)
+    if cut_unique and len(cut_list) > len(cut_unique) and cut_passes == 1:
+        cut_passes = max(1, int(round(len(cut_list) / len(cut_unique))))
+
+    sorted_z = sorted(z_levels, reverse=True)
+    cut_z_step = 0.0
+    if len(sorted_z) >= 2:
+        diffs = [round(abs(sorted_z[i] - sorted_z[i + 1]), 2) for i in range(len(sorted_z) - 1) if abs(sorted_z[i] - sorted_z[i + 1]) > 0.01]
+        if diffs:
+            cut_z_step = round(min(diffs), 2)
+
+    return {
+        "engrave": engrave_list,
+        "cut": cut_list,
+        "cut_unique": cut_unique,
+        "cut_passes": cut_passes,
+        "cut_z_step": cut_z_step,
+    }
+
+
+def _build_editable_params(
+    raw_meta: dict[str, Any],
+    segments: list,
+    raster_rows: list,
+    *,
+    applied_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """提取 `.mtjob` 包内可直接开放给用户调节的工艺参数快照。"""
+    groups = _extract_polylines_and_groups(segments)
+    eng = groups["engrave"]
+    cut = groups["cut"]
+    rcfg = dict(raw_meta.get("raster_cfg") or {}) if raster_rows else {}
+
+    mat_info = raw_meta.get("material")
+    mat_thick = _safe_float(mat_info.get("thickness_mm"), 3.0) if isinstance(mat_info, dict) else 3.0
+    z_pol = raw_meta.get("z_policy") if isinstance(raw_meta.get("z_policy"), dict) else {}
+    thickness_mm = round(_safe_float(z_pol.get("thickness_mm"), mat_thick), 2)
+    z_step_meta = round(_safe_float(z_pol.get("z_step_mm"), 0.0), 2)
+
+    ov = applied_overrides or {}
+    return {
+        "has_engrave": bool(eng),
+        "engrave_power": int(eng[0]["power"]) if eng else 700,
+        "engrave_speed": round(float(eng[0]["speed"]), 1) if eng else 60.0,
+        "engrave_min_power": int(eng[0]["min_power"]) if eng else 0,
+        "has_cut": bool(cut),
+        "cut_power": int(cut[0]["power"]) if cut else 850,
+        "cut_speed": round(float(cut[0]["speed"]), 1) if cut else 10.0,
+        "cut_min_power": int(cut[0]["min_power"]) if cut else 0,
+        "cut_passes": int(groups["cut_passes"]) if cut else 1,
+        "cut_z_step": round(float(groups["cut_z_step"] or z_step_meta), 2) if cut else 0.0,
+        "cut_holes_first": bool(ov.get("cut_holes_first", True)),
+        "has_raster": bool(raster_rows),
+        "raster_power": int(_safe_int(rcfg.get("power_permille"), 500)) if raster_rows else 500,
+        "raster_speed": round(float(_safe_float(rcfg.get("speed_mm_s"), (float(_safe_float(rcfg.get("rpm"), 90.0)) * 40.0) / 60.0)), 1) if raster_rows else 40.0,
+        "thickness_mm": thickness_mm,
+        "offset_x_mm": round(_safe_float(ov.get("offset_x_mm"), 0.0), 2),
+        "offset_y_mm": round(_safe_float(ov.get("offset_y_mm"), 0.0), 2),
+    }
+
+
+def repack_mtjob_bytes(
+    raw_bytes: bytes,
+    overrides: dict[str, Any] | None = None,
+    *,
+    filename: str = "imported.mtjob",
+    region_polygon: list[list[float]] | None = None,
+    render_previews: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    """按用户调节的参数（功率/速度/拐角底限/切割遍数/Z下沉/先孔后框/板厚/XY偏移）实时重打包 `.mtjob` 并校验预览。"""
+    if not raw_bytes or len(raw_bytes) < 64:
+        raise ValueError("上传的切片文件为空或体积过小，不是有效的 .mtjob 包")
+
+    ov = overrides if isinstance(overrides, dict) else {}
+    clean_fname = Path(str(filename or "imported.mtjob")).name or "imported.mtjob"
+
+    with tempfile.TemporaryDirectory() as td:
+        src_path = Path(td) / "src.mtjob"
+        src_path.write_bytes(raw_bytes)
+        try:
+            raw_meta = mt_job.read_mtjob_meta(src_path, verify_sha256=True)
+            segments = [seg for _sid, seg in mt_job.iter_mtjob_segments(src_path)]
+            raster_rows = [row for _rid, row in mt_job.iter_mtjob_raster_rows(src_path)]
+        except Exception as exc:
+            raise ValueError(f".mtjob 切片包解析或 SHA-256 校验失败：{exc}") from exc
+
+        if not ov:
+            info = inspect_mtjob_bytes(
+                raw_bytes, filename=clean_fname, region_polygon=region_polygon, render_previews=render_previews
+            )
+            return raw_bytes, info
+
+        dx_mm = _clamp(_safe_float(ov.get("offset_x_mm"), 0.0), -280.0, 280.0)
+        dy_mm = _clamp(_safe_float(ov.get("offset_y_mm"), 0.0), -180.0, 180.0)
+        dx_um = int(round(dx_mm * 1000.0))
+        dy_um = int(round(dy_mm * 1000.0))
+
+        # 1. 重建光栅层（若存在）
+        new_raster_rows = list(raster_rows)
+        new_raster_cfg = dict(raw_meta.get("raster_cfg") or {}) if raster_rows else None
+        if raster_rows and new_raster_cfg is not None:
+            if ov.get("raster_power") not in (None, ""):
+                new_raster_cfg["power_permille"] = int(_clamp(_safe_int(ov.get("raster_power"), 500), 1, 1000))
+            if ov.get("raster_speed") not in (None, ""):
+                r_spd = _clamp(_safe_float(ov.get("raster_speed"), 40.0), 5.0, 100.0)
+                new_raster_cfg["speed_mm_s"] = round(r_spd, 2)
+                new_raster_cfg["rpm"] = int(_clamp(round((r_spd * 60.0) / 40.0), 15, 180))
+            if dx_um != 0 or dy_um != 0:
+                new_raster_rows = [
+                    mt_job.RasterRow(
+                        y_um=r.y_um + dy_um,
+                        x0_um=r.x0_um + dx_um,
+                        pw_um=r.pw_um,
+                        npix=r.npix,
+                        direction=r.direction,
+                        fmt=r.fmt,
+                        pixels=r.pixels,
+                    )
+                    for r in raster_rows
+                ]
+
+        # 2. 重建矢量层：先完整雕刻层（可调功率/速度/拐角底限），再完整切割层（强制先开完所有内孔全遍再切整体外框全遍！）
+        groups = _extract_polylines_and_groups(segments)
+        new_segments: list = []
+        cur_x_um, cur_y_um, cur_z_um = 0, 0, 0
+        travel_feed_um_s = 55000
+
+        def _emit(x_um: int, y_um: int, z_um: int, feed_um_s: int, laser: int, min_p: int, pass_idx: int, flags: int) -> None:
+            nonlocal cur_x_um, cur_y_um, cur_z_um
+            if x_um == cur_x_um and y_um == cur_y_um and z_um == cur_z_um:
+                return
+            new_segments.append(
+                mt_job.JobSegment(
+                    x_um=x_um,
+                    y_um=y_um,
+                    z_um=z_um,
+                    feed_um_s=max(mt_job.FEED_MIN_UM_S, min(mt_job.FEED_MAX_UM_S, int(feed_um_s))),
+                    laser_permille=max(0, min(1000, int(laser))),
+                    min_power_permille=max(0, min(1000, int(min_p))),
+                    fan_flag=1,
+                    pass_idx=int(pass_idx),
+                    flags=int(flags),
+                )
+            )
+            cur_x_um, cur_y_um, cur_z_um = x_um, y_um, z_um
+
+        def _um(mm: float) -> int:
+            return int(round(mm * 1000.0))
+
+        # 2A. 雕刻层（勾线 + 网格填充原序保留）
+        eng_list = groups["engrave"]
+        if eng_list:
+            eng_pwr = int(_clamp(_safe_int(ov.get("engrave_power"), eng_list[0]["power"]), 1, 1000)) if ov.get("engrave_power") not in (None, "") else None
+            eng_spd = _clamp(_safe_float(ov.get("engrave_speed"), eng_list[0]["speed"]), 1.0, 100.0) if ov.get("engrave_speed") not in (None, "") else None
+            eng_min = int(_clamp(_safe_int(ov.get("engrave_min_power"), eng_list[0]["min_power"]), 0, 1000)) if ov.get("engrave_min_power") not in (None, "") else None
+            for pl in eng_list:
+                p_val = eng_pwr if eng_pwr is not None else int(pl["power"])
+                m_val = min(p_val, eng_min if eng_min is not None else int(pl["min_power"]))
+                s_val = eng_spd if eng_spd is not None else float(pl["speed"])
+                pts = [(pt[0] + dx_mm, pt[1] + dy_mm) for pt in pl["points"]]
+                _emit(_um(pts[0][0]), _um(pts[0][1]), cur_z_um, travel_feed_um_s, 0, 0, 0, 0)
+                for px, py in pts[1:]:
+                    _emit(_um(px), _um(py), cur_z_um, int(round(s_val * 1000.0)), p_val, m_val, 0, mt_job.SEG_FLAG_DYNAMIC_PWM)
+
+        # 2B. 切割层（去重几何轮廓 -> 先开完所有内孔全遍 -> 再切外框全遍）
+        cut_unique = groups["cut_unique"]
+        final_passes = 1
+        final_z_step = 0.0
+        if cut_unique:
+            base_cut = cut_unique[0]
+            cut_pwr = int(_clamp(_safe_int(ov.get("cut_power"), base_cut["power"]), 1, 1000)) if ov.get("cut_power") not in (None, "") else int(base_cut["power"])
+            cut_spd = _clamp(_safe_float(ov.get("cut_speed"), base_cut["speed"]), 0.5, 60.0) if ov.get("cut_speed") not in (None, "") else float(base_cut["speed"])
+            cut_min = int(_clamp(_safe_int(ov.get("cut_min_power"), base_cut["min_power"]), 0, cut_pwr)) if ov.get("cut_min_power") not in (None, "") else min(cut_pwr, int(base_cut["min_power"]))
+            final_passes = max(1, min(30, _safe_int(ov.get("cut_passes"), groups["cut_passes"]))) if ov.get("cut_passes") not in (None, "") else int(groups["cut_passes"])
+            final_z_step = _clamp(_safe_float(ov.get("cut_z_step"), groups["cut_z_step"]), 0.0, 5.0) if ov.get("cut_z_step") not in (None, "") else float(groups["cut_z_step"])
+            holes_first = bool(ov.get("cut_holes_first", True))
+
+            cut_vpaths = [
+                VectorPath(
+                    points=[(pt[0] + dx_mm, pt[1] + dy_mm) for pt in pl["points"]],
+                    closed=bool(pl["closed"]),
+                    layer_id="repack_cut",
+                    content_type="through_cut",
+                    power_permille=cut_pwr,
+                    speed_mm_s=cut_spd,
+                    min_power_permille=cut_min,
+                )
+                for pl in cut_unique
+            ]
+            if holes_first:
+                depth_groups = group_vector_paths_by_depth(cut_vpaths, start_xy=(cur_x_um * 0.001, cur_y_um * 0.001))
+            else:
+                depth_groups = [cut_vpaths]
+
+            cut_feed_um_s = int(round(cut_spd * 1000.0))
+            for grp in depth_groups:
+                for vp in grp:
+                    for pa in range(final_passes):
+                        target_z_mm = max(mt_job.WORK_Z_MIN_MM, min(mt_job.WORK_Z_MAX_MM, -pa * final_z_step))
+                        target_z_um = _um(target_z_mm)
+                        if target_z_um != cur_z_um:
+                            _emit(cur_x_um, cur_y_um, target_z_um, 6000, 0, 0, pa, mt_job.SEG_FLAG_Z_ONLY)
+                        _emit(_um(vp.points[0][0]), _um(vp.points[0][1]), cur_z_um, travel_feed_um_s, 0, 0, pa, 0)
+                        for px, py in vp.points[1:]:
+                            _emit(_um(px), _um(py), cur_z_um, cut_feed_um_s, cut_pwr, cut_min, pa, mt_job.SEG_FLAG_DYNAMIC_PWM)
+
+        # 3. 更新元数据并原子写出带全新 SHA-256 的 .mtjob
+        new_meta = dict(raw_meta)
+        z_pol = dict(new_meta.get("z_policy") or {})
+        if ov.get("thickness_mm") not in (None, ""):
+            th_val = round(_clamp(_safe_float(ov.get("thickness_mm"), 3.0), 0.0, 56.0), 2)
+            z_pol["thickness_mm"] = th_val
+            if isinstance(new_meta.get("material"), dict):
+                mat_copy = dict(new_meta["material"])
+                mat_copy["thickness_mm"] = th_val
+                new_meta["material"] = mat_copy
+        z_pol["z_step_mm"] = round(final_z_step, 2)
+        new_meta["z_policy"] = z_pol
+        new_meta["passes"] = max(1, final_passes)
+
+        dst_path = Path(td) / "repacked.mtjob"
+        mt_job.write_mtjob(
+            dst_path,
+            meta=new_meta,
+            segments=new_segments,
+            region_polygon=region_polygon,
+            raster_rows=new_raster_rows if new_raster_rows else None,
+            raster_cfg=new_raster_cfg,
+        )
+        new_bytes = dst_path.read_bytes()
+
+    info = inspect_mtjob_bytes(
+        new_bytes,
+        filename=clean_fname,
+        region_polygon=region_polygon,
+        render_previews=render_previews,
+        applied_overrides=ov,
+    )
+    return new_bytes, info
+
+
 def inspect_mtjob_bytes(
     raw_bytes: bytes,
     *,
     filename: str = "imported.mtjob",
     region_polygon: list[list[float]] | None = None,
     render_previews: bool = True,
+    applied_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """解析并强校验已切片的 `.mtjob` 二进制文件，按当前机台安全围栏实时生成双视图高清预览与完整元数据。"""
     t0 = time.perf_counter()
@@ -853,7 +1187,7 @@ def inspect_mtjob_bytes(
     bounds["height_mm"] = round(max(0.0, bounds["max_y"] - bounds["min_y"]), 2)
 
     est_seconds = round(
-        max(1.0, float(raw_meta.get("est_seconds") or 0.0) or (float(seg_est) + float(ras_est))),
+        max(1.0, float(seg_est) + float(ras_est)) if (segments or raster_rows) else max(1.0, float(raw_meta.get("est_seconds") or 1.0)),
         1,
     )
 
@@ -921,12 +1255,14 @@ def inspect_mtjob_bytes(
 
     job_title = str(raw_meta.get("name") or Path(clean_fname).stem).strip() or Path(clean_fname).stem
     proc_summary = _summarize_segment_processes(segments)
+    editable_params = _build_editable_params(raw_meta, segments, raster_rows, applied_overrides=applied_overrides)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     return {
         "ok": True,
         "burn_preview_data_url": burn_preview_data_url,
         "toolpath_preview_data_url": toolpath_preview_data_url,
+        "editable_params": editable_params,
         "meta": {
             "source": "imported_mtjob",
             "name": job_title,

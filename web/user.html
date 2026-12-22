@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT-Laser 工业互联网 — 产线工艺员制单与质量追溯工作台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261222b" />
+  <link rel="stylesheet" href="css/style.css?v=20261222c" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（普通用户只读 + 排版下单） ======================== -->
@@ -36,6 +36,7 @@
       <input type="file" id="inpImportSvg" accept=".svg" multiple hidden />
       <input type="file" id="inpImportGcode" accept=".gcode,.gc,.nc,.txt" hidden />
       <input type="file" id="inpImportMtjob" accept=".mtjob" hidden />
+      <input type="file" id="inpImportProject" accept=".json" hidden />
 
       <button class="btn-ghost-sm" id="btnImportRaster" title="导入多张位图同台排版（256 级真灰度）">+ 位图</button>
       <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫二维码的工业互联网追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
@@ -46,6 +47,7 @@
           <button class="dropdown-item" id="actImportSvg">导入 SVG 矢量图…</button>
           <button class="dropdown-item" id="actImportGcode">导入 GRBL G-code…</button>
           <button class="dropdown-item" id="actImportMtjob">导入 .mtjob 切片文件…</button>
+          <button class="dropdown-item" id="actImportProject">导入排版工程 (.json)…</button>
         </div>
       </div>
 
@@ -737,6 +739,42 @@
           <img id="slicePreviewImg" class="slice-preview-img zoom-fit hidden" alt="切片后图像预览" />
         </div>
         <div class="info-grid" id="slicePreviewMeta"></div>
+        <div class="slice-mtjob-tuning hidden" id="sliceMtjobTuningPanel">
+          <div class="slice-mtjob-tuning-head">
+            <span class="slice-mtjob-tuning-title">切片参数实时调节（修改后点击刷新预览或直接提交工单）</span>
+            <div class="slice-mtjob-tuning-actions">
+              <button type="button" class="btn-secondary-sm" id="btnMtjobApplyParams">应用参数并刷新预览</button>
+              <button type="button" class="btn-ghost-sm" id="btnMtjobDownloadTuned" disabled>下载调参 .mtjob</button>
+            </div>
+          </div>
+          <div class="slice-mtjob-row hidden" id="mtjobRowEngrave">
+            <span class="slice-mtjob-row-tag">雕刻/填充</span>
+            <label class="spin-chip"><span>功率</span><input type="number" id="inpMtjobEngPower" min="1" max="1000" step="10" value="700" /><small>‰</small></label>
+            <label class="spin-chip"><span>速度</span><input type="number" id="inpMtjobEngSpeed" min="1" max="100" step="2" value="60" /><small>mm/s</small></label>
+            <label class="spin-chip"><span>底限</span><input type="number" id="inpMtjobEngMinPower" min="0" max="1000" step="10" value="0" /><small>‰</small></label>
+            <span class="slice-mtjob-hint">提示：椴木板高速短线发淡/断续时，建议底限调至 220–320‰ 或降速至 40–55 mm/s</span>
+          </div>
+          <div class="slice-mtjob-row hidden" id="mtjobRowRaster">
+            <span class="slice-mtjob-row-tag">位图光栅</span>
+            <label class="spin-chip"><span>功率</span><input type="number" id="inpMtjobRasPower" min="1" max="1000" step="10" value="500" /><small>‰</small></label>
+            <label class="spin-chip"><span>速度</span><input type="number" id="inpMtjobRasSpeed" min="5" max="100" step="5" value="40" /><small>mm/s</small></label>
+          </div>
+          <div class="slice-mtjob-row hidden" id="mtjobRowCut">
+            <span class="slice-mtjob-row-tag">贯穿切割</span>
+            <label class="spin-chip"><span>功率</span><input type="number" id="inpMtjobCutPower" min="1" max="1000" step="10" value="850" /><small>‰</small></label>
+            <label class="spin-chip"><span>速度</span><input type="number" id="inpMtjobCutSpeed" min="0.5" max="60" step="0.5" value="10" /><small>mm/s</small></label>
+            <label class="spin-chip"><span>底限</span><input type="number" id="inpMtjobCutMinPower" min="0" max="1000" step="10" value="0" /><small>‰</small></label>
+            <label class="spin-chip"><span>遍数</span><input type="number" id="inpMtjobCutPasses" min="1" max="30" step="1" value="5" /><small>遍</small></label>
+            <label class="spin-chip"><span>Z下沉</span><input type="number" id="inpMtjobCutZStep" min="0" max="5" step="0.1" value="0.3" /><small>mm</small></label>
+            <label class="mini-check"><input type="checkbox" id="chkMtjobHolesFirst" checked /><span>先切完全部内孔，再切整体外框</span></label>
+          </div>
+          <div class="slice-mtjob-row">
+            <span class="slice-mtjob-row-tag">板厚与偏移</span>
+            <label class="spin-chip"><span>板厚</span><input type="number" id="inpMtjobThickness" min="0" max="56" step="0.5" value="3.0" /><small>mm</small></label>
+            <label class="spin-chip"><span>ΔX</span><input type="number" id="inpMtjobOffX" min="-280" max="280" step="1" value="0" /><small>mm</small></label>
+            <label class="spin-chip"><span>ΔY</span><input type="number" id="inpMtjobOffY" min="-180" max="180" step="1" value="0" /><small>mm</small></label>
+          </div>
+        </div>
         <div class="slice-mtjob-user-form hidden" id="sliceMtjobUserForm">
           <label class="spin-chip wide"><span>工单名称</span><input type="text" id="inpMtjobOrderTitle" maxlength="48" placeholder="切片打印工单名称" /></label>
           <label class="spin-chip wide"><span>加工备注</span><input type="text" id="inpMtjobOrderNotes" maxlength="100" placeholder="可选：板材位置/特别说明" /></label>
@@ -794,7 +832,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261222b"></script>
-  <script type="module" src="js/user_app.js?v=20261222b"></script>
+  <script src="js/config.js?v=20261222c"></script>
+  <script type="module" src="js/user_app.js?v=20261222c"></script>
 </body>
 </html>

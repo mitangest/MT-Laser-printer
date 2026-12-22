@@ -753,7 +753,7 @@ export class DeviceAPI {
     }
   }
 
-  async inspectMtjobFile(file, { deviceId = '' } = {}) {
+  async inspectMtjobFile(file, { deviceId = '', overrides = null } = {}) {
     const base = this.baseConfig.endpoints.sliceInspectMtjob || '/api/v1/slice/inspect_mtjob';
     const buf = await file.arrayBuffer();
     const q = new URLSearchParams({
@@ -761,7 +761,33 @@ export class DeviceAPI {
     });
     const did = deviceId || this.selectedDeviceId || '';
     if (did) q.set('device_id', did);
+    if (overrides && typeof overrides === 'object' && Object.keys(overrides).length) {
+      q.set('overrides', JSON.stringify(overrides));
+    }
     return this.request('POST', `${base}?${q.toString()}`, buf, 'application/octet-stream', { timeoutMs: 45000 });
+  }
+
+  async repackMtjobBlob(file, { overrides = null } = {}) {
+    const base = this.baseConfig.endpoints.sliceRepackMtjob || '/api/v1/slice/repack_mtjob';
+    const buf = await file.arrayBuffer();
+    const q = new URLSearchParams({ filename: file.name || 'tuned.mtjob' });
+    if (overrides && typeof overrides === 'object' && Object.keys(overrides).length) {
+      q.set('overrides', JSON.stringify(overrides));
+    }
+    const headers = { 'Content-Type': 'application/octet-stream' };
+    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const resp = await fetch(this.resolveUrl(`${base}?${q.toString()}`), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: buf,
+    });
+    if (!resp.ok) {
+      let msg = `重打包失败 (${resp.status})`;
+      try { const j = await resp.json(); if (j?.error) msg = j.error; } catch {}
+      throw new Error(msg);
+    }
+    return resp.blob();
   }
 
   rejectOrder(orderId, reviewNote = '') {
@@ -1066,7 +1092,7 @@ export class DeviceAPI {
     );
   }
 
-  async uploadMtjobBinary(file, { autoStart = false, timelapseEnabled = false, timelapseIntervalS = 5 } = {}) {
+  async uploadMtjobBinary(file, { autoStart = false, timelapseEnabled = false, timelapseIntervalS = 5, overrides = null } = {}) {
     return this.withFallback(async () => {
       const buf = await file.arrayBuffer();
       const q = new URLSearchParams({
@@ -1076,6 +1102,9 @@ export class DeviceAPI {
         timelapse_interval_s: String(timelapseIntervalS),
       });
       if (this.selectedDeviceId) q.set('device_id', this.selectedDeviceId);
+      if (overrides && typeof overrides === 'object' && Object.keys(overrides).length) {
+        q.set('overrides', JSON.stringify(overrides));
+      }
       return this.request('POST', `${this.baseConfig.endpoints.jobs}?${q.toString()}`, buf, 'application/octet-stream', { timeoutMs: 35000 });
     }, () => this.mock.uploadJob(file.name, { rasterCount: 120, vectorCount: 48 }, autoStart));
   }

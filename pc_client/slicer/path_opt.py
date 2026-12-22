@@ -185,6 +185,47 @@ def _tsp_order_group(paths: list[VectorPath], start_xy: tuple[float, float]) -> 
     return ordered, ordered[-1].points[-1]
 
 
+def group_vector_paths_by_depth(
+    paths: Sequence[VectorPath],
+    start_xy: tuple[float, float] = (0.0, 0.0),
+) -> list[list[VectorPath]]:
+    """清洗轨迹并按闭合轮廓嵌套深度从深到浅分桶（最深内孔组在前，最外框组在后），每桶内执行 TSP 优化。"""
+    cleaned: list[VectorPath] = []
+    for vp in paths:
+        if vp.is_raster:
+            continue
+        pts = filter_and_merge_points(vp.points, closed=vp.closed)
+        if len(pts) >= 2:
+            cleaned.append(
+                VectorPath(
+                    points=pts,
+                    closed=vp.closed,
+                    layer_id=vp.layer_id,
+                    content_type=vp.content_type,
+                    power_permille=vp.power_permille,
+                    speed_mm_s=vp.speed_mm_s,
+                    min_power_permille=vp.min_power_permille,
+                    is_raster=False,
+                    meta=dict(vp.meta),
+                )
+            )
+    if not cleaned:
+        return []
+
+    depths = _compute_containment_depths(cleaned)
+    by_depth: dict[int, list[VectorPath]] = {}
+    for vp, d in zip(cleaned, depths):
+        by_depth.setdefault(d, []).append(vp)
+
+    groups: list[list[VectorPath]] = []
+    cur_xy = start_xy
+    for d in sorted(by_depth.keys(), reverse=True):
+        grp, cur_xy = _tsp_order_group(by_depth[d], cur_xy)
+        if grp:
+            groups.append(grp)
+    return groups
+
+
 def optimize_vector_paths(
     paths: Sequence[VectorPath],
     start_xy: tuple[float, float] = (0.0, 0.0),
@@ -221,15 +262,8 @@ def optimize_vector_paths(
         return raster_paths
 
     if inner_holes_first:
-        depths = _compute_containment_depths(vec_paths)
-        by_depth: dict[int, list[VectorPath]] = {}
-        for vp, d in zip(vec_paths, depths):
-            by_depth.setdefault(d, []).append(vp)
         out_vec: list[VectorPath] = []
-        cur_xy = start_xy
-        # 从最深内孔逐级向外切割，最后切断最外框
-        for d in sorted(by_depth.keys(), reverse=True):
-            grp, cur_xy = _tsp_order_group(by_depth[d], cur_xy)
+        for grp in group_vector_paths_by_depth(vec_paths, start_xy=start_xy):
             out_vec.extend(grp)
         return raster_paths + out_vec
 
