@@ -721,6 +721,7 @@ export class WorkspaceCanvas2D {
         speed: o.speed,
         passes: o.passes,
         zStep: o.zStep,
+        customLocked: Boolean(o.customLocked),
       };
     });
   }
@@ -807,7 +808,7 @@ export class WorkspaceCanvas2D {
         speed: Number(raw.speed ?? matDefaults?.vector_engrave?.speed ?? 35),
         passes: Number(raw.passes ?? 1),
         zStep: Number(raw.zStep ?? 0),
-        customLocked: false,
+        customLocked: Boolean(raw.customLocked),
         groupId: raw.groupId || null,
         groupName: raw.groupName || '',
       });

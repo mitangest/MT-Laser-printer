@@ -1072,7 +1072,8 @@ class CloudWebServer:
         m2_ma = self._parse_opt_float(tel.get("M2C"))
         z_ma = self._parse_opt_float(tel.get("ZC"))
         laser_raw = self._parse_opt_float(tel.get("LASER")) or 0.0
-        laser_pct = round(laser_raw / 10.0, 1) if laser_raw > 100.0 else round(laser_raw, 1)
+        # STM32 遥测 LASER 始终为千分比 0..1000，统一除以 10 换算为 0.0..100.0%，避免 <=100‰ 误放大 10 倍
+        laser_pct = round(max(0.0, min(100.0, laser_raw / 10.0)), 1)
         fan_on = str(tel.get("FAN") or "0") == "1"
         state = str(tel.get("STATE") or tel.get("ST") or "IDLE").upper()
 
@@ -1574,7 +1575,8 @@ class CloudWebServer:
         m2 = self._parse_opt_float(tel.get("M2C"))
         zc = self._parse_opt_float(tel.get("ZC"))
         laser_raw = self._parse_opt_float(tel.get("LASER")) or 0.0
-        laser_pct = round(laser_raw / 10.0, 1) if laser_raw > 100.0 else round(laser_raw, 1)
+        # STM32 遥测 LASER 始终为千分比 0..1000，统一除以 10 换算为 0.0..100.0%，避免 <=100‰ 误放大 10 倍
+        laser_pct = round(max(0.0, min(100.0, laser_raw / 10.0)), 1)
         fan_on = str(tel.get("FAN") or "0") == "1"
         state = str(tel.get("STATE") or tel.get("ST") or "IDLE").upper()
         pts: list[dict[str, Any]] = []

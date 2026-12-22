@@ -872,7 +872,26 @@ class PrintStreamer:
         if not mapped_segs:
             return 0
         total_vec = len(mapped_segs)
-        min_power = int(meta.get("min_power_permille", 0))
+        first_nonzero_min = next(
+            (int(s.min_power_permille) for s in mapped_segs if s.laser_permille > 0 and s.min_power_permille > 0),
+            None,
+        )
+        meta_min = int(meta.get("min_power_permille", 0) or 0)
+        # 初始全局底限：优先采用首条出光段的图层底限（若非零）或包头 min_power_permille
+        first_burn_seg = next((s for s in mapped_segs if s.laser_permille > 0), None)
+        if first_burn_seg is not None and int(first_burn_seg.min_power_permille) >= 0:
+            init_min_power = int(first_burn_seg.min_power_permille) if first_nonzero_min is not None else meta_min
+        else:
+            init_min_power = meta_min
+        info_map = self.controller.snapshot().get("info") or {}
+        try:
+            pver_num = int(info_map.get("PVER", 0) or 0)
+        except (TypeError, ValueError):
+            pver_num = 0
+        stm32_has_pmin = (
+            (pver_num >= 3 or info_map.get("PMIN") == "1")
+            and hasattr(self.controller, "print_set_min_power")
+        )
 
         self._done_evt.clear()
         self._set_state(
@@ -885,7 +904,7 @@ class PrintStreamer:
         ack_begin = None
         for attempt in range(5):
             try:
-                ack_begin = self.controller.print_begin(stm_job_id, total_vec, min_power=min_power)
+                ack_begin = self.controller.print_begin(stm_job_id, total_vec, min_power=init_min_power)
                 break
             except Rejected as exc:
                 if "INTERLOCK" in str(exc) and attempt < 4:
@@ -900,6 +919,7 @@ class PrintStreamer:
 
         seg_iter = iter(enumerate(mapped_segs, start=1))
         pending_buf: list[tuple[int, object]] = []
+        active_min_power = init_min_power
 
         def fill_pending(want: int = 3):
             while len(pending_buf) < want:
@@ -908,16 +928,42 @@ class PrintStreamer:
                 except StopIteration:
                     break
 
+        def send_next_batch() -> tuple[dict, int]:
+            """按图层 min_power_permille 边界切分 1..3 段批；若新固件支持 PMIN=1 且图层底限变化则先切换。"""
+            nonlocal active_min_power
+            fill_pending(3)
+            if not pending_buf:
+                return {}, 0
+            seg1_id = pending_buf[0][0]
+            batch_items = [pending_buf[0][1]]
+            target_min: int | None = None
+            first_seg = batch_items[0]
+            if getattr(first_seg, "laser_permille", 0) > 0:
+                target_min = int(getattr(first_seg, "min_power_permille", 0))
+
+            for _sid, cand in pending_buf[1:3]:
+                if getattr(cand, "laser_permille", 0) > 0:
+                    cand_min = int(getattr(cand, "min_power_permille", 0))
+                    if target_min is None:
+                        target_min = cand_min
+                    elif stm32_has_pmin and cand_min != target_min:
+                        break
+                batch_items.append(cand)
+
+            if stm32_has_pmin and target_min is not None and target_min != active_min_power:
+                self.controller.print_set_min_power(stm_job_id, target_min)
+                active_min_power = target_min
+
+            ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch_items)
+            del pending_buf[:packed]
+            return ack_seg, packed
+
         prefill_need = min(PREFILL_TARGET, total_vec)
         submitted = 0
         while submitted < prefill_need:
-            fill_pending(3)
-            if not pending_buf:
+            ack_seg, packed = send_next_batch()
+            if packed == 0:
                 break
-            seg1_id = pending_buf[0][0]
-            batch = [item[1] for item in pending_buf[:3]]
-            ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
-            del pending_buf[:packed]
             submitted = int(ack_seg.get("ACC", submitted + packed))
             queue_free = int(ack_seg.get("FREE", max(0, queue_free - packed)))
             self._set_state(submitted_segments=progress_offset + submitted, queue_free=queue_free)
@@ -959,13 +1005,9 @@ class PrintStreamer:
             if self._resume_req and self.state["status"] in ("paused", "pausing"):
                 self._resume_req = False
                 while submitted < total_vec and queue_free >= LOW_WATERMARK_FREE:
-                    fill_pending(3)
-                    if not pending_buf:
+                    ack_seg, packed = send_next_batch()
+                    if packed == 0:
                         break
-                    seg1_id = pending_buf[0][0]
-                    batch = [item[1] for item in pending_buf[:3]]
-                    ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
-                    del pending_buf[:packed]
                     submitted = int(ack_seg.get("ACC", submitted + packed))
                     queue_free = int(ack_seg.get("FREE", queue_free))
                     self._set_state(submitted_segments=progress_offset + submitted, queue_free=queue_free)
@@ -975,12 +1017,8 @@ class PrintStreamer:
                 self._set_state(status="running", message="已恢复打印…")
 
             if submitted < total_vec and queue_free >= LOW_WATERMARK_FREE and self.state["status"] == "running":
-                fill_pending(3)
-                if pending_buf:
-                    seg1_id = pending_buf[0][0]
-                    batch = [item[1] for item in pending_buf[:3]]
-                    ack_seg, packed = self._send_batch_with_retry(stm_job_id, seg1_id, batch)
-                    del pending_buf[:packed]
+                ack_seg, packed = send_next_batch()
+                if packed > 0:
                     submitted = int(ack_seg.get("ACC", submitted + packed))
                     queue_free = int(ack_seg.get("FREE", queue_free))
                     self._set_state(submitted_segments=progress_offset + submitted, queue_free=queue_free)

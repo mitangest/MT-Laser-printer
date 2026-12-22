@@ -158,15 +158,21 @@ def build_segments_from_layers(
                 for vp in opt_paths:
                     _emit_path(vp, pass_idx)
 
+    # 若任一实际出光段配置了非零拐角底限，不因切割层的 0 底限将其抹零（新固件由 PMIN 逐层切换，旧固件沿用非零最小底限）；
+    # 若全部实际出光段显式指定 0（如功率×速度测试网格），则严格保持 0。
+    if emitted_min_powers:
+        nonzero_emitted_mins = [m for m in emitted_min_powers if m > 0]
+        summary_min_power = min(nonzero_emitted_mins) if nonzero_emitted_mins else 0
+    elif min_powers:
+        nonzero_layer_mins = [m for m in min_powers if m > 0]
+        summary_min_power = min(nonzero_layer_mins) if nonzero_layer_mins else 0
+    else:
+        summary_min_power = 0
     summary = {
         "material": {"name": material_name, "thickness_mm": thickness_mm},
         "fan_cooldown_s": max_cooldown,
         "passes": max_passes,
-        "min_power_permille": (
-            min(emitted_min_powers)
-            if emitted_min_powers
-            else (min(min_powers) if min_powers else 0)
-        ),
+        "min_power_permille": summary_min_power,
     }
     return segments, summary
 

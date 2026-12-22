@@ -940,7 +940,7 @@ def _build_editable_params(
         "cut_z_step": round(float(groups["cut_z_step"] or z_step_meta), 2) if cut else 0.0,
         "cut_holes_first": bool(ov.get("cut_holes_first", True)),
         "has_raster": bool(raster_rows),
-        "raster_power": int(_safe_int(rcfg.get("power_permille"), 500)) if raster_rows else 500,
+        "raster_power": int(_safe_int(rcfg.get("max_permille") if rcfg.get("max_permille") is not None else rcfg.get("power_permille"), 500)) if raster_rows else 500,
         "raster_speed": round(float(_safe_float(rcfg.get("speed_mm_s"), (float(_safe_float(rcfg.get("rpm"), 90.0)) * 40.0) / 60.0)), 1) if raster_rows else 40.0,
         "thickness_mm": thickness_mm,
         "offset_x_mm": round(_safe_float(ov.get("offset_x_mm"), 0.0), 2),
@@ -989,7 +989,9 @@ def repack_mtjob_bytes(
         new_raster_cfg = dict(raw_meta.get("raster_cfg") or {}) if raster_rows else None
         if raster_rows and new_raster_cfg is not None:
             if ov.get("raster_power") not in (None, ""):
-                new_raster_cfg["power_permille"] = int(_clamp(_safe_int(ov.get("raster_power"), 500), 1, 1000))
+                r_pwr = int(_clamp(_safe_int(ov.get("raster_power"), 500), 1, 1000))
+                new_raster_cfg["power_permille"] = r_pwr
+                new_raster_cfg["max_permille"] = r_pwr
             if ov.get("raster_speed") not in (None, ""):
                 r_spd = _clamp(_safe_float(ov.get("raster_speed"), 40.0), 5.0, 100.0)
                 new_raster_cfg["speed_mm_s"] = round(r_spd, 2)
@@ -1106,6 +1108,12 @@ def repack_mtjob_bytes(
         z_pol["z_step_mm"] = round(final_z_step, 2)
         new_meta["z_policy"] = z_pol
         new_meta["passes"] = max(1, final_passes)
+        repacked_nz_mins = [
+            int(s.min_power_permille)
+            for s in new_segments
+            if int(s.laser_permille) > 0 and int(s.min_power_permille) > 0
+        ]
+        new_meta["min_power_permille"] = min(repacked_nz_mins) if repacked_nz_mins else 0
 
         dst_path = Path(td) / "repacked.mtjob"
         mt_job.write_mtjob(

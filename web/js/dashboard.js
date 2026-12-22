@@ -523,7 +523,8 @@ function renderOverviewUI(ov) {
 
   // KPI 3: 激光工时与耗电
   const laserRaw = Number(tel.LASER ?? 0) || 0;
-  const laserPct = laserRaw > 100 ? Math.round(laserRaw / 10) : Math.round(laserRaw);
+  // STM32 遥测 LASER 始终为千分比 0..1000，统一除以 10 显示真实百分比
+  const laserPct = Number(Math.max(0, Math.min(100, laserRaw / 10)).toFixed(1));
   $('kpiLaserNowBadge').textContent = `激光 ${laserPct}%`;
   $('kpiLaserHours').textContent = `${Number(sum.total_laser_hours ?? 0).toFixed(2)} h`;
   const fanOn = String(tel.FAN ?? '0') === '1';

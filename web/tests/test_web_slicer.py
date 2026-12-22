@@ -677,6 +677,51 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
         # 前 24 段必须全部在平移后的内孔内 (x ∈ [57..62])，后 24 段才切平移后的外框 (max_x = 112)
         self.assertTrue(all(s.x_mm <= 62.1 for s in cut_segs[:24]))
         self.assertTrue(any(s.x_mm >= 111.9 for s in cut_segs[24:]))
+        # 重打包后 meta.min_power_permille 必须同步更新为非零最小底限 (100)，绝不残留旧值 0
+        self.assertEqual(meta["min_power_permille"], 100)
+
+    async def test_repack_raster_power_syncs_max_permille_and_telemetry_laser_scaling(self) -> None:
+        """回归验证：光栅 .mtjob 重打包调功率同步更新 max_permille；遥测 LASER<=100‰ 正确按千分比除以 10 显示而非放大 10 倍。"""
+        import tempfile
+        from pathlib import Path
+        from mt_laser_device import mt_job as mtj
+
+        ras_proj = {
+            "name": "纯光栅功率调参回归",
+            "material": "3mm 椴木板",
+            "objects": [
+                {
+                    "id": "r1",
+                    "kind": "raster",
+                    "name": "光栅图",
+                    "x": 40.0,
+                    "y": 40.0,
+                    "w": 25.0,
+                    "h": 25.0,
+                    "rasterDataUrl": self.img_url,
+                    "rasterParams": {"mode": "grayscale_256", "scanAxis": "d45", "lineInterval": 0.25, "power": 380, "speed": 45.0},
+                }
+            ],
+        }
+        orig_ras_bytes, _ = web_slicer.slice_web_project_to_mtjob(ras_proj, name="光栅调参", material="3mm 椴木板", thickness_mm=3.0)
+        new_ras_bytes, ras_info = web_slicer.repack_mtjob_bytes(
+            orig_ras_bytes,
+            overrides={"raster_power": 720, "raster_speed": 60.0},
+            filename="ras_tune.mtjob",
+            render_previews=False,
+        )
+        self.assertEqual(ras_info["editable_params"]["raster_power"], 720)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "ras_tuned.mtjob"
+            p.write_bytes(new_ras_bytes)
+            rmeta = mtj.read_mtjob_meta(p, verify_sha256=True)
+        self.assertEqual(rmeta["raster_cfg"]["max_permille"], 720)
+
+        # 验证后端遥测解析：90‰ -> 9.0%（绝不误显 90.0%），800‰ -> 80.0%
+        pts_low = self.srv._build_drill_synthetic_points({"device": {"telemetry": {"LASER": "90", "TEMP": "20.0"}}}, 1000.0)
+        pts_hi = self.srv._build_drill_synthetic_points({"device": {"telemetry": {"LASER": "800", "TEMP": "20.0"}}}, 1000.0)
+        self.assertEqual(pts_low[0]["laser_pct"], 9.0)
+        self.assertEqual(pts_hi[0]["laser_pct"], 80.0)
 
 
 if __name__ == "__main__":

@@ -998,6 +998,64 @@ class PrintStreamerTests(unittest.TestCase):
         finally:
             ctrl.close()
 
+    def test_vector_per_layer_min_power_switching_when_pmin_supported(self):
+        """验证新固件宣告 PMIN=1 时，混合图层按边界拆批并在雕刻(260‰)->切割(0‰)切换点精准下发 PRINT_MIN_PWR，空移不触发无效切换。"""
+
+        class PminController(FakePrintController):
+            def __init__(self):
+                super().__init__(queue_cap=64)
+                self.min_power_events: list[tuple[str, int]] = []
+                self.batch_min_powers: list[list[int]] = []
+
+            def snapshot(self):
+                s = super().snapshot()
+                s["info"]["PMIN"] = "1"
+                return s
+
+            def print_begin(self, job_id: int, total_segments: int, min_power: int = 0):
+                self.min_power_events.append(("BEGIN", int(min_power)))
+                return super().print_begin(job_id, total_segments, min_power=min_power)
+
+            def print_set_min_power(self, job_id: int, min_power: int):
+                self.min_power_events.append(("SET", int(min_power)))
+                return {"JOB": str(job_id), "MIN": str(min_power)}
+
+            def print_seg_batch(self, job_id: int, seg1_id: int, segments):
+                self.batch_min_powers.append(
+                    [int(s.min_power_permille) for s in segments if int(s.laser_permille) > 0]
+                )
+                return super().print_seg_batch(job_id, seg1_id, segments)
+
+        ctrl = PminController()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cal = calibration.CalibrationManager(path=Path(tmp) / "cal.json")
+                cal.commit_region(points=[[5, 5], [200, 150]], kind="rect", inset_mm=0.0)
+                strm = print_streamer.PrintStreamer(ctrl, calibration=cal)
+
+                segs = [
+                    mt_job.JobSegment(20000, 20000, 0, 55000, 0, 0, 1, 0),      # 空移
+                    mt_job.JobSegment(40000, 20000, 0, 80000, 750, 260, 1, 0),  # 雕刻层 1 (底限 260)
+                    mt_job.JobSegment(40000, 30000, 0, 80000, 750, 260, 1, 0),  # 雕刻层 2 (底限 260)
+                    mt_job.JobSegment(20000, 40000, 0, 55000, 0, 0, 1, 0),      # 空移（不应触发 SET 0）
+                    mt_job.JobSegment(50000, 40000, 0, 10000, 850, 0, 1, 0),    # 切割层 1 (底限 0)
+                    mt_job.JobSegment(50000, 50000, 0, 10000, 850, 0, 1, 0),    # 切割层 2 (底限 0)
+                ]
+                pkg = Path(tmp) / "pmin_mixed.mtjob"
+                mt_job.write_mtjob(pkg, {"name": "pmin_mixed", "fan_cooldown_s": 0, "min_power_permille": 0}, segments=segs)
+                strm.start(pkg, skip_cooldown_for_test=True)
+                strm.join(timeout=8.0)
+                snap = strm.snapshot()
+                self.assertEqual(snap["status"], "completed", snap.get("error"))
+                # BEGIN 初始为首条出光段底限 260，仅在进入切割层时切一次 SET 0，绝不被空移来回抖动
+                self.assertEqual(ctrl.min_power_events, [("BEGIN", 260), ("SET", 0)])
+                # 同一批次内不允许混杂不同出光底限
+                for mins in ctrl.batch_min_powers:
+                    if mins:
+                        self.assertEqual(len(set(mins)), 1)
+        finally:
+            ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -332,7 +332,7 @@ int main(void) {
     /* Fan GPIO level switch, laser PWM, 64-LED WS2812B RGB, SHT4x TEMP, XY/Z HOME & Z current probe. */
     AppRgb_Init();
     PrintControl_Init();
-    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=2,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1,BUZZ=1") && strlen(output) < HOST_FRAME_CAPACITY);
+    clear_output(); send_command(18,"INFO"); assert(strstr(output,"LIM=1") && strstr(output,"LASER=1") && strstr(output,"FAN=1") && strstr(output,"RGB=1") && strstr(output,"TEMP=1") && strstr(output,"Z_CUR=1") && strstr(output,"XY_OC=1") && strstr(output,"NVM=1") && strstr(output,"Z_PITCH=12.0") && strstr(output,"PRINT=1,PQUEUE=64,PVER=3,AIM=1,RASTER=1,RQUEUE=16") && strstr(output,"MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1,BUZZ=1") && strlen(output) < HOST_FRAME_CAPACITY);
     clear_output(); send_command(19,"FAN=1"); assert(fan_state==1 && strstr(output,"ACK,19,FAN,EN=1"));
     clear_output(); send_command(20,"FAN=TOGGLE"); assert(fan_state==0 && strstr(output,"ACK,20,FAN,EN=0"));
     clear_output(); send_command(21,"FAN=ON"); assert(fan_state==1 && strstr(output,"ACK,21,FAN,EN=1"));
@@ -696,6 +696,23 @@ int main(void) {
     Telemetry_ForceSendNow();
     assert(strstr(output, "PR=RUN,PJ=999999,PA=999999,PC=999999,PF=64,AIM=1,RH=100.0*") && strlen(output) < HOST_FRAME_CAPACITY);
 
-    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/ENG_*/JOB/MDRV/SHZ/RLAG/RBL, telemetry RH & OTA abort passed");
+    /* INFO 宣告 PVER=3 且帧长严格 < HOST_FRAME_CAPACITY；PRINT_MIN_PWR 逐层切换底限协议与边界拦截验证 */
+    clear_output(); send_command(87, "INFO");
+    assert(strstr(output, "PVER=3") && strlen(output) < HOST_FRAME_CAPACITY);
+    PrintControl_Init();
+    clear_output(); send_command(88, "PRINT_MIN_PWR=20,260");
+    assert(strstr(output, "NAK,88,PRINT_MIN_PWR,5,BAD_STATE"));
+    clear_output(); send_command(89, "PRINT_BEGIN=20,2,260");
+    assert(strstr(output, "ACK,89,PRINT_BEGIN,JOB=20"));
+    clear_output(); send_command(90, "PRINT_MIN_PWR=20,1001");
+    assert(strstr(output, "NAK,90,PRINT_MIN_PWR,3,BAD_MIN_PWR"));
+    clear_output(); send_command(91, "PRINT_MIN_PWR=99,180");
+    assert(strstr(output, "NAK,91,PRINT_MIN_PWR,3,SEG_CONFLICT"));
+    clear_output(); send_command(92, "PRINT_MIN_PWR=20,0");
+    assert(strstr(output, "ACK,92,PRINT_MIN_PWR,JOB=20,MIN=0"));
+    clear_output(); send_command(93, "PRINT_ABORT");
+    assert(strstr(output, "ACK,93,PRINT_ABORT,ST=ABORTED"));
+
+    puts("host_link: CRC, fragmentation, timeout, overflow, retries, sequence conflicts, strict arguments, AIM/Z_GOTO/PRINT_*/PRINT_MIN_PWR/ENG_*/JOB/MDRV/SHZ/RLAG/RBL, telemetry RH & OTA abort passed");
     return 0;
 }

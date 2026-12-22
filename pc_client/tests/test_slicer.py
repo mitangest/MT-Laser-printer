@@ -638,6 +638,31 @@ class SlicerTests(unittest.TestCase):
             self.assertTrue(val.ok)
             self.assertEqual(meta["total_raster_rows"], len(comp_rows))
 
+    def test_mixed_engrave_min_power_not_zeroed_by_cut_layer(self):
+        """验证雕刻层设置非零 min_power 时，不会被同任务切割层 min_power=0 在摘要中抹零。"""
+        eng = SliceLayerSpec(
+            layer_id="engrave_layer",
+            content_type="vector_engrave",
+            paths=[VectorPath(points=[(20.0, 20.0), (50.0, 20.0)], closed=False)],
+            power_override=750,
+            speed_override=80.0,
+            min_power_override=260,
+        )
+        cut = SliceLayerSpec(
+            layer_id="cut_layer",
+            content_type="through_cut",
+            paths=[VectorPath(points=[(15.0, 15.0), (55.0, 15.0), (55.0, 35.0), (15.0, 35.0), (15.0, 15.0)], closed=True)],
+            power_override=850,
+            speed_override=10.0,
+            min_power_override=0,
+        )
+        segs, summary = build_segments_from_layers([eng, cut], material_name="3mm 椴木板")
+        self.assertEqual(summary["min_power_permille"], 260)
+        eng_segs = [s for s in segs if s.laser_permille == 750]
+        cut_segs = [s for s in segs if s.laser_permille == 850]
+        self.assertTrue(eng_segs and all(s.min_power_permille == 260 for s in eng_segs))
+        self.assertTrue(cut_segs and all(s.min_power_permille == 0 for s in cut_segs))
+
 
 if __name__ == "__main__":
     unittest.main()

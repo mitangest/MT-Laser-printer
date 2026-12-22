@@ -51,7 +51,8 @@ function normalizeStatusPayload(raw, machineCfg) {
     const rulesConfig = (raw.rules_config && typeof raw.rules_config === 'object') ? raw.rules_config : {};
 
     const laserRaw = Number(tel.LASER ?? 0) || 0;
-    const laserPct = laserRaw > 100 ? Math.round(laserRaw / 10) : Math.round(laserRaw);
+    // STM32 遥测 LASER 始终为千分比 0..1000，统一除以 10 显示真实百分比（如 90‰ -> 9.0%，不再误显 90%）
+    const laserPct = Number(Math.max(0, Math.min(100, laserRaw / 10)).toFixed(1));
     const zMm = Number(tel.ZM ?? tel.Z ?? -53.0);
     const state = String(tel.STATE ?? tel.ST ?? 'IDLE').toUpperCase();
     const strmStatus = String(strm.status || 'idle');

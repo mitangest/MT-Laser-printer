@@ -1123,6 +1123,11 @@ class DeviceController:
         cmd = f"PRINT_BEGIN={int(job_id)},{int(total_segments)},{int(min_power)}"
         return self.execute_sync(cmd)
 
+    def print_set_min_power(self, job_id: int, min_power: int) -> dict:
+        clamped = max(0, min(1000, int(min_power)))
+        cmd = f"PRINT_MIN_PWR={int(job_id)},{clamped}"
+        return self.execute_sync(cmd)
+
     def print_seg_batch(self, job_id: int, seg1_id: int, segments) -> tuple[dict, int]:
         cmd, packed = format_print_seg_batch(job_id, seg1_id, segments)
         return self.execute_sync(cmd), packed

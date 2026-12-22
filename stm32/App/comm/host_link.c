@@ -37,7 +37,7 @@ typedef struct
 } HostCmdRoute_t;
 
 static char s_frame_tx_buf[HOST_FRAME_CAPACITY];
-static char s_resp_body_buf[308];
+static char s_resp_body_buf[312];
 static char s_cached_response[HOST_FRAME_CAPACITY];
 static size_t s_cached_length;
 static HostRx_t s_rx;
@@ -280,7 +280,7 @@ static void Cmd_Info(uint32_t seq, const char *arg, uint32_t now)
     FormatFixed(s_my,    sizeof(s_my),    COREXY_MAX_Y_MM,   1U);
     char extra[320];
     (void)snprintf(extra, sizeof(extra),
-                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=2,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1,BUZZ=1",
+                   "HW=STM32F407VE,FW=%s,PROTO=%u,USB=1,BL=1,APP_MAX=458752,HB_MS=1000,LIM=1,LASER=1,FAN=1,RGB=1,TEMP=1,Z_CUR=1,XY_OC=1,NVM=1,Z_PITCH=%s,MAX_X=%s,MAX_Y=%s,APP_ADDR=0x%08lX,PRINT=1,PQUEUE=%u,PVER=3,AIM=1,RASTER=1,RQUEUE=%u,SKEW=1,MPID=1,MDRV=1,SHZ=1,RY=1,RLAG=1,G8=1,R45=1,JOB=1,BUZZ=1",
                    APP_FW_VERSION_STR,
                    (unsigned)HOST_PROTO_VERSION,
                    s_pitch,
@@ -1783,6 +1783,45 @@ static void Cmd_PrintBegin(uint32_t seq, const char *arg, uint32_t now)
     HostLink_SendAck(seq, "PRINT_BEGIN", extra);
 }
 
+static void Cmd_PrintMinPwr(uint32_t seq, const char *arg, uint32_t now)
+{
+    (void)now;
+    const char *p = arg;
+    uint32_t job_id = 0UL, min_pwr = 0UL;
+    if ((ParseU32Field(&p, &job_id, 1U) == 0U) ||
+        (ParseU32Field(&p, &min_pwr, 0U) == 0U) ||
+        (*p != '\0') || (job_id == 0UL) || (min_pwr > 1000UL))
+    {
+        HostLink_SendNak(seq, "PRINT_MIN_PWR", HOST_ERR_BAD_ARG, "BAD_MIN_PWR");
+        return;
+    }
+
+    PrintStatus_t pst;
+    Motion_PrintGetStatus(&pst);
+    if ((pst.state != PRINT_STATE_BUFFERING) && (pst.state != PRINT_STATE_RUNNING) &&
+        (pst.state != PRINT_STATE_PAUSING)   && (pst.state != PRINT_STATE_PAUSED))
+    {
+        ReplyPrintResultError(seq, "PRINT_MIN_PWR", PRINT_RESULT_BAD_STATE);
+        return;
+    }
+    if (pst.job_id != job_id)
+    {
+        ReplyPrintResultError(seq, "PRINT_MIN_PWR", PRINT_RESULT_SEQUENCE);
+        return;
+    }
+
+    PrintResult_t res = Motion_PrintSetMinPower((uint16_t)min_pwr);
+    if (res != PRINT_RESULT_OK)
+    {
+        ReplyPrintResultError(seq, "PRINT_MIN_PWR", res);
+        return;
+    }
+    char extra[48];
+    (void)snprintf(extra, sizeof(extra), "JOB=%lu,MIN=%lu",
+                   (unsigned long)job_id, (unsigned long)min_pwr);
+    HostLink_SendAck(seq, "PRINT_MIN_PWR", extra);
+}
+
 static void Cmd_PrintSeg(uint32_t seq, const char *arg, uint32_t now)
 {
     (void)now;
@@ -2322,6 +2361,7 @@ static const HostCmdRoute_t s_cmd_routes[] = {
     /* 实时打印队列与流控命令 */
     { "JOB=",          0U, Cmd_Job         },
     { "PRINT_BEGIN=",  0U, Cmd_PrintBegin  },
+    { "PRINT_MIN_PWR=", 0U, Cmd_PrintMinPwr },
     { "PRINT_SEG=",    0U, Cmd_PrintSeg    },
     { "PRINT_START=",  0U, Cmd_PrintStart  },
     { "PRINT_PAUSE=",  0U, Cmd_PrintPause  },

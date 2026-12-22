@@ -1001,6 +1001,120 @@ int main(void)
     assert(h45_launch_ms > 0U && h45_last_on_ms > h45_launch_ms + 300U);
     assert(h45_seg_done_ms >= h45_last_on_ms + 150U);
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. closed-loop slow-cut shutoff, fast 45-deg no-edge-burn, 1-RPM slow cut, micro-seg corner no-livelock, 20mm/s, dynamic SHZ & RLAG corner hold), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    /* 17. 高速 80 mm/s 45° 短线段不再被旧版 acc<=244 锁死在 102 ms 龟速爬坡压死激光功率：
+     *     - 段 1: L=1.0 mm 45° 雕刻 (0,0)->(0.707,0.707) @ 80 mm/s·800‰：acc 必须突破 244 (达 252)，峰值 PWM >= 450‰；
+     *     - 段 2: 0.4 mm 微步空移 (测试短空移 15 ms 快速阻尼窗)；
+     *     - 段 3: L=3.0 mm 45° 雕刻 @ 80 mm/s·800‰：完整冲达 80 mm/s 满速输出 800‰，绝不被压死在 300~500‰！ */
+    reset_env();
+    PrintJob_t job_fast_short = { .job_id = 80U, .total_segments = 3U };
+    assert(PrintControl_Begin(&job_fast_short) == PRINT_RESULT_OK);
+    PrintSegment_t fs1   = make_seg(80U, 1U, 707, 707, 0, 80000U, 800U, 1U);     /* L=1.0 mm 45° */
+    PrintSegment_t fs_rp = make_seg(80U, 2U, 1000, 1000, 0, 55000U, 0U, 1U);     /* 微步空移 0.41 mm */
+    PrintSegment_t fs2   = make_seg(80U, 3U, 3121, 3121, 0, 80000U, 800U, 1U);   /* L=3.0 mm 45° */
+    assert(PrintControl_Submit(&fs1) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&fs_rp) == PRINT_RESULT_OK);
+    assert(PrintControl_Submit(&fs2) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(80U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(80U) == PRINT_RESULT_OK);
+
+    now = 80000U;
+    uint16_t fs1_peak_pm = 0U, fs2_peak_pm = 0U;
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+            if ((g_move_curve_calls == 1U) && (g_laser_permille > fs1_peak_pm)) fs1_peak_pm = g_laser_permille;
+            if ((g_move_curve_calls == 3U) && (g_laser_permille > fs2_peak_pm)) fs2_peak_pm = g_laser_permille;
+        }
+        PrintControl_Tick(now);
+        PrintControl_GetStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_laser_permille == 0U);
+    assert(g_curve_rec_cnt == 3U);
+    assert(g_curve_accs[0] > 244U && g_curve_accs[0] <= PRINT_VEC_SHORT_ACC_MAX);
+    assert(g_curve_accs[2] > 244U && g_curve_accs[2] <= PRINT_VEC_SHORT_ACC_MAX);
+    assert(fs1_peak_pm >= 450U);  /* 旧版 acc<=244 时仅 ~308‰，修复后升至 ~500‰ */
+    assert(fs2_peak_pm >= 795U);  /* 3.0 mm 短段即冲到 80 mm/s 满功率 800‰ */
+
+    /* 18. 高速 80 mm/s 连续微曲线小圆弧回归：8 段 12° 微折角（每段 0.5 mm），严禁因旧版 cutoff=4.8 mm/s 归零熄火 */
+    reset_env();
+    PrintJob_t job_arc = { .job_id = 81U, .total_segments = 8U };
+    assert(PrintControl_Begin(&job_arc) == PRINT_RESULT_OK);
+    float arc_x = 10.0f, arc_y = 10.0f;
+    for (uint32_t k = 1U; k <= 8U; k++)
+    {
+        float ang = (float)(k - 1U) * (12.0f * 3.14159265f / 180.0f);
+        arc_x += 0.5f * cosf(ang);
+        arc_y += 0.5f * sinf(ang);
+        PrintSegment_t aseg = make_seg(81U, k,
+                                       (int32_t)(arc_x * 1000.0f + 0.5f),
+                                       (int32_t)(arc_y * 1000.0f + 0.5f),
+                                       0, 80000U, 800U, 1U);
+        assert(PrintControl_Submit(&aseg) == PRINT_RESULT_OK);
+    }
+    assert(PrintControl_FinishInput(81U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(81U) == PRINT_RESULT_OK);
+
+    now = 90000U;
+    unsigned arc_stream_on_ticks = 0U;
+    unsigned arc_stream_zero_ticks = 0U;
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        unsigned prev_xy = g_move_xy_calls;
+        PrintControl_Tick(now);
+        now += 10U;
+        PrintControl_GetStatus(&st);
+        if ((g_move_xy_calls > prev_xy) && (st.completed_segment_id < 8U))
+        {
+            if (g_laser_permille >= 85U) arc_stream_on_ticks++;
+            else if (g_laser_permille == 0U) arc_stream_zero_ticks++;
+        }
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_laser_permille == 0U);
+    assert(arc_stream_on_ticks >= 4U && arc_stream_zero_ticks == 0U); /* 连续弧线途中零莫名熄火归零！ */
+
+    /* 19. 逐段/逐层锁存 min_power_permille 验证：同一任务第 1 段雕刻底限 260‰，第 2 段切换 0‰ 互不干扰 */
+    reset_env();
+    PrintJob_t job_layer_min = { .job_id = 82U, .total_segments = 2U };
+    assert(PrintControl_Begin(&job_layer_min) == PRINT_RESULT_OK);
+    assert(PrintControl_SetMinPower(260U) == PRINT_RESULT_OK);
+    PrintSegment_t lm1 = make_seg(82U, 1U, 10000, 0, 0, 80000U, 800U, 1U);
+    assert(PrintControl_Submit(&lm1) == PRINT_RESULT_OK);
+    assert(PrintControl_SetMinPower(0U) == PRINT_RESULT_OK);
+    PrintSegment_t lm2 = make_seg(82U, 2U, 10000, 10000, 0, 40000U, 450U, 1U);
+    assert(PrintControl_Submit(&lm2) == PRINT_RESULT_OK);
+    assert(PrintControl_FinishInput(82U) == PRINT_RESULT_OK);
+    assert(PrintControl_Start(82U) == PRINT_RESULT_OK);
+
+    now = 100000U;
+    uint16_t lm1_min_on = 1000U, lm2_min_on = 1000U;
+    for (unsigned step = 0U; step < 120U; step++)
+    {
+        for (unsigned ms = 0U; ms < 10U; ms++)
+        {
+            now += 1U;
+            PrintControl_Isr1kHz();
+            if (g_laser_permille > 0U)
+            {
+                if ((g_move_curve_calls == 1U) && (g_laser_permille < lm1_min_on)) lm1_min_on = g_laser_permille;
+                if ((g_move_curve_calls == 2U) && (g_laser_permille < lm2_min_on)) lm2_min_on = g_laser_permille;
+            }
+        }
+        PrintControl_Tick(now);
+        PrintControl_GetStatus(&st);
+        if (st.state == PRINT_STATE_COMPLETED) break;
+    }
+    PrintControl_GetStatus(&st);
+    assert(st.state == PRINT_STATE_COMPLETED && g_laser_permille == 0U);
+    assert(lm1_min_on >= 260U);                            /* 雕刻层严格享受 260‰ 底限，不被后续 0‰ 冲掉 */
+    assert(lm2_min_on >= 85U && lm2_min_on <= 95U);        /* 第二层按自身 0‰ 走 90‰ 防过烧基线 */
+
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. closed-loop slow-cut shutoff, fast 45-deg no-edge-burn, fast short-seg acc<=252, continuous-arc no-cutoff-drop, per-layer latched min_power), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }
