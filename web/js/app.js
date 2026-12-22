@@ -1,9 +1,9 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261221c';
+import { DeviceAPI } from './api.js?v=20261222a';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
-import { bindFaultDrillModal } from './fault_drill.js?v=20261221d';
+import { bindFaultDrillModal } from './fault_drill.js?v=20261222a';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
 import { bindNameplateModal } from './nameplate.js?v=20261220e';
@@ -2299,15 +2299,152 @@ function bindEvents() {
   $('btnSendQueueOnly').addEventListener('click', () => sendWorkspaceToRdk(false));
   $('btnSendAutoPrint').addEventListener('click', () => sendWorkspaceToRdk(true));
 
-  // Tab 2：XYZ 与围栏
+  // Tab 2：XYZ 与围栏（同时支持定距点动与按住连移，含公网 0.9s 租约续约与松手防粘键保护）
+  const REMOTE_HOLD_LEASE_S = 0.9;
+  const REMOTE_HOLD_RENEW_MS = 220;
+  let jogHoldSeq = 0;
+  let activeJogHold = null;
+
+  function syncJogModeUi() {
+    const isHold = appState.jogMode === 'hold';
+    $('btnJogModeStep').classList.toggle('active', !isHold);
+    $('btnJogModeHold').classList.toggle('active', isHold);
+    $('stepPills')?.classList.toggle('disabled-mode', isHold);
+  }
+
+  function stopJogHold(reason = 'release', { sendRelease = true } = {}) {
+    const cur = activeJogHold;
+    if (!cur) return;
+    activeJogHold = null;
+    if (cur.renewTimer) clearInterval(cur.renewTimer);
+    cur.btn?.classList.remove('holding');
+    try {
+      if (cur.pointerId !== null && cur.btn?.hasPointerCapture?.(cur.pointerId)) {
+        cur.btn.releasePointerCapture(cur.pointerId);
+      }
+    } catch {}
+    if (sendRelease) {
+      api.jog('release').catch(() => {});
+      setTimeout(() => { refreshStatusOnce(false).catch(() => {}); }, 120);
+    }
+    if (reason === 'mode_switch') {
+      setStatusMsg('已切换点动模式并平稳停机');
+    }
+  }
+
+  function startJogHold(btn, { axis, direction, rpm, pointerId = null }) {
+    // 若已有旧连移会话先彻底清理，避免双键粘连
+    if (activeJogHold) {
+      stopJogHold('restart', { sendRelease: true });
+    }
+    const seq = ++jogHoldSeq;
+    const state = {
+      seq,
+      btn,
+      axis,
+      direction,
+      rpm,
+      pointerId,
+      renewTimer: null,
+      renewInFlight: false,
+      tickCount: 0,
+    };
+    activeJogHold = state;
+    btn.classList.add('holding');
+    try {
+      if (pointerId !== null && btn.setPointerCapture) {
+        btn.setPointerCapture(pointerId);
+      }
+    } catch {}
+
+    // 立即下发 hold；若返回时用户已松手则强制补发 release，彻底杜绝网络乱序粘键
+    api.jog('hold', { axis, direction, rpm, lease_s: REMOTE_HOLD_LEASE_S })
+      .then((res) => {
+        if (activeJogHold?.seq !== seq) {
+          api.jog('release').catch(() => {});
+          return;
+        }
+        if (res && res.ok === false) {
+          stopJogHold('rejected', { sendRelease: false });
+          if (res.error) showToast(res.error, 'warn');
+          refreshStatusOnce(false).catch(() => {});
+        }
+      })
+      .catch((err) => {
+        if (activeJogHold?.seq === seq) {
+          stopJogHold('error', { sendRelease: false });
+          showToast(`按住连移启动失败：${err.serverMessage || err.message || '设备未就绪'}`, 'warn');
+        }
+      });
+
+    state.renewTimer = setInterval(() => {
+      if (activeJogHold?.seq !== seq) {
+        clearInterval(state.renewTimer);
+        return;
+      }
+      if (state.renewInFlight) return;
+      state.renewInFlight = true;
+      state.tickCount += 1;
+      api.jog('renew', { axis, direction, rpm, lease_s: REMOTE_HOLD_LEASE_S })
+        .then((res) => {
+          if (activeJogHold?.seq === seq && res && res.active === false) {
+            // 远端因限位或租约已主动停机，前端同步复位高亮
+            stopJogHold('remote_stopped', { sendRelease: false });
+            refreshStatusOnce(false).catch(() => {});
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          state.renewInFlight = false;
+          if (activeJogHold?.seq === seq && state.tickCount % 2 === 0) {
+            refreshStatusOnce(false).catch(() => {});
+          }
+        });
+    }, REMOTE_HOLD_RENEW_MS);
+  }
+
+  function bindJogPadButton(btn, { axis, direction, getRpm, onStepClick }) {
+    if (!btn) return;
+    btn.addEventListener('contextmenu', (ev) => {
+      if (appState.jogMode === 'hold') ev.preventDefault();
+    });
+    btn.addEventListener('pointerdown', (ev) => {
+      if (appState.jogMode !== 'hold') return;
+      if (ev.button !== undefined && ev.button !== 0) return;
+      ev.preventDefault();
+      startJogHold(btn, { axis, direction, rpm: getRpm(), pointerId: ev.pointerId ?? null });
+    });
+    const endHandler = () => {
+      if (activeJogHold?.btn === btn) {
+        stopJogHold('pointer_end', { sendRelease: true });
+      }
+    };
+    btn.addEventListener('pointerup', endHandler);
+    btn.addEventListener('pointercancel', endHandler);
+    btn.addEventListener('lostpointercapture', endHandler);
+    btn.addEventListener('click', async () => {
+      if (appState.jogMode === 'hold') return;
+      await onStepClick();
+    });
+  }
+
+  window.addEventListener('blur', () => stopJogHold('window_blur', { sendRelease: true }));
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopJogHold('tab_hidden', { sendRelease: true });
+  });
+
   $('btnJogModeStep').addEventListener('click', () => {
+    stopJogHold('mode_switch', { sendRelease: true });
     appState.jogMode = 'step';
-    $('btnJogModeStep').classList.add('active'); $('btnJogModeHold').classList.remove('active');
+    syncJogModeUi();
   });
   $('btnJogModeHold').addEventListener('click', () => {
+    stopJogHold('mode_switch', { sendRelease: true });
     appState.jogMode = 'hold';
-    $('btnJogModeHold').classList.add('active'); $('btnJogModeStep').classList.remove('active');
+    syncJogModeUi();
   });
+  syncJogModeUi();
+
   $('stepPills').addEventListener('click', (ev) => {
     const p = ev.target.closest('.step-pill');
     if (!p) return;
@@ -2315,17 +2452,44 @@ function bindEvents() {
     document.querySelectorAll('#stepPills .step-pill').forEach((x) => x.classList.toggle('active', x === p));
   });
   $('inpManualRpm').addEventListener('change', (ev) => { appState.manualRpm = Number(ev.target.value) || 45; });
-  $('btnPadStop').addEventListener('click', async () => { await api.jog('stop'); showToast('已发送平稳停止'); await refreshStatusOnce(); });
+  $('btnPadStop').addEventListener('click', async () => {
+    stopJogHold('pad_stop', { sendRelease: false });
+    await api.jog('stop');
+    showToast('已发送平稳停止');
+    await refreshStatusOnce();
+  });
 
   document.querySelectorAll('#xyJogGrid .jog-btn[data-dir]').forEach((btn) => {
+    const dir = String(btn.dataset.dir || '').toUpperCase();
     const dx = Number(btn.dataset.dx), dy = Number(btn.dataset.dy);
-    btn.addEventListener('click', async () => {
-      await api.jog('step', { dx: dx * appState.stepMm, dy: dy * appState.stepMm, rpm: appState.manualRpm });
-      await refreshStatusOnce();
+    bindJogPadButton(btn, {
+      axis: 'XY',
+      direction: dir,
+      getRpm: () => Math.max(10, Math.min(180, Number($('inpManualRpm').value) || appState.manualRpm || 45)),
+      onStepClick: async () => {
+        await api.jog('step', { dx: dx * appState.stepMm, dy: dy * appState.stepMm, rpm: appState.manualRpm });
+        await refreshStatusOnce();
+      },
     });
   });
-  $('btnZUp').addEventListener('click', async () => { await api.jog('z_step', { dz_mm: Math.min(appState.stepMm, 10), rpm: 35 }); await refreshStatusOnce(); });
-  $('btnZDown').addEventListener('click', async () => { await api.jog('z_step', { dz_mm: -Math.min(appState.stepMm, 10), rpm: 35 }); await refreshStatusOnce(); });
+  bindJogPadButton($('btnZUp'), {
+    axis: 'Z',
+    direction: 'U',
+    getRpm: () => 35,
+    onStepClick: async () => {
+      await api.jog('z_step', { dz_mm: Math.min(appState.stepMm, 10), rpm: 35 });
+      await refreshStatusOnce();
+    },
+  });
+  bindJogPadButton($('btnZDown'), {
+    axis: 'Z',
+    direction: 'D',
+    getRpm: () => 35,
+    onStepClick: async () => {
+      await api.jog('z_step', { dz_mm: -Math.min(appState.stepMm, 10), rpm: 35 });
+      await refreshStatusOnce();
+    },
+  });
   $('btnSendGotoXy').addEventListener('click', async () => {
     await api.jog('goto', { x: Number($('inpGotoX').value), y: Number($('inpGotoY').value), rpm: appState.manualRpm });
     await refreshStatusOnce();

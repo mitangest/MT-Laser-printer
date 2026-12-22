@@ -297,6 +297,35 @@ class TestWebServerRBACAndOrders(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["via"], "wss_fallback")
 
+    async def test_hold_renew_release_virtual_jog_and_renew_skips_audit_spam(self) -> None:
+        await self._login(self.admin, "adm_test", "AdmPass!99")
+        logs_before = len(self.srv.db.list_logs(limit=200))
+        r_hold = await self.admin.post(
+            "/api/v1/control/jog",
+            json={"action": "hold", "axis": "XY", "direction": "DR", "rpm": 60, "lease_s": 0.9},
+        )
+        self.assertEqual(r_hold.status, 200)
+        self.assertTrue((await r_hold.json())["ok"])
+        x1, y1 = self.srv.vdev.x, self.srv.vdev.y
+
+        r_renew = await self.admin.post(
+            "/api/v1/control/jog",
+            json={"action": "renew", "axis": "XY", "direction": "DR", "rpm": 60, "lease_s": 0.9},
+        )
+        self.assertEqual(r_renew.status, 200)
+        d_renew = await r_renew.json()
+        self.assertTrue(d_renew["ok"] and d_renew["active"])
+        self.assertGreater(self.srv.vdev.x, x1)
+        self.assertGreater(self.srv.vdev.y, y1)
+
+        r_rel = await self.admin.post("/api/v1/control/jog", json={"action": "release"})
+        self.assertEqual(r_rel.status, 200)
+        self.assertEqual(self.srv.vdev.state, "IDLE")
+
+        # 仅 hold 与 release 记入审计日志，高频 renew 不刷屏
+        logs_after = self.srv.db.list_logs(limit=200)
+        self.assertEqual(len(logs_after) - logs_before, 2)
+
 
 class TestWebFrontendIntegrity(unittest.TestCase):
     """校验前端三个 HTML 与 JS 的 DOM ID 一致性及普通用户界面无硬件操控元素。"""
@@ -368,6 +397,21 @@ class TestWebFrontendIntegrity(unittest.TestCase):
         self.assertNotIn('id="btnFaultDrill"', topbar_block, "故障演练按钮不应挤占顶栏，应置于设备状态与快捷设置卡片")
         self.assertIn('id="btnOpsMenu"', topbar_block, "顶栏应保留运维工具下拉菜单入口")
         self.assertIn('id="btnLogout"', topbar_block, "顶栏必须保留退出按钮")
+
+    def test_frontend_jog_hold_mode_wires_pointer_and_release_guards(self) -> None:
+        app_js = (WEB_ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        for needle in (
+            "startJogHold",
+            "stopJogHold",
+            "REMOTE_HOLD_LEASE_S",
+            "api.jog('hold'",
+            "api.jog('renew'",
+            "api.jog('release')",
+            "pointerdown",
+            "pointerup",
+            "lostpointercapture",
+        ):
+            self.assertIn(needle, app_js, f"管理端 app.js 缺少按住连移关键逻辑: {needle}")
 
 
 if __name__ == "__main__":

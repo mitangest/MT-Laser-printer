@@ -314,6 +314,34 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(p.decode_text(self.port.writes[-1])[2], "STOP")
         self.assertIsNone(self.controller.hold)
 
+    def test_remote_hold_supports_8_directions_custom_lease_and_diagonal_origin_guard(self):
+        # 远程网页按住连移：支持斜向 UL/UR/DL/DR 且使用较长租约（0.9s）容忍公网 RTT
+        self.controller.state["telemetry"].update({"X": "50.0", "Y": "50.0", "XH": "1", "YH": "1"})
+        self.assertTrue(self.controller.begin_hold("XY", "DR", 45, lease_s=0.9))
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2:], ["HOLD=DR", "45"])
+        # 经过 0.45s（超过本地 0.25s 但在远程 0.9s 内）续约不应被提前停机
+        self.clock.now += 0.45
+        self.controller.pulse()
+        self.assertTrue(self.controller.renew_hold(lease_s=0.9))
+        self.controller._cycle()
+        self.assertEqual(self.controller.hold, "HOLD=DR,45")
+        # 超过 0.9s 无续约仍强制安全停机
+        self.clock.now += 0.95
+        self.controller.pulse()
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "STOP")
+        self.assertIsNone(self.controller.hold)
+        # 在已校准原点 (0, 0) 处斜向 UL/UR/DL 越界必须被前置拦截，DR 向内正常放行
+        self.controller.state["telemetry"].update({"X": "0.0", "Y": "0.0", "XH": "1", "YH": "1"})
+        self.assertFalse(self.controller.begin_hold("XY", "UL", 45, lease_s=0.9))
+        self.assertFalse(self.controller.begin_hold("XY", "UR", 45, lease_s=0.9))
+        self.assertFalse(self.controller.begin_hold("XY", "DL", 45, lease_s=0.9))
+        self.assertTrue(self.controller.begin_hold("XY", "DR", 45, lease_s=0.9))
+        self.controller.release_hold()
+        self.controller._cycle()
+        self.assertEqual(p.decode_text(self.port.writes[-1])[2], "HOLD=STOP")
+
     def test_goto_requires_origin_and_bounds(self):
         self.controller.state["telemetry"]["ORG"] = "0"
         self.assertFalse(self.controller.goto(5, 5, 60))

@@ -344,10 +344,28 @@ function createMockBackend(machineCfg) {
         if (m.state === 'ESTOP') m.state = 'IDLE';
         return { ok: true };
       }
-      if (action === 'stop') {
+      if (action === 'stop' || action === 'release') {
         activeGoto = null; activeDemo = null;
         if (m.state !== 'ESTOP') m.state = 'IDLE';
         return { ok: true };
+      }
+      if (action === 'hold' || action === 'renew') {
+        if (m.state === 'ESTOP') return { ok: false, error: '急停锁存中' };
+        const axis = String(params.axis || 'XY').toUpperCase();
+        const dir = String(params.direction || '').toUpperCase();
+        const rpm = Number(params.rpm || 45);
+        if (axis === 'Z') {
+          const dz = (dir === 'D' ? -1 : 1) * Math.max(0.4, (rpm / 60) * 12 * 0.22);
+          m.zMm = Number(clamp(m.zMm + dz, -56.0, 0.0).toFixed(2));
+        } else if (dir) {
+          const dx = (dir.includes('L') ? -1 : (dir.includes('R') ? 1 : 0));
+          const dy = (dir.includes('U') ? -1 : (dir.includes('D') ? 1 : 0));
+          const dist = Math.max(1.0, (rpm / 60) * 40 * 0.22);
+          m.x = Number(clamp(m.x + dx * dist, 0, machineCfg.maxX).toFixed(1));
+          m.y = Number(clamp(m.y + dy * dist, 0, machineCfg.maxY).toFixed(1));
+        }
+        m.state = 'HOLD';
+        return { ok: true, active: true };
       }
       if (action === 'step') {
         const tx = clamp(m.x + Number(params.dx || 0), 0, machineCfg.maxX);

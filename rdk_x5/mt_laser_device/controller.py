@@ -285,6 +285,8 @@ class DeviceController:
     IDLE_UI_LEASE = 2.5     # 非长按期间放宽至 2.5 s，避免大文件切片校验/弹窗重绘误触发急停
     UPGRADE_UI_LEASE = 3.0
     HOLD_LEASE = 0.25
+    REMOTE_HOLD_LEASE = 0.90     # 远程网页/局域网按住连移默认租约，兼容公网 RTT 且维持亚秒级断联自动停机
+    REMOTE_HOLD_MAX_LEASE = 1.50
     TELEMETRY_LEASE = 0.8
 
     def __init__(self, serial_number=None, port=None, finder=discover, opener=open_device,
@@ -299,6 +301,7 @@ class DeviceController:
         self.link = None
         self.ui_seen = -math.inf
         self.hold = None
+        self.hold_lease = self.HOLD_LEASE
         self.hold_seen = -math.inf
         self.hold_sent = -math.inf
         self.pending = None
@@ -1172,11 +1175,18 @@ class DeviceController:
             raise ValueError("GOTO coordinates out of bounds")
         return self.execute_sync(f"GOTO={x:.3f},{y:.3f},{int(rpm)}")
 
-    def begin_hold(self, axis, direction, rpm):
-        if (axis == "XY" and direction not in ("U", "D", "L", "R")) or (axis == "Z" and direction not in ("U", "D")):
+    def begin_hold(self, axis, direction, rpm, lease_s=None):
+        xy_dirs = ("U", "D", "L", "R", "UL", "UR", "DL", "DR")
+        if (axis == "XY" and direction not in xy_dirs) or (axis == "Z" and direction not in ("U", "D")):
             return False
         if axis not in ("XY", "Z") or not 8 <= rpm <= (220 if axis == "XY" else 300):
             return False
+        eff_lease = self.HOLD_LEASE
+        if lease_s is not None:
+            try:
+                eff_lease = max(self.HOLD_LEASE, min(self.REMOTE_HOLD_MAX_LEASE, float(lease_s)))
+            except (TypeError, ValueError):
+                eff_lease = self.HOLD_LEASE
         with self.lock:
             if self.state.get("fault_drill_locked"):
                 reason = self.state.get("fault_drill_lock_reason") or "故障演练"
@@ -1187,7 +1197,7 @@ class DeviceController:
             tel = self.state["telemetry"]
             if tel.get("STATE") != "IDLE" or tel.get("ZS") != "IDLE":
                 return False
-            # 原点与行程防越界前置保护（与 STM32 固件硬拦截双向兜底）
+            # 原点与行程防越界前置保护（含斜方向 UL/UR/DL/DR，与 STM32 固件硬拦截双向兜底）
             if axis == "Z" and tel.get("ZH") == "1":
                 try:
                     zm = float(tel["ZM"]) if "ZM" in tel else float(tel["ZT"]) * 12.0
@@ -1200,14 +1210,14 @@ class DeviceController:
                     self._message(f"已到达 Z 轴底板下限（-{Z_MAX_DOWN_MM:.1f} mm），禁止继续下降以保护设备")
                     return False
             if axis == "XY":
-                if direction == "L" and tel.get("XH") == "1" and "X" in tel:
+                if "L" in direction and tel.get("XH") == "1" and "X" in tel:
                     try:
                         if float(tel["X"]) <= 0.02:
                             self._message("已到达已校准 X 原点（0.0 mm），禁止越过原点以保护设备")
                             return False
                     except ValueError:
                         pass
-                if direction == "U" and tel.get("YH") == "1" and "Y" in tel:
+                if "U" in direction and tel.get("YH") == "1" and "Y" in tel:
                     try:
                         if float(tel["Y"]) <= 0.02:
                             self._message("已到达已校准 Y 原点（0.0 mm），禁止越过原点以保护设备")
@@ -1215,14 +1225,23 @@ class DeviceController:
                     except ValueError:
                         pass
             self.hold = f"{'HOLD' if axis == 'XY' else 'Z_HOLD'}={direction},{int(rpm)}"
+            self.hold_lease = eff_lease
             self.hold_seen = self.clock()
             self.hold_sent = -math.inf
-            return True
+        self.wake_evt.set()
+        return True
 
-    def renew_hold(self):
+    def renew_hold(self, lease_s=None):
         with self.lock:
-            if self.hold:
-                self.hold_seen = self.clock()
+            if not self.hold:
+                return False
+            if lease_s is not None:
+                try:
+                    self.hold_lease = max(self.HOLD_LEASE, min(self.REMOTE_HOLD_MAX_LEASE, float(lease_s)))
+                except (TypeError, ValueError):
+                    pass
+            self.hold_seen = self.clock()
+            return True
 
     def release_hold(self):
         with self.lock:
@@ -1231,14 +1250,17 @@ class DeviceController:
             # 正常松手下发轴级 HOLD=STOP / Z_HOLD=STOP 以保留平滑收口；显式“停止”与超时租约仍走 STOP 硬件强停
             stop_cmd = "Z_HOLD=STOP" if self.hold.startswith("Z_HOLD=") else "HOLD=STOP"
             self.hold = None
+            self.hold_lease = self.HOLD_LEASE
             self.epoch += 1
             if self.urgent not in ("ESTOP", "STOP"):
                 self.urgent = stop_cmd
+        self.wake_evt.set()
 
     def stop_motion(self, emergency=False):
         with self.lock:
             self.pending = None
             self.hold = None
+            self.hold_lease = self.HOLD_LEASE
             if self.sync_req is not None:
                 _, done, box = self.sync_req
                 self.sync_req = None
@@ -1264,7 +1286,7 @@ class DeviceController:
             return (self.quit.is_set() or epoch != self.epoch
                     or self.urgent is not None
                     or self.clock() - self.ui_seen > self._ui_lease_limit()
-                    or (self.hold is not None and self.clock() - self.hold_seen > self.HOLD_LEASE))
+                    or (self.hold is not None and self.clock() - self.hold_seen > self.hold_lease))
 
     def _request(self, command):
         with self.lock:
@@ -1519,7 +1541,7 @@ class DeviceController:
                 self._connect()
             return
         with self.lock:
-            if self.hold and now - self.hold_seen > self.HOLD_LEASE:
+            if self.hold and now - self.hold_seen > self.hold_lease:
                 self.stop_motion()
             urgent = self.urgent
             self.urgent = None

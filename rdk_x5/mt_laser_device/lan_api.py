@@ -630,11 +630,22 @@ class DeviceHubService:
             axis = str(body.get("axis", "XY")).upper()
             direction = str(body.get("direction", "")).upper()
             rpm = int(body.get("rpm", 35))
-            ok = self.controller.begin_hold(axis, direction, rpm)
+            default_lease = getattr(self.controller, "REMOTE_HOLD_LEASE", 0.90)
+            lease_s = body.get("lease_s", default_lease)
+            try:
+                ok = self.controller.begin_hold(axis, direction, rpm, lease_s=lease_s)
+            except TypeError:
+                ok = self.controller.begin_hold(axis, direction, rpm)
             return {"ok": bool(ok)}
         if action == "renew":
-            self.controller.renew_hold()
-            return {"ok": True}
+            default_lease = getattr(self.controller, "REMOTE_HOLD_LEASE", 0.90)
+            lease_s = body.get("lease_s", default_lease)
+            try:
+                active = self.controller.renew_hold(lease_s=lease_s)
+            except TypeError:
+                self.controller.renew_hold()
+                active = True
+            return {"ok": True, "active": bool(active)}
         raise ValueError(f"不支持的操控动作：{action}")
 
     def handle_calibration_height(self, body: dict) -> dict:

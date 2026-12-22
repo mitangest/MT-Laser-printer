@@ -425,13 +425,32 @@ class CloudVirtualDevice:
             if self.state == "ESTOP":
                 self.state = "IDLE"
             return {"ok": True}
-        if action == "stop":
+        if action in ("stop", "release"):
             self.speed = 0.0
             if self.state != "ESTOP":
                 self.state = "IDLE"
+            self._hold_cfg = None
             return {"ok": True}
         if self.state == "ESTOP":
             return {"ok": False, "error": "设备处于急停锁存状态，请先解锁"}
+        if action == "hold":
+            axis = str(payload.get("axis") or "XY").upper()
+            direction = str(payload.get("direction") or "").upper()
+            rpm = int(_clamp(float(payload.get("rpm", 45)), 8, 220))
+            if (axis == "XY" and direction not in ("U", "D", "L", "R", "UL", "UR", "DL", "DR")) or (
+                axis == "Z" and direction not in ("U", "D")
+            ):
+                return {"ok": False, "error": f"不支持的连移方向：{axis}/{direction}"}
+            self._hold_cfg = {"axis": axis, "direction": direction, "rpm": rpm}
+            self.state = "HOLD"
+            self._apply_hold_tick(step_scale=0.6)
+            return {"ok": True}
+        if action == "renew":
+            cfg = getattr(self, "_hold_cfg", None)
+            if not cfg:
+                return {"ok": True, "active": False}
+            self._apply_hold_tick(step_scale=1.0)
+            return {"ok": True, "active": True}
         if action == "step":
             self.x = round(_clamp(self.x + float(payload.get("dx", 0.0)), 0.0, 280.0), 1)
             self.y = round(_clamp(self.y + float(payload.get("dy", 0.0)), 0.0, 180.0), 1)
@@ -465,6 +484,28 @@ class CloudVirtualDevice:
             self.laser_pm = pm
             return {"ok": True}
         return {"ok": True}
+
+    def _apply_hold_tick(self, *, step_scale: float = 1.0) -> None:
+        cfg = getattr(self, "_hold_cfg", None)
+        if not cfg:
+            return
+        axis = cfg["axis"]
+        d = cfg["direction"]
+        rpm = float(cfg["rpm"])
+        if axis == "Z":
+            dz = (rpm / 60.0) * 12.0 * 0.22 * step_scale
+            if d == "D":
+                dz = -dz
+            self.z_mm = round(_clamp(self.z_mm + dz, -56.0, 0.0), 2)
+            return
+        dx = (-1.0 if "L" in d else (1.0 if "R" in d else 0.0))
+        dy = (-1.0 if "U" in d else (1.0 if "D" in d else 0.0))
+        if dx != 0.0 and dy != 0.0:
+            dx *= 0.7071
+            dy *= 0.7071
+        dist = (rpm / 60.0) * 40.0 * 0.22 * step_scale
+        self.x = round(_clamp(self.x + dx * dist, 0.0, 280.0), 1)
+        self.y = round(_clamp(self.y + dy * dist, 0.0, 180.0), 1)
 
     def cal_height(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         if action == "set_bed":
@@ -3742,7 +3783,9 @@ class CloudWebServer:
         action = str(body.get("action") or "")
         did = str(body.get("device_id") or request.query.get("device_id") or "").strip() or None
         lv = "ERROR" if action == "estop" else "INFO"
-        self.db.append_log(lv, admin["username"], f"设备控制：{action}")
+        # 连移高频续约 renew 不刷屏审计日志，同时省去 SQLite 写锁以降低续约 RTT
+        if action.lower() != "renew":
+            self.db.append_log(lv, admin["username"], f"设备控制：{action}")
         if action == "estop":
             self._spawn_bg(
                 self._record_and_notify_event(
