@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT-Laser 工业互联网 — 产线调度与设备运维台 (MES-Lite)</title>
-  <link rel="stylesheet" href="css/style.css?v=20261222a" />
+  <link rel="stylesheet" href="css/style.css?v=20261222b" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -34,6 +34,7 @@
       <input type="file" id="inpImportRaster" accept="image/*" multiple hidden />
       <input type="file" id="inpImportSvg" accept=".svg" multiple hidden />
       <input type="file" id="inpImportGcode" accept=".gcode,.gc,.nc,.txt" hidden />
+      <input type="file" id="inpImportMtjob" accept=".mtjob" hidden />
 
       <button class="btn-ghost-sm" id="btnImportRaster" title="导入多张位图同台排版（256 级真灰度）">+ 位图</button>
       <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫二维码的工业互联网追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
@@ -43,6 +44,7 @@
         <div class="dropdown-menu hidden" id="presetDropdown" role="menu">
           <button class="dropdown-item" id="actImportSvg">导入 SVG 矢量图…</button>
           <button class="dropdown-item" id="actImportGcode">导入 GRBL G-code…</button>
+          <button class="dropdown-item" id="actImportMtjob">导入 .mtjob 切片文件…</button>
           <div class="dropdown-sep"></div>
           <button class="dropdown-item" id="actLoadTestGrid">40W 功率-速度测试网格</button>
           <button class="dropdown-item" id="actLoadBidirCalib">双向游标对齐标尺 (RLAG 校准)</button>
@@ -736,8 +738,8 @@
                 <div class="hint-muted">当前活动任务进度实时显示在左下「当前打印」卡片</div>
               </div>
               <div class="files-actions">
-                <input type="file" id="inpJobUpload" accept=".mtjob,.gcode,.gc,.nc,.svg" hidden />
-                <button class="btn-secondary-sm" id="btnTriggerJobUpload">上传 .mtjob</button>
+                <input type="file" id="inpJobUpload" accept=".mtjob" hidden />
+                <button class="btn-secondary-sm" id="btnTriggerJobUpload">导入 .mtjob 切片</button>
                 <button class="btn-ghost-sm" id="btnRefreshQueue">刷新</button>
               </div>
             </div>
@@ -1222,6 +1224,10 @@
         <div class="info-grid" id="slicePreviewMeta"></div>
       </div>
       <div class="modal-footer">
+        <div class="slice-mtjob-ops hidden" id="sliceMtjobAdminOps">
+          <button type="button" class="btn-secondary" id="btnMtjobQueueOnly" disabled>仅加入队列</button>
+          <button type="button" class="btn-green" id="btnMtjobAutoPrint" disabled>导入并直接打印</button>
+        </div>
         <button class="btn-secondary hidden" id="btnSliceRetry">重新生成预览</button>
         <button class="btn-primary" data-close-modal="slicePreviewModal">关闭</button>
       </div>
@@ -1302,7 +1308,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261221b"></script>
-  <script type="module" src="js/app.js?v=20261222a"></script>
+  <script src="js/config.js?v=20261222b"></script>
+  <script type="module" src="js/app.js?v=20261222b"></script>
 </body>
 </html>

@@ -753,6 +753,17 @@ export class DeviceAPI {
     }
   }
 
+  async inspectMtjobFile(file, { deviceId = '' } = {}) {
+    const base = this.baseConfig.endpoints.sliceInspectMtjob || '/api/v1/slice/inspect_mtjob';
+    const buf = await file.arrayBuffer();
+    const q = new URLSearchParams({
+      filename: file.name || 'imported.mtjob',
+    });
+    const did = deviceId || this.selectedDeviceId || '';
+    if (did) q.set('device_id', did);
+    return this.request('POST', `${base}?${q.toString()}`, buf, 'application/octet-stream', { timeoutMs: 45000 });
+  }
+
   rejectOrder(orderId, reviewNote = '') {
     return this.request('POST', `${this.baseConfig.endpoints.orders || '/api/v1/orders'}/${encodeURIComponent(orderId)}/reject`, {
       review_note: reviewNote,
@@ -1059,12 +1070,13 @@ export class DeviceAPI {
     return this.withFallback(async () => {
       const buf = await file.arrayBuffer();
       const q = new URLSearchParams({
+        filename: file.name || 'upload.mtjob',
         auto_start: autoStart ? 'true' : 'false',
         timelapse_enabled: timelapseEnabled ? 'true' : 'false',
         timelapse_interval_s: String(timelapseIntervalS),
       });
       if (this.selectedDeviceId) q.set('device_id', this.selectedDeviceId);
-      return this.request('POST', `${this.baseConfig.endpoints.jobs}?${q.toString()}`, buf, 'application/octet-stream');
+      return this.request('POST', `${this.baseConfig.endpoints.jobs}?${q.toString()}`, buf, 'application/octet-stream', { timeoutMs: 35000 });
     }, () => this.mock.uploadJob(file.name, { rasterCount: 120, vectorCount: 48 }, autoStart));
   }
 

@@ -1530,10 +1530,16 @@ function bindEvents() {
   $('inpImportRaster').addEventListener('change', (ev) => { handleImportRasterFiles(ev.target.files); ev.target.value = ''; });
   $('inpImportSvg').addEventListener('change', (ev) => { handleImportSvgFiles(ev.target.files); ev.target.value = ''; });
   $('inpImportGcode').addEventListener('change', (ev) => { if (ev.target.files?.[0]) handleImportGcodeFile(ev.target.files[0]); ev.target.value = ''; });
+  $('inpImportMtjob')?.addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    if (file) openMtjobImportFlow(file);
+    ev.target.value = '';
+  });
 
   $('btnPresetMenu').addEventListener('click', (ev) => { ev.stopPropagation(); $('presetDropdown').classList.toggle('hidden'); });
   $('actImportSvg').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportSvg').click(); });
   $('actImportGcode').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportGcode').click(); });
+  $('actImportMtjob')?.addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportMtjob')?.click(); });
   $('actLoadTestGrid').addEventListener('click', () => {
     $('presetDropdown').classList.add('hidden');
     canvas.addTestGrid(getCurrentMaterialPreset().preset);
@@ -1919,9 +1925,41 @@ function bindEvents() {
   const slicePreviewCtrl = bindSlicePreviewModal({
     api,
     openModal,
+    closeModal,
     showToast,
     setStatusMsg,
   });
+
+  function openMtjobImportFlow(file) {
+    slicePreviewCtrl.openForMtjobFile(file, {
+      role: 'admin',
+      deviceId: api.selectedDeviceId || appState.status?.deviceId || '',
+      onAdminSubmit: async (mtjobFile, inspected, { autoStart }) => {
+        const res = await api.uploadMtjobBinary(mtjobFile, {
+          autoStart,
+          timelapseEnabled: Boolean($('chkTimelapse')?.checked),
+          timelapseIntervalS: Number($('selTimelapseInterval')?.value || 5),
+        });
+        if (res && res.ok === false) {
+          throw new Error(res.error || '下发切片包失败');
+        }
+        const jobName = res?.name || inspected?.meta?.name || mtjobFile.name;
+        if (autoStart) {
+          if (res?.auto_started === false && res?.auto_reason) {
+            showToast(`已入队未立即启动：${res.auto_reason}`, 'warn');
+            setStatusMsg(`切片已加入队列：${jobName}（${res.auto_reason}）`, 'WARN');
+          } else {
+            showToast(`已导入并启动打印：${jobName}`);
+            setStatusMsg(`已下发切片包并启动打印：${jobName}`);
+          }
+        } else {
+          showToast(`已导入切片至待打队列：${jobName}`);
+          setStatusMsg(`切片已加入待打队列：${jobName}`);
+        }
+        await refreshStatusOnce(true);
+      },
+    });
+  }
 
   bindNameplateModal({
     api,
@@ -2582,16 +2620,10 @@ function bindEvents() {
     document.querySelectorAll('#queueList .queue-item').forEach((x) => x.classList.toggle('selected', x === it));
   });
   $('btnTriggerJobUpload').addEventListener('click', () => $('inpJobUpload').click());
-  $('inpJobUpload').addEventListener('change', async (ev) => {
+  $('inpJobUpload').addEventListener('change', (ev) => {
     const file = ev.target.files?.[0];
-    if (!file) return;
-    try {
-      await api.uploadMtjobBinary(file, { autoStart: false, timelapseEnabled: $('chkTimelapse').checked, timelapseIntervalS: Number($('selTimelapseInterval').value || 5) });
-      showToast(`已上传任务至队列：${file.name}`);
-      await refreshStatusOnce();
-    } catch (err) {
-      showToast(`上传失败：${err.message}`, 'error');
-    } finally { ev.target.value = ''; }
+    if (file) openMtjobImportFlow(file);
+    ev.target.value = '';
   });
   $('btnRefreshQueue').addEventListener('click', refreshStatusOnce);
   $('btnStartSelectedJob').addEventListener('click', async () => {

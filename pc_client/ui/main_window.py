@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pc_client import ensure_shared_mt_job
 from pc_client.net import LanClient, discover_lan_devices
 from pc_client.slicer import (
     CONTENT_TYPES,
@@ -301,6 +302,7 @@ class PcMainWindow(QMainWindow):
         p_menu = QMenu(self)
         p_menu.addAction("导入 SVG 矢量图…", self._import_svg)
         p_menu.addAction("导入 GRBL G-code…", self._import_gcode)
+        p_menu.addAction("导入 .mtjob 切片包…", self._import_mtjob)
         p_menu.addSeparator()
         p_menu.addAction("40W 功率-速度测试网格", self.load_test_grid)
         p_menu.addAction("双向游标对齐标尺 (RLAG 校准)", self.load_bidir_calibration)
@@ -1988,11 +1990,13 @@ class PcMainWindow(QMainWindow):
         q_head = QHBoxLayout()
         qh_lbl = QLabel("RDK 打印队列与历史加工记录")
         qh_lbl.setStyleSheet(f"color:{TEXT_PRIMARY}; font-size:12px; font-weight:600;")
-        q_hint = QLabel("当前活动任务进度实时显示在左下「当前打印」卡片")
-        q_hint.setStyleSheet(f"color:{TEXT_MUTED}; font-size:11px;")
+        self.import_mtjob_btn = QPushButton("导入 .mtjob 切片")
+        self.import_mtjob_btn.setProperty("btnVariant", "ghost")
+        self.import_mtjob_btn.setToolTip("导入已切片的 .mtjob 文件，预览校验安全围栏后直接入队或启动打印")
+        self.import_mtjob_btn.clicked.connect(self._import_mtjob)
         q_head.addWidget(qh_lbl)
         q_head.addStretch()
-        q_head.addWidget(q_hint)
+        q_head.addWidget(self.import_mtjob_btn)
         lay.addLayout(q_head)
 
         self.queue_list = QListWidget()
@@ -3136,6 +3140,161 @@ class PcMainWindow(QMainWindow):
             self._set_status_msg(f"已添加 G-code：{stem}（{len(vpaths)} 条路径）")
         except Exception as exc:
             QMessageBox.warning(self, "G-code 导入失败", str(exc))
+
+    def inspect_local_mtjob_file(self, path: str | Path) -> dict:
+        """校验本地 `.mtjob` 切片包的 SHA-256 与当前打印板围栏，并生成预览 PNG 与元数据摘要。"""
+        pkg = Path(path)
+        mt_job = ensure_shared_mt_job()
+        meta = mt_job.read_mtjob_meta(pkg, verify_sha256=True)
+        segments = [seg for _sid, seg in mt_job.iter_mtjob_segments(pkg)]
+        raster_rows = [row for _rid, row in mt_job.iter_mtjob_raster_rows(pkg)]
+        raster_cfg = dict(meta.get("raster_cfg") or {}) if raster_rows else None
+        val = mt_job.validate_job_content(
+            segments,
+            raster_rows=raster_rows if raster_rows else None,
+            region_polygon=self.canvas.region_polygon,
+            raster_cfg=raster_cfg,
+        )
+        preview_png = mt_job.render_preview_png(
+            segments,
+            region_polygon=self.canvas.region_polygon,
+            width=640,
+            height=412,
+            raster_rows=raster_rows if raster_rows else None,
+            raster_cfg=raster_cfg,
+        )
+        bounds = meta.get("bounds") or {}
+        if not bounds and segments:
+            bounds, _ = mt_job.compute_segments_stats(segments)
+        return {
+            "path": pkg,
+            "name": str(meta.get("name") or pkg.stem),
+            "filename": pkg.name,
+            "file_size_bytes": pkg.stat().st_size,
+            "meta": meta,
+            "total_raster_rows": len(raster_rows),
+            "total_segments": len(segments),
+            "est_seconds": float(meta.get("est_seconds") or 0.0),
+            "passes": int(meta.get("passes") or 1),
+            "bounds": bounds,
+            "validation_ok": bool(val.ok),
+            "validation_summary": str(val.summary or ("安全围栏校验通过" if val.ok else "存在越界轨迹")),
+            "preview_png": preview_png,
+        }
+
+    def _import_mtjob(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "导入 .mtjob 切片包", "", "MT Job (*.mtjob)")
+        if not path:
+            return
+        try:
+            info = self.inspect_local_mtjob_file(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "切片包校验失败", f"无法导入该 .mtjob 切片包：\n{exc}")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"导入切片包预览 — {info['filename']}")
+        dlg.resize(700, 610)
+        vlay = QVBoxLayout(dlg)
+        vlay.setSpacing(10)
+
+        banner = QLabel(
+            f"√ SHA-256 完整校验通过 · {info['validation_summary']}"
+            if info["validation_ok"]
+            else f"× 安全围栏拦截：{info['validation_summary']}"
+        )
+        banner.setWordWrap(True)
+        banner.setStyleSheet(
+            f"padding:8px 10px; border-radius:6px; font-weight:600; "
+            f"background:{'#123524' if info['validation_ok'] else '#3B1518'}; "
+            f"color:{ACCENT_GREEN if info['validation_ok'] else ACCENT_RED};"
+        )
+        vlay.addWidget(banner)
+
+        img_lbl = QLabel()
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setStyleSheet(f"background:{BG_INPUT}; border:1px solid {BORDER_SUBTLE}; border-radius:6px; padding:6px;")
+        pix = QPixmap()
+        if pix.loadFromData(info["preview_png"]):
+            img_lbl.setPixmap(pix.scaled(640, 380, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        vlay.addWidget(img_lbl)
+
+        mat_raw = info["meta"].get("material")
+        mat_name = mat_raw.get("name", "--") if isinstance(mat_raw, dict) else str(mat_raw or "--")
+        z_pol = info["meta"].get("z_policy") or {}
+        thick = float(z_pol.get("thickness_mm", mat_raw.get("thickness_mm", 3.0) if isinstance(mat_raw, dict) else 3.0))
+        b = info["bounds"] or {}
+        bw = max(0.0, float(b.get("max_x", 0.0)) - float(b.get("min_x", 0.0)))
+        bh = max(0.0, float(b.get("max_y", 0.0)) - float(b.get("min_y", 0.0)))
+        est_s = info["est_seconds"]
+        est_txt = f"{est_s:.0f} 秒" if est_s < 60 else f"{int(est_s // 60)} 分 {int(est_s % 60)} 秒"
+        meta_lbl = QLabel(
+            f"任务名：{info['name']}   |   文件大小：{info['file_size_bytes'] / 1024:.1f} KB\n"
+            f"光栅 / 矢量：{info['total_raster_rows']} 行 / {info['total_segments']} 段   |   遍数：{info['passes']} 遍   |   预估耗时：约 {est_txt}\n"
+            f"材料 / 板厚：{mat_name} ({thick:.1f} mm)   |   加工包围盒：{bw:.1f} × {bh:.1f} mm"
+        )
+        meta_lbl.setStyleSheet(f"color:{TEXT_PRIMARY}; background:{BG_SUBCARD}; padding:8px 10px; border-radius:6px; font-size:12px;")
+        vlay.addWidget(meta_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        queue_btn = QPushButton("仅加入 RDK 队列")
+        print_btn = QPushButton("导入并自动打印")
+        print_btn.setObjectName("primary")
+        close_btn = QPushButton("取消")
+        queue_btn.setEnabled(info["validation_ok"])
+        print_btn.setEnabled(info["validation_ok"])
+        chosen: dict[str, bool | None] = {"auto_start": None}
+
+        def _accept_with(auto_start: bool) -> None:
+            chosen["auto_start"] = auto_start
+            dlg.accept()
+
+        queue_btn.clicked.connect(lambda: _accept_with(False))
+        print_btn.clicked.connect(lambda: _accept_with(True))
+        close_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(queue_btn)
+        btn_row.addWidget(print_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(close_btn)
+        vlay.addLayout(btn_row)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted and chosen["auto_start"] is not None:
+            self._upload_existing_mtjob(info["path"], auto_start=bool(chosen["auto_start"]))
+
+    def _upload_existing_mtjob(self, pkg_path: Path, auto_start: bool) -> None:
+        if self._uploading:
+            self._set_status_msg("正在上传上一份任务，请稍候…")
+            return
+        if not self.client.token:
+            QMessageBox.information(self, "未配对设备", "请先点击顶部「接口配置」完成 RDK 局域网 6 位 PIN 配对连接。")
+            return
+        self._uploading = True
+        tl_en = self.timelapse_chk.isChecked()
+        tl_iv = int(self.timelapse_iv_combo.currentData() or 5)
+        self._set_status_msg(f"正在上传本地切片包 {pkg_path.name} 至 RDK X5…")
+
+        def _work():
+            try:
+                res = self.client.upload_job(
+                    pkg_path,
+                    auto_start=auto_start,
+                    timelapse_enabled=tl_en,
+                    timelapse_interval_s=tl_iv,
+                )
+                if res.get("auto_started"):
+                    self.asyncMessage.emit(f"已导入并自动启动打印：{res.get('name', pkg_path.name)}")
+                else:
+                    reason = res.get("auto_reason", "")
+                    self.asyncMessage.emit(
+                        f"已导入切片至 RDK 队列：{res.get('name', pkg_path.name)}" + (f"（{reason}）" if reason else "")
+                    )
+            except Exception as exc:
+                self.asyncMessage.emit(f"切片包上传失败：{exc}")
+            finally:
+                self.uploadFinished.emit()
+
+        threading.Thread(target=_work, daemon=True, name="pc-mtjob-import").start()
 
     # ======================== 位图对象独立光栅参数槽函数 ========================
 

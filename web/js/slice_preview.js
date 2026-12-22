@@ -98,16 +98,60 @@ async function compactPayloadForPreview(payload) {
 export function bindSlicePreviewModal({
   api,
   openModal,
+  closeModal,
   showToast,
   setStatusMsg,
 }) {
   const $ = (id) => document.getElementById(id);
+  // 角色专属可选控件（管理员与普通用户页按权限隔离渲染，避免跨页共享 DOM ID）
+  const optEl = (id) => document.getElementById(id);
 
   let activeTab = 'burn'; // 'burn' | 'toolpath'
   let zoomMode = 'fit';   // 'fit' | '100' | '150' | '200'
   let lastData = null;
-  let lastArgs = null;    // { payload, titleLabel }
+  let lastArgs = null;    // { kind: 'project'|'mtjob', ... }
+  let activeMtjobCtx = null; // { file, role, deviceId, onAdminSubmit, onUserSubmit, busy }
   let reqSeq = 0;
+
+  function formatBytes(n) {
+    const b = Number(n || 0);
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function setMtjobUiMode(mode, { valid = false, busy = false, defaultTitle = '' } = {}) {
+    const userBox = optEl('sliceMtjobUserForm');
+    const adminOps = optEl('sliceMtjobAdminOps');
+    const userOps = optEl('sliceMtjobUserOps');
+    if (userBox) userBox.classList.toggle('hidden', mode !== 'user');
+    if (adminOps) adminOps.classList.toggle('hidden', mode !== 'admin');
+    if (userOps) userOps.classList.toggle('hidden', mode !== 'user');
+
+    const titleInp = optEl('inpMtjobOrderTitle');
+    const notesInp = optEl('inpMtjobOrderNotes');
+    if (mode === 'user' && defaultTitle && titleInp) {
+      titleInp.value = defaultTitle;
+      if (notesInp) notesInp.value = '';
+    }
+
+    const canSubmit = Boolean(valid && !busy);
+    const btnQueue = optEl('btnMtjobQueueOnly');
+    const btnPrint = optEl('btnMtjobAutoPrint');
+    const btnOrder = optEl('btnMtjobSubmitOrder');
+    if (btnQueue) {
+      btnQueue.disabled = !canSubmit;
+      btnQueue.textContent = busy ? '正在上传…' : '仅加入队列';
+    }
+    if (btnPrint) {
+      btnPrint.disabled = !canSubmit;
+      btnPrint.textContent = busy ? '正在下发…' : '导入并直接打印';
+    }
+    if (btnOrder) {
+      btnOrder.disabled = !canSubmit;
+      btnOrder.textContent = busy ? '正在提交工单…' : '提交切片打印订单';
+    }
+  }
 
   function applyZoom() {
     const img = $('slicePreviewImg');
@@ -158,11 +202,17 @@ export function bindSlicePreviewModal({
       const rows = [
         ['扫描轴向', meta.scan_axis_label || '纯矢量路径'],
         ['光栅 / 矢量', `${meta.total_raster_rows || 0} 行 / ${meta.total_segments || 0} 段`],
-        ['加网 / 线距', meta.total_raster_rows ? `${ditherTxt} (${Number(meta.line_interval_mm || 0).toFixed(2)} mm)` : '矢量轮廓/切割'],
+        ['加网 / 工艺', meta.total_raster_rows
+          ? `${ditherTxt} (${Number(meta.line_interval_mm || 0).toFixed(2)} mm)`
+          : (meta.process_summary || '矢量轮廓/切割')],
         ['加工包围盒', dimTxt],
         ['预估耗时', formatDurationText(meta.est_seconds)],
         ['料板材质', `${meta.material || '--'} (${Number(meta.thickness_mm || 3).toFixed(1)} mm)`],
       ];
+      if (meta.source === 'imported_mtjob') {
+        rows.push(['包体校验', `SHA-256 通过 · ${formatBytes(meta.file_size_bytes)}`]);
+        rows.push(['遍数 / Z步进', `${meta.passes || 1} 遍 · ${Number(meta.max_z_step_mm || 0).toFixed(2)} mm`]);
+      }
       grid.innerHTML = rows
         .map(([k, v]) => `<div class="info-item"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>`)
         .join('');
@@ -170,13 +220,17 @@ export function bindSlicePreviewModal({
   }
 
   async function openForProject(payload, titleLabel = '切片后图像预览') {
-    const objects = payload?.project?.objects || payload?.objects || [];
-    if (!Array.isArray(objects) || !objects.length) {
+    const proj = payload?.project || payload || {};
+    const objects = proj?.objects || [];
+    const isMtjobPkg = proj?.kind === 'mtjob_package' && Boolean(proj?.mtjob_stored_file);
+    if (!isMtjobPkg && (!Array.isArray(objects) || !objects.length)) {
       showToast('当前画布为空，请先导入图片或绘制图形后再预览切片', 'warn');
       return;
     }
 
-    lastArgs = { payload, titleLabel };
+    activeMtjobCtx = null;
+    setMtjobUiMode('none');
+    lastArgs = { kind: 'project', payload, titleLabel };
     reqSeq += 1;
     const mySeq = reqSeq;
     lastData = null;
@@ -186,7 +240,9 @@ export function bindSlicePreviewModal({
     $('slicePreviewTitle').textContent = titleLabel;
     $('slicePreviewImg').classList.add('hidden');
     $('slicePreviewImg').removeAttribute('src');
-    $('slicePreviewLoading').textContent = '正在压缩素材并运行同源切片引擎生成预览…';
+    $('slicePreviewLoading').textContent = isMtjobPkg
+      ? '正在解析该订单关联的 .mtjob 切片包并生成预览…'
+      : '正在压缩素材并运行同源切片引擎生成预览…';
     $('slicePreviewLoading').classList.remove('hidden');
     $('slicePreviewBanner').classList.add('hidden');
     $('slicePreviewMeta').innerHTML = '';
@@ -196,7 +252,7 @@ export function bindSlicePreviewModal({
     openModal('slicePreviewModal');
 
     try {
-      const compactPayload = await compactPayloadForPreview(payload);
+      const compactPayload = isMtjobPkg ? payload : await compactPayloadForPreview(payload);
       if (mySeq !== reqSeq) return;
       const res = await api.previewSliceProject(compactPayload);
       if (mySeq !== reqSeq) return;
@@ -221,6 +277,67 @@ export function bindSlicePreviewModal({
     }
   }
 
+  async function openForMtjobFile(file, {
+    role = 'admin',
+    deviceId = '',
+    onAdminSubmit = null,
+    onUserSubmit = null,
+  } = {}) {
+    if (!file) return;
+    if (!String(file.name || '').toLowerCase().endsWith('.mtjob')) {
+      showToast('请选择有效的 .mtjob 切片包文件', 'warn');
+      return;
+    }
+
+    const baseTitle = String(file.name || 'imported').replace(/\.mtjob$/i, '');
+    activeMtjobCtx = { file, role, deviceId, onAdminSubmit, onUserSubmit, busy: false };
+    setMtjobUiMode(role, { valid: false, busy: false, defaultTitle: baseTitle });
+    lastArgs = { kind: 'mtjob', file, opts: { role, deviceId, onAdminSubmit, onUserSubmit } };
+    reqSeq += 1;
+    const mySeq = reqSeq;
+    lastData = null;
+    activeTab = 'burn';
+    zoomMode = 'fit';
+
+    $('slicePreviewTitle').textContent = `导入切片文件 — ${file.name}`;
+    $('slicePreviewImg').classList.add('hidden');
+    $('slicePreviewImg').removeAttribute('src');
+    $('slicePreviewLoading').textContent = '正在执行 .mtjob SHA-256 完整性与当前机台安全围栏校验…';
+    $('slicePreviewLoading').classList.remove('hidden');
+    $('slicePreviewBanner').classList.add('hidden');
+    $('slicePreviewMeta').innerHTML = '';
+    $('btnSliceDownloadPng').disabled = true;
+    $('btnSliceRetry').classList.add('hidden');
+    renderActiveImage();
+    openModal('slicePreviewModal');
+
+    try {
+      const res = await api.inspectMtjobFile(file, { deviceId });
+      if (mySeq !== reqSeq) return;
+      if (!res?.ok) {
+        throw new Error(res?.error || '切片文件校验失败');
+      }
+      lastData = res;
+      $('slicePreviewLoading').classList.add('hidden');
+      $('btnSliceDownloadPng').disabled = false;
+      $('btnSliceRetry').classList.add('hidden');
+      renderMeta(res.meta);
+      renderActiveImage();
+      const validOk = Boolean(res.meta?.validation_ok);
+      setMtjobUiMode(role, { valid: validOk, busy: false });
+      const brief = `${res.meta?.total_raster_rows || 0} 行光栅 / ${res.meta?.total_segments || 0} 段矢量 · ${formatDurationText(res.meta?.est_seconds)}`;
+      setStatusMsg?.(`已解析切片包 ${file.name}：${brief}`);
+    } catch (err) {
+      if (mySeq !== reqSeq) return;
+      const rawMsg = err?.serverMessage || err?.message || '解析切片文件失败';
+      const msg = err?.name === 'AbortError' ? '网络响应超时，请点击「重新生成」重试' : rawMsg;
+      $('slicePreviewLoading').textContent = `切片文件校验失败：${msg}`;
+      $('btnSliceRetry').classList.remove('hidden');
+      setMtjobUiMode(role, { valid: false, busy: false });
+      showToast(`导入切片失败：${msg}`, 'error');
+    }
+  }
+
   $('btnSliceTabBurn').addEventListener('click', () => {
     activeTab = 'burn';
     renderActiveImage();
@@ -234,7 +351,50 @@ export function bindSlicePreviewModal({
   $('btnSliceZoom150').addEventListener('click', () => { zoomMode = '150'; applyZoom(); });
   $('btnSliceZoom200').addEventListener('click', () => { zoomMode = '200'; applyZoom(); });
   $('btnSliceRetry').addEventListener('click', () => {
-    if (lastArgs) openForProject(lastArgs.payload, lastArgs.titleLabel);
+    if (!lastArgs) return;
+    if (lastArgs.kind === 'mtjob') {
+      openForMtjobFile(lastArgs.file, lastArgs.opts);
+    } else {
+      openForProject(lastArgs.payload, lastArgs.titleLabel);
+    }
+  });
+
+  async function runAdminMtjobAction(autoStart) {
+    if (!activeMtjobCtx || activeMtjobCtx.busy || !lastData?.meta?.validation_ok) return;
+    activeMtjobCtx.busy = true;
+    setMtjobUiMode('admin', { valid: true, busy: true });
+    try {
+      await activeMtjobCtx.onAdminSubmit?.(activeMtjobCtx.file, lastData, { autoStart });
+      closeModal?.('slicePreviewModal');
+    } catch (err) {
+      showToast(`下发切片失败：${err?.serverMessage || err?.message || err}`, 'error');
+    } finally {
+      if (activeMtjobCtx) {
+        activeMtjobCtx.busy = false;
+        setMtjobUiMode('admin', { valid: Boolean(lastData?.meta?.validation_ok), busy: false });
+      }
+    }
+  }
+
+  optEl('btnMtjobQueueOnly')?.addEventListener('click', () => runAdminMtjobAction(false));
+  optEl('btnMtjobAutoPrint')?.addEventListener('click', () => runAdminMtjobAction(true));
+  optEl('btnMtjobSubmitOrder')?.addEventListener('click', async () => {
+    if (!activeMtjobCtx || activeMtjobCtx.busy || !lastData?.meta?.validation_ok) return;
+    activeMtjobCtx.busy = true;
+    setMtjobUiMode('user', { valid: true, busy: true });
+    try {
+      const title = (optEl('inpMtjobOrderTitle')?.value || '').trim() || String(activeMtjobCtx.file.name || '切片打印订单').replace(/\.mtjob$/i, '');
+      const notes = (optEl('inpMtjobOrderNotes')?.value || '').trim();
+      await activeMtjobCtx.onUserSubmit?.(activeMtjobCtx.file, lastData, { title, notes });
+      closeModal?.('slicePreviewModal');
+    } catch (err) {
+      showToast(`提交切片订单失败：${err?.serverMessage || err?.message || err}`, 'error');
+    } finally {
+      if (activeMtjobCtx) {
+        activeMtjobCtx.busy = false;
+        setMtjobUiMode('user', { valid: Boolean(lastData?.meta?.validation_ok), busy: false });
+      }
+    }
   });
   $('btnSliceDownloadPng').addEventListener('click', () => {
     if (!lastData) return;
@@ -254,5 +414,5 @@ export function bindSlicePreviewModal({
     showToast(`已下载切片预览图 (${ext.toUpperCase()})`);
   });
 
-  return { openForProject };
+  return { openForProject, openForMtjobFile };
 }

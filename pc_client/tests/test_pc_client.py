@@ -602,6 +602,33 @@ class PcClientEndToEndTests(unittest.TestCase):
             dlg_info.show()
             self._app.processEvents()
             dlg_info.close()
+
+            # 5. 验证 PC 端导入本地 .mtjob 切片包（SHA-256 校验、预览渲染与安全围栏越界拦截）
+            self.assertIsNotNone(win.import_mtjob_btn)
+            with tempfile.TemporaryDirectory() as td:
+                pkg_path = Path(td) / "demo_import.mtjob"
+                box_path = VectorPath(
+                    points=[(40.0, 40.0), (90.0, 40.0), (90.0, 75.0), (40.0, 75.0), (40.0, 40.0)],
+                    closed=True,
+                    layer_id="cut_box",
+                    content_type="through_cut",
+                )
+                export_mtjob_file(
+                    pkg_path,
+                    name="demo_import",
+                    layers=[SliceLayerSpec(layer_id="cut_box", content_type="through_cut", paths=[box_path], power_override=850, speed_override=10.0, passes_override=5)],
+                    material_name="瓦楞纸板 (3mm)",
+                )
+                win.canvas.set_region_polygon(None)
+                info_ok = win.inspect_local_mtjob_file(pkg_path)
+                self.assertTrue(info_ok["validation_ok"])
+                self.assertEqual(info_ok["passes"], 5)
+                self.assertTrue(info_ok["preview_png"].startswith(b"\x89PNG"))
+
+                # 收紧安全围栏使其越界时必须严格标记 validation_ok=False
+                win.canvas.set_region_polygon([(150.0, 100.0), (240.0, 100.0), (240.0, 160.0), (150.0, 160.0)])
+                info_oob = win.inspect_local_mtjob_file(pkg_path)
+                self.assertFalse(info_oob["validation_ok"])
         finally:
             win.close()
             self._app.processEvents()

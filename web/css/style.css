@@ -2185,6 +2185,27 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   padding: 28px 14px;
   text-align: center;
 }
+.slice-mtjob-user-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(15, 23, 42, 0.55);
+}
+.slice-mtjob-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+}
+@media (max-width: 720px) {
+  .slice-mtjob-user-form {
+    grid-template-columns: 1fr;
+  }
+}
 
 /* ======================== 工业互联网标识、APS-Lite 排产与追溯铭牌 ======================== */
 .btn-accent-iiot {

@@ -774,6 +774,11 @@ class CloudWebServer:
             reg = (status.get("calibration") or {}).get("region") or {}
             if reg.get("enabled") and isinstance(reg.get("polygon"), list) and len(reg["polygon"]) >= 3:
                 return reg["polygon"]
+        # 仿真机台模式同步沿用 vdev 当前安全围栏，确保预览与上传校验口径 100% 一致
+        if (not did or not self._is_known_real_device(did)) and self.demo_fleet.get_profile(did) is None:
+            vpoly = getattr(self.vdev, "region_polygon", None)
+            if isinstance(vpoly, list) and len(vpoly) >= 3:
+                return vpoly
         return None
 
     def _device_protocol(self, device_id: str) -> str:
@@ -3362,8 +3367,21 @@ class CloudWebServer:
         obj_cnt = int(body.get("object_count") or len(objects))
         summary = str(body.get("summary_text") or f"{obj_cnt} 个对象 · {material} ({thickness:.1f}mm)")
 
-        if obj_cnt <= 0 and not body.get("attachment_name"):
-            return web.json_response({"ok": False, "error": "请先在画布排版或添加至少一个对象再下单"}, status=400)
+        mtjob_b64 = str(body.get("mtjob_b64") or "").strip()
+        mtjob_raw: bytes | None = None
+        mtjob_filename = Path(str(body.get("mtjob_filename") or body.get("attachment_name") or f"{title}.mtjob")).name
+        if not mtjob_filename.lower().endswith(".mtjob"):
+            mtjob_filename = f"{mtjob_filename}.mtjob"
+        if mtjob_b64:
+            try:
+                mtjob_raw = base64.b64decode(mtjob_b64, validate=True)
+            except Exception:
+                return web.json_response({"ok": False, "error": "导入的 .mtjob 数据编码无效"}, status=400)
+            if not mtjob_raw or len(mtjob_raw) > MAX_UPLOAD_BYTES:
+                return web.json_response({"ok": False, "error": ".mtjob 文件为空或超过 25 MB 限制"}, status=400)
+
+        if mtjob_raw is None and obj_cnt <= 0 and not body.get("attachment_name"):
+            return web.json_response({"ok": False, "error": "请先在画布排版、添加对象或导入 .mtjob 切片文件再下单"}, status=400)
 
         dispatch_mode = str(body.get("dispatch_mode") or "manual").strip().lower()
         dispatch_note = ""
@@ -3396,6 +3414,65 @@ class CloudWebServer:
                 {"ok": False, "error": f"机台 {explicit_did} 当前已【离线】，暂无法接单，请选择其他正常在线机台"},
                 status=409,
             )
+
+        attachment_name = str(body.get("attachment_name") or "")
+        if mtjob_raw is not None:
+            loop = asyncio.get_running_loop()
+            reg_poly = self._get_live_region_polygon(target_did or None) if demo_prof is None else None
+            try:
+                ins = await loop.run_in_executor(
+                    None,
+                    lambda: web_slicer.inspect_mtjob_bytes(
+                        mtjob_raw,
+                        filename=mtjob_filename,
+                        region_polygon=reg_poly,
+                        render_previews=not bool(preview_url),
+                    ),
+                )
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=422)
+            ins_meta = ins["meta"]
+            if not ins_meta.get("validation_ok"):
+                return web.json_response(
+                    {"ok": False, "error": f"切片文件未通过安全围栏校验：{ins_meta.get('validation_summary') or '存在越界轨迹'}"},
+                    status=422,
+                )
+            orders_dir = self.uploads_dir / "orders"
+            orders_dir.mkdir(parents=True, exist_ok=True)
+            stored_file = f"order_{int(time.time())}_{secrets.token_hex(6)}.mtjob"
+            (orders_dir / stored_file).write_bytes(mtjob_raw)
+            if not preview_url and ins.get("burn_preview_data_url"):
+                preview_url = str(ins["burn_preview_data_url"])
+            if not body.get("material"):
+                material = str(ins_meta.get("material") or material)
+            if "thickness_mm" not in body:
+                thickness = _clamp(float(ins_meta.get("thickness_mm", thickness)), 0.0, 56.0)
+            if not body.get("z_mode"):
+                z_mode = str(ins_meta.get("z_mode") or z_mode)
+            obj_cnt = max(1, obj_cnt)
+            attachment_name = mtjob_filename
+            b = ins_meta.get("bounds") or {}
+            dim_part = f"{b.get('width_mm', 0):.1f}×{b.get('height_mm', 0):.1f}mm" if b.get("width_mm") else ""
+            if not body.get("summary_text"):
+                summary = (
+                    f"[导入切片] {mtjob_filename} · 光栅 {ins_meta.get('total_raster_rows', 0)} 行 / "
+                    f"矢量 {ins_meta.get('total_segments', 0)} 段"
+                    + (f" · {dim_part}" if dim_part else "")
+                    + f" · 约 {ins_meta.get('est_seconds', 0):.0f}s"
+                )
+            project = {
+                "kind": "mtjob_package",
+                "mtjob_stored_file": stored_file,
+                "mtjob_filename": mtjob_filename,
+                "timelapse_enabled": bool(project.get("timelapse_enabled", body.get("timelapse_enabled", False))),
+                "timelapse_interval_s": int(project.get("timelapse_interval_s", body.get("timelapse_interval_s", 5)) or 5),
+                "slice_meta": ins_meta,
+                "summary": {
+                    "rasterCount": int(ins_meta.get("total_raster_rows", 0)),
+                    "vectorCount": int(ins_meta.get("total_segments", 0)),
+                },
+            }
+
         order = self.db.create_order(
             username=user["username"],
             title=title,
@@ -3407,7 +3484,7 @@ class CloudWebServer:
             summary_text=summary,
             preview_data_url=preview_url,
             project_json=json.dumps(project, ensure_ascii=False),
-            attachment_name=str(body.get("attachment_name") or ""),
+            attachment_name=attachment_name,
             device_id=target_did,
             product_sn=str(body.get("product_sn") or project.get("product_sn") or ""),
             batch_no=str(body.get("batch_no") or project.get("batch_no") or ""),
@@ -3484,22 +3561,47 @@ class CloudWebServer:
         elif self._bridge_is_online(target_did or None):
             loop = asyncio.get_running_loop()
             reg_poly = self._get_live_region_polygon(target_did or None)
-            try:
-                mtjob_bytes, full_meta = await loop.run_in_executor(
-                    None,
-                    lambda: web_slicer.slice_web_project_to_mtjob(
-                        proj,
-                        name=job_name,
-                        material=order["material"],
-                        thickness_mm=float(order["thickness_mm"]),
-                        z_mode=str(order["z_mode"]),
-                        region_polygon=reg_poly,
-                        timelapse_enabled=bool(proj.get("timelapse_enabled", False)),
-                        timelapse_interval_s=int(proj.get("timelapse_interval_s", 5)),
-                    ),
-                )
-            except Exception as exc:
-                return web.json_response({"ok": False, "error": f"云端切片校验失败：{exc}"}, status=422)
+            if proj.get("kind") == "mtjob_package" and proj.get("mtjob_stored_file"):
+                stored_name = Path(str(proj["mtjob_stored_file"])).name
+                stored_path = self.uploads_dir / "orders" / stored_name
+                if not stored_path.is_file():
+                    return web.json_response({"ok": False, "error": "该订单关联的 .mtjob 切片文件已丢失，无法派发"}, status=404)
+                mtjob_bytes = stored_path.read_bytes()
+                try:
+                    ins_res = await loop.run_in_executor(
+                        None,
+                        lambda: web_slicer.inspect_mtjob_bytes(
+                            mtjob_bytes,
+                            filename=str(proj.get("mtjob_filename") or stored_name),
+                            region_polygon=reg_poly,
+                            render_previews=False,
+                        ),
+                    )
+                except Exception as exc:
+                    return web.json_response({"ok": False, "error": f".mtjob 切片校验失败：{exc}"}, status=422)
+                full_meta = ins_res["meta"]
+                if not full_meta.get("validation_ok"):
+                    return web.json_response(
+                        {"ok": False, "error": f"目标机台安全围栏拦截：{full_meta.get('validation_summary') or '存在越界轨迹'}"},
+                        status=422,
+                    )
+            else:
+                try:
+                    mtjob_bytes, full_meta = await loop.run_in_executor(
+                        None,
+                        lambda: web_slicer.slice_web_project_to_mtjob(
+                            proj,
+                            name=job_name,
+                            material=order["material"],
+                            thickness_mm=float(order["thickness_mm"]),
+                            z_mode=str(order["z_mode"]),
+                            region_polygon=reg_poly,
+                            timelapse_enabled=bool(proj.get("timelapse_enabled", False)),
+                            timelapse_interval_s=int(proj.get("timelapse_interval_s", 5)),
+                        ),
+                    )
+                except Exception as exc:
+                    return web.json_response({"ok": False, "error": f"云端切片校验失败：{exc}"}, status=422)
 
             rpc_res = await self._bridge_rpc(
                 "job_upload_b64",
@@ -3524,7 +3626,7 @@ class CloudWebServer:
             job_res["slice_meta"] = {
                 "total_raster_rows": full_meta.get("total_raster_rows", 0),
                 "total_segments": full_meta.get("total_segments", 0),
-                "scan_axis": (full_meta.get("raster_cfg") or {}).get("scan_axis", ""),
+                "scan_axis": full_meta.get("scan_axis") or (full_meta.get("raster_cfg") or {}).get("scan_axis", ""),
             }
         else:
             if target_did and self._is_known_real_device(target_did):
@@ -3913,11 +4015,54 @@ class CloudWebServer:
                 )
         else:
             raw = await request.read()
+            req_fname = Path(str(request.query.get("filename") or f"upload_{int(time.time())}.mtjob")).name
+            if not req_fname.lower().endswith(".mtjob"):
+                req_fname = f"{req_fname}.mtjob"
             did = self._resolve_device_id(request, explicit=req_did)
             blocked_resp = self._check_fault_drill_control_block(did, method="job_upload_b64", payload={})
             if blocked_resp is not None:
                 return blocked_resp
-            if self._bridge_is_online(did or None):
+
+            demo_prof = self.demo_fleet.get_profile(did)
+            if demo_prof is not None and not demo_prof.get("orderable", True):
+                return web.json_response(
+                    {"ok": False, "error": demo_prof.get("order_block_reason") or "所选机台当前异常待维修或已离线，无法上传切片任务"},
+                    status=409,
+                )
+
+            loop = asyncio.get_running_loop()
+            reg_poly = self._get_live_region_polygon(did or None) if demo_prof is None else None
+            try:
+                ins = await loop.run_in_executor(
+                    None,
+                    lambda: web_slicer.inspect_mtjob_bytes(
+                        raw,
+                        filename=req_fname,
+                        region_polygon=reg_poly,
+                        render_previews=False,
+                    ),
+                )
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=422)
+            ins_meta = ins["meta"]
+            if not ins_meta.get("validation_ok"):
+                return web.json_response(
+                    {"ok": False, "error": f"切片安全围栏校验未通过：{ins_meta.get('validation_summary') or '存在越界轨迹'}"},
+                    status=422,
+                )
+
+            if demo_prof is not None:
+                res = self.demo_fleet.enqueue_simulated_job(
+                    did,
+                    name=str(ins_meta.get("name") or req_fname),
+                    auto_start=auto_start,
+                )
+                res["slice_meta"] = {
+                    "total_raster_rows": ins_meta.get("total_raster_rows", 0),
+                    "total_segments": ins_meta.get("total_segments", 0),
+                    "scan_axis": ins_meta.get("scan_axis", ""),
+                }
+            elif self._bridge_is_online(did or None):
                 rpc_res = await self._bridge_rpc(
                     "job_upload_b64",
                     {
@@ -3932,12 +4077,27 @@ class CloudWebServer:
                 if not rpc_res or not rpc_res.get("ok"):
                     return web.json_response({"ok": False, "error": (rpc_res or {}).get("error") or "RDK 接收 .mtjob 失败"}, status=int((rpc_res or {}).get("_status", 422)))
                 res = rpc_res.get("data") or {"ok": True}
+                res["slice_meta"] = {
+                    "total_raster_rows": ins_meta.get("total_raster_rows", 0),
+                    "total_segments": ins_meta.get("total_segments", 0),
+                    "scan_axis": ins_meta.get("scan_axis", ""),
+                }
             else:
                 if did and self._is_known_real_device(did):
                     return web.json_response({"ok": False, "error": f"真实机台 {did} 当前已离线，无法上传 .mtjob 任务"}, status=503)
-                fname = f"upload_{int(time.time())}.mtjob"
-                (self.uploads_dir / fname).write_bytes(raw)
-                res = self.vdev.enqueue_job(name=fname, raster_rows=120, vector_segs=48, auto_start=auto_start)
+                stored_fname = f"upload_{int(time.time())}_{secrets.token_hex(4)}.mtjob"
+                (self.uploads_dir / stored_fname).write_bytes(raw)
+                res = self.vdev.enqueue_job(
+                    name=str(ins_meta.get("name") or req_fname),
+                    raster_rows=int(ins_meta.get("total_raster_rows", 0)),
+                    vector_segs=int(ins_meta.get("total_segments", 0)),
+                    auto_start=auto_start,
+                )
+                res["slice_meta"] = {
+                    "total_raster_rows": ins_meta.get("total_raster_rows", 0),
+                    "total_segments": ins_meta.get("total_segments", 0),
+                    "scan_axis": ins_meta.get("scan_axis", ""),
+                }
         self.db.append_log("INFO", admin["username"], f"管理员直接提交任务：{res.get('name', 'job')} (auto_start={auto_start})")
         return web.json_response(res)
 
@@ -4124,7 +4284,8 @@ class CloudWebServer:
             return web.json_response({"ok": False, "error": "请求体必须为 JSON 对象"}, status=400)
 
         project = body.get("project") if isinstance(body.get("project"), dict) else body
-        if not isinstance(project, dict) or not project.get("objects"):
+        is_mtjob_pkg = isinstance(project, dict) and project.get("kind") == "mtjob_package" and bool(project.get("mtjob_stored_file"))
+        if not isinstance(project, dict) or (not project.get("objects") and not is_mtjob_pkg):
             return web.json_response({"ok": False, "error": "当前画布为空，无可切片预览对象"}, status=400)
 
         region_poly = body.get("region_polygon") or project.get("region_polygon")
@@ -4137,6 +4298,27 @@ class CloudWebServer:
                     region_poly = reg["polygon"]
             except Exception:
                 region_poly = None
+
+        if is_mtjob_pkg:
+            stored_name = Path(str(project["mtjob_stored_file"])).name
+            stored_path = self.uploads_dir / "orders" / stored_name
+            if not stored_path.is_file():
+                return web.json_response({"ok": False, "error": "该订单关联的 .mtjob 切片文件已不存在"}, status=404)
+            raw_bytes = stored_path.read_bytes()
+            loop = asyncio.get_running_loop()
+            try:
+                res = await loop.run_in_executor(
+                    None,
+                    lambda: web_slicer.inspect_mtjob_bytes(
+                        raw_bytes,
+                        filename=str(project.get("mtjob_filename") or stored_name),
+                        region_polygon=region_poly,
+                        render_previews=True,
+                    ),
+                )
+                return web.json_response(res)
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": f"切片包预览失败：{exc}"}, status=422)
 
         z_pol = project.get("z_policy") if isinstance(project.get("z_policy"), dict) else {}
         material = str(body.get("material") or project.get("material") or "3mm 椴木板")
@@ -4167,6 +4349,41 @@ class CloudWebServer:
         except Exception as exc:
             traceback.print_exc()
             return web.json_response({"ok": False, "error": f"切片预览生成失败：{exc}"}, status=400)
+
+    async def handle_slice_inspect_mtjob(self, request: web.Request) -> web.Response:
+        """导入并强校验本地 `.mtjob` 切片文件，实时渲染烧灼图与全幅刀路围栏预览（管理员与普通用户共用，纯计算零硬件控制）。"""
+        self._require_user(request)
+        raw = await request.read()
+        if not raw:
+            return web.json_response({"ok": False, "error": "请先选择需要导入的 .mtjob 切片文件"}, status=400)
+        if len(raw) > MAX_UPLOAD_BYTES:
+            return web.json_response({"ok": False, "error": "切片文件体积超过 25 MB 限制"}, status=413)
+
+        filename = Path(str(request.query.get("filename") or "imported.mtjob")).name or "imported.mtjob"
+        region_poly = None
+        try:
+            did = self._resolve_device_id(request, explicit=str(request.query.get("device_id") or ""))
+            st = await self._fetch_live_status(did or None)
+            reg = (st.get("calibration") or {}).get("region") or {}
+            if reg.get("enabled") and isinstance(reg.get("polygon"), list) and len(reg["polygon"]) >= 3:
+                region_poly = reg["polygon"]
+        except Exception:
+            region_poly = None
+
+        loop = asyncio.get_running_loop()
+        try:
+            res = await loop.run_in_executor(
+                None,
+                lambda: web_slicer.inspect_mtjob_bytes(
+                    raw,
+                    filename=filename,
+                    region_polygon=region_poly,
+                    render_previews=True,
+                ),
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
 
     async def handle_admin_bridge_get(self, request: web.Request) -> web.Response:
         self._require_admin(request)
@@ -4343,6 +4560,7 @@ class CloudWebServer:
         app.router.add_post("/api/v1/image/cross_hatch", self.handle_image_cross_hatch)
         app.router.add_post("/api/v1/image/hybrid_comic", self.handle_image_hybrid_comic)
         app.router.add_post("/api/v1/slice/preview", self.handle_slice_preview)
+        app.router.add_post("/api/v1/slice/inspect_mtjob", self.handle_slice_inspect_mtjob)
 
         # 多设备集群与设备影子（M1）
         app.router.add_get("/api/v1/devices", self.handle_devices_list)

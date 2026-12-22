@@ -775,3 +775,182 @@ def slice_web_project_to_mtjob(
             raster_cfg=raster_cfg if raster_rows else None,
         )
         return out_path.read_bytes(), full_meta
+
+
+def _summarize_segment_processes(segments: list) -> str:
+    """从矢量段列表中归纳主要出光功率与速度工艺组合（例如 `700‰@80mm/s → 850‰@10mm/s`）。"""
+    seen: list[str] = []
+    for seg in segments:
+        pwr = int(getattr(seg, "laser_permille", 0) or 0)
+        if pwr <= 0:
+            continue
+        spd = round(float(getattr(seg, "feed_um_s", 0) or 0) / 1000.0, 1)
+        spd_txt = f"{int(spd)}" if abs(spd - round(spd)) < 0.05 else f"{spd:.1f}"
+        tag = f"{pwr}‰ @ {spd_txt}mm/s"
+        if not seen or seen[-1] != tag:
+            if tag not in seen:
+                seen.append(tag)
+        if len(seen) >= 4:
+            break
+    return " → ".join(seen)
+
+
+def inspect_mtjob_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str = "imported.mtjob",
+    region_polygon: list[list[float]] | None = None,
+    render_previews: bool = True,
+) -> dict[str, Any]:
+    """解析并强校验已切片的 `.mtjob` 二进制文件，按当前机台安全围栏实时生成双视图高清预览与完整元数据。"""
+    t0 = time.perf_counter()
+    if not raw_bytes or len(raw_bytes) < 64:
+        raise ValueError("上传的切片文件为空或体积过小，不是有效的 .mtjob 包")
+
+    clean_fname = Path(str(filename or "imported.mtjob")).name or "imported.mtjob"
+    with tempfile.TemporaryDirectory() as td:
+        pkg_path = Path(td) / "imported.mtjob"
+        pkg_path.write_bytes(raw_bytes)
+        try:
+            raw_meta = mt_job.read_mtjob_meta(pkg_path, verify_sha256=True)
+            segments = [seg for _sid, seg in mt_job.iter_mtjob_segments(pkg_path)]
+            raster_rows = [row for _rid, row in mt_job.iter_mtjob_raster_rows(pkg_path)]
+        except Exception as exc:
+            raise ValueError(f".mtjob 切片包解析或 SHA-256 校验失败：{exc}") from exc
+
+    raster_cfg = dict(raw_meta.get("raster_cfg") or {}) if raster_rows else None
+    val = mt_job.validate_job_content(
+        segments,
+        raster_rows=raster_rows if raster_rows else None,
+        region_polygon=region_polygon,
+        raster_cfg=raster_cfg,
+    )
+
+    seg_bounds, seg_est = mt_job.compute_segments_stats(segments) if segments else (None, 0.0)
+    ras_bounds, ras_est = (
+        mt_job.compute_raster_stats(raster_rows, raster_cfg) if raster_rows else (None, 0.0)
+    )
+    if seg_bounds and ras_bounds:
+        bounds = {
+            "min_x": round(min(seg_bounds["min_x"], ras_bounds["min_x"]), 2),
+            "max_x": round(max(seg_bounds["max_x"], ras_bounds["max_x"]), 2),
+            "min_y": round(min(seg_bounds["min_y"], ras_bounds["min_y"]), 2),
+            "max_y": round(max(seg_bounds["max_y"], ras_bounds["max_y"]), 2),
+        }
+    elif ras_bounds:
+        bounds = {k: round(float(v), 2) for k, v in ras_bounds.items()}
+    elif seg_bounds:
+        bounds = {k: round(float(v), 2) for k, v in seg_bounds.items()}
+    else:
+        raw_b = raw_meta.get("bounds") or {}
+        bounds = {
+            "min_x": round(_safe_float(raw_b.get("min_x"), 0.0), 2),
+            "max_x": round(_safe_float(raw_b.get("max_x"), 0.0), 2),
+            "min_y": round(_safe_float(raw_b.get("min_y"), 0.0), 2),
+            "max_y": round(_safe_float(raw_b.get("max_y"), 0.0), 2),
+        }
+    bounds["width_mm"] = round(max(0.0, bounds["max_x"] - bounds["min_x"]), 2)
+    bounds["height_mm"] = round(max(0.0, bounds["max_y"] - bounds["min_y"]), 2)
+
+    est_seconds = round(
+        max(1.0, float(raw_meta.get("est_seconds") or 0.0) or (float(seg_est) + float(ras_est))),
+        1,
+    )
+
+    mat_info = raw_meta.get("material")
+    if isinstance(mat_info, dict):
+        mat_name = str(mat_info.get("name") or "自定义切片材料")
+        mat_thick = _safe_float(mat_info.get("thickness_mm"), 3.0)
+    else:
+        mat_name = str(mat_info or "自定义切片材料")
+        mat_thick = 3.0
+    z_pol = raw_meta.get("z_policy") if isinstance(raw_meta.get("z_policy"), dict) else {}
+    thickness_mm = round(_safe_float(z_pol.get("thickness_mm"), mat_thick), 2)
+    z_mode = str(z_pol.get("mode") or "manual_thickness")
+    z_step_mm = round(_safe_float(z_pol.get("z_step_mm"), 0.0), 2)
+    passes = max(1, _safe_int(raw_meta.get("passes"), 1))
+
+    scan_axis_code = ""
+    scan_axis_label = "纯矢量路径"
+    dither_mode = ""
+    line_interval_mm = 0.0
+    if raster_rows:
+        scan_axis_id = mt_job.normalize_raster_scan_axis((raster_cfg or {}).get("scan_axis", mt_job.RASTER_AXIS_X))
+        _axis_code_map = {
+            mt_job.RASTER_AXIS_X: "x",
+            mt_job.RASTER_AXIS_Y: "y",
+            mt_job.RASTER_AXIS_D45: "d45",
+            mt_job.RASTER_AXIS_D135: "d135",
+            mt_job.RASTER_AXIS_CROSS45: "cross45",
+        }
+        scan_axis_code = _axis_code_map.get(scan_axis_id, "x")
+        scan_axis_label = mt_job.raster_axis_label(scan_axis_id)
+        dither_mode = str((raster_cfg or {}).get("dither_mode") or "")
+        line_interval_mm = round(_safe_float((raster_cfg or {}).get("line_interval_mm"), 0.0), 3)
+
+    burn_preview_data_url = ""
+    toolpath_preview_data_url = ""
+    if render_previews:
+        burn_jpg = _render_burn_effect_png(
+            segments,
+            raster_rows,
+            raster_cfg,
+            bounds,
+            region_polygon=region_polygon,
+            max_side_px=720,
+        )
+        toolpath_raw = mt_job.render_preview_png(
+            segments,
+            region_polygon=region_polygon,
+            width=640,
+            height=412,
+            raster_rows=raster_rows if raster_rows else None,
+            raster_cfg=raster_cfg,
+        )
+        try:
+            tp_im = Image.open(io.BytesIO(toolpath_raw)).convert("RGB").quantize(
+                colors=64, method=Image.Quantize.FASTOCTREE
+            )
+            tp_buf = io.BytesIO()
+            tp_im.save(tp_buf, format="PNG", optimize=True)
+            toolpath_png = tp_buf.getvalue()
+        except Exception:
+            toolpath_png = toolpath_raw
+        burn_preview_data_url = "data:image/jpeg;base64," + base64.b64encode(burn_jpg).decode("ascii")
+        toolpath_preview_data_url = "data:image/png;base64," + base64.b64encode(toolpath_png).decode("ascii")
+
+    job_title = str(raw_meta.get("name") or Path(clean_fname).stem).strip() or Path(clean_fname).stem
+    proc_summary = _summarize_segment_processes(segments)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    return {
+        "ok": True,
+        "burn_preview_data_url": burn_preview_data_url,
+        "toolpath_preview_data_url": toolpath_preview_data_url,
+        "meta": {
+            "source": "imported_mtjob",
+            "name": job_title,
+            "filename": clean_fname,
+            "file_size_bytes": len(raw_bytes),
+            "sha256_verified": True,
+            "material": mat_name,
+            "thickness_mm": thickness_mm,
+            "z_mode": z_mode,
+            "max_z_step_mm": z_step_mm,
+            "passes": passes,
+            "total_raster_rows": len(raster_rows),
+            "total_segments": len(segments),
+            "scan_axis": scan_axis_code,
+            "scan_axis_label": scan_axis_label,
+            "dither_mode": dither_mode,
+            "line_interval_mm": line_interval_mm,
+            "process_summary": proc_summary,
+            "est_seconds": est_seconds,
+            "bounds": bounds,
+            "validation_ok": bool(val.ok),
+            "validation_summary": str(
+                val.summary or ("SHA-256 完整，安全围栏与物理行程校验通过" if val.ok else "存在越界轨迹")
+            ),
+            "elapsed_ms": elapsed_ms,
+        },
+    }

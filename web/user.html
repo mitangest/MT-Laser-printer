@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT-Laser 工业互联网 — 产线工艺员制单与质量追溯工作台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261221a" />
+  <link rel="stylesheet" href="css/style.css?v=20261222b" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（普通用户只读 + 排版下单） ======================== -->
@@ -35,6 +35,7 @@
       <input type="file" id="inpImportRaster" accept="image/*" multiple hidden />
       <input type="file" id="inpImportSvg" accept=".svg" multiple hidden />
       <input type="file" id="inpImportGcode" accept=".gcode,.gc,.nc,.txt" hidden />
+      <input type="file" id="inpImportMtjob" accept=".mtjob" hidden />
 
       <button class="btn-ghost-sm" id="btnImportRaster" title="导入多张位图同台排版（256 级真灰度）">+ 位图</button>
       <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫二维码的工业互联网追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
@@ -44,6 +45,7 @@
         <div class="dropdown-menu hidden" id="presetDropdown" role="menu">
           <button class="dropdown-item" id="actImportSvg">导入 SVG 矢量图…</button>
           <button class="dropdown-item" id="actImportGcode">导入 GRBL G-code…</button>
+          <button class="dropdown-item" id="actImportMtjob">导入 .mtjob 切片文件…</button>
         </div>
       </div>
 
@@ -735,8 +737,15 @@
           <img id="slicePreviewImg" class="slice-preview-img zoom-fit hidden" alt="切片后图像预览" />
         </div>
         <div class="info-grid" id="slicePreviewMeta"></div>
+        <div class="slice-mtjob-user-form hidden" id="sliceMtjobUserForm">
+          <label class="spin-chip wide"><span>工单名称</span><input type="text" id="inpMtjobOrderTitle" maxlength="48" placeholder="切片打印工单名称" /></label>
+          <label class="spin-chip wide"><span>加工备注</span><input type="text" id="inpMtjobOrderNotes" maxlength="100" placeholder="可选：板材位置/特别说明" /></label>
+        </div>
       </div>
       <div class="modal-footer">
+        <div class="slice-mtjob-ops hidden" id="sliceMtjobUserOps">
+          <button type="button" class="btn-green" id="btnMtjobSubmitOrder" disabled>提交切片打印订单</button>
+        </div>
         <button class="btn-secondary hidden" id="btnSliceRetry">重新生成预览</button>
         <button class="btn-primary" data-close-modal="slicePreviewModal">关闭</button>
       </div>
@@ -785,7 +794,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261221a"></script>
-  <script type="module" src="js/user_app.js?v=20261221c"></script>
+  <script src="js/config.js?v=20261222b"></script>
+  <script type="module" src="js/user_app.js?v=20261222b"></script>
 </body>
 </html>

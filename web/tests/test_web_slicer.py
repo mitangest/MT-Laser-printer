@@ -152,6 +152,7 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
         tmp = Path(self._tmp.name)
         self.srv = CloudWebServer(web_root=WEB_ROOT, db_path=tmp / "img.db", uploads_dir=tmp / "uploads")
         self.srv.db.upsert_user("usr", "Pass!123", "user", "用户")
+        self.srv.db.upsert_user("adm", "Admin!123", "admin", "管理员")
         self.server = TestServer(self.srv.build_app())
         await self.server.start_server()
         self.client = TestClient(self.server)
@@ -403,6 +404,163 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(d_ras["ok"])
         self.assertGreater(d_ras["meta"]["total_raster_rows"], 10)
         self.assertEqual(d_ras["meta"]["total_segments"], 0)
+
+    async def test_import_mtjob_inspect_upload_and_order_flow(self) -> None:
+        """端到端验证导入 .mtjob 切片文件：解析双视图预览、坏包拦截、围栏拦截、管理员直传与用户下单审核直发。"""
+        import aiohttp
+
+        # 构造一份合法的混合工艺 .mtjob 二进制包（位于 X∈[40..90], Y∈[40..75]）
+        proj = {
+            "name": "吊牌极速导入测试",
+            "material": "瓦楞纸板 (3mm)",
+            "objects": [
+                {
+                    "id": "v_outline",
+                    "kind": "vector",
+                    "name": "勾线",
+                    "x": 40.0,
+                    "y": 40.0,
+                    "w": 50.0,
+                    "h": 35.0,
+                    "processType": "vector_engrave",
+                    "power": 700,
+                    "speed": 80.0,
+                    "passes": 1,
+                    "paths": [{"closed": True, "points": [[4, 4], [46, 4], [46, 31], [4, 31], [4, 4]]}],
+                },
+                {
+                    "id": "v_cut",
+                    "kind": "vector",
+                    "name": "外框5遍切割",
+                    "x": 40.0,
+                    "y": 40.0,
+                    "w": 50.0,
+                    "h": 35.0,
+                    "processType": "through_cut",
+                    "power": 850,
+                    "speed": 10.0,
+                    "passes": 5,
+                    "zStep": 0.3,
+                    "paths": [{"closed": True, "points": [[0, 0], [50, 0], [50, 35], [0, 35], [0, 0]]}],
+                },
+            ],
+        }
+        mtjob_bytes, _ = web_slicer.slice_web_project_to_mtjob(
+            proj, name="吊牌极速导入测试", material="瓦楞纸板 (3mm)", thickness_mm=3.0
+        )
+
+        # 1. 未登录访问 /api/v1/slice/inspect_mtjob 必须 401
+        async with aiohttp.ClientSession() as anon_sess:
+            async with anon_sess.post(
+                self.server.make_url("/api/v1/slice/inspect_mtjob?filename=test.mtjob"),
+                data=mtjob_bytes,
+                headers={"Content-Type": "application/octet-stream"},
+            ) as r_anon:
+                self.assertEqual(r_anon.status, 401)
+
+        # 2. 损坏/伪造 .mtjob 必须被 422 严格拦截
+        r_bad = await self.client.post(
+            "/api/v1/slice/inspect_mtjob?filename=broken.mtjob",
+            data=b"NOT_A_VALID_MTJOB_ARCHIVE_CONTENT_AT_ALL_0123456789" * 4,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(r_bad.status, 422)
+
+        # 3. 已登录用户导入合法 .mtjob，实时获取双视图高清预览 + 完整工艺元数据
+        r_ins = await self.client.post(
+            "/api/v1/slice/inspect_mtjob?filename=tag_5pass.mtjob",
+            data=mtjob_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(r_ins.status, 200)
+        ins_data = await r_ins.json()
+        self.assertTrue(ins_data["ok"])
+        self.assertTrue(ins_data["burn_preview_data_url"].startswith("data:image/jpeg;base64,"))
+        self.assertTrue(ins_data["toolpath_preview_data_url"].startswith("data:image/png;base64,"))
+        meta = ins_data["meta"]
+        self.assertEqual(meta["source"], "imported_mtjob")
+        self.assertTrue(meta["sha256_verified"])
+        self.assertTrue(meta["validation_ok"])
+        self.assertEqual(meta["passes"], 5)
+        self.assertGreater(meta["total_segments"], 20)
+        self.assertIn("700‰ @ 80mm/s", meta["process_summary"])
+        self.assertIn("850‰ @ 10mm/s", meta["process_summary"])
+
+        # 4. 用户直接以导入 .mtjob 方式提交打印订单，文件独立落盘至 uploads/orders/
+        r_ord = await self.client.post(
+            "/api/v1/orders",
+            json={
+                "title": "吊牌5遍切片工单",
+                "notes": "导入切片直打",
+                "mtjob_b64": base64.b64encode(mtjob_bytes).decode("ascii"),
+                "mtjob_filename": "tag_5pass.mtjob",
+                "preview_data_url": ins_data["burn_preview_data_url"],
+            },
+        )
+        self.assertEqual(r_ord.status, 201)
+        ord_obj = (await r_ord.json())["order"]
+        oid = ord_obj["order_id"]
+        det = await self.client.get(f"/api/v1/orders/{oid}")
+        self.assertEqual(det.status, 200)
+        full_ord = (await det.json())["order"]
+        self.assertEqual(full_ord["project"]["kind"], "mtjob_package")
+        stored_name = full_ord["project"]["mtjob_stored_file"]
+        stored_path = self.srv.uploads_dir / "orders" / stored_name
+        self.assertTrue(stored_path.is_file())
+        self.assertEqual(stored_path.read_bytes(), mtjob_bytes)
+
+        # 5. 切片预览接口同样无缝支持已存 mtjob_package 订单
+        r_oprev = await self.client.post("/api/v1/slice/preview", json={"project": full_ord["project"]})
+        self.assertEqual(r_oprev.status, 200)
+        oprev_data = await r_oprev.json()
+        self.assertTrue(oprev_data["ok"])
+        self.assertEqual(oprev_data["meta"]["passes"], 5)
+
+        # 6. 管理员端测试：设置收紧围栏时上传越界 .mtjob 被 422 拦截；清除围栏后上传直接入队且保留真实段数
+        r_admin = await self.client.post("/api/v1/auth/login", json={"username": "adm", "password": "Admin!123"})
+        self.assertEqual(r_admin.status, 200)
+        self.srv.vdev.set_region([[140.0, 100.0], [220.0, 100.0], [220.0, 160.0], [140.0, 160.0]])
+        r_oob_up = await self.client.post(
+            "/api/v1/jobs?filename=tag_5pass.mtjob&auto_start=false",
+            data=mtjob_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(r_oob_up.status, 422)
+
+        self.srv.vdev.set_region(None)
+        r_ok_up = await self.client.post(
+            "/api/v1/jobs?filename=tag_5pass.mtjob&auto_start=false",
+            data=mtjob_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(r_ok_up.status, 200)
+        up_data = await r_ok_up.json()
+        self.assertTrue(up_data["ok"])
+        self.assertEqual(up_data["slice_meta"]["total_segments"], meta["total_segments"])
+
+        # 7. 管理员审批普通用户提交的 .mtjob 切片订单：桥接在线时必须原样直发原二进制字节，绝不二次重新切片
+        captured: list[dict] = []
+        orig_online = self.srv._bridge_is_online
+        orig_rpc = self.srv._bridge_rpc
+        try:
+            self.srv._bridge_is_online = lambda _did=None: True
+
+            async def _fake_rpc(method, params=None, timeout_s=15.0, device_id=None):
+                captured.append({"method": method, "params": params, "device_id": device_id})
+                return {"ok": True, "data": {"ok": True, "job_id": "rdk_direct_1", "auto_started": True, "auto_reason": ""}}
+
+            self.srv._bridge_rpc = _fake_rpc
+            r_app = await self.client.post(f"/api/v1/orders/{oid}/approve", json={"auto_start": True, "review_note": "切片核验放行"})
+            self.assertEqual(r_app.status, 200)
+            app_data = await r_app.json()
+            self.assertTrue(app_data["ok"])
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0]["method"], "job_upload_b64")
+            sent_raw = base64.b64decode(captured[0]["params"]["data_b64"])
+            self.assertEqual(sent_raw, mtjob_bytes, "审批 .mtjob 切片工单必须原字节直发，不得重复切片篡改")
+        finally:
+            self.srv._bridge_is_online = orig_online
+            self.srv._bridge_rpc = orig_rpc
 
 
 if __name__ == "__main__":

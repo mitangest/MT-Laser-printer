@@ -1103,9 +1103,15 @@ function bindEvents() {
   $('inpImportRaster').addEventListener('change', (ev) => { handleImportRasterFiles(ev.target.files); ev.target.value = ''; });
   $('inpImportSvg').addEventListener('change', (ev) => { handleImportSvgFiles(ev.target.files); ev.target.value = ''; });
   $('inpImportGcode').addEventListener('change', (ev) => { if (ev.target.files?.[0]) handleImportGcodeFile(ev.target.files[0]); ev.target.value = ''; });
+  $('inpImportMtjob')?.addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    if (file) openUserMtjobImportFlow(file);
+    ev.target.value = '';
+  });
   $('btnPresetMenu').addEventListener('click', (ev) => { ev.stopPropagation(); $('presetDropdown').classList.toggle('hidden'); });
   $('actImportSvg').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportSvg').click(); });
   $('actImportGcode').addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportGcode').click(); });
+  $('actImportMtjob')?.addEventListener('click', () => { $('presetDropdown').classList.add('hidden'); $('inpImportMtjob')?.click(); });
 
   // 视图切换与缩放
   $('btnViewCanvas').addEventListener('click', () => switchViewport('canvas'));
@@ -1408,9 +1414,63 @@ function bindEvents() {
   const slicePreviewCtrl = bindSlicePreviewModal({
     api,
     openModal,
+    closeModal,
     showToast,
     setStatusMsg,
   });
+
+  async function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    const chunkSize = 0x8000;
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(bin);
+  }
+
+  function openUserMtjobImportFlow(file) {
+    const autoDispatch = Boolean($('chkAutoDispatch')?.checked);
+    const previewDid = autoDispatch
+      ? (userState.apsRecommend?.recommended_device_id || api.selectedDeviceId || '')
+      : (api.selectedDeviceId || $('selDeviceId')?.value || '');
+    slicePreviewCtrl.openForMtjobFile(file, {
+      role: 'user',
+      deviceId: previewDid,
+      onUserSubmit: async (mtjobFile, inspected, { title, notes }) => {
+        const block = getOrderBlockInfo();
+        if (block.blocked) {
+          throw new Error(block.reason);
+        }
+        const buf = await mtjobFile.arrayBuffer();
+        const mtjobB64 = await arrayBufferToBase64(buf);
+        const meta = inspected?.meta || {};
+        const wantTl = Boolean($('chkUserTimelapse')?.checked);
+        const res = await api.createOrder({
+          device_id: autoDispatch ? '' : (api.selectedDeviceId || $('selDeviceId')?.value || ''),
+          dispatch_mode: autoDispatch ? 'auto' : 'manual',
+          title,
+          notes,
+          material: meta.material || $('selMaterial')?.value || '3mm 椴木板',
+          thickness_mm: Number(meta.thickness_mm || $('inpThickness')?.value || 3.0),
+          z_mode: meta.z_mode || $('selZMode')?.value || 'manual_thickness',
+          timelapse_enabled: wantTl,
+          timelapse_interval_s: 5,
+          preview_data_url: inspected?.burn_preview_data_url || '',
+          mtjob_b64: mtjobB64,
+          mtjob_filename: mtjobFile.name || `${title}.mtjob`,
+        });
+        if (!res?.ok || !res.order) {
+          throw new Error(res?.error || '提交切片打印订单失败');
+        }
+        const dispTxt = res.order.dispatch_mode === 'auto' ? ` · ${res.order.dispatch_note || 'APS-Lite 智能派单'}` : '';
+        showToast(`切片工单 ${res.order.order_id} 已提交（标识 ${res.order.product_handle}）${dispTxt}`);
+        setStatusMsg(`切片工单已提交：${res.order.order_id}，等待管理员审批直发`);
+        await refreshMyOrders();
+        switchUserTab('my-orders');
+      },
+    });
+  }
 
   bindNameplateModal({
     api,
