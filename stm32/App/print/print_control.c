@@ -24,7 +24,7 @@
 #define PRINT_IRQ_RESTORE(pm) do { (void)(pm); } while (0)
 #endif
 
-#define PRINT_XY_ACCEL_MM_S2        1000.0f /* 连续微曲线段梯形加减速 (mm/s^2，兼顾 80 mm/s 小圆弧跟踪与防过振) */
+#define PRINT_XY_ACCEL_MM_S2        400.0f  /* 连续微曲线段梯形加减速 (mm/s^2，严守柔顺防抖，避免 100 Hz 步进激振) */
 #define PRINT_JUNCTION_DEV_MM       0.05f   /* 拐角衔接偏差 (mm) */
 #define PRINT_LASER_CUTOFF_MM_S     1.5f    /* 低于阈值速度时瞬时关光防起止点过烧 */
 #define PRINT_RAPID_Y_MAX_MMS       45.0f   /* 含 Y 分量空移最大线速度 (mm/s)，防重型 X 横梁激起 Y 向悬臂共振 */
@@ -108,7 +108,6 @@ typedef struct {
     uint8_t             prev_was_laser_on;
     float               prev_ux;
     float               prev_uy;
-    float               prev_dist_mm;
     float               prev_abs_dy_mm;
     float               prev_abs_vy_mms;
 
@@ -124,6 +123,7 @@ typedef struct {
     uint32_t            ss_arrived_ms;
     float               ss_total_dist_mm;
     float               ss_actual_v_mms;
+    float               ss_pwm_ref_v_mms;   /* Rosenthal 移动热源短段功率归一化参考速度 (mm/s) */
     float               ss_t_acc_ms;
     float               ss_lag_ms;
     uint16_t            ss_cmd_rpm;
@@ -149,6 +149,7 @@ typedef struct {
     volatile float      isr_hard_off_ms;
     volatile float      isr_total_dist_mm;
     volatile float      isr_cruise_v_mms;
+    volatile float      isr_pwm_ref_v_mms;  /* 短段热扩散补偿参考速度 (长段恒等于 isr_cruise_v_mms) */
     volatile float      isr_t_acc_ms;
     volatile uint16_t   isr_cmd_permille;
     volatile uint16_t   isr_min_power;
@@ -763,6 +764,43 @@ static uint16_t CalcDynamicLaserPwm(uint16_t cmd_permille, float v_cur, float v_
     return CalcDynamicLaserPwmWithFloor(cmd_permille, min_floor, v_cur, v_nom);
 }
 
+/* 短段热扩散补偿参考速度（解耦“机械 ZV 柔顺零波浪”与“短线足额碳化”）：
+ *   - 机械侧严守 acc<=244 (100 ms ZV 零振斜坡)，绝不猛踹悬臂；
+ *   - 长段能达巡航速时 v_ref == cruise_v_mms（与标准 M4 100% 恒等）；
+ *   - 短段处于三角形加减速（v_peak < cruise_v_mms）时，按 Rosenthal 移动点热源表面温升定律
+ *     (ΔT ∝ P / sqrt(v)) 取几何均值 v_ref = sqrt(v_peak * cruise_v_mms)，使段中峰值功率按
+ *     sqrt(v_peak / cruise_v_mms) 平滑补偿热传导损耗，同时起止边缘 v->0 仍严格收敛至 <=90‰ 零烧穿。 */
+static float CalcShortSegThermalRefV(float total_ms, float t_acc_ms, float cruise_v_mms)
+{
+    if ((cruise_v_mms <= 0.01f) || (t_acc_ms <= 0.01f) || (total_ms <= 0.01f))
+    {
+        return cruise_v_mms;
+    }
+    if (total_ms >= (2.0f * t_acc_ms))
+    {
+        return cruise_v_mms;
+    }
+    float v_peak = cruise_v_mms * ((0.5f * total_ms) / t_acc_ms);
+    if (v_peak >= cruise_v_mms)
+    {
+        return cruise_v_mms;
+    }
+    if (v_peak < 1.0f)
+    {
+        v_peak = 1.0f;
+    }
+    float v_ref = sqrtf(v_peak * cruise_v_mms);
+    if ((cruise_v_mms > PRINT_SLOW_CUT_V_MMS) && (v_ref < PRINT_SLOW_CUT_V_MMS))
+    {
+        v_ref = PRINT_SLOW_CUT_V_MMS;
+    }
+    if (v_ref > cruise_v_mms)
+    {
+        v_ref = cruise_v_mms;
+    }
+    return v_ref;
+}
+
 /* 拐角与起止点起辉/收口温和功率：
  * - 慢速切割 (<=15 mm/s)：加减速距离 < 0.15 mm，采用 75% 巡航功率，确保瓦楞纸板/椴木板拐角完全切透不断连；
  * - 高速雕刻 (>15 mm/s)：默认 M4 模式 (min_floor==0) 下取 min(45% 巡航功率, 90‰)，
@@ -898,15 +936,9 @@ static uint32_t CalcInterSegmentSettleMs(const PrintBlock_t *next_blk)
     uint32_t y_settle_ms = CalcAdaptiveYSettleMs();
     if (s_p.prev_was_laser_on == 0U)
     {
-        if (s_p.prev_abs_dy_mm >= PRINT_RAPID_Y_SETTLE_TH_MM)
-        {
-            return y_settle_ms;
-        }
-        if (s_p.prev_dist_mm < PRINT_RAPID_Y_SETTLE_TH_MM)
-        {
-            return PRINT_SHORT_RAPID_SETTLE_MS;
-        }
-        return PRINT_RAPID_SETTLE_MS;
+        return (s_p.prev_abs_dy_mm >= PRINT_RAPID_Y_SETTLE_TH_MM)
+                   ? y_settle_ms
+                   : PRINT_RAPID_SETTLE_MS;
     }
     float dot = (s_p.prev_ux * next_blk->ux) + (s_p.prev_uy * next_blk->uy);
     if (dot < PRINT_SHARP_COS_TH)
@@ -962,28 +994,27 @@ static uint8_t SelectZvShapedCurveAcc(float motor_dist_mm, uint16_t dom_rpm,
         float v_mm_ms   = ((float)dom_rpm * COREXY_BELT_MM_PER_REV) / 60000.0f;
         float t_target  = t0_ms; /* 1.0 * T0 零点 */
         /* 极短雕刻段防止加减速占满全段，适当收紧但不落入 [0.30, 0.62]*T0 半周期共振峰；
-         * 最短加速时长下限贴合 0.30*T0（默认 30 ms，随高 SHZ 可下探至 20 ms），且放宽高速短段 acc 上限至 252，
-         * 避免 80 mm/s 45° 斜线 (170 RPM) 被旧版 acc<=244 锁死在 102 ms 慢爬坡，导致短笔画动态 PWM 跌破碳化阈值。 */
-        float lo_forbid = 0.30f * t0_ms;
-        float hi_forbid = 0.62f * t0_ms;
+         * 严格守住 acc <= 244（170 RPM 对应 102 ms ≈ 1.0*T0 零振点），杜绝暴力加速引发 X 轴 10 Hz 大波浪，
+         * 短段激光功率衰减改由纯光学 Rosenthal 热扩散参考速度 v_ref 独立补偿。 */
         if (motor_dist_mm > 0.1f)
         {
             float t_cap = (0.76f * motor_dist_mm) / v_mm_ms; /* d_acc <= 0.38 * L */
             if (t_cap < t_target)
             {
                 t_target = t_cap;
+                float lo_forbid = 0.30f * t0_ms;
+                float hi_forbid = 0.62f * t0_ms;
                 if ((t_target > lo_forbid) && (t_target < hi_forbid))
                 {
                     t_target = lo_forbid;
                 }
             }
         }
-        float min_t_acc = (lo_forbid > 20.0f) ? lo_forbid : 20.0f;
-        if (t_target < min_t_acc) t_target = min_t_acc;
+        if (t_target < 20.0f) t_target = 20.0f;
         float delta_f = t_target / (0.05f * (float)dom_rpm);
         int32_t acc   = 256 - (int32_t)(delta_f + 0.5f);
         if (acc < 150) acc = 150;
-        if (acc > (int32_t)PRINT_VEC_SHORT_ACC_MAX) acc = (int32_t)PRINT_VEC_SHORT_ACC_MAX;
+        if (acc > 244) acc = 244;
         return (uint8_t)acc;
     }
 }
@@ -1059,6 +1090,7 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
     s_p.ss_arrived_ms       = 0U;
     s_p.ss_total_dist_mm    = rem_mm;
     s_p.ss_actual_v_mms     = actual_v_mms;
+    s_p.ss_pwm_ref_v_mms    = CalcShortSegThermalRefV((float)total_ms, t_acc_ms, actual_v_mms);
     s_p.ss_t_acc_ms         = t_acc_ms;
     s_p.ss_lag_ms           = PrintControl_CalcEffectiveLagMs(actual_v_mms);
     s_p.ss_cmd_rpm          = dom_rpm;
@@ -1081,6 +1113,7 @@ static uint8_t LaunchSingleShotBlock(uint32_t now_ms)
                                        : (float)(total_ms + hold_ms);
         s_p.isr_total_dist_mm    = rem_mm;
         s_p.isr_cruise_v_mms     = actual_v_mms;
+        s_p.isr_pwm_ref_v_mms    = s_p.ss_pwm_ref_v_mms;
         s_p.isr_t_acc_ms         = t_acc_ms;
         s_p.isr_cmd_permille     = s_p.active.seg.laser_permille;
         s_p.isr_min_power        = s_p.active.min_power_permille;
@@ -1107,7 +1140,6 @@ static void CompleteActiveXYSegment(uint32_t now_ms, uint8_t keep_beam_running)
     s_p.prev_was_laser_on = (s_p.active.seg.laser_permille > 0U) ? 1U : 0U;
     s_p.prev_ux           = s_p.active.ux;
     s_p.prev_uy           = s_p.active.uy;
-    s_p.prev_dist_mm      = s_p.active.length_mm;
     s_p.prev_abs_dy_mm    = fabsf(s_p.active.end_y_mm - s_p.active.start_y_mm);
     s_p.prev_abs_vy_mms   = ((s_p.ss_actual_v_mms > 0.0f) ? s_p.ss_actual_v_mms : s_p.active.nominal_v_mms) *
                             fabsf(s_p.active.uy);
@@ -1284,7 +1316,6 @@ PrintResult_t PrintControl_Begin(const PrintJob_t *job)
     s_p.tick_primed          = 0U;
     s_p.has_prev_xy          = 0U;
     s_p.prev_was_laser_on    = 0U;
-    s_p.prev_dist_mm         = 0.0f;
     s_p.prev_abs_dy_mm       = 0.0f;
     s_p.prev_abs_vy_mms      = 0.0f;
     s_p.ss_active            = 0U;
@@ -1715,7 +1746,7 @@ void PrintControl_Isr1kHz(void)
                      s_p.isr_cruise_v_mms, s_p.isr_t_acc_ms, &dist, &vel);
     (void)dist;
     uint16_t pm = CalcDynamicLaserPwmWithFloor(s_p.isr_cmd_permille, s_p.isr_min_power,
-                                               vel, s_p.isr_cruise_v_mms);
+                                               vel, s_p.isr_pwm_ref_v_mms);
     /* 起笔起辉等待 (前 PRINT_LASER_ON_DWELL_MS) 与进角减速/短笔画段均以温和起燃功率 hold_pm 托底，
      * 防止 40W 二极管与纸木起燃门槛造成拐角缺口或小字模发白断笔 */
     if (pm < hold_pm)
@@ -1954,7 +1985,7 @@ void PrintControl_Tick(uint32_t now_ms)
             {
                 if ((is_laser_on != 0U) && (t_eval > 0.0f) && (elapsed < end_wait_ms))
                 {
-                    uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_actual_v_mms);
+                    uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_pwm_ref_v_mms);
                     HookSetLaser((pm < hold_pm) ? hold_pm : pm);
                 }
                 else
@@ -1995,7 +2026,7 @@ void PrintControl_Tick(uint32_t now_ms)
             {
                 if (t_eval > 0.0f)
                 {
-                    uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_actual_v_mms);
+                    uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, vel_now, s_p.ss_pwm_ref_v_mms);
                     HookSetLaser((pm < hold_pm) ? hold_pm : pm);
                 }
                 else
@@ -2179,6 +2210,23 @@ void PrintControl_Tick(uint32_t now_ms)
     uint8_t keep_beam = 0U;
     uint16_t stream_hold_pm = CalcCornerHoldPwm(s_p.active.seg.laser_permille,
                                                 s_p.active.min_power_permille, v_nom);
+    /* 连续微曲线在柔和 400 mm/s^2 下的短弧热扩散功率参考速：兼顾零机械抖动与小弧线清晰度 */
+    float stream_v_ref = v_nom;
+    if (s_p.active.seg.laser_permille > 0U)
+    {
+        float v_base = (s_p.cur_v_mms > v_exit) ? s_p.cur_v_mms : v_exit;
+        float v_pk   = sqrtf((v_base * v_base) + (2.0f * PRINT_XY_ACCEL_MM_S2 * s_p.active.length_mm));
+        if (v_pk < v_nom)
+        {
+            if (v_pk < 1.0f) v_pk = 1.0f;
+            stream_v_ref = sqrtf(v_pk * v_nom);
+            if ((v_nom > PRINT_SLOW_CUT_V_MMS) && (stream_v_ref < PRINT_SLOW_CUT_V_MMS))
+            {
+                stream_v_ref = PRINT_SLOW_CUT_V_MMS;
+            }
+            if (stream_v_ref > v_nom) stream_v_ref = v_nom;
+        }
+    }
     if (s_p.state == PRINT_STATE_PAUSING)
     {
         HookSetLaser(0U);
@@ -2191,7 +2239,7 @@ void PrintControl_Tick(uint32_t now_ms)
                      (QueueAt(0U)->seg.laser_permille > 0U)) ? 1U : 0U;
         if (keep_beam != 0U)
         {
-            uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, s_p.cur_v_mms, v_nom);
+            uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, s_p.cur_v_mms, stream_v_ref);
             HookSetLaser((pm < stream_hold_pm) ? stream_hold_pm : pm);
         }
         else
@@ -2201,7 +2249,7 @@ void PrintControl_Tick(uint32_t now_ms)
     }
     else if (s_p.active.seg.laser_permille > 0U)
     {
-        uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, s_p.cur_v_mms, v_nom);
+        uint16_t pm = CalcDynamicLaserPwm(s_p.active.seg.laser_permille, s_p.cur_v_mms, stream_v_ref);
         HookSetLaser((pm < stream_hold_pm) ? stream_hold_pm : pm);
     }
     else

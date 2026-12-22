@@ -1001,16 +1001,18 @@ int main(void)
     assert(h45_launch_ms > 0U && h45_last_on_ms > h45_launch_ms + 300U);
     assert(h45_seg_done_ms >= h45_last_on_ms + 150U);
 
-    /* 17. 高速 80 mm/s 45° 短线段不再被旧版 acc<=244 锁死在 102 ms 龟速爬坡压死激光功率：
-     *     - 段 1: L=1.0 mm 45° 雕刻 (0,0)->(0.707,0.707) @ 80 mm/s·800‰：acc 必须突破 244 (达 252)，峰值 PWM >= 450‰；
-     *     - 段 2: 0.4 mm 微步空移 (测试短空移 15 ms 快速阻尼窗)；
-     *     - 段 3: L=3.0 mm 45° 雕刻 @ 80 mm/s·800‰：完整冲达 80 mm/s 满速输出 800‰，绝不被压死在 300~500‰！ */
+    /* 17. 运动柔顺防波浪与短段光学热扩散补偿解耦验收：
+     *     - 机械侧严守 acc <= 244（170 RPM 对应 102 ms ≈ 1.0*T0 ZV 零振动点，彻底杜绝暴力加速引起 X 轴大波浪）；
+     *     - 激光侧按 Rosenthal 移动热源公式 v_ref = sqrt(v_peak * v_nom) 自动补偿短段热扩散损耗：
+     *       * 段 1: L=1.0 mm 45° @ 80 mm/s·800‰ -> 起笔边缘仍 <= 90‰ 防烧穿，中段峰值升至 >= 470‰（旧线性仅 ~308‰）；
+     *       * 段 2: 0.41 mm 空移（保持 50 ms 完整阻尼防波浪）；
+     *       * 段 3: L=2.0 mm 45° @ 80 mm/s·800‰ -> 中段峰值升至 >= 560‰（旧线性仅 ~418‰）。 */
     reset_env();
     PrintJob_t job_fast_short = { .job_id = 80U, .total_segments = 3U };
     assert(PrintControl_Begin(&job_fast_short) == PRINT_RESULT_OK);
     PrintSegment_t fs1   = make_seg(80U, 1U, 707, 707, 0, 80000U, 800U, 1U);     /* L=1.0 mm 45° */
-    PrintSegment_t fs_rp = make_seg(80U, 2U, 1000, 1000, 0, 55000U, 0U, 1U);     /* 微步空移 0.41 mm */
-    PrintSegment_t fs2   = make_seg(80U, 3U, 3121, 3121, 0, 80000U, 800U, 1U);   /* L=3.0 mm 45° */
+    PrintSegment_t fs_rp = make_seg(80U, 2U, 1000, 1000, 0, 55000U, 0U, 1U);     /* 短空移 0.41 mm */
+    PrintSegment_t fs2   = make_seg(80U, 3U, 2414, 2414, 0, 80000U, 800U, 1U);   /* L=2.0 mm 45° */
     assert(PrintControl_Submit(&fs1) == PRINT_RESULT_OK);
     assert(PrintControl_Submit(&fs_rp) == PRINT_RESULT_OK);
     assert(PrintControl_Submit(&fs2) == PRINT_RESULT_OK);
@@ -1018,27 +1020,41 @@ int main(void)
     assert(PrintControl_Start(80U) == PRINT_RESULT_OK);
 
     now = 80000U;
-    uint16_t fs1_peak_pm = 0U, fs2_peak_pm = 0U;
+    uint32_t fs1_launch_ms = 0U;
+    uint16_t fs1_edge_pm = 0U, fs1_peak_pm = 0U, fs2_peak_pm = 0U;
     for (unsigned step = 0U; step < 120U; step++)
     {
         for (unsigned ms = 0U; ms < 10U; ms++)
         {
             now += 1U;
             PrintControl_Isr1kHz();
-            if ((g_move_curve_calls == 1U) && (g_laser_permille > fs1_peak_pm)) fs1_peak_pm = g_laser_permille;
+            if (g_move_curve_calls == 1U)
+            {
+                if ((fs1_launch_ms > 0U) && ((now - fs1_launch_ms) >= 3U) && ((now - fs1_launch_ms) <= 5U) &&
+                    (g_laser_permille > fs1_edge_pm))
+                {
+                    fs1_edge_pm = g_laser_permille;
+                }
+                if (g_laser_permille > fs1_peak_pm) fs1_peak_pm = g_laser_permille;
+            }
             if ((g_move_curve_calls == 3U) && (g_laser_permille > fs2_peak_pm)) fs2_peak_pm = g_laser_permille;
         }
+        unsigned prev_c = g_move_curve_calls;
         PrintControl_Tick(now);
+        if ((prev_c == 0U) && (g_move_curve_calls == 1U)) fs1_launch_ms = now;
         PrintControl_GetStatus(&st);
         if (st.state == PRINT_STATE_COMPLETED) break;
     }
     PrintControl_GetStatus(&st);
     assert(st.state == PRINT_STATE_COMPLETED && g_laser_permille == 0U);
     assert(g_curve_rec_cnt == 3U);
-    assert(g_curve_accs[0] > 244U && g_curve_accs[0] <= PRINT_VEC_SHORT_ACC_MAX);
-    assert(g_curve_accs[2] > 244U && g_curve_accs[2] <= PRINT_VEC_SHORT_ACC_MAX);
-    assert(fs1_peak_pm >= 450U);  /* 旧版 acc<=244 时仅 ~308‰，修复后升至 ~500‰ */
-    assert(fs2_peak_pm >= 795U);  /* 3.0 mm 短段即冲到 80 mm/s 满功率 800‰ */
+    /* 严守机械 ZV 零振动防波浪上限 acc <= 244 */
+    assert(g_curve_accs[0] <= 244U);
+    assert(g_curve_accs[2] <= 244U);
+    /* 起笔边缘仍受控防烧穿，中段 Rosenthal 补偿显著提升短线碳化功率 */
+    assert(fs1_edge_pm >= 85U && fs1_edge_pm <= PRINT_ENGRAVE_HOLD_MAX_PERMILLE);
+    assert(fs1_peak_pm >= 470U && fs1_peak_pm <= 560U);
+    assert(fs2_peak_pm >= 560U && fs2_peak_pm <= 650U);
 
     /* 18. 高速 80 mm/s 连续微曲线小圆弧回归：8 段 12° 微折角（每段 0.5 mm），严禁因旧版 cutoff=4.8 mm/s 归零熄火 */
     reset_env();
@@ -1115,6 +1131,6 @@ int main(void)
     assert(lm1_min_on >= 260U);                            /* 雕刻层严格享受 260‰ 底限，不被后续 0‰ 冲掉 */
     assert(lm2_min_on >= 85U && lm2_min_on <= 95U);        /* 第二层按自身 0‰ 走 90‰ 防过烧基线 */
 
-    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. closed-loop slow-cut shutoff, fast 45-deg no-edge-burn, fast short-seg acc<=252, continuous-arc no-cutoff-drop, per-layer latched min_power), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
+    puts("print_control: 64-slot queue, ZV-shaped 0xFD curve (incl. closed-loop slow-cut shutoff, fast 45-deg no-edge-burn, ZV-safe acc<=244 + Rosenthal short-seg thermal PWM, continuous-arc no-cutoff-drop, per-layer latched min_power), Y-corner damping, diode-threshold M4 PWM, 0x27 yield & faults passed");
     return 0;
 }
