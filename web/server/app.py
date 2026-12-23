@@ -569,6 +569,9 @@ class CloudWebServer:
         self._fault_drills: dict[str, dict[str, Any]] = {}
         self._fault_drill_cleared_at: dict[str, float] = {}
         self._fault_drill_event_ids: dict[str, list[int]] = {}
+        # 云服务器宕机演练运行时状态（纯内存非持久化，带自动超时兜底；/ops/outage 永不被拦截）
+        self._cloud_outage: dict[str, Any] | None = None
+        self._cloud_outage_rdk_devices: list[str] = []
 
         # 多设备 WSS 视频/兼容桥接注册表（device_id -> session dict）
         self._bridge_sessions: dict[str, dict[str, Any]] = {}
@@ -1333,10 +1336,234 @@ class CloudWebServer:
         """免登录公开的工业条形码 / 二维码扫码溯源页（零外部依赖，兼容极速条码与高清二维码）。"""
         return web.FileResponse(self.web_root / "scan.html")
 
+    async def handle_outage_page(self, _request: web.Request) -> web.StreamResponse:
+        """云服务器 503 宕机诊断页。"""
+        return web.FileResponse(self.web_root / "outage.html", headers={"Cache-Control": "no-store"})
+
+    async def handle_ops_outage_page(self, _request: web.Request) -> web.StreamResponse:
+        """队长专用云服务器宕机一键启停控制台（永不被宕机态拦截，内置管理员登录防锁死）。"""
+        return web.FileResponse(self.web_root / "ops_outage.html", headers={"Cache-Control": "no-store"})
+
+    # ==================== 云服务器宕机一键演练与恢复（仅管理员 RBAC） ====================
+
+    _CLOUD_OUTAGE_PRESETS: dict[str, dict[str, Any]] = {
+        "cloud_node_down": {
+            "preset_id": "cloud_node_down",
+            "http_code": 503,
+            "http_phrase": "Service Unavailable",
+            "title": "工业云核心节点连接超时 · 服务暂不可用",
+            "reason": "上游工业云计算节点心跳丢失，API 网关与时序数据库无响应。产线边缘节点（RDK X5）已自动转入本地离线自治模式并暂存加工遥测数据，请排查公网链路或切换至本地局域网应急服务器继续生产。",
+            "node": "cn-cloud-iiot-01 (Edge Gateway)",
+        },
+        "wan_fiber_cut": {
+            "preset_id": "wan_fiber_cut",
+            "http_code": 504,
+            "http_phrase": "Gateway Timeout",
+            "title": "工厂公网骨干链路中断 · 上游云网关响应超时",
+            "reason": "工业云广域网出口链路握手超时（ERR_TIMED_OUT），云端集中调度暂不可用。现场边缘计算节点已启动断网续传缓存，请立即切换至本地局域网应急服务器接管生产。",
+            "node": "wan-edge-proxy-02 (TLS :443/:8443)",
+        },
+        "db_circuit_open": {
+            "preset_id": "db_circuit_open",
+            "http_code": 503,
+            "http_phrase": "Service Unavailable",
+            "title": "云端时序数据库集群过载熔断 · 服务保护降级",
+            "reason": "云端主存储集群触发高可用熔断保护（Circuit Breaker Open），暂拒外部读写请求。请等待云端故障切换完成，或启用本地离线应急服务器继续加工。",
+            "node": "iiot-tsdb-primary-01 (Cluster)",
+        },
+    }
+
+    def _get_active_cloud_outage(self) -> dict[str, Any] | None:
+        rec = self._cloud_outage
+        if rec is None:
+            return None
+        rem = float(rec.get("expires_mono", 0.0)) - time.monotonic()
+        if rem <= 0.0:
+            self._cloud_outage = None
+            return None
+        out = {k: v for k, v in rec.items() if k != "expires_mono"}
+        out["remaining_s"] = max(0, int(round(rem)))
+        return out
+
+    def _public_cloud_outage_payload(self) -> dict[str, Any]:
+        rec = self._get_active_cloud_outage()
+        if rec is None:
+            return {"active": False}
+        return {
+            "active": True,
+            "preset_id": rec.get("preset_id", "cloud_node_down"),
+            "http_code": int(rec.get("http_code") or 503),
+            "http_phrase": str(rec.get("http_phrase") or "Service Unavailable"),
+            "incident_id": str(rec.get("incident_id") or ""),
+            "title": str(rec.get("title") or ""),
+            "reason": str(rec.get("reason") or ""),
+            "node": str(rec.get("node") or ""),
+            "local_fallback_url": str(rec.get("local_fallback_url") or ""),
+            "started_at": float(rec.get("started_at") or time.time()),
+        }
+
+    def _is_outage_exempt_path(self, path: str) -> bool:
+        p = str(path or "/")
+        if p in (
+            "/ops/outage",
+            "/ops/outage.html",
+            "/outage.html",
+            "/api/v1/ops/outage",
+            "/api/v1/public/outage_status",
+            "/api/v1/health",
+            "/api/v1/auth/login",
+            "/api/v1/auth/me",
+            "/api/v1/auth/logout",
+            "/api/v1/bridge/ws",
+        ):
+            return True
+        if p.startswith(("/css/", "/js/", "/favicon")):
+            return True
+        return False
+
+    async def _broadcast_cloud_outage(self, active: bool, info: dict[str, Any]) -> None:
+        if not self._ws_clients:
+            return
+        pkt = {"type": "cloud_outage", "active": bool(active), "outage": info}
+        for ws in list(self._ws_clients.keys()):
+            if ws.closed:
+                self._ws_clients.pop(ws, None)
+                continue
+            try:
+                await ws.send_json(pkt)
+            except Exception:
+                self._ws_clients.pop(ws, None)
+
+    async def handle_public_outage_status(self, _request: web.Request) -> web.Response:
+        """供 503 宕机页轮询探活的免登录公开状态接口（严格脱敏）。"""
+        return web.json_response(
+            {"ok": True, "outage": self._public_cloud_outage_payload()},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_ops_outage_get(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        active = self._get_active_cloud_outage()
+        return web.json_response(
+            {
+                "ok": True,
+                "admin": admin["username"],
+                "outage": active if active is not None else {"active": False},
+                "presets": list(self._CLOUD_OUTAGE_PRESETS.values()),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_ops_outage_post(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须是合法 JSON 对象"}, status=400)
+
+        action = str(body.get("action") or "").strip().lower()
+        want_active = bool(body.get("active", action in ("start", "activate", "on", "down")))
+        if action in ("stop", "recover", "clear", "off", "up"):
+            want_active = False
+
+        if not want_active:
+            self._cloud_outage = None
+            recovered_rdk = 0
+            rdk_targets = list(self._cloud_outage_rdk_devices)
+            self._cloud_outage_rdk_devices = []
+            for did in rdk_targets:
+                res = await self._push_fault_drill_to_device(did, {"fault_type": "clear"})
+                if res.get("synced"):
+                    recovered_rdk += 1
+            self.db.append_log("INFO", admin["username"], f"一键恢复云服务器正常服务（同步复原 RDK={recovered_rdk} 台）")
+            await self._broadcast_cloud_outage(False, {"active": False})
+            return web.json_response(
+                {
+                    "ok": True,
+                    "action": "recovered",
+                    "admin": admin["username"],
+                    "outage": {"active": False},
+                    "rdk_recovered_count": recovered_rdk,
+                }
+            )
+
+        preset_key = str(body.get("preset") or "cloud_node_down").strip()
+        preset = self._CLOUD_OUTAGE_PRESETS.get(preset_key) or self._CLOUD_OUTAGE_PRESETS["cloud_node_down"]
+        raw_fb = str(body.get("local_fallback_url") or "").strip()
+        if raw_fb and not (raw_fb.startswith("http://") or raw_fb.startswith("https://")):
+            raw_fb = f"http://{raw_fb}"
+        try:
+            ttl_s = max(60.0, min(7200.0, float(body.get("ttl_s", 1800.0))))
+        except (TypeError, ValueError):
+            ttl_s = 1800.0
+        disconnect_rdk = bool(body.get("disconnect_rdk", True))
+
+        inc_id = f"INC-{time.strftime('%Y%m%d')}-{secrets.token_hex(2).upper()}"
+        rec = {
+            "active": True,
+            "preset_id": preset["preset_id"],
+            "http_code": int(preset["http_code"]),
+            "http_phrase": preset["http_phrase"],
+            "incident_id": inc_id,
+            "title": str(body.get("title") or preset["title"]).strip()[:120],
+            "reason": str(body.get("reason") or preset["reason"]).strip()[:360],
+            "node": str(body.get("node") or preset["node"]).strip()[:96],
+            "local_fallback_url": raw_fb[:200],
+            "disconnect_rdk": disconnect_rdk,
+            "triggered_by": admin["username"],
+            "started_at": time.time(),
+            "ttl_s": int(ttl_s),
+            "expires_mono": time.monotonic() + ttl_s,
+        }
+        self._cloud_outage = rec
+        pub_info = self._public_cloud_outage_payload()
+        await self._broadcast_cloud_outage(True, pub_info)
+
+        synced_rdk: list[str] = []
+        if disconnect_rdk:
+            for did in list(self._bridge_sessions.keys()):
+                if self._bridge_is_online(did):
+                    r = await self._push_fault_drill_to_device(
+                        did,
+                        {
+                            "fault_type": "edge_link_drop",
+                            "ttl_s": min(ttl_s, 1800.0),
+                            "pdm_code": "WO-CLOUD-503",
+                            "fault_summary": f"工业云服务器宕机（{inc_id}）· 本地边缘自治运行中",
+                        },
+                    )
+                    if r.get("synced"):
+                        synced_rdk.append(did)
+        self._cloud_outage_rdk_devices = synced_rdk
+        self.db.append_log(
+            "WARN",
+            admin["username"],
+            f"一键启动云服务器宕机演练（{inc_id} · HTTP {rec['http_code']} · 联动 RDK={len(synced_rdk)} 台）",
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "action": "activated",
+                "admin": admin["username"],
+                "outage": self._get_active_cloud_outage(),
+                "rdk_synced_count": len(synced_rdk),
+                "rdk_synced_devices": synced_rdk,
+            }
+        )
+
     # ==================== 认证接口 ====================
 
     async def handle_health(self, _request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "service": "mt-laser-web", "ts": int(time.time())})
+        return web.json_response(
+            {
+                "ok": True,
+                "service": "mt-laser-web",
+                "outage_active": self._get_active_cloud_outage() is not None,
+                "ts": int(time.time()),
+            }
+        )
 
     async def handle_login(self, request: web.Request) -> web.Response:
         ip = request.headers.get("CF-Connecting-IP") or request.remote or "unknown"
@@ -4618,7 +4845,35 @@ class CloudWebServer:
             await self._broadcast_status_once()
 
     def build_app(self) -> web.Application:
-        app = web.Application(client_max_size=MAX_UPLOAD_BYTES)
+        @web.middleware
+        async def cloud_outage_middleware(request: web.Request, handler):
+            outage = self._get_active_cloud_outage()
+            if outage is not None and not self._is_outage_exempt_path(request.path):
+                pub = self._public_cloud_outage_payload()
+                code = int(outage.get("http_code") or 503)
+                if request.path.startswith("/api/"):
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "outage": True,
+                            "code": f"CLOUD_OUTAGE_{code}",
+                            "error": f"{code} {outage.get('http_phrase', 'Service Unavailable')}：{outage.get('title', '云端服务不可用')}",
+                            "outage_info": pub,
+                        },
+                        status=code,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                html_txt = (self.web_root / "outage.html").read_text(encoding="utf-8")
+                return web.Response(
+                    text=html_txt,
+                    status=code,
+                    content_type="text/html",
+                    charset="utf-8",
+                    headers={"Cache-Control": "no-store"},
+                )
+            return await handler(request)
+
+        app = web.Application(client_max_size=MAX_UPLOAD_BYTES, middlewares=[cloud_outage_middleware])
         app.on_startup.append(self._on_startup)
         app.on_shutdown.append(self._on_shutdown)
         app.on_cleanup.append(self._on_cleanup)
@@ -4633,6 +4888,14 @@ class CloudWebServer:
         app.router.add_get("/passport.html", self.handle_passport_page)
         app.router.add_get("/scan", self.handle_scan_page)
         app.router.add_get("/scan.html", self.handle_scan_page)
+        app.router.add_get("/outage.html", self.handle_outage_page)
+        app.router.add_get("/ops/outage", self.handle_ops_outage_page)
+        app.router.add_get("/ops/outage.html", self.handle_ops_outage_page)
+
+        # 云服务器宕机演练控制（管理员 RBAC）与免登录探活接口
+        app.router.add_get("/api/v1/public/outage_status", self.handle_public_outage_status)
+        app.router.add_get("/api/v1/ops/outage", self.handle_ops_outage_get)
+        app.router.add_post("/api/v1/ops/outage", self.handle_ops_outage_post)
 
         # 工业互联网标识解析、免登录产品数字质量护照与 APS-Lite 智能排产
         app.router.add_post("/api/v1/iiot/reserve_sn", self.handle_iiot_reserve_sn)

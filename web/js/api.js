@@ -644,6 +644,9 @@ export class DeviceAPI {
         const err = new Error(msg);
         err.status = resp.status;
         err.serverMessage = msg;
+        if ((resp.status === 503 || resp.status === 504) && data?.outage === true) {
+          this._redirectToCloudOutagePage();
+        }
         if (resp.status === 401 && redirectOn401 && !window.location.pathname.endsWith('/index.html') && window.location.pathname !== '/') {
           window.location.replace('/');
         }
@@ -985,6 +988,14 @@ export class DeviceAPI {
     return () => this.wsHandlers.delete(fn);
   }
 
+  _redirectToCloudOutagePage() {
+    if (typeof window === 'undefined') return;
+    const p = String(window.location.pathname || '/');
+    if (p.startsWith('/ops/outage') || p === '/outage.html') return;
+    const from = `${p}${window.location.search || ''}`;
+    window.location.replace(`/outage.html?from=${encodeURIComponent(from)}`);
+  }
+
   connectWebSocket() {
     if (['mock', 'rest'].includes(this.runtime.transportMode)) return;
     if (window.location.protocol === 'file:' && !this.runtime.wsUrl && !this.runtime.apiBaseUrl) return;
@@ -996,6 +1007,10 @@ export class DeviceAPI {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data || ''));
+          if (msg?.type === 'cloud_outage' && msg.active) {
+            this._redirectToCloudOutagePage();
+            return;
+          }
           const payload = msg?.type === 'status' ? msg.data : msg;
           const norm = normalizeStatusPayload(payload, this.baseConfig.machine);
           if (norm) this.wsHandlers.forEach((h) => h(norm));

@@ -66,6 +66,7 @@
           <button class="dropdown-item" id="btnOpenFotaModal" title="云端固件仓库与远程 FOTA 四重防砖安全升级 (STM32)">固件 FOTA 升级</button>
           <button class="dropdown-item" id="btnOpenQrModal" title="生成当前工位的一机一码资产二维码">工位资产二维码</button>
           <a class="dropdown-item" id="linkBarcodeScanner" href="/scan" target="_blank" rel="noopener" title="打开极速条形码 / 二维码扫码溯源页（支持摄像头、拍照与 USB 扫码枪）">扫条码溯源查护照 ↗</a>
+          <a class="dropdown-item" id="linkCloudOutageConsole" href="/ops/outage" target="_blank" rel="noopener" title="打开队长专用云服务器宕机一键启停控制台（演示公网宕机切本地应急服务器）">💥 云服务器宕机演练台 ↗</a>
           <div class="dropdown-sep"></div>
           <button class="dropdown-item" id="btnOpenApiConfig" title="配置云端上游 RDK 桥接、PIN 配对与通信模式">接口与桥接配置</button>
           <button class="dropdown-item" id="btnOpenDeviceInfo" title="查看硬件参数、焦面基准与实时状态快照">设备硬件信息</button>
@@ -1348,6 +1349,7 @@
       </div>
       <div class="modal-footer">
         <span class="hint-muted" style="margin-right:auto;">提示：SCADA 大屏不显示此入口；除网关失联外均同步急停锁定电机与激光，并联动蜂鸣器警报/灯环/排烟风扇/RDK 触屏告警</span>
+        <a class="btn-secondary" href="/ops/outage" target="_blank" rel="noopener" title="打开云服务器宕机一键启停控制台（演示云端宕机切本地服务器）">💥 云服务器宕机演练台 ↗</a>
         <button type="button" class="btn-secondary" id="btnCloseFaultDrillFooter">关闭</button>
       </div>
     </div>
@@ -1356,6 +1358,6 @@
   <div class="toast-container" id="toastContainer"></div>
 
   <script src="js/config.js?v=20261222c"></script>
-  <script type="module" src="js/app.js?v=20261223a"></script>
+  <script type="module" src="js/app.js?v=20261223b"></script>
 </body>
 </html>

@@ -5,7 +5,7 @@
  * 2. 左侧三组原生矢量图表：SHT4x 温湿度双轴曲线、CoreXY+Z 三轴电流波形、激光功率+近7日订单柱图；
  * 3. 右侧实时协同：MQTT 标准物模型报文监视流、边缘告警抓拍时间线、设备影子对比与规则在线下发。
  */
-import { DeviceAPI } from './api.js?v=20261221c';
+import { DeviceAPI } from './api.js?v=20261223b';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);

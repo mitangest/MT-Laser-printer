@@ -450,6 +450,101 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(j["ok"], query_key)
             self.assertEqual(j["passport"]["product_sn"], "261223FAST", query_key)
 
+    async def test_cloud_outage_one_click_activate_anti_lockout_and_recover(self) -> None:
+        """验证云服务器宕机演练：RBAC 鉴权、全端 503 拦截、WS 秒推、队长永不锁死与一键恢复闭环。"""
+        # 1. 非管理员严格禁止查看或触发宕机演练
+        self.assertEqual((await self.anon.get("/api/v1/ops/outage")).status, 401)
+        self.assertEqual((await self.user.get("/api/v1/ops/outage")).status, 403)
+        self.assertEqual((await self.user.post("/api/v1/ops/outage", json={"active": True})).status, 403)
+
+        # 2. 挂接模拟在线 RDK 桥接会话与浏览器 WS 客户端以验证实时联动
+        real_did = "mt-laser-outage-rdk"
+        self.srv._bridge_sessions[real_did] = {
+            "device_id": real_did,
+            "ws": type("_W", (), {"closed": False})(),
+            "last_seen": time.monotonic(),
+            "meta": {"lan_ip": "10.42.0.101"},
+            "status": {"device": {"connection": "ready", "telemetry": {"STATE": "IDLE"}}},
+        }
+        sent_rpcs: list[tuple[str, dict]] = []
+
+        async def _fake_rpc(method: str, payload: dict, timeout_s: float = 4.0, device_id: str | None = None):
+            sent_rpcs.append((method, dict(payload)))
+            return {"ok": True, "data": {"ok": True, "effects": ["64珠灯环紫红呼吸警示"]}}
+
+        orig_rpc = self.srv._bridge_rpc
+        self.srv._bridge_rpc = _fake_rpc  # type: ignore[method-assign]
+        try:
+            async with self.admin.ws_connect("/api/v1/ws") as ws:
+                first_msg = await ws.receive_json(timeout=3.0)
+                self.assertEqual(first_msg["type"], "status")
+
+                # 3. 管理员一键启动云服务器宕机（含本地应急服直达地址 + 联动 RDK 离线）
+                r_on = await self.admin.post(
+                    "/api/v1/ops/outage",
+                    json={
+                        "active": True,
+                        "preset": "cloud_node_down",
+                        "disconnect_rdk": True,
+                        "local_fallback_url": "http://192.168.137.1:8085",
+                        "ttl_s": 600,
+                    },
+                )
+                self.assertEqual(r_on.status, 200)
+                on_j = await r_on.json()
+                self.assertEqual(on_j["action"], "activated")
+                self.assertTrue(on_j["outage"]["active"])
+                self.assertEqual(on_j["rdk_synced_count"], 1)
+                self.assertEqual(sent_rpcs[-1][0], "fault_drill")
+                self.assertEqual(sent_rpcs[-1][1]["fault_type"], "edge_link_drop")
+
+                # 已打开的浏览器 WS 必须立即收到 cloud_outage 推送
+                ws_msg = await ws.receive_json(timeout=3.0)
+                self.assertEqual(ws_msg["type"], "cloud_outage")
+                self.assertTrue(ws_msg["active"])
+
+                # 4. 正常页面与业务 API 全部拦截并返回 503 宕机页 / 503 JSON
+                for page_path in ("/", "/admin.html", "/user.html", "/dashboard.html", "/scan"):
+                    rp = await self.admin.get(page_path)
+                    self.assertEqual(rp.status, 503, page_path)
+                    txt = await rp.text()
+                    self.assertIn("503", txt)
+                    self.assertIn("outage_status", txt)
+
+                r_api = await self.admin.get("/api/v1/device/status")
+                self.assertEqual(r_api.status, 503)
+                api_j = await r_api.json()
+                self.assertTrue(api_j["outage"])
+
+                # 5. 防锁死放行检查：/ops/outage、/api/v1/ops/outage、/api/v1/auth/login、/api/v1/public/outage_status 与 /api/v1/health 均 200 可达
+                self.assertEqual((await self.anon.get("/ops/outage")).status, 200)
+                self.assertEqual((await self.admin.get("/api/v1/ops/outage")).status, 200)
+                r_pub = await self.anon.get("/api/v1/public/outage_status")
+                self.assertEqual(r_pub.status, 200)
+                pub_j = await r_pub.json()
+                self.assertTrue(pub_j["outage"]["active"])
+                self.assertEqual(pub_j["outage"]["local_fallback_url"], "http://192.168.137.1:8085")
+                r_hlth = await self.anon.get("/api/v1/health")
+                self.assertEqual(r_hlth.status, 200)
+                self.assertTrue((await r_hlth.json())["outage_active"])
+                # 宕机期间匿名新手机仍可在 /ops/outage 登录管理员账号
+                r_relogin = await self.anon.post("/api/v1/auth/login", json={"username": "adm", "password": "AdmPass!99"})
+                self.assertEqual(r_relogin.status, 200)
+
+                # 6. 一键恢复云服务器正常 -> 全端立即归绿 200，RDK 同步收到 clear 复原绿光
+                r_off = await self.admin.post("/api/v1/ops/outage", json={"active": False})
+                self.assertEqual(r_off.status, 200)
+                off_j = await r_off.json()
+                self.assertEqual(off_j["action"], "recovered")
+                self.assertEqual(off_j["rdk_recovered_count"], 1)
+                self.assertEqual(sent_rpcs[-1][1]["fault_type"], "clear")
+
+                self.assertEqual((await self.admin.get("/admin.html")).status, 200)
+                self.assertEqual((await self.admin.get("/dashboard.html")).status, 200)
+                self.assertFalse((await (await self.anon.get("/api/v1/public/outage_status")).json())["outage"]["active"])
+        finally:
+            self.srv._bridge_rpc = orig_rpc  # type: ignore[method-assign]
+
 
 if __name__ == "__main__":
     unittest.main()

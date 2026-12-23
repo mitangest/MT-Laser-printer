@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>503 Service Unavailable — 工业云服务不可用</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0f1729;
+      --panel-dark: #0a101d;
+      --border: #1e2d48;
+      --border-err: rgba(239, 68, 68, 0.42);
+      --red: #ef4444;
+      --red-soft: rgba(239, 68, 68, 0.14);
+      --amber: #f59e0b;
+      --cyan: #00d4ff;
+      --green: #22c55e;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 18% 12%, rgba(239, 68, 68, 0.14), transparent 42%),
+        radial-gradient(circle at 86% 85%, rgba(245, 158, 11, 0.08), transparent 40%),
+        var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .shell {
+      width: 100%;
+      max-width: 780px;
+    }
+    .header-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+      padding: 12px 16px;
+      border-radius: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.4px;
+      color: #cbd5e1;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid var(--border-err);
+      background: var(--red-soft);
+      color: #fca5a5;
+    }
+    .status-pill.ok {
+      border-color: rgba(34, 197, 94, 0.55);
+      background: rgba(34, 197, 94, 0.14);
+      color: #86efac;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--red);
+      box-shadow: 0 0 10px var(--red);
+      animation: pulse 1.3s ease-in-out infinite;
+    }
+    .status-pill.ok .dot {
+      background: var(--green);
+      box-shadow: 0 0 10px var(--green);
+      animation: none;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.85); }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border-err);
+      border-radius: 16px;
+      padding: 24px 26px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
+    }
+    .card.recovered {
+      border-color: rgba(34, 197, 94, 0.55);
+    }
+    .code-row {
+      display: flex;
+      align-items: baseline;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .http-code {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 46px;
+      font-weight: 800;
+      line-height: 1;
+      color: var(--red);
+      letter-spacing: -1px;
+    }
+    .card.recovered .http-code { color: var(--green); }
+    .http-phrase {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 16px;
+      font-weight: 700;
+      color: #fca5a5;
+    }
+    .card.recovered .http-phrase { color: #86efac; }
+    h1 {
+      margin: 14px 0 8px;
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .reason {
+      margin: 0 0 18px;
+      font-size: 14px;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+    .meta-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .meta-box {
+      background: var(--panel-dark);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .meta-k { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+    .meta-v {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 13px;
+      font-weight: 700;
+      color: #e2e8f0;
+      word-break: break-all;
+    }
+    .probe-list {
+      background: var(--panel-dark);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: grid;
+      gap: 9px;
+      margin-bottom: 20px;
+    }
+    .probe-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+      padding-bottom: 8px;
+      border-bottom: 1px dashed rgba(148, 163, 184, 0.14);
+    }
+    .probe-row:last-child { padding-bottom: 0; border-bottom: none; }
+    .probe-name { color: #cbd5e1; font-weight: 600; }
+    .probe-st {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .st-err { color: #f87171; }
+    .st-warn { color: #fbbf24; }
+    .st-ok { color: #4ade80; }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 10px 18px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel-dark);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:hover { border-color: var(--cyan); color: var(--cyan); }
+    .btn.fallback {
+      background: linear-gradient(135deg, #0284c7, #00b4d8);
+      border-color: #38bdf8;
+      color: #04131e;
+    }
+    .btn.fallback:hover { filter: brightness(1.08); color: #04131e; }
+    .retry-hint {
+      margin-left: auto;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: Consolas, "Courier New", monospace;
+    }
+    .foot {
+      margin-top: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: #64748b;
+      padding: 0 4px;
+    }
+    .inc-trigger {
+      cursor: default;
+      user-select: none;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="header-strip">
+      <div class="brand">
+        <svg viewBox="0 0 64 64" width="22" height="22" fill="none" aria-hidden="true">
+          <path d="M32 6L56 19v26L32 58 8 45V19L32 6z" fill="#ef4444" fill-opacity="0.18" stroke="#ef4444" stroke-width="3"></path>
+          <path d="M32 20v15" stroke="#fca5a5" stroke-width="4" stroke-linecap="round"></path>
+          <circle cx="32" cy="43" r="3" fill="#fca5a5"></circle>
+        </svg>
+        <span>INDUSTRIAL CLOUD GATEWAY · OT-EDGE-CLOUD</span>
+      </div>
+      <span class="status-pill" id="outageStatusPill">
+        <span class="dot"></span>
+        <span id="outageStatusText">CLOUD OFFLINE · HTTP 503</span>
+      </span>
+    </header>
+
+    <section class="card" id="outageCard">
+      <div class="code-row">
+        <span class="http-code" id="outageHttpCode">503</span>
+        <span class="http-phrase" id="outageHttpPhrase">Service Unavailable</span>
+      </div>
+
+      <h1 id="outageTitle">工业云核心节点连接超时 · 服务暂不可用</h1>
+      <p class="reason" id="outageReason">
+        上游工业云计算节点心跳丢失，API 网关与时序数据库无响应。产线边缘节点（RDK X5）已自动转入本地离线自治模式并暂存加工遥测数据，请排查公网链路或切换至本地局域网应急服务器继续生产。
+      </p>
+
+      <div class="meta-bar">
+        <div class="meta-box">
+          <div class="meta-k">故障事件编号 (Incident ID)</div>
+          <div class="meta-v inc-trigger" id="outageIncidentId">INC-20261223-0503</div>
+        </div>
+        <div class="meta-box">
+          <div class="meta-k">受影响云端节点</div>
+          <div class="meta-v" id="outageNode">cn-cloud-iiot-01 (Edge Gateway)</div>
+        </div>
+        <div class="meta-box">
+          <div class="meta-k">已中断持续时长</div>
+          <div class="meta-v" id="outageElapsed">00:00:00</div>
+        </div>
+      </div>
+
+      <div class="probe-list" id="outageProbeList">
+        <div class="probe-row">
+          <span class="probe-name">云端业务 API 网关（HTTPS / MES-Lite）</span>
+          <span class="probe-st st-err" id="probeApi">● 503 ORIGIN_UNREACHABLE</span>
+        </div>
+        <div class="probe-row">
+          <span class="probe-name">工业 MQTT 物模型消息中枢（TLS :8443）</span>
+          <span class="probe-st st-err" id="probeMqtt">● CONN_TIMEOUT · 心跳丢失</span>
+        </div>
+        <div class="probe-row">
+          <span class="probe-name">实时视频流中继通道（WSS / H.264）</span>
+          <span class="probe-st st-err" id="probeStream">● ERR_CONNECTION_REFUSED</span>
+        </div>
+        <div class="probe-row">
+          <span class="probe-name">产线边缘计算节点（RDK X5 Edge Autonomy）</span>
+          <span class="probe-st st-warn" id="probeEdge">● 离线自治运行中 · 数据本地缓存储备</span>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn" id="btnRetryProbe">↻ 重新探测云端连通性</button>
+        <a class="btn fallback hidden" id="btnLocalFallback" href="#" target="_self">切换至本地应急服务器 ↗</a>
+        <span class="retry-hint" id="retryCountdown">自动探活中…</span>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <span class="inc-trigger" id="footHint">Cloud Edge Proxy · Ray ID <code id="footRayId">--</code></span>
+      <span id="footClock">--</span>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      const qs = new URLSearchParams(window.location.search);
+      const fromPathRaw = (qs.get('from') || '').trim();
+      const safeFromPath = (fromPathRaw.startsWith('/') && !fromPathRaw.startsWith('//') && !fromPathRaw.startsWith('/outage.html'))
+        ? fromPathRaw
+        : '/';
+
+      let startedAt = Date.now() / 1000;
+      let recovered = false;
+      let probeCount = 0;
+
+      // 生成逼真 Ray ID（无外部依赖）
+      const rayHex = Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+      $('footRayId').textContent = rayHex;
+
+      function fmtDuration(sec) {
+        const s = Math.max(0, Math.floor(sec));
+        const h = String(Math.floor(s / 3600)).padStart(2, '0');
+        const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+        const r = String(s % 60).padStart(2, '0');
+        return `${h}:${m}:${r}`;
+      }
+
+      function tickClock() {
+        const now = new Date();
+        $('footClock').textContent = now.toLocaleString('zh-CN', { hour12: false });
+        if (!recovered) {
+          $('outageElapsed').textContent = fmtDuration(Date.now() / 1000 - startedAt);
+        }
+      }
+      setInterval(tickClock, 1000);
+      tickClock();
+
+      function applyOutageInfo(info) {
+        if (!info) return;
+        const codeStr = String(info.http_code || 503);
+        $('outageHttpCode').textContent = codeStr;
+        $('outageHttpPhrase').textContent = info.http_phrase || (codeStr === '504' ? 'Gateway Timeout' : 'Service Unavailable');
+        $('outageStatusText').textContent = `CLOUD OFFLINE · HTTP ${codeStr}`;
+        if (info.title) $('outageTitle').textContent = info.title;
+        if (info.reason) $('outageReason').textContent = info.reason;
+        if (info.incident_id) $('outageIncidentId').textContent = info.incident_id;
+        if (info.node) $('outageNode').textContent = info.node;
+        if (info.started_at) startedAt = Number(info.started_at);
+
+        const fbUrl = String(info.local_fallback_url || '').trim();
+        const fbBtn = $('btnLocalFallback');
+        if (fbUrl && /^https?:\/\//i.test(fbUrl)) {
+          fbBtn.href = fbUrl;
+          fbBtn.textContent = `切换至本地应急服务器 (${fbUrl.replace(/^https?:\/\//i, '')}) ↗`;
+          fbBtn.classList.remove('hidden');
+        } else {
+          fbBtn.classList.add('hidden');
+        }
+      }
+
+      function markRecoveredAndReturn() {
+        if (recovered) return;
+        recovered = true;
+        $('outageCard').classList.add('recovered');
+        $('outageStatusPill').classList.add('ok');
+        $('outageStatusText').textContent = 'CLOUD ONLINE · HTTP 200 OK';
+        $('outageHttpCode').textContent = '200';
+        $('outageHttpPhrase').textContent = 'Service Restored';
+        $('outageTitle').textContent = '云端核心服务已恢复在线，正在自动重返工作台…';
+        $('outageReason').textContent = '工业云 API 网关、MQTT 物模型中枢与实时视频通道均已恢复正常，边缘节点离线缓存自动补传中。';
+        $('probeApi').className = 'probe-st st-ok';
+        $('probeApi').textContent = '● 200 OK · 网关已恢复';
+        $('probeMqtt').className = 'probe-st st-ok';
+        $('probeMqtt').textContent = '● CONNECTED · 心跳正常';
+        $('probeStream').className = 'probe-st st-ok';
+        $('probeStream').textContent = '● READY · 视频通道就绪';
+        $('probeEdge').className = 'probe-st st-ok';
+        $('probeEdge').textContent = '● 已切回云边协同 · 离线补传中';
+        $('retryCountdown').textContent = '即将自动跳转…';
+
+        setTimeout(() => {
+          // 若当前 URL 本身就是 /admin.html / /dashboard.html 等由服务端直出 503，直接刷新原路径；否则跳回 from
+          const curPath = window.location.pathname || '/';
+          if (curPath === '/outage.html') {
+            window.location.replace(safeFromPath);
+          } else {
+            window.location.reload();
+          }
+        }, 700);
+      }
+
+      async function probeStatus(manual = false) {
+        if (recovered) return;
+        probeCount += 1;
+        if (manual) {
+          $('retryCountdown').textContent = '正在探测上游节点…';
+        }
+        try {
+          const resp = await fetch('/api/v1/public/outage_status', { cache: 'no-store' });
+          const data = await resp.json();
+          if (resp.ok && data?.ok) {
+            if (data.outage && data.outage.active) {
+              applyOutageInfo(data.outage);
+              $('retryCountdown').textContent = manual
+                ? `第 ${probeCount} 次探测失败（上游仍无响应）`
+                : `自动探活第 ${probeCount} 次 · 上游持续失联`;
+            } else {
+              markRecoveredAndReturn();
+            }
+          }
+        } catch {
+          $('retryCountdown').textContent = `探活失败（网络不可达 · 第 ${probeCount} 次）`;
+        }
+      }
+
+      $('btnRetryProbe').addEventListener('click', () => probeStatus(true));
+      probeStatus(false);
+      setInterval(() => probeStatus(false), 1500);
+
+      // 隐蔽队长紧急控制入口（不向观众暴露按钮）：快捷键 Alt+Shift+O 或连击事件编号 3 次直达 /ops/outage
+      let incClicks = 0;
+      let incTimer = null;
+      const openOps = () => { window.location.href = '/ops/outage'; };
+      for (const elId of ['outageIncidentId', 'footHint']) {
+        $(elId)?.addEventListener('click', () => {
+          incClicks += 1;
+          clearTimeout(incTimer);
+          if (incClicks >= 3) {
+            incClicks = 0;
+            openOps();
+          } else {
+            incTimer = setTimeout(() => { incClicks = 0; }, 900);
+          }
+        });
+      }
+      window.addEventListener('keydown', (ev) => {
+        if (ev.altKey && ev.shiftKey && String(ev.key || '').toUpperCase() === 'O') {
+          ev.preventDefault();
+          openOps();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

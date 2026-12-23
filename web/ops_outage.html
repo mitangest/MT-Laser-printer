@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>云服务器宕机一键启停控制台 — MT-Laser 队长遥控台</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --card: #131f36;
+      --card-dark: #0e1729;
+      --border: #253a5e;
+      --cyan: #00d4ff;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top right, rgba(239, 68, 68, 0.10), transparent 45%), var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 16px;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 14px 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .title { font-size: 16px; font-weight: 700; color: var(--cyan); }
+    .sub { font-size: 12px; color: var(--muted); }
+    .nav-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .nav-btn {
+      padding: 6px 11px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--card-dark); color: var(--text); text-decoration: none;
+      font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .nav-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px; margin-bottom: 12px;
+    }
+    .status-box {
+      border-radius: 12px; padding: 14px 16px; border: 1.5px solid rgba(34, 197, 94, 0.45);
+      background: rgba(34, 197, 94, 0.10); margin-bottom: 14px;
+    }
+    .status-box.outage {
+      border-color: rgba(239, 68, 68, 0.7);
+      background: rgba(239, 68, 68, 0.14);
+    }
+    .status-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      font-size: 16px; font-weight: 800;
+    }
+    .status-meta { font-size: 12.5px; color: #cbd5e1; margin-top: 6px; }
+    .big-actions {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 14px;
+    }
+    @media (max-width: 560px) {
+      .big-actions { grid-template-columns: 1fr; }
+    }
+    .btn-big {
+      padding: 16px 14px; border-radius: 12px; border: none; font-size: 15px; font-weight: 800;
+      cursor: pointer; color: #fff; display: flex; flex-direction: column; align-items: center; gap: 4px;
+      transition: transform 0.1s ease, filter 0.15s ease;
+    }
+    .btn-big small { font-size: 11.5px; font-weight: 500; opacity: 0.92; }
+    .btn-big:active { transform: scale(0.98); }
+    .btn-big:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-down {
+      background: linear-gradient(135deg, #dc2626, #991b1b);
+      box-shadow: 0 8px 24px rgba(220, 38, 38, 0.35);
+    }
+    .btn-up {
+      background: linear-gradient(135deg, #16a34a, #15803d);
+      box-shadow: 0 8px 24px rgba(22, 163, 74, 0.30);
+    }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12.5px; font-weight: 600; color: #cbd5e1; margin-bottom: 5px; }
+    .field select, .field input[type="text"], .field input[type="password"] {
+      width: 100%; padding: 9px 11px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--card-dark); color: var(--text);
+      font-size: 13px;
+    }
+    .field select:focus, .field input:focus { outline: none; border-color: var(--cyan); }
+    .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 6px; }
+    .chip {
+      padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--card-dark); color: var(--cyan); font-size: 11.5px; cursor: pointer;
+    }
+    .chip:hover { border-color: var(--cyan); background: rgba(0, 212, 255, 0.12); }
+    .chk-row {
+      display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: #e2e8f0;
+      padding: 10px 12px; border-radius: 10px; background: var(--card-dark); border: 1px solid var(--border);
+      margin-bottom: 12px; cursor: pointer;
+    }
+    .chk-row input { margin-top: 3px; }
+    .toast {
+      padding: 10px 12px; border-radius: 9px; font-size: 12.5px; margin-top: 10px;
+      background: rgba(0, 212, 255, 0.12); border: 1px solid rgba(0, 212, 255, 0.4); color: #bae6fd;
+    }
+    .toast.err {
+      background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.5); color: #fecaca;
+    }
+    .hint { font-size: 12px; color: var(--muted); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div>
+        <div class="title">💥 云服务器宕机一键启停控制台（仅管理员）</div>
+        <div class="sub">专为「云端宕机 → 切换本地应急服务器」展示环节设计 · 本页永不被宕机拦截</div>
+      </div>
+      <div class="nav-row">
+        <a class="nav-btn" href="/outage.html" target="_blank" rel="noopener">预览宕机页 ↗</a>
+        <a class="nav-btn" href="/dashboard.html">SCADA 大屏</a>
+        <a class="nav-btn" href="/admin.html">MES 调度台</a>
+      </div>
+    </header>
+
+    <!-- 未登录时直接在本页完成管理员登录，杜绝宕机期间锁死自己 -->
+    <section class="card hidden" id="loginCard">
+      <h2 style="margin:0 0 10px; font-size:15px; color:var(--cyan);">管理员身份验证</h2>
+      <p class="hint" style="margin-top:0;">即使云端正处于 503 宕机演练态，也可直接在此登录管理员账号并一键恢复。</p>
+      <form id="opsLoginForm">
+        <div class="field">
+          <label for="inpOpsUser">管理员账号</label>
+          <input type="text" id="inpOpsUser" value="mitang" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label for="inpOpsPass">密码</label>
+          <input type="password" id="inpOpsPass" placeholder="请输入管理员密码" autocomplete="current-password" required />
+        </div>
+        <button type="submit" class="btn-big btn-up" style="width:100%; padding:12px;">安全登录并进入控制台</button>
+        <div class="toast err hidden" id="opsLoginErr"></div>
+      </form>
+    </section>
+
+    <!-- 管理员主控制台 -->
+    <section class="card hidden" id="opsPanel">
+      <div class="status-box" id="opsStatusBox">
+        <div class="status-head">
+          <span id="opsStatusTitle">🟢 云服务器正常运行中（HTTP 200）</span>
+          <span style="font-size:12px; color:var(--muted);" id="opsUserBadge">管理员：--</span>
+        </div>
+        <div class="status-meta" id="opsStatusMeta">所有大屏、管理员台、用户端与护照页均正常提供服务。</div>
+      </div>
+
+      <div class="big-actions">
+        <button type="button" class="btn-big btn-down" id="btnStartOutage">
+          <span>💥 一键启动服务器宕机</span>
+          <small>大屏与全部页面 1 秒内切 503 宕机页</small>
+        </button>
+        <button type="button" class="btn-big btn-up" id="btnRecoverOutage">
+          <span>✅ 一键恢复服务器正常</span>
+          <small>所有宕机页面自动感知并重返原页</small>
+        </button>
+      </div>
+
+      <div class="field">
+        <label for="selOutagePreset">宕机故障场景模板</label>
+        <select id="selOutagePreset">
+          <option value="cloud_node_down">503 · 工业云核心节点失联（推荐：公网宕机切本地服）</option>
+          <option value="wan_fiber_cut">504 · 工厂公网骨干链路中断（网关超时 · 云边断联）</option>
+          <option value="db_circuit_open">503 · 核心数据库集群过载熔断（服务不可用）</option>
+        </select>
+      </div>
+
+      <label class="chk-row">
+        <input type="checkbox" id="chkDisconnectRdk" checked />
+        <div>
+          <strong>同步联动 RDK 实机进入离线表现（推荐）</strong>
+          <div class="hint">启动宕机时同步令在线 RDK 的 64 珠灯环切紫红呼吸、触屏亮「云端离线 · 边缘自治」横幅（不锁本地电机、不响蜂鸣器）；一键恢复时自动归绿。</div>
+        </div>
+      </label>
+
+      <div class="field">
+        <label for="inpLocalFallbackUrl">本地应急服务器直达地址（选填；填上后宕机页将显示一键切换按钮）</label>
+        <input type="text" id="inpLocalFallbackUrl" placeholder="留空则宕机页仅提示故障；可填如 http://192.168.137.1:8085" />
+        <div class="chips">
+          <span class="hint">快捷填入：</span>
+          <button type="button" class="chip" data-fill-url="http://192.168.137.1:8085">无线热点本机 :8085</button>
+          <button type="button" class="chip" data-fill-url="http://10.42.0.1:8085">有线共享本机 :8085</button>
+          <button type="button" class="chip" data-fill-url="">清空不显示按钮</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="selOutageTtl">自动兜底恢复时长（防演练结束后忘关）</label>
+        <select id="selOutageTtl">
+          <option value="600">10 分钟后自动恢复</option>
+          <option value="1800" selected>30 分钟后自动恢复（推荐）</option>
+          <option value="3600">60 分钟后自动恢复</option>
+        </select>
+      </div>
+
+      <div class="toast hidden" id="opsToast"></div>
+
+      <div class="hint" style="margin-top:12px;">
+        提示：建议用队长手机收藏本页地址（<code>/ops/outage</code>）单手遥控；若仅用一台投屏电脑，在 503 宕机页按 <code>Alt + Shift + O</code> 或连击故障事件编号 3 次也可直达本页一键恢复。
+      </div>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      let curState = null;
+
+      function showToast(msg, isErr = false) {
+        const el = $('opsToast');
+        el.textContent = msg;
+        el.className = isErr ? 'toast err' : 'toast';
+      }
+
+      async function apiJson(method, url, body) {
+        const resp = await fetch(url, {
+          method,
+          credentials: 'same-origin',
+          headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+          cache: 'no-store',
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          const err = new Error(data.error || `HTTP ${resp.status}`);
+          err.status = resp.status;
+          throw err;
+        }
+        return data;
+      }
+
+      function renderState(res) {
+        curState = res;
+        const out = res?.outage || null;
+        const active = Boolean(out && out.active);
+        const box = $('opsStatusBox');
+        box.className = active ? 'status-box outage' : 'status-box';
+        if (active) {
+          const rem = Math.max(0, Number(out.remaining_s || 0));
+          const remTxt = `${Math.floor(rem / 60)}分${String(rem % 60).padStart(2, '0')}秒`;
+          $('opsStatusTitle').textContent = `🔴 云服务器处于宕机演练态（HTTP ${out.http_code || 503}）`;
+          $('opsStatusMeta').textContent = `事件 ${out.incident_id} · ${out.title} · 触发人 ${out.triggered_by || 'admin'} · ${remTxt} 后自动兜底恢复`;
+          if (out.preset_id && $('selOutagePreset')) $('selOutagePreset').value = out.preset_id;
+        } else {
+          $('opsStatusTitle').textContent = '🟢 云服务器正常运行中（HTTP 200）';
+          $('opsStatusMeta').textContent = '所有 SCADA 大屏、MES 调度台、工艺员工作台与数字护照页均正常提供服务。';
+        }
+        $('btnRecoverOutage').disabled = !active;
+      }
+
+      async function refreshOpsState() {
+        try {
+          const res = await apiJson('GET', '/api/v1/ops/outage');
+          $('loginCard').classList.add('hidden');
+          $('opsPanel').classList.remove('hidden');
+          $('opsUserBadge').textContent = `管理员：${res.admin || 'admin'}`;
+          renderState(res);
+        } catch (err) {
+          if (err.status === 401 || err.status === 403) {
+            $('opsPanel').classList.add('hidden');
+            $('loginCard').classList.remove('hidden');
+            if (err.status === 403) {
+              const el = $('opsLoginErr');
+              el.textContent = '当前账号非管理员，请使用管理员账号登录';
+              el.classList.remove('hidden');
+            }
+          } else {
+            showToast(`拉取状态失败：${err.message}`, true);
+          }
+        }
+      }
+
+      $('opsLoginForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        $('opsLoginErr').classList.add('hidden');
+        try {
+          const res = await apiJson('POST', '/api/v1/auth/login', {
+            username: $('inpOpsUser').value.trim(),
+            password: $('inpOpsPass').value,
+          });
+          if (res?.user?.role !== 'admin') {
+            $('opsLoginErr').textContent = '仅管理员账号有权控制服务器宕机演练';
+            $('opsLoginErr').classList.remove('hidden');
+            return;
+          }
+          await refreshOpsState();
+        } catch (err) {
+          $('opsLoginErr').textContent = err.message || '登录失败';
+          $('opsLoginErr').classList.remove('hidden');
+        }
+      });
+
+      $('btnStartOutage').addEventListener('click', async () => {
+        $('btnStartOutage').disabled = true;
+        try {
+          const res = await apiJson('POST', '/api/v1/ops/outage', {
+            active: true,
+            preset: $('selOutagePreset').value,
+            disconnect_rdk: Boolean($('chkDisconnectRdk').checked),
+            local_fallback_url: $('inpLocalFallbackUrl').value.trim(),
+            ttl_s: Number($('selOutageTtl').value || 1800),
+          });
+          renderState(res);
+          const rdkTxt = res.rdk_synced_count > 0 ? `，已同步联动 ${res.rdk_synced_count} 台 RDK 亮紫红离线灯环` : '';
+          showToast(`💥 已启动云服务器宕机演练（全端页面即时切 503 宕机页${rdkTxt}）`);
+        } catch (err) {
+          showToast(`启动失败：${err.message}`, true);
+        } finally {
+          $('btnStartOutage').disabled = false;
+        }
+      });
+
+      $('btnRecoverOutage').addEventListener('click', async () => {
+        $('btnRecoverOutage').disabled = true;
+        try {
+          const res = await apiJson('POST', '/api/v1/ops/outage', { active: false });
+          renderState(res);
+          const rdkTxt = res.rdk_recovered_count > 0 ? `，已同步恢复 ${res.rdk_recovered_count} 台 RDK 灯环归绿` : '';
+          showToast(`✅ 云服务器已恢复正常（所有宕机页 1~2 秒内自动返回工作台${rdkTxt}）`);
+        } catch (err) {
+          showToast(`恢复失败：${err.message}`, true);
+        }
+      });
+
+      document.querySelectorAll('[data-fill-url]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          $('inpLocalFallbackUrl').value = btn.getAttribute('data-fill-url') || '';
+        });
+      });
+
+      refreshOpsState();
+      setInterval(() => {
+        if (!$('opsPanel').classList.contains('hidden')) {
+          refreshOpsState();
+        }
+      }, 4000);
+    })();
+  </script>
+</body>
+</html>
