@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import struct
 import sys
@@ -4720,6 +4721,93 @@ class CloudWebServer:
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(dl_name)}"},
         )
 
+    async def handle_slice_export_mtjob(self, request: web.Request) -> web.Response:
+        """将网页画布排版工程（或订单关联的切片包）直接编译导出为标准 `.mtjob` 二进制切片文件。"""
+        self._require_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "无效的 JSON 请求"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "请求体必须为 JSON 对象"}, status=400)
+
+        project = body.get("project") if isinstance(body.get("project"), dict) else body
+        is_mtjob_pkg = isinstance(project, dict) and project.get("kind") == "mtjob_package" and bool(project.get("mtjob_stored_file"))
+        if not isinstance(project, dict) or (not project.get("objects") and not is_mtjob_pkg):
+            return web.json_response({"ok": False, "error": "当前画布为空，无可导出切片对象"}, status=400)
+
+        if is_mtjob_pkg:
+            stored_name = Path(str(project["mtjob_stored_file"])).name
+            stored_path = self.uploads_dir / "orders" / stored_name
+            if not stored_path.is_file():
+                return web.json_response({"ok": False, "error": "该订单关联的 .mtjob 切片文件已不存在"}, status=404)
+            dl_name = Path(str(project.get("mtjob_filename") or stored_name)).name
+            if not dl_name.lower().endswith(".mtjob"):
+                dl_name = f"{dl_name}.mtjob"
+            return web.Response(
+                body=stored_path.read_bytes(),
+                content_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": f"attachment; filename*=UTF-8''{quote(dl_name)}",
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        region_poly = body.get("region_polygon") or project.get("region_polygon")
+        if not region_poly:
+            try:
+                did = self._resolve_device_id(request, explicit=str(body.get("device_id") or ""))
+                st = await self._fetch_live_status(did or None)
+                reg = (st.get("calibration") or {}).get("region") or {}
+                if reg.get("enabled") and isinstance(reg.get("polygon"), list) and len(reg["polygon"]) >= 3:
+                    region_poly = reg["polygon"]
+            except Exception:
+                region_poly = None
+
+        z_pol = project.get("z_policy") if isinstance(project.get("z_policy"), dict) else {}
+        material = str(body.get("material") or project.get("material") or "3mm 椴木板")
+        raw_thick = body.get("thickness_mm", z_pol.get("thickness_mm", 3.0))
+        try:
+            thickness_mm = float(raw_thick) if raw_thick not in (None, "") else 3.0
+            if not math.isfinite(thickness_mm):
+                thickness_mm = 3.0
+        except (TypeError, ValueError):
+            thickness_mm = 3.0
+        z_mode = str(body.get("z_mode") or z_pol.get("mode") or "manual_thickness")
+        raw_name = str(body.get("name") or project.get("name") or "web_job").strip()
+        stem = re.sub(r'[\\/:*?"<>|]+', "_", re.sub(r"\.mtjob$", "", raw_name, flags=re.IGNORECASE)).strip() or "web_job"
+        dl_name = f"{stem}.mtjob"
+
+        loop = asyncio.get_running_loop()
+        try:
+            mtjob_bytes, meta = await loop.run_in_executor(
+                None,
+                lambda: web_slicer.slice_web_project_to_mtjob(
+                    project,
+                    name=dl_name,
+                    material=material,
+                    thickness_mm=thickness_mm,
+                    z_mode=z_mode,
+                    region_polygon=region_poly,
+                    timelapse_enabled=bool(body.get("timelapse_enabled", project.get("timelapse_enabled", False))),
+                    timelapse_interval_s=int(body.get("timelapse_interval_s", project.get("timelapse_interval_s", 5)) or 5),
+                ),
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"ok": False, "error": f"导出切片文件失败：{exc}"}, status=400)
+
+        return web.Response(
+            body=mtjob_bytes,
+            content_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(dl_name)}",
+                "Cache-Control": "no-store",
+                "X-Mtjob-Segments": str(int(meta.get("total_segments") or 0)),
+                "X-Mtjob-Raster-Rows": str(int(meta.get("total_raster_rows") or 0)),
+            },
+        )
+
     async def handle_admin_bridge_get(self, request: web.Request) -> web.Response:
         self._require_admin(request)
         info = self._bridge_summary()
@@ -4933,6 +5021,7 @@ class CloudWebServer:
         app.router.add_post("/api/v1/image/cross_hatch", self.handle_image_cross_hatch)
         app.router.add_post("/api/v1/image/hybrid_comic", self.handle_image_hybrid_comic)
         app.router.add_post("/api/v1/slice/preview", self.handle_slice_preview)
+        app.router.add_post("/api/v1/slice/export_mtjob", self.handle_slice_export_mtjob)
         app.router.add_post("/api/v1/slice/inspect_mtjob", self.handle_slice_inspect_mtjob)
         app.router.add_post("/api/v1/slice/repack_mtjob", self.handle_slice_repack_mtjob)
 

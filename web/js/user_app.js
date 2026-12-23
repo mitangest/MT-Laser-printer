@@ -2,12 +2,12 @@
  * MT Laser printer 普通用户端应用逻辑（只读状态与摄像头 + 2D 排版下单 + 我的订单）
  * 严格不包含任何设备硬件控制、急停或围栏编辑调用。
  */
-import { DeviceAPI } from './api.js?v=20261223b';
+import { DeviceAPI } from './api.js?v=20261223c';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
 import { bindNameplateModal } from './nameplate.js?v=20261223a';
-import { bindSlicePreviewModal } from './slice_preview.js?v=20261220c';
+import { bindSlicePreviewModal } from './slice_preview.js?v=20261223c';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -838,6 +838,45 @@ function exportProjectJson() {
   showToast('已导出本地排版工程 JSON');
 }
 
+async function exportSliceMtjob() {
+  const btn = $('btnExportMtjob');
+  const payload = buildUserOrderPayload();
+  if (!payload.project?.objects?.length) {
+    showToast('当前画布为空，请先添加图形或图片后再导出切片', 'warn');
+    return;
+  }
+  const previewDid = payload.device_id || userState.apsRecommend?.recommended_device_id || api.selectedDeviceId || '';
+  const origTxt = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '切片打包中…';
+  }
+  try {
+    const { blob, filename, segments, rasterRows } = await api.exportSliceMtjobBlob({
+      device_id: previewDid,
+      name: payload.title,
+      material: payload.material,
+      thickness_mm: payload.thickness_mm,
+      z_mode: payload.z_mode,
+      region_polygon: canvas.regionPolygon,
+      project: payload.project,
+    });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showToast(`已导出切片文件：${filename}（${rasterRows} 行光栅 / ${segments} 段矢量）`);
+  } catch (err) {
+    showToast(`导出切片失败：${err?.message || err}`, 'error');
+  } finally {
+    if (btn) {
+      btn.textContent = origTxt || '导出切片 (.mtjob)';
+      btn.disabled = !(canvas && canvas.objects.length > 0 && !$('btnExportProject').disabled);
+    }
+  }
+}
+
 async function submitPrintOrder() {
   const block = getOrderBlockInfo();
   if (block.blocked) {
@@ -1551,6 +1590,7 @@ function bindEvents() {
 
   // 下单、切片预览 & 导出
   $('btnExportProject').addEventListener('click', exportProjectJson);
+  $('btnExportMtjob')?.addEventListener('click', exportSliceMtjob);
   $('btnSlicePreview').addEventListener('click', () => {
     const payload = buildUserOrderPayload();
     const previewDid = payload.device_id || userState.apsRecommend?.recommended_device_id || api.selectedDeviceId || '';
@@ -1644,6 +1684,7 @@ async function bootstrap() {
       banner.textContent = ok ? `√ ${res.summary}` : (n ? `× ${res.summary}（越界路径已标红，提交订单已锁定）` : res.summary);
       banner.className = `oob-banner ${ok ? 'ok' : (n ? 'err' : '')}`;
       $('btnExportProject').disabled = !ok;
+      if ($('btnExportMtjob')) $('btnExportMtjob').disabled = !ok;
       $('btnSlicePreview').disabled = n === 0;
       syncSubmitOrderGuard();
       $('valCardSlice').textContent = n ? `${n} 对象 · ${ok ? '可下单' : '越界拦截'}` : '0 对象 · 空台面';

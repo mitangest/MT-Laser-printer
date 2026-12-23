@@ -1,14 +1,14 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261223b';
+import { DeviceAPI } from './api.js?v=20261223c';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
 import { bindFaultDrillModal } from './fault_drill.js?v=20261222a';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
 import { bindNameplateModal } from './nameplate.js?v=20261223a';
 import { renderQrSvg } from './qr_svg.js?v=20261220e';
-import { bindSlicePreviewModal } from './slice_preview.js?v=20261220c';
+import { bindSlicePreviewModal } from './slice_preview.js?v=20261223c';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -1284,6 +1284,41 @@ function exportProjectJson() {
   showToast('已导出本地排版工程 JSON');
 }
 
+async function exportSliceMtjob() {
+  const btn = $('btnExportMtjob');
+  const payload = buildProjectPayload();
+  if (!payload.objects || !payload.objects.length) {
+    showToast('当前画布为空，请先添加图形或图片后再导出切片', 'warn');
+    return;
+  }
+  const origTxt = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '切片打包中…';
+  }
+  setStatusMsg('正在运行同源切片引擎编译 .mtjob 切片文件…');
+  try {
+    const { blob, filename, segments, rasterRows } = await api.exportSliceMtjobBlob(payload);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    const brief = `${rasterRows} 行光栅 / ${segments} 段矢量`;
+    setStatusMsg(`已导出切片文件：${filename}（${brief}）`);
+    showToast(`已导出切片文件：${filename}`);
+  } catch (err) {
+    const msg = err?.message || '导出切片失败';
+    setStatusMsg(`导出切片失败：${msg}`);
+    showToast(`导出切片失败：${msg}`, 'error');
+  } finally {
+    if (btn) {
+      btn.textContent = origTxt || '导出切片 (.mtjob)';
+      btn.disabled = !(canvas && canvas.objects.length > 0 && !$('btnExportProject').disabled);
+    }
+  }
+}
+
 function formatSliceMetaBrief(sm) {
   if (!sm) return '';
   const axMap = { x: 'X横扫', y: 'Y纵扫', d45: '45°斜扫', d135: '135°斜扫', cross45: '45°+135°双遍' };
@@ -2364,6 +2399,7 @@ function bindEvents() {
   // 底部常驻导出、切片预览与下发
   $('chkTimelapse').addEventListener('change', (ev) => { $('selTimelapseInterval').disabled = !ev.target.checked; });
   $('btnExportProject').addEventListener('click', exportProjectJson);
+  $('btnExportMtjob')?.addEventListener('click', exportSliceMtjob);
   $('btnSlicePreview').addEventListener('click', () => {
     const payload = buildProjectPayload();
     slicePreviewCtrl.openForProject(payload, `切片后图像预览 — ${payload.name.replace(/\.mtjob$/i, '')}`);
@@ -2826,6 +2862,7 @@ async function bootstrap() {
       banner.textContent = ok ? `√ ${res.summary}` : (n ? `× ${res.summary}（越界路径已加粗标红，下发按钮已锁定）` : res.summary);
       banner.className = `oob-banner ${ok ? 'ok' : (n ? 'err' : '')}`;
       $('btnExportProject').disabled = !ok;
+      if ($('btnExportMtjob')) $('btnExportMtjob').disabled = !ok;
       $('btnSlicePreview').disabled = n === 0;
       $('btnSendQueueOnly').disabled = !ok;
       $('btnSendAutoPrint').disabled = !ok;

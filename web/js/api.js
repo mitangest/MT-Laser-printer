@@ -779,7 +779,7 @@ export class DeviceAPI {
       q.set('overrides', JSON.stringify(overrides));
     }
     const headers = { 'Content-Type': 'application/octet-stream' };
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (this.runtime.authToken) headers.Authorization = `Bearer ${this.runtime.authToken}`;
     const resp = await fetch(this.resolveUrl(`${base}?${q.toString()}`), {
       method: 'POST',
       credentials: 'same-origin',
@@ -788,10 +788,61 @@ export class DeviceAPI {
     });
     if (!resp.ok) {
       let msg = `重打包失败 (${resp.status})`;
-      try { const j = await resp.json(); if (j?.error) msg = j.error; } catch {}
+      try {
+        const j = await resp.json();
+        if ((resp.status === 503 || resp.status === 504) && j?.outage === true) this._redirectToCloudOutagePage();
+        if (j?.error) msg = j.error;
+      } catch {}
       throw new Error(msg);
     }
     return resp.blob();
+  }
+
+  async exportSliceMtjobBlob(payload) {
+    const base = this.baseConfig.endpoints.sliceExportMtjob || '/api/v1/slice/export_mtjob';
+    const body = { ...payload };
+    if (!body.device_id && this.selectedDeviceId) body.device_id = this.selectedDeviceId;
+    const headers = { 'Content-Type': 'application/json' };
+    if (this.runtime.authToken) headers.Authorization = `Bearer ${this.runtime.authToken}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90000);
+    try {
+      const resp = await fetch(this.resolveUrl(base), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        let msg = `导出切片失败 (${resp.status})`;
+        try {
+          const j = await resp.json();
+          if ((resp.status === 503 || resp.status === 504) && j?.outage === true) this._redirectToCloudOutagePage();
+          if (j?.error) msg = j.error;
+        } catch {}
+        throw new Error(msg);
+      }
+      const disp = resp.headers.get('Content-Disposition') || '';
+      const mUtf8 = disp.match(/filename\*=UTF-8''([^;]+)/i);
+      const mPlain = disp.match(/filename="?([^";]+)"?/i);
+      const rawFallback = String(body.name || body.project?.name || 'web_job').replace(/\.mtjob$/i, '') + '.mtjob';
+      let filename = rawFallback;
+      if (mUtf8 && mUtf8[1]) {
+        try { filename = decodeURIComponent(mUtf8[1]); } catch { filename = mUtf8[1]; }
+      } else if (mPlain && mPlain[1]) {
+        filename = mPlain[1];
+      }
+      const blob = await resp.blob();
+      return {
+        blob,
+        filename,
+        segments: Number(resp.headers.get('X-Mtjob-Segments') || 0),
+        rasterRows: Number(resp.headers.get('X-Mtjob-Raster-Rows') || 0),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   rejectOrder(orderId, reviewNote = '') {

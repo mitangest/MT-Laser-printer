@@ -1057,6 +1057,15 @@ body {
   grid-template-columns: 1fr 1fr 1.4fr;
   gap: 6px;
 }
+.footer-btn-row.tools-3 {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+.footer-btn-row.submit-2 {
+  grid-template-columns: 1fr 1.4fr;
+}
+.footer-btn-row.submit-1 {
+  grid-template-columns: 1fr;
+}
 .order-submit-fields + .footer-btn-row {
   display: flex;
   align-items: stretch;

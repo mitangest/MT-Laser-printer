@@ -298,6 +298,32 @@ class TestWebImageConversionEndpoints(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(meta["total_raster_rows"], 10)
         self.assertGreater(meta["total_segments"], 4)
         self.assertTrue(meta["validation_ok"])
+
+        # 3. 同步校验 /api/v1/slice/export_mtjob 直接导出合法可验签 .mtjob 二进制切片包
+        async with aiohttp.ClientSession() as anon_sess:
+            async with anon_sess.post(self.server.make_url("/api/v1/slice/export_mtjob"), json={"objects": []}) as r_u2:
+                self.assertEqual(r_u2.status, 401)
+
+        r_empty = await self.client.post("/api/v1/slice/export_mtjob", json={"objects": []})
+        self.assertEqual(r_empty.status, 400)
+
+        r_exp = await self.client.post(
+            "/api/v1/slice/export_mtjob",
+            json={"project": project, "region_polygon": fence, "material": "3mm 椴木板", "thickness_mm": 3.0},
+        )
+        self.assertEqual(r_exp.status, 200)
+        self.assertIn(".mtjob", r_exp.headers.get("Content-Disposition", ""))
+        self.assertGreater(int(r_exp.headers.get("X-Mtjob-Raster-Rows", "0")), 10)
+        self.assertGreater(int(r_exp.headers.get("X-Mtjob-Segments", "0")), 4)
+        raw_mtjob = await r_exp.read()
+        self.assertTrue(raw_mtjob.startswith(b"PK"))
+        with tempfile.TemporaryDirectory() as td:
+            p_out = Path(td) / "exported.mtjob"
+            p_out.write_bytes(raw_mtjob)
+            m_exp = read_mtjob_meta(p_out, verify_sha256=True)
+            self.assertEqual(m_exp["raster_cfg"]["scan_axis"], "d45")
+            self.assertGreater(m_exp["total_raster_rows"], 10)
+            self.assertGreater(m_exp["total_segments"], 4)
         self.assertGreater(meta["est_seconds"], 1.0)
         self.assertGreaterEqual(meta["bounds"]["width_mm"], 35.0)
 

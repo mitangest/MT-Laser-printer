@@ -314,6 +314,8 @@ export function bindSlicePreviewModal({
     $('slicePreviewBanner').classList.add('hidden');
     $('slicePreviewMeta').innerHTML = '';
     $('btnSliceDownloadPng').disabled = true;
+    const btnDlMtjob = optEl('btnSliceDownloadMtjob');
+    if (btnDlMtjob) btnDlMtjob.disabled = true;
     $('btnSliceRetry').classList.add('hidden');
     renderActiveImage();
     openModal('slicePreviewModal');
@@ -329,6 +331,7 @@ export function bindSlicePreviewModal({
       lastData = res;
       $('slicePreviewLoading').classList.add('hidden');
       $('btnSliceDownloadPng').disabled = false;
+      if (btnDlMtjob) btnDlMtjob.disabled = false;
       $('btnSliceRetry').classList.add('hidden');
       renderMeta(res.meta);
       renderActiveImage();
@@ -362,6 +365,8 @@ export function bindSlicePreviewModal({
       $('slicePreviewBanner').classList.add('hidden');
       $('slicePreviewMeta').innerHTML = '';
       $('btnSliceDownloadPng').disabled = true;
+      const btnDlMtjob = optEl('btnSliceDownloadMtjob');
+      if (btnDlMtjob) btnDlMtjob.disabled = true;
     }
     $('btnSliceRetry').classList.add('hidden');
 
@@ -376,6 +381,8 @@ export function bindSlicePreviewModal({
       activeMtjobCtx.busy = false;
       $('slicePreviewLoading').classList.add('hidden');
       $('btnSliceDownloadPng').disabled = false;
+      const btnDlMtjob = optEl('btnSliceDownloadMtjob');
+      if (btnDlMtjob) btnDlMtjob.disabled = false;
       $('btnSliceRetry').classList.add('hidden');
       renderMeta(res.meta);
       if (res.editable_params) fillTuningPanel(res.editable_params);
@@ -521,6 +528,42 @@ export function bindSlicePreviewModal({
     a.download = `${baseName}_${suffix}_preview.${ext}`;
     a.click();
     showToast(`已下载切片预览图 (${ext.toUpperCase()})`);
+  });
+
+  optEl('btnSliceDownloadMtjob')?.addEventListener('click', async () => {
+    const btn = optEl('btnSliceDownloadMtjob');
+    if (!lastArgs || !btn || btn.disabled) return;
+    const origTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '切片打包中…';
+    try {
+      if (lastArgs.kind === 'mtjob' && activeMtjobCtx) {
+        const overrides = collectTuningOverrides();
+        const blob = await api.repackMtjobBlob(activeMtjobCtx.file, { overrides });
+        const base = String(activeMtjobCtx.file.name || 'slice').replace(/\.mtjob$/i, '');
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `${base}_tuned.mtjob`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+        showToast(`已导出切片文件：${base}_tuned.mtjob`);
+      } else {
+        const { blob, filename, segments, rasterRows } = await api.exportSliceMtjobBlob(lastArgs.payload);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(a.href);
+        const brief = `${rasterRows} 行光栅 / ${segments} 段矢量`;
+        setStatusMsg?.(`已导出切片文件：${filename}（${brief}）`);
+        showToast(`已导出切片文件：${filename}`);
+      }
+    } catch (err) {
+      showToast(`导出切片文件失败：${err?.message || err}`, 'error');
+    } finally {
+      btn.textContent = origTxt;
+      btn.disabled = !lastData;
+    }
   });
 
   return { openForProject, openForMtjobFile };

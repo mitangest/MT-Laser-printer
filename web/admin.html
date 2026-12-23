@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MT-Laser 工业互联网 — 产线调度与设备运维台 (MES-Lite)</title>
-  <link rel="stylesheet" href="css/style.css?v=20261222c" />
+  <link rel="stylesheet" href="css/style.css?v=20261223c" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -607,9 +607,12 @@
                   <option value="60">每 60 秒</option>
                 </select>
               </div>
-              <div class="footer-btn-row">
-                <button class="btn-ghost-sm" id="btnExportProject" disabled>导出本地工程</button>
+              <div class="footer-btn-row tools-3">
+                <button class="btn-ghost-sm" id="btnExportProject" disabled title="导出当前排版工程 JSON（便于二次编辑）">导出工程 (.json)</button>
+                <button class="btn-secondary-sm" id="btnExportMtjob" disabled title="调用同源切片引擎编译并下载可直接打印的 .mtjob 切片文件">导出切片 (.mtjob)</button>
                 <button class="btn-secondary-sm" id="btnSlicePreview" disabled title="运行真实切片引擎预览雕刻烧灼效果与全幅刀路">预览切片图像</button>
+              </div>
+              <div class="footer-btn-row submit-2">
                 <button class="btn-secondary" id="btnSendQueueOnly" disabled>仅加入队列</button>
                 <button class="btn-primary" id="btnSendAutoPrint" disabled>发送并自动打印</button>
               </div>
@@ -1218,6 +1221,7 @@
             <button type="button" class="filter-pill" id="btnSliceZoom150">150%</button>
             <button type="button" class="filter-pill" id="btnSliceZoom200">200%</button>
             <button type="button" class="btn-ghost-sm" id="btnSliceDownloadPng" disabled>保存 PNG</button>
+            <button type="button" class="btn-secondary-sm" id="btnSliceDownloadMtjob" disabled title="编译并导出可直接导入打印的 .mtjob 切片包">导出 .mtjob</button>
           </div>
         </div>
         <div class="slice-preview-banner hidden" id="slicePreviewBanner"></div>
@@ -1237,14 +1241,14 @@
           <div class="slice-mtjob-row hidden" id="mtjobRowEngrave">
             <span class="slice-mtjob-row-tag">雕刻/填充</span>
             <label class="spin-chip"><span>功率</span><input type="number" id="inpMtjobEngPower" min="1" max="1000" step="10" value="700" /><small>‰</small></label>
-            <label class="spin-chip"><span>速度</span><input type="number" id="inpMtjobEngSpeed" min="1" max="100" step="2" value="60" /><small>mm/s</small></label>
+            <label class="spin-chip"><span>速度</span><input type="number" id="inpMtjobEngSpeed" min="1" max="140" step="2" value="60" /><small>mm/s</small></label>
             <label class="spin-chip"><span>底限</span><input type="number" id="inpMtjobEngMinPower" min="0" max="1000" step="10" value="0" /><small>‰</small></label>
             <span class="slice-mtjob-hint">提示：椴木板高速短线发淡/断续时，建议底限调至 220–320‰ 或降速至 40–55 mm/s</span>
           </div>
           <div class="slice-mtjob-row hidden" id="mtjobRowRaster">
             <span class="slice-mtjob-row-tag">位图光栅</span>
             <label class="spin-chip"><span>功率</span><input type="number" id="inpMtjobRasPower" min="1" max="1000" step="10" value="500" /><small>‰</small></label>
-            <label class="spin-chip"><span>速度</span><input type="number" id="inpMtjobRasSpeed" min="5" max="100" step="5" value="40" /><small>mm/s</small></label>
+            <label class="spin-chip"><span>速度</span><input type="number" id="inpMtjobRasSpeed" min="5" max="140" step="5" value="40" /><small>mm/s</small></label>
           </div>
           <div class="slice-mtjob-row hidden" id="mtjobRowCut">
             <span class="slice-mtjob-row-tag">贯穿切割</span>
@@ -1358,6 +1362,6 @@
   <div class="toast-container" id="toastContainer"></div>
 
   <script src="js/config.js?v=20261222c"></script>
-  <script type="module" src="js/app.js?v=20261223b"></script>
+  <script type="module" src="js/app.js?v=20261223c"></script>
 </body>
 </html>
