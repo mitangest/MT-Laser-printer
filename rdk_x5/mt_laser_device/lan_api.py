@@ -195,6 +195,9 @@ class DeviceHubService:
         self._cloud_recovered_until_mono: float = 0.0
         self._cloud_offline_boot_grace_s: float = 10.0
         self._cloud_offline_debounce_s: float = 2.0
+        self._cloud_last_wall_ts: float = time.time()
+        self._cloud_last_mono_ts: float = time.monotonic()
+        self._cloud_last_ipv4: str = ""
         self._cloud_link_stop_ev = threading.Event()
         self._cloud_link_thread: threading.Thread | None = None
 
@@ -338,6 +341,18 @@ class DeviceHubService:
         except Exception:
             pass
 
+    def trigger_fast_cloud_reconnect(self) -> None:
+        """唤醒尚未连上的 MQTT 与 WSS 中继跳过退避立即重连（适配开机校时跳变与网卡热插拔）。"""
+        for relay in (self.mqtt_relay, self.cloud_relay):
+            if relay is None:
+                continue
+            fn = getattr(relay, "trigger_reconnect", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
     def sync_cloud_link_state(self, now_mono: float | None = None) -> dict:
         """评估 RDK 真实云端连接状态并安全执行灯环切换、屏幕唤醒及断网恢复归绿。"""
         now = time.monotonic() if now_mono is None else float(now_mono)
@@ -351,6 +366,26 @@ class DeviceHubService:
         mqtt_ok = has_mqtt and bool(mqtt_snap.get("connected"))
         wss_ok = has_wss and bool(wss_snap.get("connected"))
         any_connected = mqtt_ok or wss_ok
+
+        # 感知系统时钟大幅跳变（如开机 NTP 刚把 2000-01-01 校回当前年份）或本机新拿到真实局域网 IP：
+        # 立即唤醒断连通道跳过退避重连，避免开机白等十余秒
+        need_fast_reconnect = False
+        now_wall = time.time()
+        cur_ip = get_local_ipv4() if not any_connected else ""
+        with self._cloud_link_lock:
+            wall_dt = now_wall - self._cloud_last_wall_ts
+            mono_dt = now - self._cloud_last_mono_ts
+            self._cloud_last_wall_ts = now_wall
+            self._cloud_last_mono_ts = now
+            if not any_connected:
+                if abs(wall_dt - mono_dt) > 5.0:
+                    need_fast_reconnect = True
+                if cur_ip and cur_ip != "127.0.0.1" and cur_ip != self._cloud_last_ipv4:
+                    need_fast_reconnect = True
+                if cur_ip:
+                    self._cloud_last_ipv4 = cur_ip
+        if need_fast_reconnect:
+            self.trigger_fast_cloud_reconnect()
 
         need_send_rgb_offline = False
         need_send_rgb_auto = False

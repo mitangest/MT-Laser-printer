@@ -589,6 +589,7 @@ class CloudRelayAdapter(TransportAdapter):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._active_ws = None
         self._stop_event: asyncio.Event | None = None
+        self._retry_wake: asyncio.Event | None = None
         self._status_wake: asyncio.Event | None = None
         self._cam_wake: asyncio.Event | None = None
         self._h264_queue: asyncio.Queue | None = None
@@ -670,6 +671,8 @@ class CloudRelayAdapter(TransportAdapter):
         if loop is not None and loop.is_running():
             if self._stop_event is not None:
                 loop.call_soon_threadsafe(self._stop_event.set)
+            if self._retry_wake is not None:
+                loop.call_soon_threadsafe(self._retry_wake.set)
             if self._status_wake is not None:
                 loop.call_soon_threadsafe(self._status_wake.set)
             if self._cam_wake is not None:
@@ -682,6 +685,19 @@ class CloudRelayAdapter(TransportAdapter):
         loop = self._loop
         if loop is not None and loop.is_running() and self._status_wake is not None:
             loop.call_soon_threadsafe(self._status_wake.set)
+
+    def trigger_reconnect(self) -> None:
+        """时钟跳变或网卡刚就绪时立即打断退避休眠并重连云端。"""
+        with self._lock:
+            if self._connected or self._stopping:
+                return
+        loop = self._loop
+        ev = self._retry_wake
+        if loop is not None and loop.is_running() and ev is not None:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
 
     def _notify_hub_link_changed(self) -> None:
         if self._stopping:
@@ -713,15 +729,19 @@ class CloudRelayAdapter(TransportAdapter):
 
     async def _main_loop(self) -> None:
         self._stop_event = asyncio.Event()
+        self._retry_wake = asyncio.Event()
         self._status_wake = asyncio.Event()
         self._cam_wake = asyncio.Event()
-        backoff = 2.0
+        backoff = 1.0
+        # 显式限定建连超时 5s，避免开机 DHCP 刚就绪阶段陷入数十秒静默阻塞
+        conn_timeout = ClientTimeout(total=None, connect=5.0, sock_connect=5.0)
 
         while not self._stopping:
+            self._retry_wake.clear()
             try:
-                async with ClientSession() as session:
+                async with ClientSession(timeout=conn_timeout) as session:
                     await self._run_session(session)
-                backoff = 2.0
+                backoff = 1.0
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -731,11 +751,27 @@ class CloudRelayAdapter(TransportAdapter):
                 self._notify_hub_link_changed()
             if self._stopping:
                 break
+            stop_wait = asyncio.create_task(self._stop_event.wait())
+            wake_wait = asyncio.create_task(self._retry_wake.wait())
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+                done, pending = await asyncio.wait(
+                    (stop_wait, wake_wait),
+                    timeout=backoff,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if stop_wait in done:
+                    break
+                if wake_wait in done:
+                    # 收到外部时钟跳变/网卡就绪唤醒信号，重置退避立刻重试
+                    backoff = 1.0
+                else:
+                    backoff = min(5.0, backoff * 1.5)
+            except asyncio.CancelledError:
+                stop_wait.cancel()
+                wake_wait.cancel()
                 break
-            except asyncio.TimeoutError:
-                backoff = min(15.0, backoff * 1.8)
 
     async def _run_session(self, session: ClientSession) -> None:
         headers = {"Authorization": f"Bearer {self.bridge_token}"}

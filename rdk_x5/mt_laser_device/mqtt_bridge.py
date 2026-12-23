@@ -442,7 +442,8 @@ class MqttRelayAdapter(TransportAdapter):
             ensure_ascii=False,
         )
         client.will_set(topic_status_lwt(self.device_id), lwt_payload, qos=1, retain=True)
-        client.reconnect_delay_set(min_delay=1, max_delay=15)
+        # 缩短重连退避上限（1~5s），确保开机校时或双网恢复后秒级上线
+        client.reconnect_delay_set(min_delay=1, max_delay=5)
         client.max_queued_messages_set(24)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
@@ -571,6 +572,20 @@ class MqttRelayAdapter(TransportAdapter):
             executor.shutdown(wait=False)
 
     # ==================== Paho 回调 ====================
+
+    def trigger_reconnect(self) -> None:
+        """系统时钟刚跳变或网卡刚就绪时，主动触发 Paho 立即重连（不苦等退避周期）。"""
+        with self._lock:
+            if self._connected or self._stopping or self._client is None:
+                return
+            client = self._client
+        try:
+            client.reconnect_delay_set(min_delay=1, max_delay=5)
+            # 通过轻量重建连接指令唤醒 Paho 后台循环立即尝试建连
+            conn_cfg = parse_mqtt_url(self.url)
+            client.connect_async(conn_cfg["host"], conn_cfg["port"], keepalive=self.keepalive_s)
+        except Exception:
+            pass
 
     def _notify_hub_link_changed(self) -> None:
         if self._stopping:

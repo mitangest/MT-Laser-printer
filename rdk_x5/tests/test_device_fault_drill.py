@@ -393,6 +393,44 @@ class TestDeviceFaultDrillEffects(unittest.TestCase):
         self.assertIsNone(self.hub.get_cloud_link_alert(now_mono=500.0))
         self.assertEqual(self.ctrl.commands, [])
 
+    def test_clock_jump_triggers_immediate_cloud_reconnect_and_sntp_parser(self) -> None:
+        """验证开机系统时钟从 2000 年跳变到当前年份时立即触发快连，且 SNTP 解包准确。"""
+        import struct
+        sys.path.insert(0, str(RDK_ROOT / "deploy"))
+        import fast_time_sync as fts  # noqa: E402
+
+        # 1. 验证标准 48 字节 SNTP 包解析与年份边界过滤
+        target_unix = 1798022400  # 2026-12-23
+        pkt_ok = struct.pack("!12I", 0x1C000000, 0, 0, 0, 0, 0, 0, 0, 0, 0, target_unix + fts.NTP_EPOCH_DELTA, 0x80000000)
+        parsed = fts.parse_sntp_packet(pkt_ok)
+        self.assertIsNotNone(parsed)
+        self.assertAlmostEqual(parsed, target_unix + 0.5, places=2)
+        # 2000 年无效包必须被拒收
+        pkt_old = struct.pack("!12I", 0x1C000000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 946684800 + fts.NTP_EPOCH_DELTA, 0)
+        self.assertIsNone(fts.parse_sntp_packet(pkt_old))
+
+        # 2. 验证断连态下系统时钟发生大幅跳变（>5s）时，hub 自动唤醒所有中继跳过退避重连
+        class _WakeRelay:
+            def __init__(self) -> None:
+                self.reconn_calls = 0
+
+            def snapshot(self) -> dict:
+                return {"enabled": True, "connected": False, "last_error": "cert not yet valid"}
+
+            def trigger_reconnect(self) -> None:
+                self.reconn_calls += 1
+
+        r_mq = _WakeRelay()
+        r_ws = _WakeRelay()
+        self.hub.set_mqtt_relay(r_mq)
+        self.hub.set_cloud_relay(r_ws)
+        # 模拟上次记录的 wall clock 停留在 2000-01-01，而此刻已跳变至当前年份
+        self.hub._cloud_last_wall_ts = 946684800.0
+        self.hub._cloud_last_mono_ts = 100.0
+        self.hub.sync_cloud_link_state(now_mono=101.0)
+        self.assertGreaterEqual(r_mq.reconn_calls, 1)
+        self.assertGreaterEqual(r_ws.reconn_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

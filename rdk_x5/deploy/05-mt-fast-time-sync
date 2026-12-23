@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# NetworkManager dispatcher 钩子：网卡拿到 IP 的瞬间后台执行毫秒级校时（SNTP + 服务器 /api/v1/health 兜底），
+# 彻底消除 RDK X5 无 RTC 电池导致开机时钟停留在 2000-01-01、TLS 证书被判尚未生效的 70s 离线等待。
+IFACE="${1:-}"
+ACTION="${2:-}"
+case "$ACTION" in
+  up|dhcp4-change|connectivity-change)
+    if [ "$IFACE" != "lo" ] && [ -f /home/sunrise/rdkx5/deploy/fast_time_sync.py ]; then
+      /usr/bin/python3 /home/sunrise/rdkx5/deploy/fast_time_sync.py >/dev/null 2>&1 &
+    fi
+    ;;
+esac
+exit 0
