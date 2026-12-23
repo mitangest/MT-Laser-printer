@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """RDK X5 开机极速校时工具（零外部依赖，解决无 RTC 电池导致系统时钟卡在 2000-01-01 拖慢 TLS 建连问题）。
 
-工作原理（按优先级毫秒级兜底）：
-  1. 若系统时钟已处于合理区间且未传 --force，可跳过或仅在偏差 > 30s 时校正；
-  2. 优先并发/快速轮询国内低延迟 UDP SNTP 服务器（ntp.aliyun.com / ntp.tencent.com / cn.pool.ntp.org），
-     通常 20~50 ms 内完成校时，彻底绕开 classic ntpd 初始 DNS 失败后长达 64 秒的休眠退避；
-  3. 若处于比赛现场纯局域网无外网环境（UDP 123 不可达），自动读取 cloud_relay.json 中的 server_url，
-     从 /api/v1/health 的 ts 字段或 HTTP Date 响应头同步本机/云端时间，确保离线日志与证书均正常。
+工作原理（并发竞速，最快 20~60 ms 完成校时）：
+  1. 并发同时向「免 DNS 直连国内 NTP IPv4（腾讯云 119.28.183.184 / 阿里云 203.107.6.88）+
+     高速域名 NTP + 配置服务器 /api/v1/health（含 HTTP Date 响应头）」发起探测，取首个合法结果即刻返回；
+  2. 免 DNS 直连 IPv4 彻底规避开机初期 DNS 解析器阻塞 20s 的坑，同时兼容比赛现场纯局域网无外网环境
+     （从队长本机应急服务器的 /api/v1/health 或 HTTP Date 头直接校时）；
+  3. 仅在系统时钟异常（< 2025 年）或偏差 > 15s 时步进修正系统时钟，并唤醒 ntpd 接管后续微调。
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import email.utils
 import json
 import os
@@ -20,6 +21,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -27,11 +29,12 @@ NTP_EPOCH_DELTA = 2208988800  # 1900-01-01 到 1970-01-01 秒数
 MIN_VALID_TS = 1735689600.0   # 2025-01-01 00:00:00 UTC
 MAX_VALID_TS = 2208988800.0   # 2040-01-01 00:00:00 UTC
 
+# 优先免 DNS 直连国内权威公共 NTP IPv4（0ms DNS 开销），辅以高速域名兜底
 DEFAULT_NTP_HOSTS = (
-    "ntp.aliyun.com",
+    "119.28.183.184",   # 腾讯云公共 NTP
+    "203.107.6.88",     # 阿里云公共 NTP
     "ntp.tencent.com",
-    "cn.pool.ntp.org",
-    "time.cloudflare.com",
+    "ntp.aliyun.com",
 )
 
 
@@ -50,27 +53,44 @@ def parse_sntp_packet(data: bytes) -> float | None:
     return None
 
 
-def query_sntp_unix_time(hosts: tuple[str, ...] = DEFAULT_NTP_HOSTS, timeout_s: float = 1.2) -> tuple[float | None, str]:
-    """向国内高速 NTP 池发送轻量 48 字节 SNTP 请求，最快 ~25 ms 返回准确 UTC 时间戳。"""
+def _query_single_sntp(host: str, timeout_s: float = 1.5) -> tuple[float | None, str]:
     pkt = b"\x1b" + b"\x00" * 47
-    for host in hosts:
-        sock = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(timeout_s)
-            sock.sendto(pkt, (host, 123))
-            resp, _ = sock.recvfrom(256)
-            ts = parse_sntp_packet(resp)
-            if ts is not None:
-                return ts, f"sntp:{host}"
-        except OSError:
-            continue
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout_s)
+        sock.sendto(pkt, (host, 123))
+        resp, _ = sock.recvfrom(256)
+        ts = parse_sntp_packet(resp)
+        if ts is not None:
+            return ts, f"sntp:{host}"
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return None, ""
+
+
+def query_sntp_unix_time(hosts: tuple[str, ...] = DEFAULT_NTP_HOSTS, timeout_s: float = 1.5) -> tuple[float | None, str]:
+    """并发向多个直连 IPv4/域名 NTP 节点竞速请求，最快 ~25 ms 返回首个准确 UTC 时间戳。"""
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(hosts)))
+    futs = [pool.submit(_query_single_sntp, h, timeout_s) for h in hosts]
+    try:
+        for fut in concurrent.futures.as_completed(futs, timeout=timeout_s + 0.8):
+            try:
+                ts, src = fut.result()
+                if ts is not None:
+                    return ts, src
+            except Exception:
+                continue
+    except concurrent.futures.TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return None, ""
 
 
@@ -93,13 +113,26 @@ def load_configured_server_url(cfg_path: Path | None = None) -> str:
     return ""
 
 
-def query_server_health_time(server_url: str, timeout_s: float = 2.5) -> tuple[float | None, str]:
-    """当 UDP 123 受限或纯局域网无外网时，从目标服务器 /api/v1/health 读取时间戳（仅用于引导系统时钟）。"""
+def _parse_http_date_header(date_hdr: str | None) -> float | None:
+    if not date_hdr:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(str(date_hdr))
+        ts_hdr = dt.timestamp()
+        if MIN_VALID_TS <= ts_hdr <= MAX_VALID_TS:
+            return ts_hdr
+    except Exception:
+        pass
+    return None
+
+
+def query_server_health_time(server_url: str, timeout_s: float = 2.0) -> tuple[float | None, str]:
+    """从目标服务器（云端或本机应急服）的 /api/v1/health JSON 或 HTTP Date 头读取时间戳（纯局域网无外网亦可用）。"""
     base = str(server_url or "").strip().rstrip("/")
     if not base:
         return None, ""
     url = f"{base}/api/v1/health"
-    # 系统时钟处于 2000-01-01 时证书有效期校验必然失败，此处仅读取无敏感信息的公开时间戳引导时钟，绝不发送任何凭据
+    # 系统时钟停在 2000-01-01 时证书时间校验必然失败，此处仅读取公开无敏感时间戳以引导时钟，绝不发送任何凭据
     ctx = ssl._create_unverified_context() if url.lower().startswith("https://") else None
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "MT-Laser-ClockSync/1.0"})
@@ -112,36 +145,47 @@ def query_server_health_time(server_url: str, timeout_s: float = 2.5) -> tuple[f
                     return ts_val, f"health:{base}"
             except (ValueError, TypeError):
                 pass
-            date_hdr = resp.headers.get("Date")
-            if date_hdr:
-                dt = email.utils.parsedate_to_datetime(date_hdr)
-                ts_hdr = dt.timestamp()
-                if MIN_VALID_TS <= ts_hdr <= MAX_VALID_TS:
-                    return ts_hdr, f"http_date:{base}"
+            ts_hdr = _parse_http_date_header(resp.headers.get("Date"))
+            if ts_hdr is not None:
+                return ts_hdr, f"http_date:{base}"
+    except urllib.error.HTTPError as exc:
+        # 即使目标端口（如专用直连 :8443 仅反代 WS）返回 404/403，其 HTTP Date 响应头仍携带精准服务器时钟
+        ts_hdr = _parse_http_date_header(exc.headers.get("Date") if exc.headers else None)
+        if ts_hdr is not None:
+            return ts_hdr, f"http_date:{base}"
     except Exception:
         pass
     return None, ""
 
 
-def resolve_best_time(server_url: str = "") -> tuple[float | None, str]:
-    ts, src = query_sntp_unix_time()
-    if ts is not None:
-        return ts, src
+def resolve_best_time(server_url: str = "", timeout_s: float = 2.2) -> tuple[float | None, str]:
+    """全渠道并发竞速（免 DNS NTP IP + 域名 NTP + 目标服务器 HTTP/Health），取最快合法时钟。"""
     srv = server_url or load_configured_server_url()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(DEFAULT_NTP_HOSTS) + 1)
+    futs = [pool.submit(_query_single_sntp, h, 1.5) for h in DEFAULT_NTP_HOSTS]
     if srv:
-        ts, src = query_server_health_time(srv)
-        if ts is not None:
-            return ts, src
+        futs.append(pool.submit(query_server_health_time, srv, 2.0))
+    try:
+        for fut in concurrent.futures.as_completed(futs, timeout=timeout_s):
+            try:
+                ts, src = fut.result()
+                if ts is not None:
+                    return ts, src
+            except Exception:
+                continue
+    except concurrent.futures.TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return None, ""
 
 
 def apply_system_time(ts: float) -> bool:
-    """将 Linux 系统时钟立即步进至目标 UTC 时间戳，并尝试同步硬件时钟与唤醒 ntpd。"""
+    """将 Linux 系统时钟立即步进至目标 UTC 时间戳，并唤醒 ntpd 接管后续微调。"""
     sec = int(round(ts))
     res = subprocess.run(["date", "-u", "-s", f"@{sec}"], capture_output=True, text=True)
     if res.returncode != 0:
         return False
-    # 顺手唤醒 ntpd 让其接管后续平滑微调（忽略失败）
     try:
         subprocess.run(["systemctl", "try-restart", "ntp.service"], capture_output=True, timeout=5)
     except Exception:
