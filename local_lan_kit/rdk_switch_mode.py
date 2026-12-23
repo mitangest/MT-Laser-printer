@@ -71,7 +71,7 @@ def _build_lan_cfg(
     mq["password"] = mqtt_pass
     mq["device_id"] = str(mq.get("device_id") or "mt-laser-ubuntu")
     # 局域网毫秒直连，10s 保活 + 0.5s 上报既稳又极速
-    mq["keepalive_s"] = 10
+    mq["keepalive_s"] = 6
     mq["property_interval_s"] = 0.5
     return out
 

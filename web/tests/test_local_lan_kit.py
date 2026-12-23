@@ -142,7 +142,7 @@ class TestEmbeddedMqttAndLocalLanKit(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(lan_cfg["server_url"], "http://192.168.137.1:8085")
         self.assertEqual(lan_cfg["mqtt"]["url"], "mqtt://192.168.137.1:1883")
-        self.assertEqual(lan_cfg["mqtt"]["keepalive_s"], 10)
+        self.assertEqual(lan_cfg["mqtt"]["keepalive_s"], 6)
 
     async def test_local_hub_defaults_demo_fleet_enabled_with_four_virtual_devices(self) -> None:
         """验证本地方案首次启动默认开启 4 台虚拟设备（2 正常 / 1 异常待维修 / 1 离线）且保留管理员手动开关。"""

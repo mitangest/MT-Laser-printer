@@ -764,6 +764,57 @@ class UiTests(unittest.TestCase):
         self.assertAlmostEqual(z_cfg["RBL"], 0.28, places=2)
         self.assertIn("回差 0.28 mm", self.window.xy_cfg_status_box.text())
 
+    def test_real_cloud_offline_banner_and_recovery_in_touch_ui(self):
+        """验证 RDK 触屏 UI 在真实云端离线时唤醒黑屏、亮紫红横幅与胶囊，恢复在线后亮绿横幅并自动收起。"""
+        alert_box = [None]
+        orig_get_alert = self.window.hub.get_cloud_link_alert
+        self.window.hub.get_cloud_link_alert = lambda: alert_box[0]
+        try:
+            # 先模拟进入休眠遮罩
+            self.window.overlay.show()
+            self.assertTrue(self.window.overlay.isVisible())
+
+            # 触发真实离线告警 -> 自动唤醒遮罩、显示紫红横幅与「云端离线」胶囊
+            alert_box[0] = {
+                "state": "offline",
+                "pdm_code": "离线自治",
+                "badge_text": "云端离线",
+                "banner_bg": "#6b21a8",
+                "banner_border": "#d8b4fe",
+                "banner_title": "云端链路已离线 · 边缘自治运行中（已断联 12s）",
+                "banner_sub": "本地操控与安全保护正常（不锁电机） · 离线缓存 3 条待补传",
+            }
+            self.window.refresh()
+            self.assertFalse(self.window.overlay.isVisible())
+            self.assertTrue(self.window.fault_banner.isVisible())
+            self.assertIn("云端链路已离线", self.window.fault_banner_title.text())
+            self.assertEqual(self.window.fault_banner_code.text(), "离线自治")
+            self.assertIn("云端离线", self.window.badge.text())
+            self.assertIn("云端链路已离线", self.window.message.text())
+
+            # 恢复在线 -> 切换绿色重连提示横幅、胶囊回到空闲
+            alert_box[0] = {
+                "state": "recovered",
+                "pdm_code": "已重连",
+                "badge_text": None,
+                "banner_bg": "#15803d",
+                "banner_border": "#86efac",
+                "banner_title": "云端链路已恢复在线 · 64珠灯环已归绿",
+                "banner_sub": "边缘断网续传已触发",
+            }
+            self.window.refresh()
+            self.assertTrue(self.window.fault_banner.isVisible())
+            self.assertIn("已恢复在线", self.window.fault_banner_title.text())
+            self.assertEqual(self.window.fault_banner_code.text(), "已重连")
+            self.assertIn("设备空闲", self.window.badge.text())
+
+            # 恢复提示超时后横幅自动隐藏
+            alert_box[0] = None
+            self.window.refresh()
+            self.assertFalse(self.window.fault_banner.isVisible())
+        finally:
+            self.window.hub.get_cloud_link_alert = orig_get_alert
+
 
 if __name__ == "__main__":
     unittest.main()

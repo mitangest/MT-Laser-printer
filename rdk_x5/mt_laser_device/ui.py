@@ -1620,6 +1620,7 @@ class MainWindow(QMainWindow):
         fb.addWidget(self.fault_banner_code, 0, Qt.AlignVCenter)
         self.fault_banner.setVisible(False)
         self._fault_banner_key = None
+        self._cloud_offline_woke = False
         content.addWidget(self.fault_banner)
         self.pages = QStackedWidget()
         content.addWidget(self.pages, 1)
@@ -2737,7 +2738,13 @@ class MainWindow(QMainWindow):
         tel = dict(state["telemetry"])
         drill = self.hub.get_active_fault_drill() if (self.hub is not None and hasattr(self.hub, "get_active_fault_drill")) else None
         drill_type = str(drill.get("fault_type") or "") if isinstance(drill, dict) else ""
+        cloud_alert = (
+            self.hub.get_cloud_link_alert()
+            if (not drill and self.hub is not None and hasattr(self.hub, "get_cloud_link_alert"))
+            else None
+        )
         if drill:
+            self._cloud_offline_woke = False
             if self.overlay.isVisible():
                 self.overlay.hide()
                 if self.camera is not None:
@@ -2747,7 +2754,7 @@ class MainWindow(QMainWindow):
             b_title = f"🚨 工业故障告警 · {drill.get('banner_title', '')}"
             b_sub = str(drill.get("banner_sub") or "")
             b_code = str(drill.get("pdm_code") or "ALARM")
-            b_key = (b_bg, b_title, b_sub, b_code)
+            b_key = (b_bg, "#fca5a5", b_title, b_sub, b_code)
             if b_key != self._fault_banner_key:
                 self._fault_banner_key = b_key
                 self.fault_banner.setStyleSheet(f"#faultBanner {{ background: {b_bg}; border-bottom: 2px solid #fca5a5; }}")
@@ -2766,7 +2773,36 @@ class MainWindow(QMainWindow):
             elif drill_type == "cavity_overtemp":
                 tel["TEMP"] = f"{58.6 + 0.3 * math.sin(now_wave * 1.7):.1f}"
                 tel["RH"] = "36.2"
+        elif cloud_alert:
+            ca_state = str(cloud_alert.get("state") or "")
+            if ca_state == "offline":
+                if not self._cloud_offline_woke:
+                    self._cloud_offline_woke = True
+                    if self.overlay.isVisible():
+                        self.overlay.hide()
+                        if self.camera is not None:
+                            self.camera.set_tier(self.camera_tier)
+                    self.reset_idle()
+                icon = "📡"
+            else:
+                self._cloud_offline_woke = False
+                icon = "✅"
+            b_bg = str(cloud_alert.get("banner_bg") or "#6b21a8")
+            b_border = str(cloud_alert.get("banner_border") or "#d8b4fe")
+            b_title = f"{icon} {cloud_alert.get('banner_title', '')}"
+            b_sub = str(cloud_alert.get("banner_sub") or "")
+            b_code = str(cloud_alert.get("pdm_code") or "离线自治")
+            b_key = (b_bg, b_border, b_title, b_sub, b_code)
+            if b_key != self._fault_banner_key:
+                self._fault_banner_key = b_key
+                self.fault_banner.setStyleSheet(f"#faultBanner {{ background: {b_bg}; border-bottom: 2px solid {b_border}; }}")
+                self.fault_banner_title.setText(b_title)
+                self.fault_banner_sub.setText(b_sub)
+                self.fault_banner_code.setText(b_code)
+            if not self.fault_banner.isVisible():
+                self.fault_banner.setVisible(True)
         else:
+            self._cloud_offline_woke = False
             if self.fault_banner.isVisible():
                 self.fault_banner.setVisible(False)
                 self._fault_banner_key = None
@@ -2969,6 +3005,18 @@ class MainWindow(QMainWindow):
         if drill:
             dev_text = str(drill.get("badge_text") or "设备故障")
             dev_css = "color: #ffffff; background: #dc2626; font-weight: 800;"
+        elif (
+            cloud_alert
+            and cloud_alert.get("state") == "offline"
+            and ready
+            and rgb_state["override"] != "ESTOP"
+            and not job_running
+            and not job_paused
+            and tel.get("STATE") != "HOMING"
+            and tel.get("ZS") != "HOME"
+        ):
+            dev_text = str(cloud_alert.get("badge_text") or "云端离线")
+            dev_css = "color: #ffffff; background: #7e22ce; font-weight: 800;"
         badge_text = ("预览 · " if self.preview else "") + dev_text
         badge_key = (badge_text, dev_css)
         if badge_key != self._badge_pill_key:
@@ -3153,7 +3201,14 @@ class MainWindow(QMainWindow):
         else:
             self.unlock.setText("允许操作")
             self.unlock.setEnabled(ready and not state["busy"])
-        self.message.setText(f"🚨 {drill.get('banner_title', '')}" if drill else state["message"])
+        if drill:
+            self.message.setText(f"🚨 {drill.get('banner_title', '')}")
+        elif cloud_alert and cloud_alert.get("state") == "offline":
+            self.message.setText(f"📡 {cloud_alert.get('banner_title', '')}")
+        elif cloud_alert and cloud_alert.get("state") == "recovered":
+            self.message.setText(f"✅ {cloud_alert.get('banner_title', '')}")
+        else:
+            self.message.setText(state["message"])
         self.device_info.setText(f"{state['info'].get('HW', 'STM32')}   ·   固件 {state['info'].get('FW', '—')}   ·   USB v3\n{state['port'] or '未连接'}   ·   序列号 {state['serial'] or '—'}")
         log_text = "\n".join(state["logs"][-60:])
         if self.logs.toPlainText() != log_text:

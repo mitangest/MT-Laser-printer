@@ -274,6 +274,125 @@ class TestDeviceFaultDrillEffects(unittest.TestCase):
         self.assertFalse(ctrl.is_fault_drill_locked())
         self.assertFalse(ctrl.snapshot()["inhibited"])
 
+    def test_real_cloud_offline_triggers_purple_ring_alert_and_auto_recovers(self) -> None:
+        """验证 RDK 真实断网时自动亮紫红呼吸灯环、不锁电机不响警报、不中断打印，重连后自动归绿恢复。"""
+        class _FakeRelay:
+            def __init__(self, enabled: bool = True, connected: bool = True, buffered: int = 0, err: str = "") -> None:
+                self.enabled = enabled
+                self.connected = connected
+                self.buffered = buffered
+                self.replayed = 0
+                self.err = err
+
+            def snapshot(self) -> dict:
+                return {
+                    "enabled": self.enabled,
+                    "connected": self.connected,
+                    "offline_buffered": self.buffered,
+                    "replayed_total": self.replayed,
+                    "last_error": self.err,
+                }
+
+        mqtt_r = _FakeRelay(enabled=True, connected=True)
+        wss_r = _FakeRelay(enabled=True, connected=True)
+        self.hub.set_mqtt_relay(mqtt_r)
+        self.hub.set_cloud_relay(wss_r)
+
+        # 1. 初始在线 -> 标记曾经连上过云端，不触发离线警示
+        st0 = self.hub.sync_cloud_link_state(now_mono=100.0)
+        self.assertFalse(st0["offline"])
+        self.assertIsNone(self.hub.get_cloud_link_alert(now_mono=100.0))
+        self.assertEqual(self.ctrl.commands, [])
+
+        # 2. 双链路突然真断开 -> 1 秒短抖动在防抖窗内不误报
+        mqtt_r.connected = False
+        mqtt_r.err = "MQTT 链路意外中断"
+        mqtt_r.buffered = 4
+        wss_r.connected = False
+        wss_r.err = "云端 WSS 10s 无响应"
+        st1 = self.hub.sync_cloud_link_state(now_mono=101.0)
+        self.assertFalse(st1["offline"])
+        self.assertEqual(self.ctrl.commands, [])
+
+        # 3. 持续断网超过防抖窗 (2.0s) -> 唤醒屏幕、亮紫红呼吸灯环、暴露离线横幅，且绝不锁电机/绝不响蜂鸣器警报
+        st2 = self.hub.sync_cloud_link_state(now_mono=103.5)
+        self.assertTrue(st2["offline"])
+        self.assertEqual(self.ctrl.commands, ["RGB=BREATH,168,40,255,210"])
+        self.assertNotIn("BUZZ=ALARM", self.ctrl.commands)
+        self.assertNotIn("ESTOP", self.ctrl.commands)
+        self.assertFalse(self.ctrl.is_fault_drill_locked())
+        self.assertEqual(self.ctrl.woke, 1)
+        # 边缘自治：本地步进操控仍正常放行
+        self.assertTrue(self.hub.handle_jog({"action": "step", "dx": 3, "dy": 0, "rpm": 30})["ok"])
+        self.assertEqual(self.ctrl.moved, 1)
+
+        alert = self.hub.get_cloud_link_alert(now_mono=103.5)
+        self.assertIsNotNone(alert)
+        self.assertEqual(alert["state"], "offline")
+        self.assertEqual(alert["badge_text"], "云端离线")
+        self.assertEqual(alert["offline_buffered"], 4)
+        self.assertIn("MQTT 链路意外中断", alert["banner_sub"])
+
+        # 4. 若此时叠加高优先级硬件故障演练并清除，清除后仍真离线则必须保持紫红灯环而非误归绿
+        self.ctrl.commands.clear()
+        self.hub.apply_fault_drill({"fault_type": "cavity_overtemp", "ttl_s": 60})
+        self.ctrl.commands.clear()
+        self.hub.clear_fault_drill(reason="manual")
+        self.assertIn("RGB=BREATH,168,40,255,210", self.ctrl.commands)
+        self.assertNotIn("RGB=AUTO", self.ctrl.commands)
+
+        # 5. 网络恢复重新上线 -> 自动下发 RGB=AUTO 恢复绿光，展示 4.5s 绿色重连横幅后自动消失
+        self.ctrl.commands.clear()
+        mqtt_r.connected = True
+        mqtt_r.err = ""
+        mqtt_r.buffered = 0
+        mqtt_r.replayed = 4
+        st3 = self.hub.sync_cloud_link_state(now_mono=120.0)
+        self.assertFalse(st3["offline"])
+        self.assertEqual(self.ctrl.commands, ["RGB=AUTO"])
+        rec_alert = self.hub.get_cloud_link_alert(now_mono=121.0)
+        self.assertIsNotNone(rec_alert)
+        self.assertEqual(rec_alert["state"], "recovered")
+        self.assertIsNone(self.hub.get_cloud_link_alert(now_mono=126.0))
+
+    def test_real_cloud_offline_defers_rgb_during_active_print_and_applies_after_finish(self) -> None:
+        """打印过程中发生真离线：绝不中断打印或覆盖作业安全灯，作业结束后若仍离线再切紫红呼吸警示。"""
+        class _FakeRelay:
+            def __init__(self, connected: bool) -> None:
+                self.connected = connected
+
+            def snapshot(self) -> dict:
+                return {"enabled": True, "connected": self.connected, "offline_buffered": 2, "last_error": "timeout"}
+
+        relay = _FakeRelay(connected=True)
+        self.hub.set_mqtt_relay(relay)
+        self.hub.sync_cloud_link_state(now_mono=200.0)
+
+        # 模拟打印进行中时断网
+        self.ctrl.telemetry["LASER"] = "500"
+        self.jq.status = "running"
+        relay.connected = False
+        self.hub.sync_cloud_link_state(now_mono=201.0)
+        st_run = self.hub.sync_cloud_link_state(now_mono=204.0)
+        self.assertTrue(st_run["offline"])
+        self.assertEqual(self.jq.aborted_emergency, 0)
+        self.assertEqual(self.ctrl.estop_calls, 0)
+        self.assertEqual(self.ctrl.commands, [])  # 作业中不抢灯环
+
+        # 作业结束回到空闲，且仍离线 -> 立刻补发紫红呼吸警示灯环
+        self.ctrl.telemetry["LASER"] = "0"
+        self.jq.status = "idle"
+        self.hub.sync_cloud_link_state(now_mono=206.0)
+        self.assertEqual(self.ctrl.commands, ["RGB=BREATH,168,40,255,210"])
+
+    def test_local_only_mode_never_triggers_cloud_offline_alert(self) -> None:
+        """未启用云端中继的纯本地模式下绝不误报离线或修改灯环。"""
+        st = self.hub.sync_cloud_link_state(now_mono=500.0)
+        self.assertFalse(st["enabled"])
+        self.assertFalse(st["offline"])
+        self.assertIsNone(self.hub.get_cloud_link_alert(now_mono=500.0))
+        self.assertEqual(self.ctrl.commands, [])
+
 
 if __name__ == "__main__":
     unittest.main()

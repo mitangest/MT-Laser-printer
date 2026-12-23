@@ -160,8 +160,18 @@ class MqttRelayAdapter(TransportAdapter):
         self.device_id = str(device_id or hub.pairing.device_id).strip()
         raw_ka = max(3, min(120, int(keepalive_s or 30)))
         if self.url.lower().startswith(("wss://", "ws://", "https://", "http://")):
-            # 公网 WSS/Cloudflare 隧道存在秒级 RTT 抖动，保底 30s 避免假超时触发 LWT 频繁掉线
-            raw_ka = max(30, raw_ka)
+            # 仅对经公网域名隧道（如 Cloudflare Tunnel: wss://example.com/mqtt）保底 30s 防假超时；
+            # 直连服务器 IPv4（如 wss://<ip>:8443/mqtt）或局域网直连不经 Cloudflare 代理，尊重实配 keepalive 实现快速真离线感知
+            host_is_ip = False
+            try:
+                import ipaddress
+                parsed_host = parse_mqtt_url(self.url).get("host") or ""
+                ipaddress.ip_address(parsed_host)
+                host_is_ip = True
+            except Exception:
+                host_is_ip = False
+            if not host_is_ip:
+                raw_ka = max(30, raw_ka)
         self.keepalive_s = raw_ka
         self.property_interval_s = max(0.2, min(10.0, float(property_interval_s or 1.0)))
         self.shadow_path = Path(shadow_path) if shadow_path else DEFAULT_SHADOW_PATH
@@ -562,15 +572,27 @@ class MqttRelayAdapter(TransportAdapter):
 
     # ==================== Paho 回调 ====================
 
+    def _notify_hub_link_changed(self) -> None:
+        if self._stopping:
+            return
+        fn = getattr(self.hub, "notify_cloud_link_changed", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
     def _on_connect(self, client, _userdata, _flags, reason_code, _properties=None) -> None:
         if getattr(reason_code, "is_failure", False):
             with self._lock:
                 self._connected = False
                 self._last_error = f"MQTT 连接被拒绝：{reason_code}"
+            self._notify_hub_link_changed()
             return
         with self._lock:
             self._connected = True
             self._last_error = ""
+        self._notify_hub_link_changed()
 
         # 订阅云端期望影子与服务调用
         client.subscribe(
@@ -620,6 +642,9 @@ class MqttRelayAdapter(TransportAdapter):
             self._connected = False
             if getattr(reason_code, "is_failure", False):
                 self._last_error = f"MQTT 连接断开：{reason_code}"
+            elif not self._stopping:
+                self._last_error = "MQTT 链路意外中断"
+        self._notify_hub_link_changed()
 
     def _on_message(self, _client, _userdata, msg) -> None:
         topic = str(msg.topic or "")

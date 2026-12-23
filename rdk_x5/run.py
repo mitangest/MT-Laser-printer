@@ -182,6 +182,9 @@ def main(argv=None):
                     if edge_vision is not None and mqtt_relay is None:
                         edge_vision.add_event_listener(cloud_relay.publish_event)
 
+                if mqtt_relay is not None or cloud_relay is not None:
+                    hub.start_cloud_link_monitor(interval_s=1.0)
+
                 def _emit_fota_event(ev: dict) -> None:
                     if mqtt_relay is not None:
                         mqtt_relay.publish_ota_event(ev)
@@ -245,6 +248,8 @@ def main(argv=None):
             edge_rules.stop()
         if edge_vision is not None:
             edge_vision.stop()
+        if hub is not None:
+            hub.stop_cloud_link_monitor()
         if mqtt_relay is not None:
             mqtt_relay.stop()
         if cloud_relay is not None:

@@ -272,6 +272,8 @@ class H264StreamerTests(unittest.TestCase):
 
         adp_wss = MqttRelayAdapter(FakeHub(), url="wss://example.com/mqtt", keepalive_s=10)
         self.assertGreaterEqual(adp_wss.keepalive_s, 30)
+        adp_direct_wss = MqttRelayAdapter(FakeHub(), url="wss://10.42.0.1:8443/mqtt", keepalive_s=6)
+        self.assertEqual(adp_direct_wss.keepalive_s, 6)
         adp_tcp = MqttRelayAdapter(FakeHub(), url="mqtt://127.0.0.1:1883", keepalive_s=10)
         self.assertEqual(adp_tcp.keepalive_s, 10)
 

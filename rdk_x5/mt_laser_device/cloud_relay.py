@@ -551,6 +551,7 @@ class CloudRelayAdapter(TransportAdapter):
         hd_fps: float = 2.0,
         jpeg_quality: int = 68,
         video_only: bool = False,
+        receive_timeout_s: float = 10.0,
     ):
         self.hub = hub
         self.server_url = str(server_url or "").strip().rstrip("/")
@@ -561,6 +562,7 @@ class CloudRelayAdapter(TransportAdapter):
         self.hd_fps = max(0.5, float(hd_fps))
         self.jpeg_quality = max(35, min(92, int(jpeg_quality)))
         self.video_only = bool(video_only)
+        self.receive_timeout_s = max(5.0, min(60.0, float(receive_timeout_s)))
 
         self._lock = threading.RLock()
         self._connected = False
@@ -681,6 +683,16 @@ class CloudRelayAdapter(TransportAdapter):
         if loop is not None and loop.is_running() and self._status_wake is not None:
             loop.call_soon_threadsafe(self._status_wake.set)
 
+    def _notify_hub_link_changed(self) -> None:
+        if self._stopping:
+            return
+        fn = getattr(self.hub, "notify_cloud_link_changed", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
     def _run_thread(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -693,6 +705,7 @@ class CloudRelayAdapter(TransportAdapter):
         finally:
             with self._lock:
                 self._connected = False
+            self._notify_hub_link_changed()
             try:
                 loop.close()
             except Exception:
@@ -715,6 +728,7 @@ class CloudRelayAdapter(TransportAdapter):
                 with self._lock:
                     self._connected = False
                     self._last_error = str(exc)[:200]
+                self._notify_hub_link_changed()
             if self._stopping:
                 break
             try:
@@ -747,6 +761,7 @@ class CloudRelayAdapter(TransportAdapter):
                 self._active_ws = ws
                 # 浅队列（4 帧）防止公网隧道下积压数十帧旧画面，确保 live<->hd 秒级切流
                 self._h264_queue = asyncio.Queue(maxsize=4)
+            self._notify_hub_link_changed()
 
             await self._safe_send_json(
                 ws,
@@ -771,10 +786,10 @@ class CloudRelayAdapter(TransportAdapter):
             try:
                 while not self._stopping and not ws.closed:
                     try:
-                        msg = await asyncio.wait_for(ws.receive(), timeout=35.0)
+                        msg = await asyncio.wait_for(ws.receive(), timeout=self.receive_timeout_s)
                     except asyncio.TimeoutError:
                         with self._lock:
-                            self._last_error = "云端 WSS 35s 无响应，主动重连"
+                            self._last_error = f"云端 WSS {int(self.receive_timeout_s)}s 无响应，判定链路断开并重连"
                         break
                     self._last_rx_mono = time.monotonic()
                     if msg.type == WSMsgType.TEXT:
@@ -815,6 +830,7 @@ class CloudRelayAdapter(TransportAdapter):
                     self._h264_queue = None
                     if self._active_ws is ws:
                         self._active_ws = None
+                self._notify_hub_link_changed()
 
     def _wake_camera_if_off(self, mode: str) -> None:
         cam = self.hub.camera
@@ -957,9 +973,10 @@ class CloudRelayAdapter(TransportAdapter):
 
     async def _status_loop(self, ws) -> None:
         assert self._status_wake is not None
+        last_ping_mono = time.monotonic()
         while not self._stopping and not ws.closed:
             self._status_wake.clear()
-            # video_only 模式下每 3s 发轻量 JSON ping，确保云端可在 10s 内快速感知真机断电/断网
+            # video_only 模式下每 3s 发轻量 JSON ping，确保云端与 RDK 均可在 ~10s 内快速感知真断网
             timeout = 3.0 if self.video_only else self.status_interval_s
             try:
                 await asyncio.wait_for(self._status_wake.wait(), timeout=timeout)
@@ -968,13 +985,19 @@ class CloudRelayAdapter(TransportAdapter):
             if self._stopping or ws.closed:
                 break
             if self.video_only:
-                # MQTT 承担高频物模型上报时，WSS 仅发送轻量保活帧以维持按需视频通道在线
+                # MQTT 承担高频物模型上报时，WSS 仅发送轻量保活帧以维持按需视频通道在线并双向测活
                 await self._safe_send_json(ws, {"type": "ping", "ts": time.time()})
+                last_ping_mono = time.monotonic()
                 continue
             payload = self.hub.status_payload()
             await self._safe_send_json(ws, {"type": "status", "data": payload})
             with self._lock:
                 self._tx_status += 1
+            # 非 video_only 模式亦每 4s 捎带一次轻量 ping 换取云端 pong，保证静默断网 <= 10s 秒级检出
+            now_m = time.monotonic()
+            if (now_m - last_ping_mono) >= 4.0:
+                await self._safe_send_json(ws, {"type": "ping", "ts": time.time()})
+                last_ping_mono = now_m
 
     async def _camera_loop(self, ws) -> None:
         assert self._cam_wake is not None

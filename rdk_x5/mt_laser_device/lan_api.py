@@ -182,15 +182,38 @@ class DeviceHubService:
         self._fault_drill_fan_opened: bool = False
         self._fault_drill_buzzer_on: bool = False
         self._fault_drill_locked_motors: bool = False
+        # 真实云端链路离线监测与声光屏边缘自治联动状态（绝不锁电机、绝不拉响蜂鸣器警报、绝不中断本地打印）
+        self._cloud_link_lock = threading.RLock()
+        self._cloud_link_init_mono: float | None = None
+        self._cloud_ever_connected: bool = False
+        self._cloud_down_since_mono: float | None = None
+        self._cloud_offline_active: bool = False
+        self._cloud_offline_started_at: float = 0.0
+        self._cloud_offline_rgb_changed: bool = False
+        self._cloud_offline_rgb_pending: bool = False
+        self._cloud_offline_reason: str = ""
+        self._cloud_recovered_until_mono: float = 0.0
+        self._cloud_offline_boot_grace_s: float = 10.0
+        self._cloud_offline_debounce_s: float = 2.0
+        self._cloud_link_stop_ev = threading.Event()
+        self._cloud_link_thread: threading.Thread | None = None
 
     def set_lan_port(self, port: int) -> None:
         self._lan_port = int(port)
 
     def set_cloud_relay(self, relay) -> None:
         self.cloud_relay = relay
+        if relay is not None:
+            with self._cloud_link_lock:
+                if self._cloud_link_init_mono is None:
+                    self._cloud_link_init_mono = time.monotonic()
 
     def set_mqtt_relay(self, relay) -> None:
         self.mqtt_relay = relay
+        if relay is not None:
+            with self._cloud_link_lock:
+                if self._cloud_link_init_mono is None:
+                    self._cloud_link_init_mono = time.monotonic()
 
     def set_edge_rules(self, engine) -> None:
         self.edge_rules = engine
@@ -241,7 +264,206 @@ class DeviceHubService:
             "health_score": health_score,
             "fota": self.fota_manager.snapshot() if self.fota_manager is not None else {"active": False, "task": None},
             "fault_drill": self.get_active_fault_drill(),
+            "cloud_alert": self.get_cloud_link_alert(),
         }
+
+    # ==================== 真实云端离线监测与 RDK 本地声光屏边缘自治联动 ====================
+
+    def _is_active_motion(self, dev_snap: dict | None = None) -> bool:
+        snap = dev_snap if isinstance(dev_snap, dict) else (self.controller.snapshot() if self.controller is not None else {})
+        tel = snap.get("telemetry") if isinstance(snap.get("telemetry"), dict) else {}
+        st_code = str(tel.get("STATE") or "IDLE").upper()
+        zs_code = str(tel.get("ZS") or "IDLE").upper()
+        try:
+            laser_pm = float(tel.get("LASER") or 0)
+        except (TypeError, ValueError):
+            laser_pm = 0.0
+        jq_snap = self.job_queue.snapshot() if self.job_queue is not None else {}
+        strm_st = str(((jq_snap.get("streamer") or {}).get("status")) or "idle").lower()
+        return bool(
+            laser_pm > 0.0
+            or st_code in ("PRINT", "RUN", "HOMING", "DEMO")
+            or zs_code == "HOME"
+            or strm_st in ("preparing", "prefilling", "running", "pausing", "paused")
+        )
+
+    def _record_controller_notice(self, text: str) -> None:
+        ctrl = self.controller
+        if ctrl is None:
+            return
+        msg_fn = getattr(ctrl, "_message", None)
+        if callable(msg_fn):
+            try:
+                msg_fn(str(text))
+            except Exception:
+                pass
+
+    def start_cloud_link_monitor(self, interval_s: float = 1.0) -> None:
+        """启动 1 Hz 轻量后台线程，实时监测云端真实断网并联动 RDK 灯环、触屏横幅与离线恢复。"""
+        with self._cloud_link_lock:
+            if self._cloud_link_thread is not None and self._cloud_link_thread.is_alive():
+                return
+            self._cloud_link_stop_ev.clear()
+            if self._cloud_link_init_mono is None:
+                self._cloud_link_init_mono = time.monotonic()
+            iv = max(0.25, min(5.0, float(interval_s)))
+
+            def _worker() -> None:
+                while not self._cloud_link_stop_ev.wait(timeout=iv):
+                    try:
+                        self.sync_cloud_link_state()
+                    except Exception:
+                        pass
+
+            self._cloud_link_thread = threading.Thread(
+                target=_worker, daemon=True, name="cloud-link-monitor"
+            )
+            self._cloud_link_thread.start()
+
+    def stop_cloud_link_monitor(self) -> None:
+        """优雅停止云端真离线监测线程（应在关闭 MQTT/WSS 之前调用，避免退出时误触发离线灯效）。"""
+        self._cloud_link_stop_ev.set()
+        with self._cloud_link_lock:
+            th = self._cloud_link_thread
+            self._cloud_link_thread = None
+        if th is not None:
+            th.join(timeout=2.0)
+
+    def notify_cloud_link_changed(self) -> None:
+        """由 CloudRelayAdapter / MqttRelayAdapter 在连接状态翻转瞬间即时回调。"""
+        if self._cloud_link_stop_ev.is_set():
+            return
+        try:
+            self.sync_cloud_link_state()
+        except Exception:
+            pass
+
+    def sync_cloud_link_state(self, now_mono: float | None = None) -> dict:
+        """评估 RDK 真实云端连接状态并安全执行灯环切换、屏幕唤醒及断网恢复归绿。"""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        mqtt_snap = self.mqtt_relay.snapshot() if self.mqtt_relay is not None else {"enabled": False, "connected": False}
+        wss_snap = self.cloud_relay.snapshot() if self.cloud_relay is not None else {"enabled": False, "connected": False}
+        has_mqtt = bool(mqtt_snap.get("enabled"))
+        has_wss = bool(wss_snap.get("enabled"))
+        if not has_mqtt and not has_wss:
+            return {"enabled": False, "offline": False}
+
+        mqtt_ok = has_mqtt and bool(mqtt_snap.get("connected"))
+        wss_ok = has_wss and bool(wss_snap.get("connected"))
+        any_connected = mqtt_ok or wss_ok
+
+        need_send_rgb_offline = False
+        need_send_rgb_auto = False
+        need_wake = False
+        log_msg: str | None = None
+
+        with self._cloud_link_lock:
+            if any_connected:
+                self._cloud_ever_connected = True
+                self._cloud_down_since_mono = None
+                if self._cloud_offline_active:
+                    self._cloud_offline_active = False
+                    self._cloud_offline_rgb_pending = False
+                    self._cloud_recovered_until_mono = now + 4.5
+                    if self._cloud_offline_rgb_changed:
+                        need_send_rgb_auto = True
+                        self._cloud_offline_rgb_changed = False
+                    buffered = int(mqtt_snap.get("offline_buffered") or 0)
+                    log_msg = (
+                        f"[边缘自治] 云端链路已恢复在线，灯环已恢复状态联动"
+                        f"{f'，正在自动补传 {buffered} 条离线缓存' if buffered > 0 else ''}"
+                    )
+            else:
+                if self._cloud_down_since_mono is None:
+                    self._cloud_down_since_mono = now
+                wait_s = self._cloud_offline_debounce_s if self._cloud_ever_connected else self._cloud_offline_boot_grace_s
+                if (now - self._cloud_down_since_mono) >= wait_s:
+                    reason = (
+                        str(mqtt_snap.get("last_error") or "").strip()
+                        or str(wss_snap.get("last_error") or "").strip()
+                        or "云端 MQTT / WSS 上行链路均已中断"
+                    )
+                    self._cloud_offline_reason = reason[:120]
+                    if not self._cloud_offline_active:
+                        self._cloud_offline_active = True
+                        self._cloud_offline_started_at = time.time()
+                        self._cloud_offline_rgb_pending = True
+                        self._cloud_recovered_until_mono = 0.0
+                        need_wake = True
+                        log_msg = f"[边缘自治] 检测到云端真离线（{self._cloud_offline_reason}），已启用紫红呼吸警示灯环与本地离线缓存（不锁电机）"
+                    if self._cloud_offline_rgb_pending:
+                        need_send_rgb_offline = True
+
+        # 避免与高优先级故障演练抢占灯环；仅在无激活演练时操作灯环
+        has_drill = self.get_active_fault_drill() is not None
+        if need_wake and self.controller is not None and hasattr(self.controller, "wake"):
+            try:
+                self.controller.wake()
+            except Exception:
+                pass
+
+        if need_send_rgb_auto and not has_drill:
+            self._send_safe_fault_indicator_cmd("RGB=AUTO")
+
+        if need_send_rgb_offline and not has_drill:
+            dev_snap = self.controller.snapshot() if self.controller is not None else {}
+            is_ready = str(dev_snap.get("connection") or "").lower() == "ready"
+            if is_ready and not self._is_active_motion(dev_snap):
+                if self._send_safe_fault_indicator_cmd("RGB=BREATH,168,40,255,210"):
+                    with self._cloud_link_lock:
+                        if self._cloud_offline_active:
+                            self._cloud_offline_rgb_changed = True
+                            self._cloud_offline_rgb_pending = False
+
+        if log_msg:
+            self._record_controller_notice(log_msg)
+
+        with self._cloud_link_lock:
+            return {
+                "enabled": True,
+                "offline": self._cloud_offline_active,
+                "rgb_changed": self._cloud_offline_rgb_changed,
+                "reason": self._cloud_offline_reason,
+            }
+
+    def get_cloud_link_alert(self, now_mono: float | None = None) -> dict | None:
+        """返回面向 RDK 触屏与状态接口的真实云端离线 / 刚恢复横幅元数据。"""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        mqtt_snap = self.mqtt_relay.snapshot() if self.mqtt_relay is not None else {}
+        buffered = int(mqtt_snap.get("offline_buffered") or 0)
+        replayed = int(mqtt_snap.get("replayed_total") or 0)
+
+        with self._cloud_link_lock:
+            if self._cloud_offline_active:
+                started = float(self._cloud_offline_started_at or time.time())
+                elapsed_s = max(0, int(round(time.time() - started)))
+                reason = self._cloud_offline_reason or "双网/云端上行通道中断"
+                return {
+                    "state": "offline",
+                    "pdm_code": "离线自治",
+                    "badge_text": "云端离线",
+                    "banner_bg": "#6b21a8",
+                    "banner_border": "#d8b4fe",
+                    "banner_title": f"云端链路已离线 · 边缘自治运行中（已断联 {elapsed_s}s）",
+                    "banner_sub": f"本地操控与安全保护正常（不锁电机） · 离线缓存 {buffered} 条待补传 · 原因：{reason}",
+                    "offline_s": elapsed_s,
+                    "offline_buffered": buffered,
+                    "reason": reason,
+                    "started_at": started,
+                }
+            if now < self._cloud_recovered_until_mono:
+                return {
+                    "state": "recovered",
+                    "pdm_code": "已重连",
+                    "badge_text": None,
+                    "banner_bg": "#15803d",
+                    "banner_border": "#86efac",
+                    "banner_title": "云端链路已恢复在线 · 64珠灯环已归绿",
+                    "banner_sub": f"边缘断网续传已触发（累计补传 {replayed} 条，剩余待补传 {buffered} 条）",
+                    "offline_buffered": buffered,
+                    "replayed_total": replayed,
+                }
+        return None
 
     # ==================== 设备端无损故障声光屏表现（绝不驱动电机或点亮激光） ====================
 
@@ -358,12 +580,21 @@ class DeviceHubService:
             effects.append("电机急停锁定已解除")
         if need_buzzer and self._send_safe_fault_indicator_cmd("BUZZ=OFF"):
             effects.append("蜂鸣器警报已静音")
-        if need_rgb and self._send_safe_fault_indicator_cmd("RGB=AUTO"):
+        with self._cloud_link_lock:
+            still_real_offline = self._cloud_offline_active
+            if still_real_offline:
+                self._cloud_offline_rgb_pending = True
+        if need_rgb and not still_real_offline and self._send_safe_fault_indicator_cmd("RGB=AUTO"):
             effects.append("64珠灯环恢复绿光")
         if need_fan and self._send_safe_fault_indicator_cmd("FAN=0"):
             effects.append("排烟风扇已停转")
         if had_drill:
             effects.append("RDK 触屏告警横幅已清除")
+        if still_real_offline:
+            try:
+                self.sync_cloud_link_state()
+            except Exception:
+                pass
         return {
             "ok": True,
             "action": "cleared",
@@ -539,6 +770,12 @@ class DeviceHubService:
             self._fault_drill_fan_opened = fan_opened_now
             self._fault_drill_buzzer_on = buzzer_on_now
             self._fault_drill_locked_motors = lock_motors
+        # 故障演练接管灯环后，释放真实离线对灯环的占用标记，演练清除时再按需恢复
+        if rgb_ok:
+            with self._cloud_link_lock:
+                self._cloud_offline_rgb_changed = False
+                if self._cloud_offline_active:
+                    self._cloud_offline_rgb_pending = True
 
         return {
             "ok": True,
