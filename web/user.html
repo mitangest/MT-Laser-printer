@@ -54,6 +54,7 @@
       <span class="topbar-vsep"></span>
 
       <span class="role-pill user" id="userIdentityPill">用户 · --</span>
+      <a class="topbar-link" id="linkUserScan" href="/scan" target="_blank" rel="noopener" title="打开极速条形码 / 二维码扫码查护照页">扫条码</a>
       <a class="topbar-link hidden" id="linkBackAdmin" href="/admin.html" title="返回管理员完整控制台">管理员后台</a>
       <button class="topbar-link" id="btnOpenDeviceInfo" title="查看设备只读信息快照">设备信息</button>
       <button class="topbar-link danger-hover" id="btnLogout" title="退出当前登录账号">退出登录</button>
@@ -804,6 +805,14 @@
             <label class="spin-chip wide"><span>生产批次</span><input type="text" id="inpNameplateBatch" maxlength="32" value="" placeholder="自动生成当日批次" /></label>
             <label class="spin-chip wide"><span>铭牌副标</span><input type="text" id="inpNameplateSub" maxlength="32" value="工业互联网柔性微制造溯源件" /></label>
             <label class="spin-chip wide">
+              <span>条码模式</span>
+              <select id="selNameplateCodeMode">
+                <option value="qr" selected>高精度二维码铭牌 (QR · 微信直扫)</option>
+                <option value="barcode_plate">极速条形码铭牌 (Code 128 纯矢量快 5 倍)</option>
+                <option value="barcode_only">纯矢量极速条形码 (仅 Code 128 · ~10秒)</option>
+              </select>
+            </label>
+            <label class="spin-chip wide">
               <span>铭牌尺寸</span>
               <select id="selNameplateSize">
                 <option value="60x36" selected>60×36 mm（经典工业铭牌·推荐）</option>
@@ -812,9 +821,9 @@
               </select>
             </label>
             <label class="mini-check"><input type="checkbox" id="chkNameplateCutBorder" checked /><span>叠加外框贯穿切割矢量层（标刻后自动下料）</span></label>
-            <div class="row-flex" style="gap:8px; margin-top:4px;">
+            <div class="row-flex" style="gap:8px; margin-top:4px; flex-wrap:wrap;">
               <button type="button" class="btn-ghost-sm" id="btnNameplateNewSn">换新序列号</button>
-              <span class="hint-muted">自动绑定至当前工单 `/p/短码`</span>
+              <a class="btn-ghost-sm" href="/scan" target="_blank" rel="noopener" title="打开网页端扫码工具直接扫条形码查护照">扫条码查护照 ↗</a>
             </div>
           </div>
           <div class="nameplate-preview-wrap">
@@ -833,6 +842,6 @@
   <div class="toast-container" id="toastContainer"></div>
 
   <script src="js/config.js?v=20261222c"></script>
-  <script type="module" src="js/user_app.js?v=20261222c"></script>
+  <script type="module" src="js/user_app.js?v=20261223a"></script>
 </body>
 </html>

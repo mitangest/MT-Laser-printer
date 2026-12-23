@@ -94,6 +94,19 @@
       display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
     }
     .qr-box svg { width: 100%; height: 100%; display: block; }
+    .codes-col { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .barcode-box {
+      background: #fff; padding: 6px 8px; border-radius: 10px; width: 186px;
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .barcode-box svg { width: 100%; height: auto; display: block; }
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .scan-nav-btn {
+      display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 999px;
+      border: 1px solid rgba(0, 212, 255, 0.55); background: rgba(0, 212, 255, 0.12);
+      color: var(--cyan); font-size: 12px; font-weight: 700; text-decoration: none;
+    }
+    .scan-nav-btn:hover { background: rgba(0, 212, 255, 0.22); }
     .empty-msg { color: var(--muted); font-size: 13px; padding: 24px 12px; text-align: center; }
     .footer-note { text-align: center; font-size: 12px; color: var(--muted); margin-top: 12px; }
     .hidden { display: none !important; }
@@ -112,7 +125,10 @@
           <div class="brand-sub">一物一码全生命周期标识解析与加工工况存证（只读脱敏）</div>
         </div>
       </div>
-      <span class="stamp progress" id="passStamp">正在解析标识…</span>
+      <div class="topbar-right">
+        <a class="scan-nav-btn" href="/scan" title="打开条形码 / 二维码扫码枪切换查验工件">扫条码查验 ↗</a>
+        <span class="stamp progress" id="passStamp">正在解析标识…</span>
+      </div>
     </header>
 
     <div id="passErrorCard" class="hero-card hidden">
@@ -128,7 +144,10 @@
             <div class="product-title" id="passProductTitle">--</div>
             <div class="brand-sub" id="passSummaryText">--</div>
           </div>
-          <div class="qr-box" id="passQrBox" title="产品数字质量护照二维码"></div>
+          <div class="codes-col">
+            <div class="barcode-box" id="passBarcodeBox" title="极速打印专用 Code 128 工业条形码"></div>
+            <div class="qr-box" id="passQrBox" title="高精度打印专用 QR 产品数字质量护照二维码"></div>
+          </div>
         </div>
 
         <div class="meta-grid">
@@ -171,6 +190,6 @@
     <div class="footer-note">MT-Laser 工业互联网精密激光柔性微制造系统 · 标识解析只读存证页（零外部 CDN · 严格数据脱敏）</div>
   </div>
 
-  <script type="module" src="/js/passport.js?v=20261220e"></script>
+  <script type="module" src="/js/passport.js?v=20261223a"></script>
 </body>
 </html>

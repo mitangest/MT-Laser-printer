@@ -409,6 +409,47 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ov_r2["pdm"]["overall_level"], "healthy")
         self.assertGreaterEqual(ov_r2["pdm"]["overall_score"], 95)
 
+    async def test_barcode_scan_page_and_fast_short_alias_passport(self) -> None:
+        """验证极速条形码扫码页免登录可访问、2601 短码别名与完整 Handle 解析、无订单严格 404 不造假。"""
+        # 1. 免登录访问 /scan 与 /scan.html 均返回 200 且包含 Code 128 扫码组件
+        for path in ("/scan", "/scan.html"):
+            r_sc = await self.anon.get(path)
+            self.assertEqual(r_sc.status, 200, path)
+            html = await r_sc.text()
+            self.assertIn("barcode_scanner.js", html)
+            self.assertIn("Code 128", html)
+
+        # 2. 数据库无真实工单时，访问 /api/v1/public/passport/2601 必须严格返回 404（严禁造假数据）
+        r_empty = await self.anon.get("/api/v1/public/passport/2601")
+        self.assertEqual(r_empty.status, 404)
+
+        # 3. 写入真实完工工单后，支持精确 SN、完整 IIoT Handle 前缀、及极速演示短码 2601 / MT2601 均精准命中
+        r_ord = await self.user.post(
+            "/api/v1/orders",
+            json={
+                "title": "极速条形码吊牌_2601实测",
+                "material": "3mm 椴木板",
+                "thickness_mm": 3.0,
+                "device_id": "mt-laser-lab-01",
+                "product_sn": "261223FAST",
+                "batch_no": "BATCH-20261223-02",
+                "object_count": 1,
+                "project": {"objects": [{"id": "v1", "kind": "vector", "x": 30, "y": 30, "w": 86, "h": 38}]},
+            },
+        )
+        self.assertEqual(r_ord.status, 201)
+        oid = (await r_ord.json())["order"]["order_id"]
+        self.srv.db.update_order_status(oid, status="completed", reviewed_by="adm", review_note="极速条码打印完工")
+
+        for query_key in ("261223FAST", "88.100.MT/PROD-261223FAST", "2601", "MT2601", "1"):
+            from urllib.parse import quote
+
+            r_hit = await self.anon.get(f"/api/v1/public/passport/{quote(query_key, safe='')}")
+            self.assertEqual(r_hit.status, 200, query_key)
+            j = await r_hit.json()
+            self.assertTrue(j["ok"], query_key)
+            self.assertEqual(j["passport"]["product_sn"], "261223FAST", query_key)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>工业条形码 / 二维码极速扫码溯源 — MT-Laser IIoT</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --card: #131f36;
+      --card-dark: #0e1729;
+      --border: #253a5e;
+      --cyan: #00d4ff;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top right, rgba(0, 212, 255, 0.14), transparent 46%), var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+      padding: 14px;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 14px 16px; border-radius: 14px; background: var(--card); border: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-title { font-size: 16px; font-weight: 700; color: var(--cyan); }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+    .nav-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .nav-btn {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--card-dark); color: var(--text);
+      text-decoration: none; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .nav-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 16px; margin-bottom: 12px;
+    }
+    .sec-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .sec-title { margin: 0; font-size: 14px; font-weight: 700; color: var(--cyan); }
+    .engine-badge { font-size: 11px; color: var(--muted); }
+    .scan-stage {
+      position: relative; width: 100%; aspect-ratio: 16 / 10; max-height: 360px;
+      background: #050912; border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .scan-stage video {
+      width: 100%; height: 100%; object-fit: cover; display: block;
+    }
+    .scan-reticle {
+      position: absolute; inset: 18% 7%;
+      border: 2px solid rgba(0, 212, 255, 0.72); border-radius: 10px;
+      box-shadow: 0 0 0 9999px rgba(5, 9, 18, 0.36);
+      pointer-events: none;
+    }
+    .scan-laser {
+      position: absolute; left: 4%; right: 4%; top: 50%; height: 2px;
+      background: linear-gradient(90deg, transparent, #ef4444, #ff6b6b, #ef4444, transparent);
+      box-shadow: 0 0 10px rgba(239, 68, 68, 0.85);
+      opacity: 0.35;
+    }
+    .scan-stage.active .scan-laser {
+      opacity: 1;
+      animation: laserSweep 1.8s ease-in-out infinite;
+    }
+    @keyframes laserSweep {
+      0%, 100% { top: 22%; }
+      50% { top: 78%; }
+    }
+    .overlay-hint {
+      position: absolute; left: 12px; right: 12px; bottom: 10px;
+      background: rgba(11, 18, 32, 0.82); border: 1px solid rgba(37, 58, 94, 0.9);
+      border-radius: 8px; padding: 6px 10px; text-align: center;
+      font-size: 12px; color: var(--text);
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 9px 15px; border-radius: 9px; border: 1px solid var(--border);
+      background: var(--card-dark); color: var(--text); font-size: 13px; font-weight: 600;
+      cursor: pointer; text-decoration: none;
+    }
+    .btn.primary {
+      background: linear-gradient(135deg, #0284c7, #00b4d8); border-color: #38bdf8; color: #04131e;
+    }
+    .btn.success {
+      background: linear-gradient(135deg, #16a34a, #22c55e); border-color: #4ade80; color: #052010;
+    }
+    .btn.danger { border-color: rgba(239, 68, 68, 0.6); color: #fca5a5; }
+    .btn:hover { filter: brightness(1.08); }
+    .chk-wrap {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
+      margin-left: auto; cursor: pointer;
+    }
+    .warn-box {
+      margin-top: 10px; padding: 9px 12px; border-radius: 9px;
+      background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a; font-size: 12px;
+    }
+    .manual-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .manual-input {
+      flex: 1; min-width: 190px; padding: 10px 12px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--card-dark); color: var(--text);
+      font-size: 14px; font-family: Consolas, "Courier New", monospace;
+    }
+    .manual-input:focus { outline: none; border-color: var(--cyan); }
+    .demo-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+    .chip {
+      padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--card-dark); color: var(--cyan); font-size: 12px; cursor: pointer;
+    }
+    .chip:hover { border-color: var(--cyan); background: rgba(0, 212, 255, 0.12); }
+    .result-card {
+      border-color: rgba(34, 197, 94, 0.55);
+      background: linear-gradient(180deg, rgba(34, 197, 94, 0.08), var(--card));
+    }
+    .res-grid { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+    .res-code { font-family: Consolas, "Courier New", monospace; font-size: 18px; font-weight: 700; color: var(--cyan); }
+    .res-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .res-barcode {
+      background: #fff; border-radius: 8px; padding: 6px 8px; max-width: 240px; width: 100%;
+    }
+    .res-barcode svg { width: 100%; height: auto; display: block; }
+    .pill {
+      display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      border: 1px solid var(--border);
+    }
+    .pill.ok { color: var(--green); border-color: var(--green); background: rgba(34, 197, 94, 0.12); }
+    .pill.info { color: var(--cyan); border-color: var(--cyan); background: rgba(0, 212, 255, 0.12); }
+    .pill.warn { color: var(--amber); border-color: var(--amber); background: rgba(245, 158, 11, 0.12); }
+    .hist-list { display: grid; gap: 8px; }
+    .hist-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--card-dark);
+      color: var(--text); text-decoration: none;
+    }
+    .hist-row:hover { border-color: var(--cyan); }
+    .hist-sn { font-family: Consolas, monospace; font-size: 14px; font-weight: 700; color: var(--cyan); }
+    .hist-fmt { font-size: 11px; font-weight: 500; color: var(--muted); margin-left: 6px; }
+    .hist-sub { font-size: 12px; color: var(--muted); }
+    .hist-go { font-size: 12px; font-weight: 600; color: var(--green); white-space: nowrap; }
+    .empty-hint { font-size: 12px; color: var(--muted); text-align: center; padding: 14px 8px; }
+    .footer-note { text-align: center; font-size: 12px; color: var(--muted); margin-top: 8px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 64 64" width="28" height="28" fill="none" aria-hidden="true">
+          <rect x="6" y="10" width="52" height="44" rx="8" fill="#00D4FF" fill-opacity="0.14" stroke="#00D4FF" stroke-width="2.5"></rect>
+          <path d="M16 20v24M21 20v24M25 20v24M31 20v24M37 20v24M41 20v24M48 20v24" stroke="#22C55E" stroke-width="2.6" stroke-linecap="square"></path>
+        </svg>
+        <div>
+          <div class="brand-title">MT-Laser 工业条形码 / 二维码扫码溯源</div>
+          <div class="brand-sub">极速条形码 (Code 128) · 高精度二维码 (QR) 双模通用 · 零外部依赖</div>
+        </div>
+      </div>
+      <div class="nav-actions">
+        <a class="nav-btn" href="/p/1">最新数字护照</a>
+        <a class="nav-btn" href="/">平台入口</a>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="sec-head">
+        <h2 class="sec-title">实时摄像头 / 拍照扫条形码</h2>
+        <span class="engine-badge" id="scanEngineBadge">正在初始化双引擎解码器…</span>
+      </div>
+
+      <div class="scan-stage" id="scanStage">
+        <video id="scanVideo" playsinline muted></video>
+        <div class="scan-reticle" aria-hidden="true">
+          <div class="scan-laser"></div>
+        </div>
+        <div class="overlay-hint" id="scanOverlayHint">点击「开启实时摄像头」扫条形码 / 二维码，或点「拍照识别」直接拍木牌</div>
+      </div>
+
+      <input type="file" id="inpScanPhotoFile" accept="image/*" capture="environment" hidden />
+
+      <div class="btn-row">
+        <button type="button" class="btn primary" id="btnStartCam">开启实时摄像头</button>
+        <button type="button" class="btn danger hidden" id="btnStopCam">停止摄像头</button>
+        <button type="button" class="btn hidden" id="btnToggleTorch">开启补光灯</button>
+        <button type="button" class="btn success" id="btnPickPhoto">拍照 / 选图识条码</button>
+        <label class="chk-wrap">
+          <input type="checkbox" id="chkAutoJump" checked />
+          <span>识别成功自动跳转护照</span>
+        </label>
+      </div>
+
+      <div class="warn-box hidden" id="scanHttpWarn">
+        提示：浏览器在纯局域网 HTTP 环境下可能限制网页直接调用实时视频流；此时请直接使用上方「拍照 / 选图识条码」（可直调手机原相机）或下方 USB 扫码枪 / 短码直达，全功能零网络可用。
+      </div>
+    </section>
+
+    <section class="card result-card hidden" id="scanResultCard">
+      <div class="sec-head">
+        <h2 class="sec-title">识别命中 · 工业标识解析结果</h2>
+        <span class="pill info" id="resFormatBadge">CODE_128</span>
+      </div>
+      <div class="res-grid">
+        <div style="flex: 1; min-width: 220px;">
+          <div class="res-code" id="resParsedSn">--</div>
+          <div class="res-sub">原始条码：<strong id="resRawCode">--</strong> · <span class="pill info" id="resPassportStatus">核验中</span></div>
+          <div class="res-sub" id="resPassportTitle" style="margin-top:6px; color:#e2e8f0;">--</div>
+          <div class="btn-row" style="margin-top:10px;">
+            <a class="btn success" id="btnOpenPassport" href="/p/1">立即打开产品数字质量护照 ↗</a>
+          </div>
+        </div>
+        <div class="res-barcode" id="resBarcodeSvg"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-head">
+        <h2 class="sec-title">USB 工业扫码枪 / 短码快捷检索</h2>
+        <span class="engine-badge">兼容扫码枪回车录入、短码、Handle 或完整链接</span>
+      </div>
+      <div class="manual-row">
+        <input
+          type="text"
+          class="manual-input"
+          id="inpManualCode"
+          placeholder="扫码枪直扫或输入短码（如 2601、261223A1B2）回车"
+          autocomplete="off"
+        />
+        <button type="button" class="btn primary" id="btnManualGo">核验并打开护照</button>
+      </div>
+      <div class="demo-chips">
+        <span style="font-size:12px; color:var(--muted);">演示快捷码：</span>
+        <button type="button" class="chip" data-demo-code="2601">2601（极速条码吊牌）</button>
+        <button type="button" class="chip" data-demo-code="1">1（最新完工护照）</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="sec-head">
+        <h2 class="sec-title">本次扫码追溯记录</h2>
+      </div>
+      <div class="hist-list" id="scanHistoryList"></div>
+    </section>
+
+    <div class="footer-note">MT-Laser 工业互联网精密激光柔性微制造系统 · 极速一维条形码 + 高精度二维护照双模溯源（零外网 CDN）</div>
+  </div>
+
+  <script type="module">
+    import { initBarcodeScannerPage } from '/js/barcode_scanner.js?v=20261223a';
+    initBarcodeScannerPage();
+  </script>
+</body>
+</html>

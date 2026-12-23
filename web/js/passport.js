@@ -1,6 +1,7 @@
 /**
  * 工业互联网产品数字质量护照独立只读页面脚本（免登录脱敏展示）。
  */
+import { renderCode128Svg } from './barcode_c128.js?v=20261223a';
 import { renderQrSvg } from './qr_svg.js?v=20261220e';
 
 const $ = (id) => document.getElementById(id);
@@ -78,12 +79,23 @@ function renderPassport(data) {
   $('passFinishedAt').textContent = fmtTs(pass.finished_at || (pass.status === 'completed' ? pass.updated_at : null));
   $('passSampleMeta').textContent = `实测时序采样 ${Number(qc.sample_count || 0)} 点`;
 
-  // 本地零依赖生成当前护照页二维码
-  const qrUrl = `${window.location.origin}/p/${encodeURIComponent(pass.product_sn || pass.order_id || '')}`;
+  // 本地零依赖生成当前护照页二维码与极速 Code 128 条形码（双模共存）
+  const snKey = String(pass.product_sn || pass.order_id || '').trim();
+  const qrUrl = `${window.location.origin}/p/${encodeURIComponent(snKey)}`;
   try {
     $('passQrBox').innerHTML = renderQrSvg(qrUrl, { margin: 2, fg: '#000000', bg: '#FFFFFF', title: '产品数字质量护照二维码' });
   } catch {
     $('passQrBox').innerHTML = '';
+  }
+  const bcBox = $('passBarcodeBox');
+  if (bcBox) {
+    try {
+      bcBox.innerHTML = snKey
+        ? renderCode128Svg(snKey, { barHeight: 42, quietModules: 8, showText: true, label: `CODE128 · ${snKey}` })
+        : '';
+    } catch {
+      bcBox.innerHTML = '';
+    }
   }
 
   const checks = Array.isArray(qc.checks) ? qc.checks : [];

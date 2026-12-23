@@ -1329,6 +1329,10 @@ class CloudWebServer:
         """免登录公开的工业互联网产品数字质量护照页（严格脱敏只读）。"""
         return web.FileResponse(self.web_root / "passport.html")
 
+    async def handle_scan_page(self, _request: web.Request) -> web.StreamResponse:
+        """免登录公开的工业条形码 / 二维码扫码溯源页（零外部依赖，兼容极速条码与高清二维码）。"""
+        return web.FileResponse(self.web_root / "scan.html")
+
     # ==================== 认证接口 ====================
 
     async def handle_health(self, _request: web.Request) -> web.Response:
@@ -2705,14 +2709,19 @@ class CloudWebServer:
         return web.json_response(rec)
 
     def _resolve_public_passport_order(self, sn: str) -> dict[str, Any] | None:
-        """解析产品数字护照订单：支持精确短码/工单号，并支持超短别名 1 / LATEST 指向最新真实工单（严禁造假）。"""
+        """解析产品数字护照订单：支持精确短码/工单号/IIoT Handle，并兼容极速演示短码（1 / LATEST / 2601 / MT2601）指向最新真实工单（严禁造假）。"""
         key = str(sn or "").strip()
+        if not key:
+            return None
+        # 兼容扫入完整工业标识前缀 88.100.MT/PROD-xxxx
+        if key.upper().startswith("88.100.MT/PROD-"):
+            key = key[len("88.100.MT/PROD-") :].strip()
         if not key:
             return None
         order = self.db.get_order_by_sn(key, include_project=False)
         if order:
             return order
-        if key.upper() in ("1", "LATEST"):
+        if key.upper() in ("1", "LATEST", "2601", "MT2601"):
             for st in ("completed", "printing", "approved", None):
                 rows = self.db.list_orders(status=st, limit=1)
                 if rows:
@@ -4622,6 +4631,8 @@ class CloudWebServer:
         app.router.add_get("/dashboard.html", self.handle_dashboard_page)
         app.router.add_get("/p/{sn}", self.handle_passport_page)
         app.router.add_get("/passport.html", self.handle_passport_page)
+        app.router.add_get("/scan", self.handle_scan_page)
+        app.router.add_get("/scan.html", self.handle_scan_page)
 
         # 工业互联网标识解析、免登录产品数字质量护照与 APS-Lite 智能排产
         app.router.add_post("/api/v1/iiot/reserve_sn", self.handle_iiot_reserve_sn)

@@ -65,6 +65,7 @@
           <button class="dropdown-item" id="btnAdminDemoFleet" title="一键开启/关闭 4 台虚拟演示工位（2 正常 / 1 异常待维修 / 1 离线）">产线演示群：关</button>
           <button class="dropdown-item" id="btnOpenFotaModal" title="云端固件仓库与远程 FOTA 四重防砖安全升级 (STM32)">固件 FOTA 升级</button>
           <button class="dropdown-item" id="btnOpenQrModal" title="生成当前工位的一机一码资产二维码">工位资产二维码</button>
+          <a class="dropdown-item" id="linkBarcodeScanner" href="/scan" target="_blank" rel="noopener" title="打开极速条形码 / 二维码扫码溯源页（支持摄像头、拍照与 USB 扫码枪）">扫条码溯源查护照 ↗</a>
           <div class="dropdown-sep"></div>
           <button class="dropdown-item" id="btnOpenApiConfig" title="配置云端上游 RDK 桥接、PIN 配对与通信模式">接口与桥接配置</button>
           <button class="dropdown-item" id="btnOpenDeviceInfo" title="查看硬件参数、焦面基准与实时状态快照">设备硬件信息</button>
@@ -1286,6 +1287,14 @@
             <label class="spin-chip wide"><span>生产批次</span><input type="text" id="inpNameplateBatch" maxlength="32" value="" placeholder="自动生成当日批次" /></label>
             <label class="spin-chip wide"><span>铭牌副标</span><input type="text" id="inpNameplateSub" maxlength="32" value="工业互联网柔性微制造溯源件" /></label>
             <label class="spin-chip wide">
+              <span>条码模式</span>
+              <select id="selNameplateCodeMode">
+                <option value="qr" selected>高精度二维码铭牌 (QR · 微信直扫)</option>
+                <option value="barcode_plate">极速条形码铭牌 (Code 128 纯矢量快 5 倍)</option>
+                <option value="barcode_only">纯矢量极速条形码 (仅 Code 128 · ~10秒)</option>
+              </select>
+            </label>
+            <label class="spin-chip wide">
               <span>铭牌尺寸</span>
               <select id="selNameplateSize">
                 <option value="60x36" selected>60×36 mm（经典工业铭牌·推荐）</option>
@@ -1294,9 +1303,9 @@
               </select>
             </label>
             <label class="mini-check"><input type="checkbox" id="chkNameplateCutBorder" checked /><span>叠加外框贯穿切割矢量层（标刻后自动下料）</span></label>
-            <div class="row-flex" style="gap:8px; margin-top:4px;">
+            <div class="row-flex" style="gap:8px; margin-top:4px; flex-wrap:wrap;">
               <button type="button" class="btn-ghost-sm" id="btnNameplateNewSn">换新序列号</button>
-              <span class="hint-muted">自动绑定 `/p/短码` 数字护照</span>
+              <a class="btn-ghost-sm" href="/scan" target="_blank" rel="noopener" title="打开网页端扫码工具直接扫条形码查护照">扫条码查护照 ↗</a>
             </div>
           </div>
           <div class="nameplate-preview-wrap">
@@ -1347,6 +1356,6 @@
   <div class="toast-container" id="toastContainer"></div>
 
   <script src="js/config.js?v=20261222c"></script>
-  <script type="module" src="js/app.js?v=20261222c"></script>
+  <script type="module" src="js/app.js?v=20261223a"></script>
 </body>
 </html>
