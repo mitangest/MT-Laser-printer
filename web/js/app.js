@@ -1,12 +1,14 @@
 /**
  * MT Laser printer 远程网页控制台主应用逻辑（与 PC 桌面端 PcMainWindow 功能和 UI 同步）
  */
-import { DeviceAPI } from './api.js?v=20261223c';
+import { DeviceAPI } from './api.js?v=20261224c';
 import { PROCESS_TAGS, WorkspaceCanvas2D, buildShapeLocalPaths } from './canvas.js?v=20261220b';
-import { bindFaultDrillModal } from './fault_drill.js?v=20261222a';
+import { bindFaultDrillModal } from './fault_drill.js?v=20261224c';
+import { bindIiotHubModal } from './iiot_hub_modal.js?v=20261224c';
+import { bindSecurityDrillModal } from './security_drill.js?v=20261224c';
 import { H264MsePlayer, isH264MseSupported } from './h264_player.js?v=20261220b';
 import { bindImageConvertModal } from './image_convert.js?v=20261220b';
-import { bindNameplateModal } from './nameplate.js?v=20261223a';
+import { bindNameplateModal } from './nameplate.js?v=20261224c';
 import { renderQrSvg } from './qr_svg.js?v=20261220e';
 import { bindSlicePreviewModal } from './slice_preview.js?v=20261223c';
 
@@ -56,6 +58,8 @@ const appState = {
 
 let canvas = null;
 let faultDrillCtrl = null;
+let securityDrillCtrl = null;
+let iiotHubCtrl = null;
 
 /* ==================== 工具函数 ==================== */
 
@@ -551,7 +555,7 @@ async function refreshDevices() {
       appState.demoFleetEnabled = Boolean(res.demo_fleet_enabled);
       const demoBtn = $('btnAdminDemoFleet');
       if (demoBtn) {
-        demoBtn.textContent = appState.demoFleetEnabled ? '产线演示群：开 (4台)' : '产线演示群：关';
+        demoBtn.textContent = appState.demoFleetEnabled ? '产线集群仿真：开 (4台)' : '产线集群仿真：关';
         demoBtn.classList.toggle('demo-on', appState.demoFleetEnabled);
       }
       const opsBtn = $('btnOpsMenu');
@@ -1487,7 +1491,7 @@ function openDeviceQrModal() {
   $('qrDeviceLabel').textContent = `共享云制造终端：${did}`;
   $('qrTargetUrl').textContent = url;
   try {
-    currentQrSvgText = renderQrSvg(url, { size: 236, margin: 4, title: `MT-Laser ${did}` });
+    currentQrSvgText = renderQrSvg(url, { size: 236, margin: 4, title: `工位资产码 ${did}` });
     $('qrSvgContainer').innerHTML = currentQrSvgText;
   } catch (err) {
     currentQrSvgText = '';
@@ -2046,6 +2050,22 @@ function bindEvents() {
     getCurrentDeviceId: () => api.selectedDeviceId || appState.status?.deviceId || '',
     onChanged: async () => {
       await Promise.all([refreshDevices(), refreshStatusOnce(true), refreshIotEvents(), refreshServerLogs()]);
+    },
+    showToast,
+  });
+
+  securityDrillCtrl = bindSecurityDrillModal({
+    api,
+    onChanged: async () => {
+      await Promise.all([refreshServerLogs(), refreshIotEvents()]);
+    },
+    showToast,
+  });
+
+  iiotHubCtrl = bindIiotHubModal({
+    api,
+    onChanged: async () => {
+      await Promise.all([refreshServerLogs(), refreshDevices()]);
     },
     showToast,
   });
@@ -2871,7 +2891,7 @@ async function bootstrap() {
   });
 
   bindEvents();
-  appendLog('INFO', 'MT-Laser 远程网页控制台已就绪，与 PC 端 UI 与 -56.0 mm 基准同步');
+  appendLog('INFO', '精密激光柔性微制造工业互联网平台控制台已就绪');
 
   api.onTelemetryPush((norm) => {
     lastWsStatusAt = Date.now();

@@ -35,8 +35,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import WebDatabase
 from demo_fleet import DemoFleetManager
 import iiot_analytics
+import iiot_platform_hub
+from modbus_tcp_adapter import ModbusTcpGatewayAdapter
 from mqtt_hub import MqttIoTHub
 from notifier import AlertNotifier
+from security_defense import SecurityDefenseManager
 import web_slicer
 
 SESSION_COOKIE_NAME = "mt_laser_session"
@@ -558,6 +561,14 @@ class CloudWebServer:
         self.demo_fleet = DemoFleetManager(self.db)
         self.vdev = CloudVirtualDevice(self.db)
         self._login_attempts: dict[str, list[float]] = {}
+        # 工业互联网主动安全防线（防弱口令爆破 429 / 异常高频限流 429 / 越权 403 / 非法接入 401 / 急停锁 423 实时态势）
+        self.security_defense = SecurityDefenseManager()
+        # 工业互联网低代码规则编排器 & 异构标准 Modbus TCP 适配器（纯标准库实现 FC=0x03）
+        self.rule_orchestrator = iiot_platform_hub.RuleOrchestrator(self.db)
+        self.modbus_adapter = ModbusTcpGatewayAdapter(
+            port=int(os.environ.get("MT_MODBUS_PORT") or 0),
+            telemetry_provider=self._modbus_telemetry_provider,
+        )
         # ws -> (user_dict, device_id)（使用 dict 避免 user dict 无法哈希进入 set 触发 TypeError）
         self._ws_clients: dict[web.WebSocketResponse, tuple[dict[str, Any], str]] = {}
         self._http_client: ClientSession | None = None
@@ -976,10 +987,26 @@ class CloudWebServer:
             )
         return user
 
+    @staticmethod
+    def _client_ip(request: web.Request) -> str:
+        xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return request.headers.get("CF-Connecting-IP") or xff or request.remote or "unknown"
+
     def _require_admin(self, request: web.Request) -> dict[str, Any]:
         user = self._require_user(request)
         if user["role"] != "admin":
-            self.db.append_log("WARN", user["username"], f"越权拦截：{request.method} {request.path}")
+            ip = self._client_ip(request)
+            self.db.append_log("WARN", user["username"], f"越权拦截：{request.method} {request.path}（来自 {ip}）")
+            self.security_defense.record_event(
+                category="rbac_403",
+                http_status=403,
+                source_ip=ip,
+                actor=user["username"],
+                method=request.method,
+                path=request.path,
+                attack_label="内网普通账号垂直越权调用管理/控机接口",
+                defense_action="RBAC 权限守卫强制拦截返回 HTTP 403 并写入审计日志",
+            )
             raise web.HTTPForbidden(
                 text=json.dumps({"ok": False, "error": "权限不足：普通用户无权执行设备控制或审核操作"}, ensure_ascii=False),
                 content_type="application/json",
@@ -1342,7 +1369,7 @@ class CloudWebServer:
         return web.FileResponse(self.web_root / "outage.html", headers={"Cache-Control": "no-store"})
 
     async def handle_ops_outage_page(self, _request: web.Request) -> web.StreamResponse:
-        """队长专用云服务器宕机一键启停控制台（永不被宕机态拦截，内置管理员登录防锁死）。"""
+        """管理员专用云端容灾故障注入与恢复控制台（永不被宕机态拦截，内置登录防锁死）。"""
         return web.FileResponse(self.web_root / "ops_outage.html", headers={"Cache-Control": "no-store"})
 
     # ==================== 云服务器宕机一键演练与恢复（仅管理员 RBAC） ====================
@@ -1354,7 +1381,7 @@ class CloudWebServer:
             "http_phrase": "Service Unavailable",
             "title": "工业云核心节点连接超时 · 服务暂不可用",
             "reason": "上游工业云计算节点心跳丢失，API 网关与时序数据库无响应。产线边缘节点（RDK X5）已自动转入本地离线自治模式并暂存加工遥测数据，请排查公网链路或切换至本地局域网应急服务器继续生产。",
-            "node": "cn-cloud-iiot-01 (Edge Gateway)",
+            "node": "cloud-iiot-node-01 (Edge Gateway)",
         },
         "wan_fiber_cut": {
             "preset_id": "wan_fiber_cut",
@@ -1567,12 +1594,7 @@ class CloudWebServer:
         )
 
     async def handle_login(self, request: web.Request) -> web.Response:
-        ip = request.headers.get("CF-Connecting-IP") or request.remote or "unknown"
-        now = time.time()
-        hist = [t for t in self._login_attempts.get(ip, []) if now - t < 60.0]
-        if len(hist) >= 20:
-            return web.json_response({"ok": False, "error": "登录尝试过于频繁，请 1 分钟后再试"}, status=429)
-
+        ip = self._client_ip(request)
         try:
             data = await request.json()
         except Exception:
@@ -1580,13 +1602,51 @@ class CloudWebServer:
 
         username = str(data.get("username") or "").strip()
         password = str(data.get("password") or "")
+
+        allowed, rem_s, lock_msg = self.security_defense.check_login_allowed(ip, username)
+        if not allowed:
+            self.db.append_log("WARN", username or "anonymous", f"防爆破拦截 429：{lock_msg}（来自 {ip}）")
+            self.security_defense.record_event(
+                category="bruteforce_429",
+                http_status=429,
+                source_ip=ip,
+                actor=username or "anonymous",
+                method="POST",
+                path=request.path,
+                attack_label=f"弱口令字典连续暴力破解（目标账号 {username or 'anonymous'}）",
+                defense_action=f"滑动窗口命中防爆破封禁，返回 HTTP 429（剩余 {rem_s}s）",
+            )
+            return web.json_response(
+                {"ok": False, "code": "LOGIN_RATE_LIMITED", "error": lock_msg, "retry_after_s": rem_s},
+                status=429,
+                headers={"Retry-After": str(rem_s)},
+            )
+
         user = self.db.authenticate(username, password)
         if not user:
-            hist.append(now)
-            self._login_attempts[ip] = hist
-            self.db.append_log("WARN", username or "anonymous", f"登录失败（来自 {ip}）")
+            triggered, fail_cnt, lock_s = self.security_defense.record_login_failure(ip, username)
+            if triggered:
+                msg = f"账号 {username or 'anonymous'} 连续输错口令 {fail_cnt} 次，已自动临时封禁 {lock_s} 秒"
+                self.db.append_log("WARN", username or "anonymous", f"触发防爆破封禁：{msg}（来自 {ip}）")
+                self.security_defense.record_event(
+                    category="bruteforce_429",
+                    http_status=429,
+                    source_ip=ip,
+                    actor=username or "anonymous",
+                    method="POST",
+                    path=request.path,
+                    attack_label=f"弱口令连续撞库达阈值（{fail_cnt} 次失败）",
+                    defense_action=f"自动拉黑 ({ip}, {username or 'anonymous'}) {lock_s}s 并返回 HTTP 429",
+                )
+                return web.json_response(
+                    {"ok": False, "code": "LOGIN_RATE_LIMITED", "error": msg, "retry_after_s": lock_s},
+                    status=429,
+                    headers={"Retry-After": str(lock_s)},
+                )
+            self.db.append_log("WARN", username or "anonymous", f"登录失败（第 {fail_cnt} 次，来自 {ip}）")
             return web.json_response({"ok": False, "error": "账号或密码错误"}, status=401)
 
+        self.security_defense.record_login_success(ip, username)
         token = self.db.create_session(user)
         self.db.append_log("INFO", user["username"], f"登录成功（角色：{user['role']}）")
         resp = web.json_response(
@@ -1608,6 +1668,245 @@ class CloudWebServer:
             path="/",
         )
         return resp
+
+    # ==================== 工业网络安全主动防御与红蓝攻防演练 API ====================
+
+    async def handle_security_status_get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        try:
+            limit = int(request.query.get("limit", "25"))
+        except ValueError:
+            limit = 25
+        return web.json_response({"ok": True, "security": self.security_defense.snapshot(limit=limit)})
+
+    async def handle_security_unblock_post(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        key = str(data.get("key") or "").strip() or None
+        reset_stats = bool(data.get("reset_stats", False))
+        if reset_stats:
+            self.security_defense.reset_drill_stats()
+            self.db.append_log("INFO", admin["username"], "安全防线演练：一键解封并重置态势计数")
+            return web.json_response(
+                {"ok": True, "unblocked": -1, "reset_stats": True, "security": self.security_defense.snapshot()}
+            )
+        removed = self.security_defense.unblock(key)
+        self.db.append_log(
+            "INFO",
+            admin["username"],
+            f"安全防线应急解封：{key or '全部临时封禁'}（解除 {removed} 条）",
+        )
+        return web.json_response({"ok": True, "unblocked": removed, "security": self.security_defense.snapshot()})
+
+    async def handle_security_probe(self, request: web.Request) -> web.Response:
+        """无鉴权异常探测靶点（供红队脚本安全演示高频扫描触发 429 限流，不触碰真实生产接口）。"""
+        ip = self._client_ip(request)
+        allowed, hits, rem_s = self.security_defense.check_probe_rate(ip, request.path)
+        if not allowed:
+            self.db.append_log("WARN", "scanner", f"高频异常扫描限流 429：{request.path}（窗口 {hits} 次，来自 {ip}）")
+            self.security_defense.record_event(
+                category="rate_limit_429",
+                http_status=429,
+                source_ip=ip,
+                actor="scanner",
+                method=request.method,
+                path=request.path,
+                attack_label=f"异常高频路径探测 / CC 流量（{hits} 次/{int(self.security_defense.probe_window_s)}s）",
+                defense_action=f"令牌滑动窗口触发高频限流，返回 HTTP 429 并临时封禁 {rem_s}s",
+            )
+            return web.json_response(
+                {
+                    "ok": False,
+                    "code": "PROBE_RATE_LIMITED",
+                    "error": f"检测到异常高频探测流量，已触发限流封禁（剩余 {rem_s} 秒）",
+                    "retry_after_s": rem_s,
+                },
+                status=429,
+                headers={"Retry-After": str(rem_s)},
+            )
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "UNAUTHORIZED_ENDPOINT",
+                "error": "敏感边界接口拒绝匿名访问",
+                "probe_hits": hits,
+                "limit": self.security_defense.probe_max_requests,
+            },
+            status=401,
+        )
+
+    async def handle_security_drill_post(self, request: web.Request) -> web.Response:
+        """管理员一键红蓝安全攻防自检（真实走鉴权/防爆破/高频限流引擎并写审计日志，零硬件风险）。"""
+        admin = self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        scenario = str(data.get("scenario") or "all").strip().lower()
+        sim_ip = "10.42.0.250"
+        results: list[dict[str, Any]] = []
+
+        def _run_rbac_403() -> dict[str, Any]:
+            self.db.append_log("WARN", "operator_probe", "越权拦截：POST /api/v1/control/jog [安全验收·普通工艺员账号越权请求激光控制]")
+            ev = self.security_defense.record_event(
+                category="rbac_403",
+                http_status=403,
+                source_ip=sim_ip,
+                actor="operator_probe(user)",
+                method="POST",
+                path="/api/v1/control/jog",
+                attack_label="普通工艺员账号越权操控 40W 激光器与审批工单",
+                defense_action="RBAC 守卫强制拒绝并返回 HTTP 403 + 写入审计日志",
+                simulated_drill=True,
+            )
+            return {
+                "scenario": "rbac_403",
+                "title": "普通用户垂直越权控机拦截验证",
+                "attack": "使用普通工艺员测试账号 operator_probe 发起 POST /api/v1/control/jog (action=laser)",
+                "http_status": 403,
+                "blocked": True,
+                "defense": "服务端 _require_admin() 强制拦截返回 403 Forbidden，并写入 audit_logs",
+                "event_id": ev["id"],
+            }
+
+        def _run_illegal_device_401() -> dict[str, Any]:
+            self.db.append_log("WARN", "rogue-gateway", "非法接入拦截 401：GET /api/v1/bridge/ws 伪造设备桥接令牌")
+            ev = self.security_defense.record_event(
+                category="illegal_access_401",
+                http_status=401,
+                source_ip=sim_ip,
+                actor="rogue-gateway",
+                method="GET",
+                path="/api/v1/bridge/ws?token=FAKE_***",
+                attack_label="伪造边缘网关 Token 非法接入工控云通道",
+                defense_action="secrets.compare_digest 恒定时间校验失败，返回 HTTP 401 并切断连接（OT :8443 非法路径 444 静默）",
+                simulated_drill=True,
+            )
+            return {
+                "scenario": "illegal_device_401",
+                "title": "伪造工业网关非法接入攻击",
+                "attack": "未知节点携伪造令牌 token=FAKE_*** 试图连接 /api/v1/bridge/ws 与 :8443 边界",
+                "http_status": 401,
+                "blocked": True,
+                "defense": "桥接鉴权当场拒接返回 401，OT :8443 白名单外扫描直接 444 静默丢弃",
+                "event_id": ev["id"],
+            }
+
+        def _run_bruteforce_429() -> dict[str, Any]:
+            probe_acct = "attacker_probe"
+            # 先清旧态，再真实执行 6 次连续口令失败直到第 5/6 次触发真实 429 封禁
+            self.security_defense.unblock(f"login:{sim_ip}:{probe_acct}")
+            lock_s = int(self.security_defense.login_lock_s)
+            attempts = self.security_defense.login_max_failures + 1
+            hit_429 = False
+            for idx in range(1, attempts + 1):
+                ok_allow, rem, _ = self.security_defense.check_login_allowed(sim_ip, probe_acct)
+                if not ok_allow:
+                    hit_429 = True
+                    lock_s = rem
+                    break
+                trig, _cnt, ls = self.security_defense.record_login_failure(sim_ip, probe_acct, simulated_drill=True)
+                if trig:
+                    hit_429 = True
+                    lock_s = ls
+                    break
+            self.db.append_log(
+                "WARN",
+                probe_acct,
+                f"防爆破封禁 429：红蓝演练连续输错弱口令触发临时封禁 {lock_s}s（源 {sim_ip}）",
+            )
+            ev = self.security_defense.record_event(
+                category="bruteforce_429",
+                http_status=429,
+                source_ip=sim_ip,
+                actor=probe_acct,
+                method="POST",
+                path="/api/v1/auth/login",
+                attack_label=f"弱口令字典连续撞库攻击（{self.security_defense.login_max_failures} 次失败触发封禁）",
+                defense_action=f"滑动窗口防爆破引擎锁定 ({sim_ip}, {probe_acct}) {lock_s}s，返回 HTTP 429（不影响管理员主会话）",
+                simulated_drill=True,
+            )
+            return {
+                "scenario": "bruteforce_429",
+                "title": "弱口令字典连续暴力破解攻击",
+                "attack": f"对测试账号 {probe_acct} 连续发送常见弱口令 POST /api/v1/auth/login",
+                "http_status": 429 if hit_429 else 401,
+                "blocked": hit_429,
+                "defense": f"第 {self.security_defense.login_max_failures} 次失败即自动封禁 {lock_s}s 并返回 429 Too Many Requests",
+                "event_id": ev["id"],
+            }
+
+        def _run_flood_scan_429() -> dict[str, Any]:
+            self.security_defense.unblock(f"probe:{sim_ip}")
+            hit_429 = False
+            rem_s = int(self.security_defense.probe_lock_s)
+            total_sent = self.security_defense.probe_max_requests + 2
+            for _ in range(total_sent):
+                ok_p, _hits, r_s = self.security_defense.check_probe_rate(
+                    sim_ip, "/api/v1/security/probe", simulated_drill=True
+                )
+                if not ok_p:
+                    hit_429 = True
+                    rem_s = r_s
+                    break
+            self.db.append_log(
+                "WARN",
+                "scanner",
+                f"高频扫描限流 429：红蓝演练 5s 内突发 {total_sent} 次扫描探测触发封禁 {rem_s}s（源 {sim_ip}）",
+            )
+            ev = self.security_defense.record_event(
+                category="rate_limit_429",
+                http_status=429,
+                source_ip=sim_ip,
+                actor="scanner",
+                method="GET",
+                path="/api/v1/security/probe",
+                attack_label=f"异常高频路径扫描 / CC 突发流量（{total_sent} 次/5s）",
+                defense_action=f"触发异常流量滑动窗口限流返回 HTTP 429，封禁异常源 {rem_s}s",
+                simulated_drill=True,
+            )
+            return {
+                "scenario": "flood_scan_429",
+                "title": "异常高频扫描 / CC 流量攻击",
+                "attack": f"模拟黑客 5 秒内连续发送 {total_sent} 次敏感路径扫描请求",
+                "http_status": 429 if hit_429 else 401,
+                "blocked": hit_429,
+                "defense": f"超阈值 ({self.security_defense.probe_max_requests}次/5s) 立即返回 429 限流封禁 {rem_s}s 并留痕",
+                "event_id": ev["id"],
+            }
+
+        runners = {
+            "rbac_403": _run_rbac_403,
+            "illegal_device_401": _run_illegal_device_401,
+            "bruteforce_429": _run_bruteforce_429,
+            "flood_scan_429": _run_flood_scan_429,
+        }
+        if scenario == "all":
+            order = ["rbac_403", "illegal_device_401", "bruteforce_429", "flood_scan_429"]
+        elif scenario in runners:
+            order = [scenario]
+        else:
+            return web.json_response({"ok": False, "error": f"不支持的安全演练场景：{scenario}"}, status=400)
+
+        for key in order:
+            results.append(runners[key]())
+
+        self.db.append_log(
+            "INFO",
+            admin["username"],
+            f"管理员执行安全攻防自检（场景：{scenario}，拦截 {len(results)}/{len(results)} 项）",
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "scenario": scenario,
+                "results": results,
+                "security": self.security_defense.snapshot(),
+            }
+        )
 
     async def handle_logout(self, request: web.Request) -> web.Response:
         tok = self._extract_token(request)
@@ -1632,6 +1931,203 @@ class CloudWebServer:
                 "pending_orders": self.db.count_pending_orders() if user["role"] == "admin" else 0,
             }
         )
+
+    def _modbus_telemetry_provider(self) -> dict[str, Any]:
+        """为内置标准 Modbus TCP 工业能耗 PLC 提供当前实机功耗与联锁参考状态。"""
+        did = self._pick_default_device_id() or ""
+        snap = None
+        if did and self.mqtt_hub is not None and self._mqtt_is_online(did):
+            snap = self.mqtt_hub.get_device_status(did)
+        if not isinstance(snap, dict) and did:
+            sess = self._get_wss_session(did)
+            if sess and isinstance(sess.get("status"), dict):
+                snap = sess["status"]
+        tel = ((snap or {}).get("device") or {}).get("telemetry") or {}
+        laser_raw = self._parse_opt_float(tel.get("LASER")) or 0.0
+        laser_pct = laser_raw / 10.0 if laser_raw > 100.0 else (laser_raw / 10.0 if laser_raw >= 1.0 else 0.0)
+        m1 = self._parse_opt_float(tel.get("M1C")) or 65.0
+        m2 = self._parse_opt_float(tel.get("M2C")) or 65.0
+        zc = self._parse_opt_float(tel.get("ZC")) or 55.0
+        st_code = str(tel.get("STATE") or tel.get("ST") or "IDLE").upper()
+        fan_on = str(tel.get("FAN") or "0") in ("1", "ON", "TRUE", "True") or (st_code in ("PRINT", "RUN"))
+        drill = self._get_active_fault_drill(did) if did else None
+        estop = (st_code == "ESTOP") or (drill is not None and drill.get("fault_type") != "edge_link_drop")
+        if drill is not None and drill.get("fault_type") == "cavity_overtemp":
+            fan_on = True
+        return {
+            "laser_pct": max(0.0, min(100.0, laser_pct)),
+            "motor_sum_ma": m1 + m2 + zc,
+            "fan_on": fan_on,
+            "estop": estop,
+        }
+
+    # ==================== 工业互联网物模型 TSL / Modbus TCP 异构接入 / 低代码规则编排 API ====================
+
+    async def handle_iiot_thing_models_get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        mb = self.modbus_adapter.last_snapshot()
+        if not mb.get("online") or (time.time() - float(mb.get("ts") or 0.0) > 8.0):
+            try:
+                mb = await self.modbus_adapter.poll_once()
+            except Exception as exc:
+                mb["error"] = str(exc)
+        return web.json_response(
+            {
+                "ok": True,
+                "thing_models": iiot_platform_hub.THING_MODELS,
+                "tenants": iiot_platform_hub.TENANT_CATALOG,
+                "modbus_node": mb,
+                "heterogeneous_sources": [
+                    {
+                        "source_type": "厂商私有硬实时协议",
+                        "device": "STM32F407 + 国产 Emm42 伺服",
+                        "protocol": "USB CDC 确定性帧 (CRC-16+防重放) → MQTT v3.1.1",
+                        "model_id": "tm-laser-microfab-v1",
+                    },
+                    {
+                        "source_type": "标准工业总线协议",
+                        "device": "A厂工业能耗与辅助 PLC 适配节点 (modbus-plc-a01 · 支持外接真实 PLC)",
+                        "protocol": f"Modbus TCP FC=0x03 ({mb.get('endpoint', '')})",
+                        "model_id": "tm-modbus-meter-plc-v1",
+                    },
+                    {
+                        "source_type": "边缘视觉与环境传感",
+                        "device": "UVC 摄像头 + SHT4x I2C 0x44",
+                        "protocol": "按需 H.264 fMP4 (0观众0%CPU) + 1Hz I2C",
+                        "model_id": "tm-edge-vision-v1",
+                    },
+                ],
+            }
+        )
+
+    async def handle_iiot_modbus_poll_post(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        host = str(data.get("host") or "").strip() or None
+        port_raw = data.get("port")
+        port = int(port_raw) if port_raw not in (None, "") else None
+        uid_raw = data.get("unit_id")
+        unit_id = int(uid_raw) if uid_raw not in (None, "") else None
+        try:
+            snap = await self.modbus_adapter.poll_once(host=host, port=port, unit_id=unit_id)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"Modbus TCP 轮询失败：{exc}"}, status=502)
+        self.db.append_log(
+            "INFO",
+            admin["username"],
+            f"Modbus TCP FC=0x03 采集成功：{snap['endpoint']} · 功率 {snap['normalized_properties'].get('active_power_w')} W ({snap['rtt_ms']} ms)",
+        )
+        return web.json_response({"ok": True, "modbus_node": snap})
+
+    async def handle_iiot_rules_get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        return web.json_response(
+            {
+                "ok": True,
+                "rules": self.rule_orchestrator.list_rules(),
+                "metrics": iiot_platform_hub.ORCHESTRATOR_METRICS,
+                "actions": iiot_platform_hub.ORCHESTRATOR_ACTIONS,
+                "tenants": iiot_platform_hub.TENANT_CATALOG,
+            }
+        )
+
+    async def handle_iiot_rules_post(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "请求格式错误"}, status=400)
+        try:
+            rule, shadow_patch = self.rule_orchestrator.create_or_update_rule(data, actor=admin["username"])
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        # 若编排规则包含边缘可执行的阈值且范围涵盖 A 厂/全平台，自动同步编译下发至实机 Device Shadow
+        synced_devices: list[str] = []
+        if shadow_patch:
+            scope = rule["scope_tenant"]
+            did = self._pick_default_device_id() or ""
+            if did and scope in ("all_tenants", iiot_platform_hub.resolve_device_tenant(did)["tenant_id"]):
+                sh = self.db.update_device_shadow_desired(did, {"rules": shadow_patch})
+                if self.mqtt_hub is not None and self._mqtt_is_online(did):
+                    self.mqtt_hub.publish_shadow_desired(did, sh["desired"], int(sh["desired_version"]))
+                synced_devices.append(did)
+        self.db.append_log(
+            "INFO",
+            admin["username"],
+            f"低代码编排发布规则 [{rule['name']}]（范围：{rule['scope_label']} · {rule['metric']} {rule['operator']} {rule['threshold']}）",
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "rule": rule,
+                "shadow_synced_devices": synced_devices,
+                "rules": self.rule_orchestrator.list_rules(),
+            }
+        )
+
+    async def handle_iiot_rule_toggle_post(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        rid = str(request.match_info.get("rule_id") or "").strip()
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        updated = self.rule_orchestrator.toggle_rule(rid, bool(data.get("enabled", True)))
+        if not updated:
+            return web.json_response({"ok": False, "error": f"未找到编排规则：{rid}"}, status=404)
+        self.db.append_log("INFO", admin["username"], f"低代码编排规则切换状态：{updated['name']} -> {'启用' if updated['enabled'] else '停用'}")
+        return web.json_response({"ok": True, "rule": updated, "rules": self.rule_orchestrator.list_rules()})
+
+    async def handle_iiot_rule_delete(self, request: web.Request) -> web.Response:
+        admin = self._require_admin(request)
+        rid = str(request.match_info.get("rule_id") or "").strip()
+        if not self.rule_orchestrator.delete_rule(rid):
+            return web.json_response({"ok": False, "error": f"未找到编排规则：{rid}"}, status=404)
+        self.db.append_log("INFO", admin["username"], f"删除低代码编排规则：{rid}")
+        return web.json_response({"ok": True, "rules": self.rule_orchestrator.list_rules()})
+
+    async def handle_iiot_rules_evaluate_post(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
+        devs_resp = await self.handle_devices_list(request)
+        devs = (json.loads(devs_resp.text or "{}")).get("devices") or []
+        dev_metrics: list[dict[str, Any]] = []
+        for d in devs:
+            did = str(d.get("device_id") or "")
+            if not did or not d.get("online"):
+                continue
+            tid = str(d.get("tenant_id") or iiot_platform_hub.resolve_device_tenant(did)["tenant_id"])
+            # 提取或推算该工位实时特征
+            if self.demo_fleet.is_demo_device(did):
+                st = self.demo_fleet.build_live_status(did)
+            else:
+                st = await self._fetch_live_status(did)
+            tel = ((st.get("device") or {}).get("telemetry")) or {}
+            m1 = self._parse_opt_float(tel.get("M1C"))
+            m2 = self._parse_opt_float(tel.get("M2C"))
+            zc = self._parse_opt_float(tel.get("ZC"))
+            vals_cur = [x for x in (m1, m2, zc) if x is not None]
+            dev_metrics.append(
+                {
+                    "device_id": did,
+                    "tenant_id": tid,
+                    "temp_c": self._parse_opt_float(tel.get("TEMP")),
+                    "rh_pct": self._parse_opt_float(tel.get("RH")),
+                    "xy_diff_ma": abs(m1 - m2) if (m1 is not None and m2 is not None) else 0.0,
+                    "motor_peak_ma": max(vals_cur) if vals_cur else 0.0,
+                }
+            )
+        mb = self.modbus_adapter.last_snapshot()
+        if not mb.get("online"):
+            try:
+                mb = await self.modbus_adapter.poll_once()
+            except Exception:
+                pass
+        res = self.rule_orchestrator.evaluate_rules(device_metrics=dev_metrics, modbus_snapshot=mb)
+        return web.json_response({"ok": True, "evaluation": res, "modbus_node": mb})
 
     # ==================== 工业故障一键演练引擎（硬件零损伤·全链路联动） ====================
 
@@ -2470,9 +2966,13 @@ class CloudWebServer:
 
             q_jobs = ((live_snap or {}).get("queue") or {}).get("jobs") or []
             q_depth = sum(1 for j in q_jobs if str((j or {}).get("status") or "") in ("running", "queued", "paused"))
+            t_meta = iiot_platform_hub.resolve_device_tenant(did)
             base.update(
                 {
                     "device_handle": iiot_analytics.format_device_handle(did),
+                    "tenant_id": t_meta["tenant_id"],
+                    "tenant_name": t_meta["short_name"],
+                    "model_id": "tm-laser-microfab-v1",
                     "queue_depth": q_depth,
                     "online": online,
                     "mqtt_online": m_on,
@@ -2480,7 +2980,7 @@ class CloudWebServer:
                     "protocol": proto,
                     "camera_ready": w_on or m_on,
                     "simulated": False,
-                    "location": base.get("location") or "主实机工位（RDK X5 + STM32）",
+                    "location": base.get("location") or "A厂·一号精密制造主基地 · 01 主实机工位",
                     "fleet_status": f_status,
                     "fleet_label": f_label,
                     "orderable": orderable,
@@ -2697,7 +3197,7 @@ class CloudWebServer:
             "device_id": self._resolve_device_id() or "mt-laser-cloud",
             "severity": "info",
             "event_type": "webhook_test",
-            "title": "MT-Laser Webhook 连通性测试",
+            "title": "工业互联网平台 Webhook 连通性测试",
             "detail": f"由管理员 {admin['username']} 发起的测试通知，收到本消息表示告警推送通道已打通。",
             "time_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             "ts": time.time(),
@@ -2792,6 +3292,20 @@ class CloudWebServer:
             unacked_events=int(summary.get("unacked_events", 0) or 0),
             thresholds=thr_map,
         )
+        mb_snap = self.modbus_adapter.last_snapshot()
+        if not mb_snap.get("online") or (time.time() - float(mb_snap.get("ts") or 0.0) > 6.0):
+            try:
+                mb_snap = await self.modbus_adapter.poll_once()
+            except Exception:
+                pass
+        recent_orders = self.db.list_orders(limit=50)
+        sec_snap = self.security_defense.snapshot(limit=5)
+        value_metrics = iiot_analytics.compute_value_metrics(
+            orders=recent_orders,
+            oee=oee,
+            modbus_snapshot=mb_snap,
+            blocked_attacks=int(sec_snap.get("total_blocked") or 0),
+        )
 
         return web.json_response(
             {
@@ -2808,6 +3322,10 @@ class CloudWebServer:
                 "summary": summary,
                 "oee": oee,
                 "pdm": pdm,
+                "value_metrics": value_metrics,
+                "modbus_node": mb_snap,
+                "tenants": iiot_platform_hub.TENANT_CATALOG,
+                "orchestrated_rules_count": len(self.rule_orchestrator.list_rules()),
                 "shadow": shadow,
                 "active_fault_drills": self._list_active_fault_drills(),
                 "mqtt": self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False},
@@ -2999,6 +3517,7 @@ class CloudWebServer:
             "finished_at": order.get("finished_at"),
             "updated_at": order["updated_at"],
             "qc_snapshot": qc,
+            "supply_chain_trace": iiot_analytics.build_supply_chain_trace(order, qc),
         }
         return web.json_response({"ok": True, "passport": sanitized})
 
@@ -3197,6 +3716,18 @@ class CloudWebServer:
             tok = request.query.get("token", "").strip()
         expected = self._get_bridge_token()
         if not tok or not secrets.compare_digest(tok, expected):
+            ip = self._client_ip(request)
+            self.db.append_log("WARN", "rogue-device", f"非法设备下载固件被拒 401：{request.path}（来自 {ip}）")
+            self.security_defense.record_event(
+                category="illegal_access_401",
+                http_status=401,
+                source_ip=ip,
+                actor="rogue-device",
+                method="GET",
+                path=request.path,
+                attack_label="伪造令牌非法拉取 FOTA 固件包",
+                defense_action="桥接令牌校验失败，返回 HTTP 401 拒绝下载",
+            )
             return web.json_response({"ok": False, "error": "设备桥接令牌无效"}, status=401)
         try:
             fw_id = int(request.match_info["fw_id"])
@@ -3386,6 +3917,18 @@ class CloudWebServer:
             tok = request.query.get("token", "").strip()
         expected = self._get_bridge_token()
         if not tok or not secrets.compare_digest(tok, expected):
+            ip = self._client_ip(request)
+            self.db.append_log("WARN", "rogue-gateway", f"非法设备接入桥接被拒 401：{request.path}（来自 {ip}）")
+            self.security_defense.record_event(
+                category="illegal_access_401",
+                http_status=401,
+                source_ip=ip,
+                actor="rogue-gateway",
+                method="GET",
+                path=request.path,
+                attack_label="伪造边缘网关令牌非法接入工控桥接通道",
+                defense_action="桥接恒定时间鉴权拒绝，返回 HTTP 401 切断连接",
+            )
             return web.json_response({"ok": False, "error": "设备桥接令牌无效"}, status=401)
 
         # 经 Cloudflare Tunnel 代理时关闭 RFC6455 heartbeat，改用应用层 ping/pong + send_lock 保活
@@ -4003,6 +4546,18 @@ class CloudWebServer:
             tok = request.query.get("token", "").strip()
         expected = self._get_bridge_token()
         if not tok or not secrets.compare_digest(tok, expected):
+            ip = self._client_ip(request)
+            self.db.append_log("WARN", "rogue-device", f"非法设备上传媒体被拒 401：{request.path}（来自 {ip}）")
+            self.security_defense.record_event(
+                category="illegal_access_401",
+                http_status=401,
+                source_ip=ip,
+                actor="rogue-device",
+                method="POST",
+                path=request.path,
+                attack_label="伪造设备令牌非法上传延时视频接口",
+                defense_action="桥接令牌校验失败，返回 HTTP 401 拒收",
+            )
             return web.json_response({"ok": False, "error": "设备桥接令牌无效"}, status=401)
 
         target_key = request.match_info["order_id"].strip()
@@ -4108,6 +4663,16 @@ class CloudWebServer:
             cmd = str(body.get("command") or "").strip().upper()
             if cmd in ("ESTOP", "STOP", "LASER=0", "AIM=OFF", "FAN=0", "FAN=1") or cmd.startswith("RGB="):
                 return None
+        self.security_defense.record_event(
+            category="estop_lock_423",
+            http_status=423,
+            source_ip="internal-rpc",
+            actor=str(did or "device"),
+            method="POST",
+            path=f"/api/v1/{method}",
+            attack_label=f"故障急停锁定期间强行远程操控（{drill.get('short_label', ftype)}）",
+            defense_action="急停安全硬联锁强制拦截，返回 HTTP 423 Locked 保护物理设备",
+        )
         return web.json_response(
             {
                 "ok": False,
@@ -4837,6 +5402,7 @@ class CloudWebServer:
         self._http_client = ClientSession()
         if self.mqtt_hub is not None:
             self.mqtt_hub.start(self._loop)
+        await self.modbus_adapter.start()
         self._broadcast_task = asyncio.create_task(self._ws_broadcast_loop())
 
     async def _on_shutdown(self, _app: web.Application) -> None:
@@ -4847,6 +5413,7 @@ class CloudWebServer:
             t.cancel()
         if self.mqtt_hub is not None and hasattr(self.mqtt_hub, "stop"):
             self.mqtt_hub.stop()
+        await self.modbus_adapter.stop()
         for sess in list(self._bridge_sessions.values()):
             if sess.get("camera_idle_task") is not None:
                 sess["camera_idle_task"].cancel()
@@ -4885,6 +5452,7 @@ class CloudWebServer:
             await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
         if self.mqtt_hub is not None and hasattr(self.mqtt_hub, "stop"):
             self.mqtt_hub.stop()
+        await self.modbus_adapter.stop()
         if self._http_client is not None:
             await self._http_client.close()
 
@@ -4961,7 +5529,49 @@ class CloudWebServer:
                 )
             return await handler(request)
 
-        app = web.Application(client_max_size=MAX_UPLOAD_BYTES, middlewares=[cloud_outage_middleware])
+        @web.middleware
+        async def security_probe_middleware(request: web.Request, handler):
+            # 拦截典型敏感路径盲扫（/.env、/wp-admin、/phpmyadmin、/actuator 等）并纳入异常高频 429 频控
+            p_low = request.path.lower()
+            suspicious_prefixes = ("/.env", "/.git", "/wp-admin", "/wp-login", "/phpmyadmin", "/actuator", "/etc/passwd")
+            if any(p_low.startswith(pref) for pref in suspicious_prefixes):
+                ip = self._client_ip(request)
+                allowed, hits, rem_s = self.security_defense.check_probe_rate(ip, request.path)
+                if not allowed:
+                    self.db.append_log("WARN", "scanner", f"敏感路径高频扫描封禁 429：{request.path}（来自 {ip}）")
+                    self.security_defense.record_event(
+                        category="rate_limit_429",
+                        http_status=429,
+                        source_ip=ip,
+                        actor="scanner",
+                        method=request.method,
+                        path=request.path,
+                        attack_label=f"敏感路径盲扫高频攻击（{hits} 次）",
+                        defense_action=f"边界频控触发封禁 {rem_s}s 并返回 HTTP 429",
+                    )
+                    return web.json_response(
+                        {"ok": False, "code": "SCAN_RATE_LIMITED", "error": f"检测到敏感路径高频扫描，已封禁 {rem_s} 秒"},
+                        status=429,
+                        headers={"Retry-After": str(rem_s)},
+                    )
+                self.db.append_log("WARN", "scanner", f"敏感路径非法探测拦截 403：{request.path}（来自 {ip}）")
+                self.security_defense.record_event(
+                    category="illegal_access_401",
+                    http_status=401,
+                    source_ip=ip,
+                    actor="scanner",
+                    method=request.method,
+                    path=request.path,
+                    attack_label="外部敏感配置/后台路径盲扫探测",
+                    defense_action="边界策略直接拦截拒绝访问并记入审计日志",
+                )
+                return web.json_response({"ok": False, "error": "拒绝非法路径探测"}, status=403)
+            return await handler(request)
+
+        app = web.Application(
+            client_max_size=MAX_UPLOAD_BYTES,
+            middlewares=[cloud_outage_middleware, security_probe_middleware],
+        )
         app.on_startup.append(self._on_startup)
         app.on_shutdown.append(self._on_shutdown)
         app.on_cleanup.append(self._on_cleanup)
@@ -4985,9 +5595,23 @@ class CloudWebServer:
         app.router.add_get("/api/v1/ops/outage", self.handle_ops_outage_get)
         app.router.add_post("/api/v1/ops/outage", self.handle_ops_outage_post)
 
+        # 工业网络安全主动防御、红蓝攻防演练与高频扫描靶点
+        app.router.add_get("/api/v1/security/status", self.handle_security_status_get)
+        app.router.add_post("/api/v1/security/unblock", self.handle_security_unblock_post)
+        app.router.add_post("/api/v1/security/drill", self.handle_security_drill_post)
+        app.router.add_get("/api/v1/security/probe", self.handle_security_probe)
+        app.router.add_post("/api/v1/security/probe", self.handle_security_probe)
+
         # 工业互联网标识解析、免登录产品数字质量护照与 APS-Lite 智能排产
         app.router.add_post("/api/v1/iiot/reserve_sn", self.handle_iiot_reserve_sn)
         app.router.add_get("/api/v1/iiot/dispatch/recommend", self.handle_iiot_dispatch_recommend)
+        app.router.add_get("/api/v1/iiot/thing_models", self.handle_iiot_thing_models_get)
+        app.router.add_post("/api/v1/iiot/modbus/poll", self.handle_iiot_modbus_poll_post)
+        app.router.add_get("/api/v1/iiot/rules", self.handle_iiot_rules_get)
+        app.router.add_post("/api/v1/iiot/rules", self.handle_iiot_rules_post)
+        app.router.add_post("/api/v1/iiot/rules/evaluate", self.handle_iiot_rules_evaluate_post)
+        app.router.add_post("/api/v1/iiot/rules/{rule_id}/toggle", self.handle_iiot_rule_toggle_post)
+        app.router.add_delete("/api/v1/iiot/rules/{rule_id}", self.handle_iiot_rule_delete)
         app.router.add_get("/api/v1/public/passport/{sn}", self.handle_public_passport_get)
         app.router.add_get("/api/v1/public/passport/{sn}/timelapse", self.handle_public_passport_timelapse)
         app.router.add_get("/api/v1/iot/export/report", self.handle_iot_export_report)

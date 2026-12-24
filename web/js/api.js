@@ -207,7 +207,7 @@ function createMockBackend(machineCfg) {
     ],
     history: [
       { job_id: 'h1', name: '40W测试网格.mtjob', status: 'completed', total_raster_rows: 210, total_segments: 96 },
-      { job_id: 'h2', name: '小鱼娘_先勾后涂.mtjob', status: 'completed', total_raster_rows: 440, total_segments: 312 },
+      { job_id: 'h2', name: '精密资产铭牌_矢量标刻.mtjob', status: 'completed', total_raster_rows: 440, total_segments: 312 },
     ],
     motors: [
       { id: 'M1', role: 'CoreXY A', uart: 'USART1', online: true, microsteps: 16, mode: 'FOC 闭环' },
@@ -963,6 +963,57 @@ export class DeviceAPI {
     });
   }
 
+  /* ==================== 工业网络安全主动防御与红蓝攻防演练 ==================== */
+
+  getSecurityStatus(limit = 30) {
+    return this.request('GET', `/api/v1/security/status?limit=${encodeURIComponent(limit)}`);
+  }
+
+  runSecurityDrill(scenario = 'all') {
+    return this.request('POST', '/api/v1/security/drill', { scenario });
+  }
+
+  unblockSecurity({ key = '', resetStats = false } = {}) {
+    return this.request('POST', '/api/v1/security/unblock', {
+      key,
+      reset_stats: Boolean(resetStats),
+    });
+  }
+
+  /* ==================== 标准物模型 TSL / Modbus TCP 异构接入 / 低代码编排 ==================== */
+
+  getIiotThingModels() {
+    return this.request('GET', '/api/v1/iiot/thing_models');
+  }
+
+  pollModbusNode({ host = '', port = '', unitId = 1 } = {}) {
+    return this.request('POST', '/api/v1/iiot/modbus/poll', { host, port, unit_id: unitId });
+  }
+
+  getIiotRules() {
+    return this.request('GET', '/api/v1/iiot/rules');
+  }
+
+  saveIiotRule(payload) {
+    return this.request('POST', '/api/v1/iiot/rules', payload);
+  }
+
+  toggleIiotRule(ruleId, enabled) {
+    return this.request('POST', `/api/v1/iiot/rules/${encodeURIComponent(ruleId)}/toggle`, { enabled: Boolean(enabled) });
+  }
+
+  deleteIiotRule(ruleId) {
+    return this.request('DELETE', `/api/v1/iiot/rules/${encodeURIComponent(ruleId)}`);
+  }
+
+  evaluateIiotRules() {
+    return this.request('POST', '/api/v1/iiot/rules/evaluate', {});
+  }
+
+  getDispatchRecommend() {
+    return this.request('GET', '/api/v1/iiot/dispatch/recommend');
+  }
+
   /* ==================== 云端固件仓库与远程 FOTA (M4) ==================== */
 
   listFirmwareReleases() {
@@ -1025,7 +1076,7 @@ export class DeviceAPI {
   async pairWithPin(pin) {
     const res = await this.request('POST', this.baseConfig.endpoints.pair, {
       pin: String(pin || '').trim(),
-      client_name: 'MT-Laser Web',
+      client_name: 'IIoT Web Console',
     });
     if (res && res.token) {
       this.backendKind = 'rdk';

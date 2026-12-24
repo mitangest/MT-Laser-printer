@@ -98,6 +98,20 @@ function renderPassport(data) {
     }
   }
 
+  const traceEl = $('passSupplyTrace');
+  if (traceEl) {
+    const traces = Array.isArray(pass.supply_chain_trace) ? pass.supply_chain_trace : [];
+    traceEl.innerHTML = traces.length
+      ? traces.map((t) => `
+        <div class="trace-step ${escapeHtml(t.status || 'done')}">
+          <div class="trace-head">${escapeHtml(t.step)}</div>
+          <div class="trace-org">${escapeHtml(t.org)}</div>
+          <div class="trace-detail">${escapeHtml(t.detail)}</div>
+        </div>
+      `).join('')
+      : '<div class="empty-msg">等待供应链追溯节点归档…</div>';
+  }
+
   const checks = Array.isArray(qc.checks) ? qc.checks : [];
   $('passChecksList').innerHTML = checks.length
     ? checks.map((c) => `

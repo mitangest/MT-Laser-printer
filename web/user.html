@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MT-Laser 工业互联网 — 产线工艺员制单与质量追溯工作台</title>
-  <link rel="stylesheet" href="css/style.css?v=20261223c" />
+  <title>精密激光柔性微制造工业互联网平台 — 产线工艺员制单与质量追溯工作台</title>
+  <link rel="stylesheet" href="css/style.css?v=20261224c" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（普通用户只读 + 排版下单） ======================== -->
@@ -39,7 +39,7 @@
       <input type="file" id="inpImportProject" accept=".json" hidden />
 
       <button class="btn-ghost-sm" id="btnImportRaster" title="导入多张位图同台排版（256 级真灰度）">+ 位图</button>
-      <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫二维码的工业互联网追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
+      <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫工业条形码/二维码的追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
 
       <div class="dropdown-wrap" id="presetMenuWrap">
         <button class="btn-ghost-sm" id="btnPresetMenu" aria-haspopup="true" aria-expanded="false">+ 矢量/预设 ▾</button>
@@ -533,7 +533,7 @@
                   </div>
                   <div class="aps-dispatch-hint" id="apsRecommendText">可手动指定工位，或开启智能排产自动寻优派单</div>
                 </div>
-                <input type="text" id="inpOrderTitle" maxlength="60" placeholder="生产工单名称（留空默认取首个对象名，如：工业铭牌_MT-NODE-01）" />
+                <input type="text" id="inpOrderTitle" maxlength="60" placeholder="生产工单名称（留空默认取首个对象名，如：工业资产铭牌_NODE-01）" />
                 <input type="text" id="inpOrderNotes" maxlength="240" placeholder="工艺/质检备注（可选，如：3mm 椴木板批次校验）" />
                 <label class="mini-check"><input type="checkbox" id="chkUserTimelapse" checked /><span>同步录制单件工艺追溯延时 MP4（完工后自动归档至数字质量护照）</span></label>
               </div>
@@ -570,14 +570,14 @@
   </main>
 
   <footer class="footer-bar" id="footerBar">
-    就绪 · MT-Laser 工业互联网产线工艺员工作台（RBAC 权限隔离 · 虚拟预仿真 · 标识追溯）
+    就绪 · 精密激光柔性微制造工业互联网平台 · 产线工艺员工作台（RBAC 权限隔离 · 虚拟预仿真 · 标识追溯）
   </footer>
 
   <!-- ======================== 弹窗：设备只读信息 ======================== -->
   <div class="modal-backdrop hidden" id="deviceInfoModal" role="dialog" aria-modal="true" aria-labelledby="deviceInfoTitle">
     <div class="modal-card modal-lg">
       <div class="modal-header">
-        <h3 id="deviceInfoTitle">设备信息（只读）— MT Laser printer</h3>
+        <h3 id="deviceInfoTitle">设备资产信息（只读）— 工业柔性微制造装备</h3>
         <button class="modal-close" data-close-modal="deviceInfoModal" aria-label="关闭">×</button>
       </div>
       <div class="modal-body">
@@ -845,7 +845,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261222c"></script>
-  <script type="module" src="js/user_app.js?v=20261223c"></script>
+  <script src="js/config.js?v=20261224c"></script>
+  <script type="module" src="js/user_app.js?v=20261224c"></script>
 </body>
 </html>

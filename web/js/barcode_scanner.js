@@ -138,7 +138,7 @@ export function initBarcodeScannerPage() {
   const renderHistory = () => {
     const items = loadHistory();
     if (!items.length) {
-      historyList.innerHTML = '<div class="empty-hint">暂无扫码记录，支持直接扫描 v8 极速条形码吊牌（2601）或 v7 二维码吊牌</div>';
+      historyList.innerHTML = '<div class="empty-hint">暂无扫码记录，支持直接扫描 Code 128 工业条形码或 QR 二维码铭牌</div>';
       return;
     }
     historyList.innerHTML = items.map((it) => `
@@ -399,12 +399,12 @@ export function initBarcodeScannerPage() {
     }
   });
 
-  // 快捷示例按钮（演示极速条码 2601 与最新护照 1）
+  // 快捷索引按钮（示例条码 2601 与最新护照 1）
   document.querySelectorAll('[data-demo-code]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const code = btn.getAttribute('data-demo-code') || '';
       if (inpManual) inpManual.value = code;
-      handleDecodeSuccess(code, '快捷演练码');
+      handleDecodeSuccess(code, '快捷索引查询');
     });
   });
 

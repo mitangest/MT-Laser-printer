@@ -60,13 +60,13 @@ def build_webhook_payload(provider: str, event: dict[str, Any]) -> dict[str, Any
     sev = str(event.get("severity") or "info").upper()
     sev_cn = {"CRITICAL": "严重告警", "WARN": "预警提醒", "INFO": "业务通知"}.get(sev, sev)
     dev_id = str(event.get("device_id") or "云端控制台")
-    title = str(event.get("title") or event.get("event_type") or "MT-Laser 通知")
+    title = str(event.get("title") or event.get("event_type") or "工业互联网平台通知")
     detail = str(event.get("detail") or "")
     tstr = str(event.get("time_str") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
     ev_type = str(event.get("event_type") or "event")
 
     md_text = (
-        f"### 【MT-Laser {sev_cn}】{title}\n"
+        f"### 【工业互联网平台 {sev_cn}】{title}\n"
         f"- **设备**：`{dev_id}`\n"
         f"- **事件**：`{ev_type}`\n"
         f"- **时间**：{tstr}\n"
@@ -79,9 +79,9 @@ def build_webhook_payload(provider: str, event: dict[str, Any]) -> dict[str, Any
     if prov == "wecom":
         return {"msgtype": "markdown", "markdown": {"content": md_text}}
     if prov == "dingtalk":
-        return {"msgtype": "markdown", "markdown": {"title": f"MT-Laser {sev_cn}: {title}", "text": md_text}}
+        return {"msgtype": "markdown", "markdown": {"title": f"工业互联网平台 {sev_cn}: {title}", "text": md_text}}
     if prov == "feishu":
-        plain = f"【MT-Laser {sev_cn}】{title}\n设备：{dev_id}\n事件：{ev_type}\n时间：{tstr}"
+        plain = f"【工业互联网平台 {sev_cn}】{title}\n设备：{dev_id}\n事件：{ev_type}\n时间：{tstr}"
         if detail:
             plain += f"\n详情：{detail}"
         return {"msg_type": "text", "content": {"text": plain}}

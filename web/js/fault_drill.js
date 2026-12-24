@@ -151,7 +151,7 @@ export function bindFaultDrillModal({
             <span class="badge-xs err">${escapeHtml(curDrill.pdm_code || 'PDM')}</span>
           </div>
           <div class="fault-drill-status-meta">目标工位：<code>${escapeHtml(targetDid)}</code> · 触发人：${escapeHtml(curDrill.triggered_by || 'admin')}${escapeHtml(remTxt)}</div>
-          <div class="fault-drill-status-hint">${escapeHtml(curDrill.playbook_hint || '请 3 位实操官按「现象—排查—定位—修复—验证」五步法处置，完成后点击下方绿色按钮恢复。')}</div>
+          <div class="fault-drill-status-hint">${escapeHtml(curDrill.playbook_hint || '请现场运维工程师按「现象—排查—定位—修复—验证」五步法处置，完成后点击下方绿色按钮复位。')}</div>
         `;
       } else if (allKeys.length > 0) {
         const summary = allKeys.map((k) => `${k} (${activeDrills[k].short_label})`).join('、');

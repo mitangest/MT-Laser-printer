@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-  <title>工业条形码 / 二维码极速扫码溯源 — MT-Laser IIoT</title>
+  <title>工业条形码 / 二维码扫码溯源 — 精密激光柔性微制造工业互联网平台</title>
   <style>
     :root {
       --bg: #0b1220;
@@ -167,8 +167,8 @@
           <path d="M16 20v24M21 20v24M25 20v24M31 20v24M37 20v24M41 20v24M48 20v24" stroke="#22C55E" stroke-width="2.6" stroke-linecap="square"></path>
         </svg>
         <div>
-          <div class="brand-title">MT-Laser 工业条形码 / 二维码扫码溯源</div>
-          <div class="brand-sub">极速条形码 (Code 128) · 高精度二维码 (QR) 双模通用 · 零外部依赖</div>
+          <div class="brand-title">工业互联网 · 条形码 / 二维码扫码溯源</div>
+          <div class="brand-sub">Code 128 工业条形码 · QR 二维码双模通用 · 零外部依赖</div>
         </div>
       </div>
       <div class="nav-actions">
@@ -243,9 +243,9 @@
         <button type="button" class="btn primary" id="btnManualGo">核验并打开护照</button>
       </div>
       <div class="demo-chips">
-        <span style="font-size:12px; color:var(--muted);">演示快捷码：</span>
-        <button type="button" class="chip" data-demo-code="2601">2601（极速条码吊牌）</button>
-        <button type="button" class="chip" data-demo-code="1">1（最新完工护照）</button>
+        <span style="font-size:12px; color:var(--muted);">快捷索引查询：</span>
+        <button type="button" class="chip" data-demo-code="2601">2601（标准条码资产铭牌）</button>
+        <button type="button" class="chip" data-demo-code="1">1（最新完工质量护照）</button>
       </div>
     </section>
 
@@ -256,11 +256,11 @@
       <div class="hist-list" id="scanHistoryList"></div>
     </section>
 
-    <div class="footer-note">MT-Laser 工业互联网精密激光柔性微制造系统 · 极速一维条形码 + 高精度二维护照双模溯源（零外网 CDN）</div>
+    <div class="footer-note">精密激光柔性微制造工业互联网平台 · 一维条形码 + 二维码双模标识解析（零外网 CDN）</div>
   </div>
 
   <script type="module">
-    import { initBarcodeScannerPage } from '/js/barcode_scanner.js?v=20261223a';
+    import { initBarcodeScannerPage } from '/js/barcode_scanner.js?v=20261224c';
     initBarcodeScannerPage();
   </script>
 </body>

@@ -5,7 +5,8 @@
  * 2. 左侧三组原生矢量图表：SHT4x 温湿度双轴曲线、CoreXY+Z 三轴电流波形、激光功率+近7日订单柱图；
  * 3. 右侧实时协同：MQTT 标准物模型报文监视流、边缘告警抓拍时间线、设备影子对比与规则在线下发。
  */
-import { DeviceAPI } from './api.js?v=20261223b';
+import { DeviceAPI } from './api.js?v=20261224c';
+import { bindIiotHubModal } from './iiot_hub_modal.js?v=20261224c';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
@@ -418,11 +419,11 @@ function renderOverviewUI(ov) {
     sel.innerHTML = `<option value="">${escapeHtml(ov.device_id || cfg.machine.deviceId)}</option>`;
   }
 
-  // 演示集群一键开关按钮状态
+  // 集群仿真一键开关按钮状态
   const demoOn = Boolean(ov.demo_fleet_enabled);
   const demoBtn = $('btnToggleDemoFleet');
   if (demoBtn) {
-    demoBtn.textContent = demoOn ? '产线演示群：开 (4台)' : '产线演示群：关';
+    demoBtn.textContent = demoOn ? '产线集群仿真：开 (4台)' : '产线集群仿真：关';
     demoBtn.classList.toggle('on', demoOn);
   }
   const handleEl = $('dashDeviceHandle');
@@ -519,7 +520,7 @@ function renderOverviewUI(ov) {
   } else if (motorAxes.length) {
     warnParts.push(`电机过载(${motorAxes.join(',')})`);
   }
-  $('kpiHealthSub').textContent = warnParts.length ? `异常项：${warnParts.join(' · ')}` : '温湿度与闭环电机正常 · 视觉仅演练模式';
+  $('kpiHealthSub').textContent = warnParts.length ? `异常项：${warnParts.join(' · ')}` : '温湿度与闭环伺服均处于健康基线';
 
   // KPI 3: 激光工时与耗电
   const laserRaw = Number(tel.LASER ?? 0) || 0;
@@ -557,6 +558,32 @@ function renderOverviewUI(ov) {
 
   // 渲染设备影子对比与规则输入框（用户未编辑时同步最新设备值）
   renderShadowPanel(ov.shadow || {}, st.rules_config || {});
+  renderValueAndModbusStrip(ov.value_metrics || null, ov.modbus_node || null, ov.orchestrated_rules_count || 0);
+}
+
+function renderValueAndModbusStrip(vm, mb, ruleCnt) {
+  const cEl = $('valCostSummary');
+  const eEl = $('valEffSummary');
+  const kEl = $('valCarbonSummary');
+  const mEl = $('valModbusSummary');
+  if (cEl && vm?.cost_reduction) {
+    cEl.textContent = vm.cost_reduction.summary || '--';
+  }
+  if (eEl && vm?.efficiency_gain) {
+    const rTxt = ruleCnt > 0 ? ` · ${ruleCnt} 条编排规则生效` : '';
+    eEl.textContent = `${vm.efficiency_gain.summary || '--'}${rTxt}`;
+  }
+  if (kEl && vm?.carbon_reduction) {
+    kEl.textContent = vm.carbon_reduction.summary || '--';
+  }
+  if (mEl) {
+    if (mb && mb.online && mb.normalized_properties) {
+      const p = mb.normalized_properties;
+      mEl.textContent = `Reg 40001~40006 归一：${p.bus_voltage_v ?? '--'}V · ${p.active_power_w ?? '--'}W · 负压 ${p.exhaust_pressure_pa ?? '--'}Pa (${mb.rtt_ms ?? '--'}ms)`;
+    } else {
+      mEl.textContent = 'Modbus TCP 保持寄存器就绪中…';
+    }
+  }
 }
 
 function renderPdmPanel(pdm) {
@@ -574,6 +601,15 @@ function renderPdmPanel(pdm) {
   const lv = String(pdm.overall_level || 'healthy');
   badge.textContent = `${pdm.overall_label || '正常'} · ${pdm.overall_score ?? 100} 分`;
   badge.className = `badge-xs ${lv === 'healthy' ? 'ok' : (lv === 'watch' ? 'warn' : 'err')}`;
+
+  const pmEl = $('pdmModelStrip');
+  const pm = pdm.predictive_model || null;
+  if (pmEl && pm) {
+    pmEl.innerHTML =
+      `<strong>RUL 预测模型：</strong>${escapeHtml(pm.rul_label || '--')}` +
+      ` ｜ <span>斜率 ${escapeHtml(pm.drift_slope_ma_per_hr)} mA/h · Z-Score ${escapeHtml(pm.z_score_anomaly)} · 样本 ${escapeHtml(pm.sample_count)} 点</span>` +
+      ` ｜ <span class="pdm-base-note">标定基线：${escapeHtml(pm.baseline_calibration || '')}</span>`;
+  }
 
   const subs = Array.isArray(pdm.subsystems) ? pdm.subsystems : [];
   subEl.innerHTML = subs.map((s) => `
@@ -610,7 +646,7 @@ function renderFleetWall(devices, activeId, fleetCounts) {
   $('fleetCountOffline').textContent = `离线 ${fc.offline}`;
 
   if (!list.length) {
-    grid.innerHTML = '<div class="tree-empty">暂无已接入机台，可点击右上角「演示集群」开启 4 台虚拟机台</div>';
+    grid.innerHTML = '<div class="tree-empty">暂无已接入机台，可点击右上角「产线集群仿真」开启 4 台跨厂仿真工位</div>';
     return;
   }
 
@@ -629,10 +665,13 @@ function renderFleetWall(devices, activeId, fleetCounts) {
     const subTxt = d.fault_summary
       ? `<div class="fleet-card-fault" title="${escapeHtml(d.fault_summary)}">${escapeHtml(d.fault_summary)}</div>`
       : `<div class="fleet-card-id"><span>${escapeHtml(d.location || '共享制造工位')}</span><span>${escapeHtml(d.state || (d.online ? 'IDLE' : 'OFFLINE'))}</span></div>`;
+    const tenantTag = d.tenant_name
+      ? `<span class="fleet-tenant-tag ${d.tenant_id === 'tenant-plant-b' ? 'plant-b' : 'plant-a'}">${escapeHtml(d.tenant_name)}</span>`
+      : '';
     return `
       <button type="button" class="fleet-card ${escapeHtml(fStatus)} ${d.device_id === activeId ? 'active' : ''}" data-fleet-did="${escapeHtml(d.device_id)}">
         <div class="fleet-card-top">
-          <span class="fleet-card-name" title="${escapeHtml(d.name || d.device_id)}">${escapeHtml(d.name || d.device_id)}</span>
+          <span class="fleet-card-name" title="${escapeHtml(d.name || d.device_id)}">${tenantTag}${escapeHtml(d.name || d.device_id)}</span>
           <span class="badge-xs ${badgeCls}">${escapeHtml(label)}</span>
         </div>
         <div class="fleet-card-id">
@@ -920,6 +959,14 @@ async function bootstrap() {
   }
 
   bindEvents();
+  bindIiotHubModal({
+    api,
+    openBtnId: 'btnDashIiotHub',
+    onChanged: async () => {
+      await refreshDashboardAll();
+    },
+    showToast,
+  });
   await refreshDashboardAll();
   dashState.pollTimer = setInterval(refreshDashboardAll, 2000);
 }

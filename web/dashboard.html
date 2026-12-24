@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>工业互联网 SCADA 数字孪生运维大屏 — MT-Laser IIoT</title>
-  <link rel="stylesheet" href="css/style.css?v=20261221b" />
-  <link rel="stylesheet" href="css/dashboard.css?v=20261221b" />
+  <title>工业互联网 SCADA 数字孪生运维大屏 — 精密激光柔性微制造平台</title>
+  <link rel="stylesheet" href="css/style.css?v=20261224c" />
+  <link rel="stylesheet" href="css/dashboard.css?v=20261224c" />
 </head>
 <body class="dash-body">
   <!-- ======================== 大屏顶部导航栏 ======================== -->
@@ -16,8 +16,8 @@
         <path d="M32 18L46 26v16L32 50 18 42V26l14-8z" stroke="#38BDF8" stroke-width="2"></path>
         <circle cx="32" cy="32" r="4" fill="#22C55E"></circle>
       </svg>
-      <span class="dash-brand-title">MT-Laser 工业互联网 SCADA 数字孪生大屏</span>
-      <span class="dash-brand-sub">OT-Edge-Cloud · 标识解析 · 零外网依赖</span>
+      <span class="dash-brand-title">精密激光柔性微制造 · 工业互联网平台中枢 (SCADA)</span>
+      <span class="dash-brand-sub">云-边-端协同 · 跨厂排产 · 标识解析</span>
 
       <div class="device-tab" id="dashDeviceTab">
         <span class="status-dot idle" id="dashConnDot"></span>
@@ -43,7 +43,8 @@
         </select>
         <button class="btn-ghost-sm" id="btnExportCsv" title="导出标准 UTF-8 BOM CSV 台账">导出CSV</button>
       </div>
-      <button class="btn-ghost-sm dash-toggle-btn" id="btnToggleDemoFleet" title="一键开启/关闭 4 台虚拟演示工位（2 正常 / 1 异常待维修 / 1 离线）">产线演示群：关</button>
+      <button class="btn-ghost-sm btn-accent-iiot" id="btnDashIiotHub" title="标准物模型 TSL、异构 Modbus TCP 协议适配、低代码场景规则编排与三主体跨厂协同">🧩 平台底座</button>
+      <button class="btn-ghost-sm dash-toggle-btn" id="btnToggleDemoFleet" title="一键开启/关闭 4 台多租户跨厂仿真工位（2 正常 / 1 异常待维修 / 1 离线）">产线集群仿真：关</button>
       <button class="btn-ghost-sm" id="btnDashRefresh" title="立即刷新全量遥测与曲线">刷新</button>
       <a class="topbar-link" href="/admin.html">返回 MES 调度台</a>
       <span class="role-pill admin" id="dashAdminPill">产线管理员</span>
@@ -110,7 +111,27 @@
       </article>
     </section>
 
-    <!-- 多工位集群实时监控墙（实机 + 4 台演示模拟工位：正常 / 异常待维修 / 离线） -->
+    <!-- 量化工业价值（防呆降损 / 产线提效 / 能耗核算）与异构 Modbus TCP 实时适配条 -->
+    <section class="dash-value-strip" id="dashValueStrip" aria-label="工业工程指标与异构Modbus接入">
+      <div class="val-chip cost">
+        <div class="val-chip-k">防呆降损 · 预仿真与国产化</div>
+        <div class="val-chip-v" id="valCostSummary">加载工程核算…</div>
+      </div>
+      <div class="val-chip eff">
+        <div class="val-chip-k">产线提效 · 实时 OEE 与跨厂排产</div>
+        <div class="val-chip-v" id="valEffSummary">加载 OEE 提效…</div>
+      </div>
+      <div class="val-chip carbon">
+        <div class="val-chip-k">能耗核算 · 占空比估算与按需编码</div>
+        <div class="val-chip-v" id="valCarbonSummary">加载能耗估算…</div>
+      </div>
+      <div class="val-chip modbus">
+        <div class="val-chip-k">异构适配 · 标准 Modbus TCP (FC 0x03)</div>
+        <div class="val-chip-v" id="valModbusSummary">探测 Modbus 保持寄存器 40001~40006…</div>
+      </div>
+    </section>
+
+    <!-- 多工位集群实时监控墙（跨厂区 A厂主基地 + B厂外协协作厂：正常 / 异常待维修 / 离线） -->
     <section class="dash-fleet-wall" id="dashFleetWall" aria-label="多工位产线集群监控墙">
       <div class="fleet-wall-head">
         <div class="dash-card-title">工业产线多工位集群状态墙 <span class="fleet-wall-hint">点击任意工位卡片切换下方 OEE、PdM 预测性维护诊断、实时波形与设备影子</span></div>
@@ -132,6 +153,7 @@
         </div>
         <span class="badge-xs ok" id="pdmOverallBadge">运行健康 · 100 分</span>
       </div>
+      <div class="pdm-model-strip" id="pdmModelStrip">模型推理引擎：正在载入滑动窗口线性退化回归与 Z-Score 基线…</div>
       <div class="pdm-body-grid">
         <div class="pdm-subsystems" id="pdmSubsystems"></div>
         <div class="pdm-workorders" id="pdmWorkOrders"></div>
@@ -261,9 +283,102 @@
     </div>
   </div>
 
+  <!-- 工业互联网通用平台底座弹窗（SCADA 大屏一级入口：物模型 TSL / Modbus TCP / 低代码编排 / 三主体跨厂协同） -->
+  <div class="modal-backdrop hidden" id="iiotHubModal" role="dialog" aria-modal="true" aria-labelledby="iiotHubTitle">
+    <div class="modal-card modal-lg sec-drill-card">
+      <div class="modal-header">
+        <h3 id="iiotHubTitle">🧩 工业互联网通用底座（统一物模型 TSL · 异构 Modbus TCP · 低代码规则编排 · 跨厂协同）</h3>
+        <button class="modal-close" id="btnCloseIiotHub" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body sec-drill-body">
+        <div class="segmented-mini" id="iiotHubTabs" role="tablist">
+          <button type="button" class="seg-mini-btn active" data-hub-tab="models">📦 物模型 TSL &amp; Modbus TCP 异构接入</button>
+          <button type="button" class="seg-mini-btn" data-hub-tab="rules">🧩 低代码场景规则编排</button>
+          <button type="button" class="seg-mini-btn" data-hub-tab="cross">🌐 三主体跨域协同（OEM ↔ A/B厂）</button>
+        </div>
+
+        <div id="iiotPaneModels" class="hub-pane">
+          <div class="sec-section-title">三类异构工业数据源归一化接入架构</div>
+          <div class="hub-source-grid" id="iiotHeteroGrid"></div>
+
+          <div class="sec-section-title">实时标准 Modbus TCP 异构协议适配（FC=0x03 保持寄存器 40001~40006 · 支持切换外部真实 PLC）</div>
+          <div class="hub-mb-bar">
+            <input type="text" id="inpModbusHost" placeholder="默认内置功率联动协议验证从站 (127.0.0.1)，可直接输入外部真实 PLC IP" />
+            <input type="number" id="inpModbusPort" placeholder="端口(留空自动)" style="max-width:130px;" />
+            <button type="button" class="btn-primary-sm" id="btnHubPollModbus">⚡ 发起 Modbus 0x03 采集</button>
+          </div>
+          <div class="hub-mb-box" id="iiotModbusLiveBox">正在加载 Modbus TCP 寄存器…</div>
+
+          <div class="sec-section-title">平台标准物模型库（Thing Specification Language）</div>
+          <div class="hub-tsl-list" id="iiotTslList"></div>
+        </div>
+
+        <div id="iiotPaneRules" class="hub-pane hidden">
+          <div class="hub-rule-builder">
+            <div class="hub-builder-row">
+              <input type="text" id="inpRuleName" placeholder="编排规则名，如：B厂过流跨厂转派" value="高负载自动派单与跨厂避障" />
+              <select id="selRuleScope" aria-label="发布范围">
+                <option value="all_tenants">发布范围：全平台多租户通用</option>
+                <option value="tenant-plant-a">仅发布至：A厂·主基地</option>
+                <option value="tenant-plant-b">仅发布至：B厂·协作厂</option>
+              </select>
+            </div>
+            <div class="hub-builder-row">
+              <span class="hub-kw">WHEN</span>
+              <select id="selRuleMetric" aria-label="物模型属性">
+                <option value="xy_diff_ma">CoreXY 双轴电流差 (xy_diff_ma)</option>
+                <option value="temp_c">光学腔体温度 (temp_c)</option>
+                <option value="rh_pct">光学腔体湿度 (rh_pct)</option>
+                <option value="motor_peak_ma">三轴峰值相电流 (motor_peak_ma)</option>
+                <option value="active_power_w">Modbus 实时功率 (active_power_w)</option>
+                <option value="exhaust_pressure_pa">Modbus 排烟负压 (exhaust_pressure_pa)</option>
+              </select>
+              <select id="selRuleOp" style="max-width:84px;" aria-label="运算符">
+                <option value=">=">&gt;=</option>
+                <option value=">">&gt;</option>
+                <option value="<=">&lt;=</option>
+                <option value="<">&lt;</option>
+              </select>
+              <input type="number" id="inpRuleThreshold" step="0.5" value="80" style="max-width:110px;" aria-label="阈值" />
+            </div>
+            <div class="hub-builder-acts">
+              <span class="hub-kw">THEN</span>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="edge_fan_on" /><span>边缘启排烟</span></label>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="edge_estop" /><span>边缘急停</span></label>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="pdm_workorder" checked /><span>签发维保单</span></label>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="aps_cross_plant_reroute" checked /><span>APS 跨厂改派</span></label>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="audit_alert" checked /><span>告警留痕</span></label>
+            </div>
+            <div class="hub-builder-row">
+              <button type="button" class="btn-sec-runall" id="btnHubPublishRule">🚀 一键低代码编排并发布至多租户（自动编译同步边缘影子）</button>
+              <button type="button" class="btn-secondary" id="btnHubEvalRules">🧪 立即跨厂试跑评估</button>
+            </div>
+          </div>
+          <div id="iiotRuleEvalBox"></div>
+          <div class="sec-section-title">已发布的通用场景编排规则</div>
+          <div class="hub-rule-list" id="iiotRuleList"></div>
+        </div>
+
+        <div id="iiotPaneCross" class="hub-pane hidden">
+          <div class="sec-section-title">跨企业 / 跨厂区三主体协同架构</div>
+          <div class="hub-tenant-grid" id="iiotTenantGrid"></div>
+          <div class="hub-builder-row" style="margin-top:4px;">
+            <span class="sec-section-title" style="margin:0;">跨厂区 APS-Lite 实时协同排产评估</span>
+            <button type="button" class="btn-primary-sm" id="btnHubEvalCrossPlant">🔄 立即评估 A/B 厂排产与跨厂调拨</button>
+          </div>
+          <div id="iiotCrossDispatchBox"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="hint-muted" style="margin-right:auto;">同一平台底座同时屏蔽私有串口协议、Modbus TCP 与视觉流差异，支持多租户无代码编排下发</span>
+        <button type="button" class="btn-secondary" id="btnCloseIiotHubFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261221b"></script>
-  <script type="module" src="js/dashboard.js?v=20261223b"></script>
+  <script src="js/config.js?v=20261224c"></script>
+  <script type="module" src="js/dashboard.js?v=20261224c"></script>
 </body>
 </html>

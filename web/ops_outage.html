@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>云服务器宕机一键启停控制台 — MT-Laser 队长遥控台</title>
+  <title>云端容灾故障注入与恢复控制台 — 精密激光柔性微制造工业互联网平台</title>
   <style>
     :root {
       --bg: #0b1220;
@@ -116,8 +116,8 @@
   <div class="wrap">
     <header class="topbar">
       <div>
-        <div class="title">💥 云服务器宕机一键启停控制台（仅管理员）</div>
-        <div class="sub">专为「云端宕机 → 切换本地应急服务器」展示环节设计 · 本页永不被宕机拦截</div>
+        <div class="title">💥 云端服务容灾切换与故障注入控制台（仅管理员）</div>
+        <div class="sub">用于验证广域网中断或云端异常时，边缘自治与本地应急服务器接管链路 · 本页永不被宕机拦截</div>
       </div>
       <div class="nav-row">
         <a class="nav-btn" href="/outage.html" target="_blank" rel="noopener">预览宕机页 ↗</a>
@@ -133,7 +133,7 @@
       <form id="opsLoginForm">
         <div class="field">
           <label for="inpOpsUser">管理员账号</label>
-          <input type="text" id="inpOpsUser" value="mitang" autocomplete="username" required />
+          <input type="text" id="inpOpsUser" placeholder="请输入管理员账号" autocomplete="username" required />
         </div>
         <div class="field">
           <label for="inpOpsPass">密码</label>
@@ -194,7 +194,7 @@
       </div>
 
       <div class="field">
-        <label for="selOutageTtl">自动兜底恢复时长（防演练结束后忘关）</label>
+        <label for="selOutageTtl">自动超时恢复保护时长</label>
         <select id="selOutageTtl">
           <option value="600">10 分钟后自动恢复</option>
           <option value="1800" selected>30 分钟后自动恢复（推荐）</option>
@@ -205,7 +205,7 @@
       <div class="toast hidden" id="opsToast"></div>
 
       <div class="hint" style="margin-top:12px;">
-        提示：建议用队长手机收藏本页地址（<code>/ops/outage</code>）单手遥控；若仅用一台投屏电脑，在 503 宕机页按 <code>Alt + Shift + O</code> 或连击故障事件编号 3 次也可直达本页一键恢复。
+        提示：支持运维移动端收藏本页地址（<code>/ops/outage</code>）远程处置；在 503 故障页按 <code>Alt + Shift + O</code> 或连击故障事件编号 3 次也可直达本页一键恢复。
       </div>
     </section>
   </div>

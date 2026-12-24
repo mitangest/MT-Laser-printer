@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MT-Laser 工业互联网 — 产线调度与设备运维台 (MES-Lite)</title>
-  <link rel="stylesheet" href="css/style.css?v=20261223c" />
+  <title>精密激光柔性微制造工业互联网平台 — 产线调度与设备运维台 (MES-Lite)</title>
+  <link rel="stylesheet" href="css/style.css?v=20261224c" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -38,7 +38,7 @@
       <input type="file" id="inpImportProject" accept=".json" hidden />
 
       <button class="btn-ghost-sm" id="btnImportRaster" title="导入多张位图同台排版（256 级真灰度）">+ 位图</button>
-      <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫二维码的工业互联网追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
+      <button class="btn-ghost-sm btn-accent-iiot" id="btnOpenNameplateModal" title="一键生成含激光可扫工业条形码/二维码的追溯铭牌（绑定 /p/短码数字质量护照）">+ 追溯铭牌</button>
 
       <div class="dropdown-wrap" id="presetMenuWrap">
         <button class="btn-ghost-sm" id="btnPresetMenu" aria-haspopup="true" aria-expanded="false">+ 矢量/预设 ▾</button>
@@ -62,11 +62,13 @@
       <div class="dropdown-wrap" id="opsMenuWrap">
         <button class="topbar-link ops-menu-btn" id="btnOpsMenu" aria-haspopup="true" aria-expanded="false" title="产线演示群、固件 FOTA、工位资产码、接口配置与设备信息">运维工具 ▾</button>
         <div class="dropdown-menu hidden" id="opsDropdown" role="menu">
-          <button class="dropdown-item" id="btnAdminDemoFleet" title="一键开启/关闭 4 台虚拟演示工位（2 正常 / 1 异常待维修 / 1 离线）">产线演示群：关</button>
-          <button class="dropdown-item" id="btnOpenFotaModal" title="云端固件仓库与远程 FOTA 四重防砖安全升级 (STM32)">固件 FOTA 升级</button>
+          <button class="dropdown-item" id="btnMenuIiotHub" title="标准物模型 TSL、异构 Modbus TCP 协议实连、低代码场景规则编排与三主体跨厂协同">🧩 物模型 · Modbus · 低代码编排</button>
+          <button class="dropdown-item" id="btnMenuSecurityDrill" title="打开工业网络安全实时态势与合规渗透验收台（越权 403 / 非法接入 401 / 弱口令与高频限流 429）">🛡️ 安全态势与渗透验收</button>
+          <button class="dropdown-item" id="btnAdminDemoFleet" title="一键开启/关闭 4 台多租户跨厂仿真工位（2 正常 / 1 异常待维修 / 1 离线）">产线集群仿真：关</button>
+          <button class="dropdown-item" id="btnOpenFotaModal" title="云端固件仓库与 OEM 远程 FOTA 四重防砖安全升级 (STM32)">固件 FOTA 升级</button>
           <button class="dropdown-item" id="btnOpenQrModal" title="生成当前工位的一机一码资产二维码">工位资产二维码</button>
           <a class="dropdown-item" id="linkBarcodeScanner" href="/scan" target="_blank" rel="noopener" title="打开极速条形码 / 二维码扫码溯源页（支持摄像头、拍照与 USB 扫码枪）">扫条码溯源查护照 ↗</a>
-          <a class="dropdown-item" id="linkCloudOutageConsole" href="/ops/outage" target="_blank" rel="noopener" title="打开队长专用云服务器宕机一键启停控制台（演示公网宕机切本地应急服务器）">💥 云服务器宕机演练台 ↗</a>
+          <a class="dropdown-item" id="linkCloudOutageConsole" href="/ops/outage" target="_blank" rel="noopener" title="打开云端容灾故障注入控制台（验证广域网中断切本地应急服务器）">💥 云端容灾切换台 ↗</a>
           <div class="dropdown-sep"></div>
           <button class="dropdown-item" id="btnOpenApiConfig" title="配置云端上游 RDK 桥接、PIN 配对与通信模式">接口与桥接配置</button>
           <button class="dropdown-item" id="btnOpenDeviceInfo" title="查看硬件参数、焦面基准与实时状态快照">设备硬件信息</button>
@@ -303,7 +305,8 @@
         <div class="panel-header compact">
           <div class="panel-title"><span>设备状态与快捷设置</span></div>
           <div class="header-actions">
-            <button class="btn-ghost-sm btn-fault-drill" id="btnFaultDrill" title="一键触发/恢复工业互联网突发故障演练（硬件零损伤，支持电脑与手机同步遥控）">⚡ 故障演练</button>
+            <button class="btn-ghost-sm btn-sec-drill" id="btnSecurityDrill" title="工业网络安全实时防线监控与合规渗透验收（支持外部授权终端实时发包联动）">🛡️ 安全态势</button>
+            <button class="btn-ghost-sm btn-fault-drill" id="btnFaultDrill" title="一键触发/恢复工业突发故障演练（硬件零损伤，支持电脑与手机同步运维）">⚡ 故障演练</button>
             <button class="btn-primary-sm" id="btnQuickHomeAll">XYZ 回零</button>
             <button class="btn-ghost-sm" id="btnQuickUnlock">解锁急停</button>
           </div>
@@ -841,7 +844,7 @@
   </main>
 
   <footer class="footer-bar" id="footerBar">
-    就绪 · MT Laser printer 管理员控制台 · 全设备硬件控制 + 用户订单审核放行
+    就绪 · 精密激光柔性微制造工业互联网平台 · 产线调度与设备全权运维台
   </footer>
 
   <!-- ======================== 弹窗 1：服务器与上游 RDK 桥接配置 ======================== -->
@@ -977,7 +980,7 @@
   <div class="modal-backdrop hidden" id="deviceInfoModal" role="dialog" aria-modal="true" aria-labelledby="deviceInfoTitle">
     <div class="modal-card modal-lg">
       <div class="modal-header">
-        <h3 id="deviceInfoTitle">设备信息 — MT Laser printer</h3>
+        <h3 id="deviceInfoTitle">设备资产信息 — 工业柔性微制造装备</h3>
         <button class="modal-close" data-close-modal="deviceInfoModal" aria-label="关闭">×</button>
       </div>
       <div class="modal-body">
@@ -1353,15 +1356,141 @@
       </div>
       <div class="modal-footer">
         <span class="hint-muted" style="margin-right:auto;">提示：SCADA 大屏不显示此入口；除网关失联外均同步急停锁定电机与激光，并联动蜂鸣器警报/灯环/排烟风扇/RDK 触屏告警</span>
-        <a class="btn-secondary" href="/ops/outage" target="_blank" rel="noopener" title="打开云服务器宕机一键启停控制台（演示云端宕机切本地服务器）">💥 云服务器宕机演练台 ↗</a>
+        <a class="btn-secondary" href="/ops/outage" target="_blank" rel="noopener" title="打开云端容灾故障注入控制台（验证广域网中断切本地应急服务）">💥 云端容灾切换台 ↗</a>
         <button type="button" class="btn-secondary" id="btnCloseFaultDrillFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== 弹窗 11：工业网络安全主动防御与合规渗透验收台 ======================== -->
+  <div class="modal-backdrop hidden" id="securityDrillModal" role="dialog" aria-modal="true" aria-labelledby="securityDrillTitle">
+    <div class="modal-card modal-lg sec-drill-card">
+      <div class="modal-header">
+        <h3 id="securityDrillTitle">🛡️ 工业网络安全实时态势与合规渗透验收台（1.5s 自动刷新）</h3>
+        <button class="modal-close" id="btnCloseSecurityDrill" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body sec-drill-body">
+        <div class="sec-policy-banner" id="secPolicyBanner">正在加载主动防御策略与实时态势…</div>
+        <div class="sec-kpi-grid" id="secKpiGrid"></div>
+
+        <div class="sec-action-bar">
+          <button type="button" class="btn-sec-runall" id="btnSecRunAll">🚀 一键全链安全合规自检（越权 403 + 非法接入 401 + 爆破 429 + 高频限流 429）</button>
+          <button type="button" class="btn-secondary" id="btnSecUnblockAll">🔓 当前无活跃封禁</button>
+          <button type="button" class="btn-ghost-sm" id="btnSecResetStats" title="解除封禁并清空本次验收计数">重置计数</button>
+        </div>
+
+        <div class="sec-scenario-grid" id="secScenarioGrid"></div>
+
+        <div class="sec-section-title">活跃临时封禁黑名单（防爆破 / 高频扫描自动触发）</div>
+        <div class="sec-block-list" id="secBlockList"></div>
+
+        <div class="sec-section-title">实时拦截审计流（支持外部授权安全测试终端实时发包联动）</div>
+        <div class="sec-event-feed" id="secEventFeed"></div>
+      </div>
+      <div class="modal-footer">
+        <span class="hint-muted" style="margin-right:auto;">提示：SCADA 大屏不露演练按钮；所有真实外部探测与自检均写入 audit_logs，爆破测试精准隔离至测试账号绝不误锁管理员</span>
+        <a class="btn-secondary" href="/ops/outage" target="_blank" rel="noopener">💥 503 云端容灾切换 ↗</a>
+        <button type="button" class="btn-secondary" id="btnCloseSecurityDrillFooter">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== 弹窗 12：工业互联网通用平台底座（物模型 TSL / Modbus TCP / 低代码编排 / 跨厂协同） ======================== -->
+  <div class="modal-backdrop hidden" id="iiotHubModal" role="dialog" aria-modal="true" aria-labelledby="iiotHubTitle">
+    <div class="modal-card modal-lg sec-drill-card">
+      <div class="modal-header">
+        <h3 id="iiotHubTitle">🧩 工业互联网通用底座（统一物模型 TSL · 异构 Modbus TCP · 低代码规则编排 · 跨厂协同）</h3>
+        <button class="modal-close" id="btnCloseIiotHub" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body sec-drill-body">
+        <div class="segmented-mini" id="iiotHubTabs" role="tablist">
+          <button type="button" class="seg-mini-btn active" data-hub-tab="models">📦 物模型 TSL &amp; Modbus TCP 异构接入</button>
+          <button type="button" class="seg-mini-btn" data-hub-tab="rules">🧩 低代码场景规则编排</button>
+          <button type="button" class="seg-mini-btn" data-hub-tab="cross">🌐 三主体跨域协同（OEM ↔ A/B厂）</button>
+        </div>
+
+        <div id="iiotPaneModels" class="hub-pane">
+          <div class="sec-section-title">三类异构工业数据源归一化接入架构</div>
+          <div class="hub-source-grid" id="iiotHeteroGrid"></div>
+
+          <div class="sec-section-title">实时标准 Modbus TCP 异构协议适配（FC=0x03 保持寄存器 40001~40006 · 支持切换外部真实 PLC）</div>
+          <div class="hub-mb-bar">
+            <input type="text" id="inpModbusHost" placeholder="默认内置功率联动协议验证从站 (127.0.0.1)，可直接输入外部真实 PLC IP" />
+            <input type="number" id="inpModbusPort" placeholder="端口(留空自动)" style="max-width:130px;" />
+            <button type="button" class="btn-primary-sm" id="btnHubPollModbus">⚡ 发起 Modbus 0x03 采集</button>
+          </div>
+          <div class="hub-mb-box" id="iiotModbusLiveBox">正在加载 Modbus TCP 寄存器…</div>
+
+          <div class="sec-section-title">平台标准物模型库（Thing Specification Language）</div>
+          <div class="hub-tsl-list" id="iiotTslList"></div>
+        </div>
+
+        <div id="iiotPaneRules" class="hub-pane hidden">
+          <div class="hub-rule-builder">
+            <div class="hub-builder-row">
+              <input type="text" id="inpRuleName" placeholder="编排规则名，如：B厂过流跨厂转派" value="高负载自动派单与跨厂避障" />
+              <select id="selRuleScope" aria-label="发布范围">
+                <option value="all_tenants">发布范围：全平台多租户通用</option>
+                <option value="tenant-plant-a">仅发布至：A厂·主基地</option>
+                <option value="tenant-plant-b">仅发布至：B厂·协作厂</option>
+              </select>
+            </div>
+            <div class="hub-builder-row">
+              <span class="hub-kw">WHEN</span>
+              <select id="selRuleMetric" aria-label="物模型属性">
+                <option value="xy_diff_ma">CoreXY 双轴电流差 (xy_diff_ma)</option>
+                <option value="temp_c">光学腔体温度 (temp_c)</option>
+                <option value="rh_pct">光学腔体湿度 (rh_pct)</option>
+                <option value="motor_peak_ma">三轴峰值相电流 (motor_peak_ma)</option>
+                <option value="active_power_w">Modbus 实时功率 (active_power_w)</option>
+                <option value="exhaust_pressure_pa">Modbus 排烟负压 (exhaust_pressure_pa)</option>
+              </select>
+              <select id="selRuleOp" style="max-width:84px;" aria-label="运算符">
+                <option value=">=">&gt;=</option>
+                <option value=">">&gt;</option>
+                <option value="<=">&lt;=</option>
+                <option value="<">&lt;</option>
+              </select>
+              <input type="number" id="inpRuleThreshold" step="0.5" value="80" style="max-width:110px;" aria-label="阈值" />
+            </div>
+            <div class="hub-builder-acts">
+              <span class="hub-kw">THEN</span>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="edge_fan_on" /><span>边缘启排烟</span></label>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="edge_estop" /><span>边缘急停</span></label>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="pdm_workorder" checked /><span>签发维保单</span></label>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="aps_cross_plant_reroute" checked /><span>APS 跨厂改派</span></label>
+              <label class="mini-check"><input type="checkbox" name="hubRuleAct" value="audit_alert" checked /><span>告警留痕</span></label>
+            </div>
+            <div class="hub-builder-row">
+              <button type="button" class="btn-sec-runall" id="btnHubPublishRule">🚀 一键低代码编排并发布至多租户（自动编译同步边缘影子）</button>
+              <button type="button" class="btn-secondary" id="btnHubEvalRules">🧪 立即跨厂试跑评估</button>
+            </div>
+          </div>
+          <div id="iiotRuleEvalBox"></div>
+          <div class="sec-section-title">已发布的通用场景编排规则</div>
+          <div class="hub-rule-list" id="iiotRuleList"></div>
+        </div>
+
+        <div id="iiotPaneCross" class="hub-pane hidden">
+          <div class="sec-section-title">跨企业 / 跨厂区三主体协同架构</div>
+          <div class="hub-tenant-grid" id="iiotTenantGrid"></div>
+          <div class="hub-builder-row" style="margin-top:4px;">
+            <span class="sec-section-title" style="margin:0;">跨厂区 APS-Lite 实时协同排产评估</span>
+            <button type="button" class="btn-primary-sm" id="btnHubEvalCrossPlant">🔄 立即评估 A/B 厂排产与跨厂调拨</button>
+          </div>
+          <div id="iiotCrossDispatchBox"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span class="hint-muted" style="margin-right:auto;">同一平台底座同时屏蔽私有串口协议、Modbus TCP 与视觉流差异，支持多租户无代码编排下发</span>
+        <button type="button" class="btn-secondary" id="btnCloseIiotHubFooter">关闭</button>
       </div>
     </div>
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261222c"></script>
-  <script type="module" src="js/app.js?v=20261223c"></script>
+  <script src="js/config.js?v=20261224c"></script>
+  <script type="module" src="js/app.js?v=20261224c"></script>
 </body>
 </html>

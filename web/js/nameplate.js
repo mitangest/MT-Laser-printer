@@ -78,7 +78,7 @@ function renderQrNameplateCanvas({ model, batchNo, subtitle, productSn, productH
   ctx.fillStyle = '#FFFFFF';
   ctx.font = `bold ${Math.round(3.0 * ppm)}px "Microsoft YaHei", sans-serif`;
   ctx.textBaseline = 'middle';
-  ctx.fillText('MT-LASER IIoT  工业标识铭牌', leftX + Math.round(1.6 * ppm), barY + barH * 0.52, leftMaxW - Math.round(3.2 * ppm));
+  ctx.fillText('IIoT 工业互联网 · 唯一标识铭牌', leftX + Math.round(1.6 * ppm), barY + barH * 0.52, leftMaxW - Math.round(3.2 * ppm));
 
   ctx.fillStyle = '#000000';
   ctx.font = `bold ${Math.round(4.6 * ppm)}px "Microsoft YaHei", sans-serif`;
@@ -156,7 +156,7 @@ function renderBarcodeNameplatePreview({ mode, model, batchNo, subtitle, product
     ctx.fillStyle = '#FFFFFF';
     ctx.font = `bold ${Math.round(2.6 * ppm)}px "Microsoft YaHei", sans-serif`;
     ctx.textBaseline = 'middle';
-    ctx.fillText('MT-LASER IIoT  极速条形码追溯铭牌 (Code 128)', leftX + Math.round(1.6 * ppm), topBarY + topBarH * 0.52, innerW - Math.round(3.2 * ppm));
+    ctx.fillText('IIoT 工业互联网 · 极速条形码追溯铭牌 (Code 128)', leftX + Math.round(1.6 * ppm), topBarY + topBarH * 0.52, innerW - Math.round(3.2 * ppm));
 
     ctx.fillStyle = '#000000';
     ctx.textBaseline = 'top';
