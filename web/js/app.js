@@ -753,6 +753,11 @@ function renderStatus(st) {
   // Tab 3 队列与历史
   renderQueueList(st.queue);
 
+  // 若远程 FOTA 弹窗正处于打开态，随每一次实时状态推送即时刷新安全联锁与按钮禁用态
+  if (!$('fotaModal')?.classList.contains('hidden')) {
+    updateFotaSafetyBanner();
+  }
+
   // Tab 4 硬件诊断摘要与实时三轴电流
   $('diagConnVal').textContent = `${st.connection} (${m.state}) · 健康 ${healthScore}`;
   $('diagEndpointVal').textContent = st.source === 'rdk_bridge'
@@ -1371,30 +1376,103 @@ const FOTA_STATUS_META = {
   rejected:    { label: '安全拦截', cls: 'err' },
 };
 
-function updateFotaSafetyBanner() {
-  const st = appState.status || {};
-  const did = api.selectedDeviceId || st.device_id || cfg.machine.deviceId;
-  const proto = st.protocol || (st.source === 'rdk_bridge' ? 'online' : 'sim');
-  const fw = st.fw_version || st.raw?.device?.info?.FW || '未知';
-  const curState = String(st.state || 'IDLE').toUpperCase();
-  const online = st.source === 'rdk_bridge';
-  const locked = Boolean(st.raw?.lan?.local_maintenance_lock);
+function evaluateFotaSafety(st) {
+  const s = st || {};
+  const raw = s.raw || {};
+  const dev = raw.device || {};
+  const tel = dev.telemetry || {};
+  const jq = raw.queue || {};
+  const strm = jq.streamer || {};
+  const fota = raw.fota || {};
+  const drill = raw.fault_drill || {};
+  const serverSafety = raw.fota_safety;
 
-  $('fotaTargetDevice').textContent = `${did} (${online ? proto.toUpperCase() : '未在线'})`;
-  const badge = $('fotaSafetyBadge');
-  if (!online) {
-    badge.textContent = `FW ${fw} · 设备离线（不可下发）`;
-    badge.className = 'text-red';
-  } else if (locked) {
-    badge.textContent = `FW ${fw} · 本地维护锁已开启（拒绝升级）`;
-    badge.className = 'text-amber';
-  } else if (curState !== 'IDLE') {
-    badge.textContent = `FW ${fw} · 当前 ${curState} 非空闲（安全拦截）`;
-    badge.className = 'text-amber';
-  } else {
-    badge.textContent = `FW ${fw} · IDLE 空闲可升级`;
-    badge.className = 'text-green';
+  const did = api.selectedDeviceId || s.deviceId || raw.device_id || cfg.machine.deviceId;
+  const src = String(s.source || raw.source || '').toLowerCase();
+  const conn = String(s.connection || dev.connection || '').toLowerCase();
+  const isDemo = Boolean(s.simulated || raw.simulated || src === 'cloud_sim');
+  const online = !isDemo && ['rdk_bridge', 'rdk_upstream', 'rdk'].includes(src) && conn !== 'offline' && conn !== 'disconnected';
+  const fw = dev.info?.FW || dev.info?.VER || raw.fw_version || dev.fw_version || '未知';
+  const proto = s.protocol || raw.protocol || (online ? 'online' : 'sim');
+
+  if (isDemo) {
+    return { did, fw, online: false, proto, canUpgrade: false, cls: 'text-amber', text: `FW ${fw} · 模拟工位不支持真实 FOTA`, shortBtn: '不支持' };
   }
+  if (!online) {
+    return { did, fw, online: false, proto, canUpgrade: false, cls: 'text-red', text: `FW ${fw} · 设备离线（不可下发）`, shortBtn: '设备离线' };
+  }
+  if (conn && conn !== 'ready' && conn !== 'bootloader') {
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-amber', text: `FW ${fw} · STM32 未就绪（${conn}）`, shortBtn: '未就绪' };
+  }
+
+  const locked = Boolean(raw.lan?.local_maintenance_lock || dev.local_maintenance_lock);
+  if (locked) {
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-amber', text: `FW ${fw} · 本地维护锁已开启（拒绝升级）`, shortBtn: '维护锁定' };
+  }
+  if (drill.active && String(drill.preset || '') !== 'link_drop') {
+    const lbl = drill.label || drill.preset || '故障锁机';
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-red', text: `FW ${fw} · ${lbl}（安全拦截）`, shortBtn: '告警锁定' };
+  }
+  if (fota.active) {
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-amber', text: `FW ${fw} · 远程 FOTA 升级进行中（防重入）`, shortBtn: '升级中' };
+  }
+
+  const strmSt = String(strm.status || 'idle').toLowerCase();
+  const activeStrm = ['preparing', 'prefilling', 'running', 'pausing', 'paused', 'cooldown'].includes(strmSt);
+  const pr = String(tel.PR || 'IDLE').toUpperCase();
+  const prBusy = !['IDLE', 'DONE', 'ABORT', ''].includes(pr);
+  if (s.job?.active || Boolean(jq.active) || activeStrm || prBusy) {
+    const phase = (strmSt === 'paused' || strmSt === 'pausing' || s.job?.state === 'PAUSED' || pr === 'PAUSED')
+      ? '打印已暂停'
+      : (strmSt === 'cooldown' ? '打印冷却收尾中' : '打印加工中');
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-amber', text: `FW ${fw} · ${phase}（禁止远程升级）`, shortBtn: '打印中禁用' };
+  }
+
+  const laserRaw = Number(tel.LASER ?? 0) || 0;
+  if (laserRaw > 0 || Number(s.settings?.laserPower || 0) > 0) {
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-red', text: `FW ${fw} · 激光开启态（禁止远程升级）`, shortBtn: '出光禁用' };
+  }
+
+  const zs = String(tel.ZS || 'IDLE').toUpperCase();
+  if (!['IDLE', ''].includes(zs) || Boolean(dev.busy)) {
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-amber', text: `FW ${fw} · 控制器忙碌/Z 轴动作中（禁止升级）`, shortBtn: '忙碌禁用' };
+  }
+
+  const curState = String(s.motion?.state || tel.STATE || tel.ST || 'IDLE').toUpperCase();
+  if (conn !== 'bootloader' && curState !== 'IDLE') {
+    const isErr = curState === 'ESTOP' || curState === 'FAULT';
+    return { did, fw, online: true, proto, canUpgrade: false, cls: isErr ? 'text-red' : 'text-amber', text: `FW ${fw} · 当前 ${curState} 非空闲（安全拦截）`, shortBtn: '非空闲禁用' };
+  }
+
+  if (serverSafety && serverSafety.can_upgrade === false) {
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-amber', text: `FW ${fw} · ${serverSafety.reason || '非空闲禁止升级'}`, shortBtn: '安全锁定' };
+  }
+  if (fota.can_upgrade === false) {
+    return { did, fw, online: true, proto, canUpgrade: false, cls: 'text-amber', text: `FW ${fw} · ${fota.block_reason || '边缘安全拦截'}`, shortBtn: '安全锁定' };
+  }
+
+  return { did, fw, online: true, proto, canUpgrade: true, cls: 'text-green', text: `FW ${fw} · IDLE 空闲可升级`, shortBtn: '发起远程 FOTA' };
+}
+
+function syncFotaActionButtons(safety) {
+  const s = safety || evaluateFotaSafety(appState.status);
+  const box = $('fotaReleaseList');
+  if (!box) return;
+  box.querySelectorAll('[data-fota-start]').forEach((btn) => {
+    btn.disabled = !s.canUpgrade;
+    btn.textContent = s.canUpgrade ? '发起远程 FOTA' : s.shortBtn;
+    btn.title = s.canUpgrade ? '设备当前空闲，满足四重安全前置条件，可发起远程 FOTA' : s.text;
+  });
+}
+
+function updateFotaSafetyBanner() {
+  const safety = evaluateFotaSafety(appState.status);
+  $('fotaTargetDevice').textContent = `${safety.did} (${safety.online ? String(safety.proto).toUpperCase() : '未在线'})`;
+  const badge = $('fotaSafetyBadge');
+  badge.textContent = safety.text;
+  badge.className = safety.cls;
+  syncFotaActionButtons(safety);
+  return safety;
 }
 
 function renderFotaReleases(releases) {
@@ -1405,6 +1483,7 @@ function renderFotaReleases(releases) {
     box.innerHTML = '<div class="tree-empty">暂无已上传的 STM32 固件版本，请先上传 stm32.bin</div>';
     return;
   }
+  const safety = evaluateFotaSafety(appState.status);
   box.innerHTML = list.map((r) => `
     <div class="fota-row">
       <div class="fota-row-head">
@@ -1413,7 +1492,7 @@ function renderFotaReleases(releases) {
           <span class="fota-meta"> · ${escapeHtml(r.filename)} · ${(Number(r.size_bytes || 0) / 1024).toFixed(1)} KB</span>
         </div>
         <div class="fota-actions">
-          <button class="btn-primary-sm" data-fota-start="${r.id}" data-fota-ver="${escapeHtml(r.version)}">发起远程 FOTA</button>
+          <button class="btn-primary-sm" data-fota-start="${r.id}" data-fota-ver="${escapeHtml(r.version)}" ${safety.canUpgrade ? '' : 'disabled'} title="${escapeHtml(safety.text)}">${escapeHtml(safety.canUpgrade ? '发起远程 FOTA' : safety.shortBtn)}</button>
           <button class="btn-ghost-sm" data-fota-del="${r.id}" data-fota-ver="${escapeHtml(r.version)}">删除</button>
         </div>
       </div>
@@ -1685,9 +1764,14 @@ function bindEvents() {
   $('fotaReleaseList').addEventListener('click', async (ev) => {
     const startBtn = ev.target.closest('[data-fota-start]');
     if (startBtn) {
+      const safety = updateFotaSafetyBanner();
+      if (!safety.canUpgrade) {
+        showToast(`安全联锁拦截：${safety.text}`, 'warn');
+        return;
+      }
       const fwId = Number(startBtn.dataset.fotaStart);
       const ver = startBtn.dataset.fotaVer || `#${fwId}`;
-      const did = api.selectedDeviceId || appState.status?.device_id || '';
+      const did = safety.did || '';
       if (!window.confirm(`确认向机台「${did || '当前在线设备'}」下发远程 FOTA 升级至 ${ver}？\n升级期间设备会重启进入 Bootloader 并中断控制约 15 秒。`)) {
         return;
       }

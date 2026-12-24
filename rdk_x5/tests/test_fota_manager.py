@@ -99,10 +99,27 @@ class TestFotaManager(unittest.TestCase):
         # 3. 激光开启态 LASER>0 -> Rejected
         with self.ctrl.lock:
             self.ctrl.state["telemetry"]["LASER"] = "250"
+        self.assertFalse(mgr.snapshot()["can_upgrade"])
+        self.assertEqual(mgr.snapshot()["block_code"], "laser_on")
         with self.assertRaises(Rejected):
             mgr.start_upgrade(req)
         with self.ctrl.lock:
             self.ctrl.state["telemetry"]["LASER"] = "0"
+
+        # 3.5 打印流控活跃态（即使 STATE 暂为 IDLE 也必须拦截并上报不可升级）
+        with self.streamer.lock:
+            self.streamer.state["status"] = "running"
+        snap_printing = mgr.snapshot()
+        self.assertFalse(snap_printing["can_upgrade"])
+        self.assertEqual(snap_printing["block_code"], "printing")
+        with self.assertRaises(Rejected):
+            mgr.start_upgrade(req)
+        with self.streamer.lock:
+            self.streamer.state["status"] = "failed"
+        # 打印失败终态后应允许恢复升级
+        self.assertTrue(mgr.snapshot()["can_upgrade"])
+        with self.streamer.lock:
+            self.streamer.state["status"] = "idle"
 
         # 4. 超大体积声明 (>458752 B) -> ValueError
         with self.assertRaises(ValueError):

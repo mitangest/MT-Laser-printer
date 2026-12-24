@@ -219,6 +219,25 @@ class TestFotaEndToEnd(unittest.IsolatedAsyncioTestCase):
         with self.ctrl.lock:
             self.ctrl.state["telemetry"]["STATE"] = "IDLE"
 
+        # 4.5 打印流控活跃态（即使 STATE 暂为 IDLE，status 必须透出 fota_safety.can_upgrade=False 且云端/边缘双拦截 409）
+        with self.streamer.lock:
+            self.streamer.state["status"] = "running"
+        self.mqtt_adapter._publish_property()
+        await asyncio.sleep(0.15)
+        st_printing = await (await self.admin.get(f"/api/v1/device/status?device_id={self.device_id}")).json()
+        self.assertFalse(st_printing["fota_safety"]["can_upgrade"])
+        self.assertEqual(st_printing["fota_safety"]["code"], "printing")
+        self.assertFalse(st_printing["fota"]["can_upgrade"])
+        r_pr = await self.admin.post("/api/v1/admin/ota/start", json={"device_id": self.device_id, "firmware_id": fw_id})
+        self.assertEqual(r_pr.status, 409)
+        self.assertEqual((await r_pr.json())["task"]["status"], "rejected")
+        with self.streamer.lock:
+            self.streamer.state["status"] = "idle"
+        self.mqtt_adapter._publish_property()
+        await asyncio.sleep(0.15)
+        st_idle = await (await self.admin.get(f"/api/v1/device/status?device_id={self.device_id}")).json()
+        self.assertTrue(st_idle["fota_safety"]["can_upgrade"])
+
         # 5. 本地维护锁安全拦截（RDK 拒绝并返回 423）
         self.ctrl.set_local_maintenance_lock(True)
         r_lock = await self.admin.post("/api/v1/admin/ota/start", json={"device_id": self.device_id, "firmware_id": fw_id})

@@ -57,13 +57,43 @@ class FotaManager:
         with self._lock:
             self._event_emitter = emitter
 
+    def safety_status(self) -> dict[str, Any]:
+        """只读评估当前设备是否满足远程 FOTA 四重安全前置条件（供状态上报与前端展示）。"""
+        try:
+            self.check_preconditions(ignore_active_fota=False)
+            return {"can_upgrade": True, "code": "ready", "reason": "IDLE 空闲可升级"}
+        except PermissionError as exc:
+            return {"can_upgrade": False, "code": "maintenance_lock", "reason": str(exc)}
+        except Rejected as exc:
+            msg = str(exc)
+            code = "blocked"
+            if "FOTA 任务" in msg:
+                code = "fota_active"
+            elif "打印" in msg:
+                code = "printing"
+            elif "激光" in msg:
+                code = "laser_on"
+            elif "Z 轴" in msg or "正忙" in msg:
+                code = "busy"
+            elif "告警锁机" in msg or "ESTOP" in msg:
+                code = "fault_lock"
+            elif "非空闲" in msg:
+                code = "not_idle"
+            elif "未就绪" in msg:
+                code = "offline"
+            return {"can_upgrade": False, "code": code, "reason": msg}
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             cur = dict(self._active_task) if self._active_task else None
             last = dict(self._last_task) if self._last_task else None
+        safety = self.safety_status()
         return {
             "active": cur is not None,
             "task": cur or last,
+            "can_upgrade": bool(safety["can_upgrade"]),
+            "block_code": "" if safety["can_upgrade"] else str(safety["code"]),
+            "block_reason": "" if safety["can_upgrade"] else str(safety["reason"]),
         }
 
     def check_preconditions(self, *, ignore_active_fota: bool = False) -> None:
@@ -75,6 +105,12 @@ class FotaManager:
         # 1. 本地维护锁
         if hasattr(ctrl, "is_local_maintenance_locked") and ctrl.is_local_maintenance_locked():
             raise PermissionError("设备已开启本地维护锁定，拒绝远程 FOTA 升级")
+
+        # 1.5 突发故障急停锁机态拦截（除纯链路失联外均硬锁）
+        if hasattr(self.hub, "get_active_fault_drill"):
+            drill = self.hub.get_active_fault_drill()
+            if isinstance(drill, dict) and drill.get("active") and str(drill.get("preset") or "") != "link_drop":
+                raise Rejected(f"设备处于安全告警锁机态（{drill.get('label') or drill.get('preset') or 'fault'}），禁止执行远程 FOTA")
 
         # 2. 防并发重入
         if not ignore_active_fota:
@@ -88,7 +124,7 @@ class FotaManager:
             jsnap = jq.snapshot() or {}
             streamer = jsnap.get("streamer") if isinstance(jsnap.get("streamer"), dict) else {}
             st_str = str(streamer.get("status") or "idle").lower()
-            if jsnap.get("active") is not None or st_str not in ("idle", "", "done", "completed", "aborted"):
+            if jsnap.get("active") is not None or st_str not in ("idle", "", "done", "completed", "aborted", "failed"):
                 raise Rejected(f"设备当前存在活动打印任务（{st_str}），禁止执行远程 FOTA")
 
         # 4. 控制器连接态与 STM32 空闲安全态
@@ -101,7 +137,7 @@ class FotaManager:
 
         if conn == "ready":
             tel = snap.get("telemetry") if isinstance(snap.get("telemetry"), dict) else {}
-            state = str(tel.get("STATE") or "").upper()
+            state = str(tel.get("STATE") or tel.get("ST") or "").upper()
             zs = str(tel.get("ZS") or "IDLE").upper()
             pr = str(tel.get("PR") or "IDLE").upper()
             try:

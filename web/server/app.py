@@ -2619,10 +2619,80 @@ class CloudWebServer:
             sim["device_id"] = device_id
         return sim
 
+    def _evaluate_fota_safety(self, live_status: dict[str, Any], *, device_id: str = "") -> dict[str, Any]:
+        """基于设备最新实时快照评估远程 FOTA 安全前置态（与 RDK FotaManager 保持一致）。"""
+        st = live_status if isinstance(live_status, dict) else {}
+        did = str(device_id or st.get("device_id") or "").strip()
+        src = str(st.get("source") or "").lower()
+        if (did and self.demo_fleet.is_demo_device(did)) or bool(st.get("simulated")) or src == "cloud_sim":
+            return {"can_upgrade": False, "code": "demo_device", "status": 409, "reason": "演示模拟机台不支持真实 FOTA 刷写"}
+
+        dev = st.get("device") if isinstance(st.get("device"), dict) else {}
+        conn = str(dev.get("connection") or "").lower()
+        online = src in ("rdk_bridge", "rdk_upstream") and conn != "offline"
+        if not online:
+            return {"can_upgrade": False, "code": "offline", "status": 503, "reason": "目标设备未在线，无法下发远程 FOTA"}
+
+        lan = st.get("lan") if isinstance(st.get("lan"), dict) else {}
+        if bool(lan.get("local_maintenance_lock")) or bool(dev.get("local_maintenance_lock")):
+            return {"can_upgrade": False, "code": "maintenance_lock", "status": 423, "reason": "本地维护锁已开启，拒绝远程 FOTA 升级"}
+
+        drill = st.get("fault_drill") if isinstance(st.get("fault_drill"), dict) else {}
+        if bool(drill.get("active")) and str(drill.get("preset") or "") != "link_drop":
+            lbl = str(drill.get("label") or drill.get("preset") or "故障锁机")
+            return {"can_upgrade": False, "code": "fault_lock", "status": 423, "reason": f"设备处于安全告警锁机态（{lbl}），禁止远程 FOTA"}
+
+        fota = st.get("fota") if isinstance(st.get("fota"), dict) else {}
+        if bool(fota.get("active")) or (did and self.db.has_active_ota_task(did)):
+            return {"can_upgrade": False, "code": "fota_active", "status": 409, "reason": "已有正在执行的远程 FOTA 任务，请等待完成"}
+
+        jq = st.get("queue") if isinstance(st.get("queue"), dict) else {}
+        strm = jq.get("streamer") if isinstance(jq.get("streamer"), dict) else {}
+        strm_st = str(strm.get("status") or "idle").lower()
+        active_strm = ("preparing", "prefilling", "running", "pausing", "paused", "cooldown")
+        if jq.get("active") is not None or strm_st in active_strm:
+            phase = "已暂停" if strm_st in ("paused", "pausing") else ("冷却收尾中" if strm_st == "cooldown" else "打印加工中")
+            return {"can_upgrade": False, "code": "printing", "status": 409, "reason": f"设备当前{phase}（{strm_st or 'active'}），禁止远程 FOTA"}
+
+        tel = dev.get("telemetry") if isinstance(dev.get("telemetry"), dict) else {}
+        pr = str(tel.get("PR") or "IDLE").upper()
+        if pr not in ("IDLE", "DONE", "ABORT", ""):
+            return {"can_upgrade": False, "code": "printing", "status": 409, "reason": f"STM32 固件打印引擎非空闲（PR={pr}），禁止远程 FOTA"}
+
+        try:
+            laser_pm = float(tel.get("LASER") or 0)
+        except (TypeError, ValueError):
+            laser_pm = 0.0
+        if laser_pm > 0:
+            return {"can_upgrade": False, "code": "laser_on", "status": 409, "reason": f"激光当前处于开启状态（{int(round(laser_pm))}‰），禁止远程 FOTA"}
+
+        zs = str(tel.get("ZS") or "IDLE").upper()
+        if zs not in ("IDLE", ""):
+            return {"can_upgrade": False, "code": "busy", "status": 409, "reason": f"Z 轴当前正在动作（ZS={zs}），禁止远程 FOTA"}
+
+        if bool(dev.get("busy")):
+            return {"can_upgrade": False, "code": "busy", "status": 409, "reason": "STM32 控制器正忙，禁止远程 FOTA"}
+
+        if conn not in ("ready", "bootloader", ""):
+            return {"can_upgrade": False, "code": "offline", "status": 409, "reason": f"STM32 未就绪（{conn}），无法执行远程 FOTA"}
+
+        cur_state = str(tel.get("STATE") or tel.get("ST") or "IDLE").upper()
+        if conn != "bootloader" and cur_state != "IDLE":
+            return {"can_upgrade": False, "code": "not_idle", "status": 409, "reason": f"设备当前处于 {cur_state} 非空闲态，禁止远程 FOTA"}
+
+        if fota.get("can_upgrade") is False:
+            r_code = str(fota.get("block_code") or "blocked")
+            r_msg = str(fota.get("block_reason") or "边缘安全前置校验未通过，禁止远程 FOTA")
+            return {"can_upgrade": False, "code": r_code, "status": 423 if r_code in ("maintenance_lock", "fault_lock") else 409, "reason": r_msg}
+
+        return {"can_upgrade": True, "code": "ready", "status": 200, "reason": "IDLE 空闲可升级"}
+
     async def _fetch_live_status(self, device_id: str | None = None) -> dict[str, Any]:
         raw = await self._fetch_raw_live_status(device_id)
         eff_did = str(device_id or raw.get("device_id") or "").strip()
-        return self._apply_fault_drill_to_status(eff_did, raw)
+        out = self._apply_fault_drill_to_status(eff_did, raw)
+        out["fota_safety"] = self._evaluate_fota_safety(out, device_id=eff_did)
+        return out
 
     async def handle_device_status(self, request: web.Request) -> web.Response:
         user = self._require_user(request)
@@ -3785,6 +3855,27 @@ class CloudWebServer:
         if not prev_fw:
             db_dev = self.db.get_device(did)
             prev_fw = (db_dev or {}).get("fw_version", "")
+
+        fota_safety = self._evaluate_fota_safety(live_status, device_id=did)
+        # 仅在云端权威态阻断（演示机台/离线/云端故障演练锁机/进行中 FOTA）时由云端直接短路拒绝；
+        # 实时打印/激光/维护锁/运动态统一交由 RDK 边缘端 `ota_upgrade` RPC 同步做零延迟实时前置校验，
+        # 避免刚打印结束或刚解除维护锁时因 MQTT 周期上报缓存存在 0.4~1s 延迟而误拦截。
+        if not fota_safety["can_upgrade"] and fota_safety.get("code") in ("demo_device", "offline", "fault_lock", "fota_active"):
+            err_msg = str(fota_safety["reason"] or "设备当前非空闲安全态，禁止远程 FOTA")
+            rej_code = int(fota_safety.get("status") or 409)
+            task = self.db.create_ota_task(
+                device_id=did,
+                firmware_id=rel["id"],
+                version=rel["version"],
+                sha256=rel["sha256"],
+                size_bytes=rel["size_bytes"],
+                prev_fw_version=prev_fw,
+                initiated_by=admin["username"],
+                message=err_msg,
+            )
+            task = self.db.update_ota_task(task["task_id"], status="rejected", message=err_msg, finished=True) or task
+            self.db.append_log("WARN", admin["username"], f"远程 FOTA 被云端前置拦截 ({did}, {rel['version']})：{err_msg}")
+            return web.json_response({"ok": False, "error": err_msg, "task": task}, status=rej_code)
 
         task = self.db.create_ota_task(
             device_id=did,
