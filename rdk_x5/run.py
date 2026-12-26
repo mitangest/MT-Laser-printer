@@ -153,7 +153,7 @@ def main(argv=None):
                             username=mqtt_cfg.get("username", ""),
                             password=mqtt_cfg.get("password", ""),
                             device_id=mqtt_cfg.get("device_id") or None,
-                            keepalive_s=mqtt_cfg.get("keepalive_s", 10),
+                            keepalive_s=mqtt_cfg.get("keepalive_s", 18),
                             property_interval_s=mqtt_cfg.get("property_interval_s", 0.5),
                         )
                         hub.set_mqtt_relay(mqtt_relay)
@@ -176,6 +176,7 @@ def main(argv=None):
                         hd_fps=cloud_cfg.get("hd_fps", 2.0),
                         jpeg_quality=cloud_cfg.get("jpeg_quality", 68),
                         video_only=mqtt_relay is not None,
+                        receive_timeout_s=cloud_cfg.get("receive_timeout_s", 20.0),
                     )
                     hub.set_cloud_relay(cloud_relay)
                     cloud_relay.start()

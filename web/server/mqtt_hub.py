@@ -89,6 +89,7 @@ class MqttIoTHub:
         on_property: Callable[[str, dict[str, Any]], None] | None = None,
         on_offline: Callable[[str, str], None] | None = None,
         stale_timeout_s: float = 8.0,
+        lwt_grace_s: float = 0.0,
     ):
         self.db = db
         self.host = str(host or "127.0.0.1").strip()
@@ -100,6 +101,7 @@ class MqttIoTHub:
         self.on_property = on_property
         self.on_offline = on_offline
         self.stale_timeout_s = max(3.0, float(stale_timeout_s))
+        self.lwt_grace_s = max(0.0, min(5.0, float(lwt_grace_s)))
 
         self._lock = threading.RLock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -107,11 +109,14 @@ class MqttIoTHub:
         self._connected = False
         self._last_error = ""
         self._started = False
+        self._stopping = False
 
         # 多设备实时状态缓存：device_id -> {online, last_seen_mono, last_seen_wall, status, meta}
         self.devices: dict[str, dict[str, Any]] = {}
         # 挂起 RPC Future：req_id -> (device_id, Future)
         self._pending_rpcs: dict[str, tuple[str, asyncio.Future]] = {}
+        # 断线重连瞬时防抖定时器：避免 Mosquitto 顶替旧半开连接触发的 LWT 引起“同秒离线又上线”假告警
+        self._pending_lwt_timers: dict[str, threading.Timer] = {}
         # 最近 100 条 MQTT 报文环形缓冲（供监控与 M3 大屏展示）
         self._trace: collections.deque[dict[str, Any]] = collections.deque(maxlen=100)
 
@@ -144,6 +149,7 @@ class MqttIoTHub:
             client.on_message = self._on_message
             self._client = client
             self._started = True
+            self._stopping = False
 
         try:
             client.connect_async(self.host, self.port, keepalive=20)
@@ -157,12 +163,26 @@ class MqttIoTHub:
 
     def stop(self) -> None:
         with self._lock:
+            self._stopping = True
+            timers = list(self._pending_lwt_timers.values())
+            self._pending_lwt_timers.clear()
             client = self._client
             self._client = None
             self._started = False
             self._connected = False
             pending = list(self._pending_rpcs.values())
             self._pending_rpcs.clear()
+        for tm in timers:
+            try:
+                tm.cancel()
+            except Exception:
+                pass
+        for tm in timers:
+            try:
+                if tm.is_alive():
+                    tm.join(timeout=1.0)
+            except Exception:
+                pass
         for _dev, fut in pending:
             self._resolve_future_threadsafe(fut, {"ok": False, "error": "云端 MQTT 服务已停止", "_status": 503})
         if client is not None:
@@ -279,6 +299,50 @@ class MqttIoTHub:
         elif subtopic == "service/reply":
             self._handle_service_reply(device_id, pkt)
 
+    def _cancel_lwt_timer_locked(self, device_id: str) -> None:
+        tm = self._pending_lwt_timers.pop(device_id, None)
+        if tm is not None:
+            try:
+                tm.cancel()
+            except Exception:
+                pass
+
+    def _commit_lwt_offline(self, device_id: str, expected_sid: str, lwt_mono: float, now_wall: float, reason: str) -> None:
+        """在确认未发生瞬时重连后真正落地 LWT 离线状态。"""
+        with self._lock:
+            self._pending_lwt_timers.pop(device_id, None)
+            if self._stopping:
+                return
+            entry = self.devices.get(device_id)
+            if not entry:
+                return
+            cur_sid = str(entry.get("meta", {}).get("session_id") or "").strip()
+            # 若在宽限期内新会话已连入（session_id 改变或 last_seen_mono 已更新），丢弃这条过期的旧连接 LWT
+            if expected_sid and cur_sid and expected_sid != cur_sid:
+                return
+            if float(entry.get("last_seen_mono") or 0.0) > lwt_mono:
+                return
+            prev_online = bool(entry.get("online"))
+            entry["online"] = False
+            entry["last_seen_wall"] = now_wall
+            to_cancel = []
+            for rid, (did, fut) in list(self._pending_rpcs.items()):
+                if did == device_id:
+                    self._pending_rpcs.pop(rid, None)
+                    to_cancel.append(fut)
+
+        for fut in to_cancel:
+            self._resolve_future_threadsafe(fut, {"ok": False, "error": f"设备 {device_id} 已离线 ({reason or 'lwt'})", "_status": 503})
+
+        self.db.mark_device_offline(device_id, last_seen=now_wall)
+        if prev_online or reason:
+            self.db.append_log("WARN", f"mqtt:{device_id}", f"设备已离线（LWT：{reason or 'disconnect'}）")
+        if self.on_offline is not None:
+            try:
+                self.on_offline(device_id, reason or "lwt")
+            except Exception:
+                pass
+
     def _handle_lwt(self, device_id: str, pkt: dict[str, Any]) -> None:
         is_online = bool(pkt.get("online", False))
         now_mono = time.monotonic()
@@ -287,34 +351,28 @@ class MqttIoTHub:
         lan_ip = str(pkt.get("lan_ip") or "")
         fw = str(pkt.get("fw_version") or "")
         model = str(pkt.get("model") or "")
-
-        with self._lock:
-            entry = self.devices.setdefault(
-                device_id,
-                {"online": False, "last_seen_mono": 0.0, "last_seen_wall": 0.0, "status": None, "meta": {}},
-            )
-            prev_online = bool(entry.get("online"))
-            entry["online"] = is_online
-            entry["last_seen_mono"] = now_mono
-            entry["last_seen_wall"] = now_wall
-            if lan_ip:
-                entry["meta"]["lan_ip"] = lan_ip
-            if fw:
-                entry["meta"]["fw_version"] = fw
-            if model:
-                entry["meta"]["model"] = model
-            # 若离线则取消该设备所有挂起 RPC
-            to_cancel = []
-            if not is_online:
-                for rid, (did, fut) in list(self._pending_rpcs.items()):
-                    if did == device_id:
-                        self._pending_rpcs.pop(rid, None)
-                        to_cancel.append(fut)
-
-        for fut in to_cancel:
-            self._resolve_future_threadsafe(fut, {"ok": False, "error": f"设备 {device_id} 已离线 ({reason or 'lwt'})", "_status": 503})
+        pkt_sid = str(pkt.get("session_id") or "").strip()
 
         if is_online:
+            with self._lock:
+                self._cancel_lwt_timer_locked(device_id)
+                entry = self.devices.setdefault(
+                    device_id,
+                    {"online": False, "last_seen_mono": 0.0, "last_seen_wall": 0.0, "status": None, "meta": {}},
+                )
+                prev_online = bool(entry.get("online"))
+                entry["online"] = True
+                entry["last_seen_mono"] = now_mono
+                entry["last_seen_wall"] = now_wall
+                if pkt_sid:
+                    entry["meta"]["session_id"] = pkt_sid
+                if lan_ip:
+                    entry["meta"]["lan_ip"] = lan_ip
+                if fw:
+                    entry["meta"]["fw_version"] = fw
+                if model:
+                    entry["meta"]["model"] = model
+
             self.db.upsert_device(
                 device_id,
                 name=str(pkt.get("name") or device_id),
@@ -342,15 +400,37 @@ class MqttIoTHub:
                         retain=True,
                         device_id=device_id,
                     )
-        else:
-            self.db.mark_device_offline(device_id, last_seen=now_wall)
-            if prev_online or reason:
-                self.db.append_log("WARN", f"mqtt:{device_id}", f"设备已离线（LWT：{reason or 'disconnect'}）")
-            if self.on_offline is not None:
-                try:
-                    self.on_offline(device_id, reason or "lwt")
-                except Exception:
-                    pass
+            return
+
+        # 收到离线 LWT：先过滤明显过期旧会话的滞后 LWT，再对非优雅断开的 lwt_disconnect 应用短宽限期防闪断
+        with self._lock:
+            entry = self.devices.setdefault(
+                device_id,
+                {"online": False, "last_seen_mono": 0.0, "last_seen_wall": 0.0, "status": None, "meta": {}},
+            )
+            cur_sid = str(entry.get("meta", {}).get("session_id") or "").strip()
+            if pkt_sid and cur_sid and pkt_sid != cur_sid and entry.get("online"):
+                # 新会话已顶替旧半开连接上线，直接忽略旧连接的迟到 LWT
+                return
+            use_grace = (
+                self.lwt_grace_s > 0.0
+                and bool(entry.get("online"))
+                and reason != "graceful_stop"
+            )
+            if use_grace:
+                self._cancel_lwt_timer_locked(device_id)
+                lwt_mark_mono = max(now_mono, float(entry.get("last_seen_mono") or 0.0))
+                tm = threading.Timer(
+                    self.lwt_grace_s,
+                    self._commit_lwt_offline,
+                    args=(device_id, pkt_sid, lwt_mark_mono, now_wall, reason),
+                )
+                tm.daemon = True
+                self._pending_lwt_timers[device_id] = tm
+                tm.start()
+                return
+
+        self._commit_lwt_offline(device_id, pkt_sid, now_mono + 1.0, now_wall, reason)
 
     def _handle_property_post(self, device_id: str, pkt: dict[str, Any]) -> None:
         data = pkt.get("properties") if isinstance(pkt.get("properties"), dict) else pkt.get("data")
@@ -382,6 +462,7 @@ class MqttIoTHub:
         fw = str(pkt.get("fw_version") or _extract_fw_version(data) or "")
 
         with self._lock:
+            self._cancel_lwt_timer_locked(device_id)
             entry = self.devices.setdefault(
                 device_id,
                 {"online": True, "last_seen_mono": now_mono, "last_seen_wall": now_wall, "status": None, "meta": {}},

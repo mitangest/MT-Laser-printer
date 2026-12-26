@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>精密激光柔性微制造工业互联网平台 — 产线调度与设备运维台 (MES-Lite)</title>
-  <link rel="stylesheet" href="css/style.css?v=20261224c" />
+  <link rel="stylesheet" href="css/style.css?v=20261224f" />
 </head>
 <body>
   <!-- ======================== 顶部导航栏（管理员全权控制台） ======================== -->
@@ -64,6 +64,7 @@
         <div class="dropdown-menu hidden" id="opsDropdown" role="menu">
           <button class="dropdown-item" id="btnMenuIiotHub" title="标准物模型 TSL、异构 Modbus TCP 协议实连、低代码场景规则编排与三主体跨厂协同">🧩 物模型 · Modbus · 低代码编排</button>
           <button class="dropdown-item" id="btnMenuSecurityDrill" title="打开工业网络安全实时态势与合规渗透验收台（越权 403 / 非法接入 401 / 弱口令与高频限流 429）">🛡️ 安全态势与渗透验收</button>
+          <a class="dropdown-item" id="linkCloudServerMonitor" href="/ops/monitor" target="_blank" rel="noopener" title="打开工业云平台服务器实时监控与安全运维台（CPU/内存/磁盘/网络/SQLite/一键体检维护）">🖥️ 云端服务器监控与运维 ↗</a>
           <button class="dropdown-item" id="btnAdminDemoFleet" title="一键开启/关闭 4 台多租户跨厂仿真工位（2 正常 / 1 异常待维修 / 1 离线）">产线集群仿真：关</button>
           <button class="dropdown-item" id="btnOpenFotaModal" title="云端固件仓库与 OEM 远程 FOTA 四重防砖安全升级 (STM32)">固件 FOTA 升级</button>
           <button class="dropdown-item" id="btnOpenQrModal" title="生成当前工位的一机一码资产二维码">工位资产二维码</button>
@@ -80,6 +81,30 @@
       <button class="topbar-link logout-btn danger-hover" id="btnLogout" title="退出管理员登录">退出</button>
     </div>
   </header>
+
+  <!-- ======================== 管理员主屏：实时攻击拦截与 5 步防御过程实况栏（平时零占位，收到攻击/试探即时展开） ======================== -->
+  <section class="admin-sec-livebar hidden" id="adminSecLiveBar" aria-live="polite">
+    <div class="aslb-top">
+      <div class="aslb-left">
+        <span class="aslb-pulse-dot" id="aslbPulseDot"></span>
+        <span class="aslb-verdict" id="aslbVerdict">🛡️ 主动防御拦截</span>
+        <span class="badge-xs err" id="aslbCatBadge">越权拦截</span>
+        <span class="sec-http-pill" id="aslbHttpCode">HTTP 403</span>
+        <span class="aslb-source" id="aslbSource">--</span>
+        <code class="aslb-path" id="aslbPath">--</code>
+      </div>
+      <div class="aslb-right">
+        <span class="aslb-engine" id="aslbEngine"></span>
+        <span class="aslb-counts" id="aslbCounts">累计拦截 0 · 封禁 0</span>
+        <button type="button" class="btn-primary-sm aslb-open-btn" id="btnAslbOpenModal">查看防御过程态势台</button>
+        <button type="button" class="btn-ghost-sm" id="btnAslbDismiss" title="暂时收起横幅（收到新攻击时自动再次展开）">收起</button>
+      </div>
+    </div>
+    <div class="aslb-flow-row">
+      <div class="aslb-pipeline" id="aslbPipeline"></div>
+      <div class="aslb-window-meter hidden" id="aslbWindowMeter"></div>
+    </div>
+  </section>
 
   <!-- ======================== 主体双栏四象限工作区 ======================== -->
   <main class="workspace-grid">
@@ -1373,6 +1398,19 @@
         <div class="sec-policy-banner" id="secPolicyBanner">正在加载主动防御策略与实时态势…</div>
         <div class="sec-kpi-grid" id="secKpiGrid"></div>
 
+        <!-- 实时纵深防御过程可视化追踪器（5 阶段流水线 + 滑动窗口警戒仪） -->
+        <div class="sec-pipeline-panel" id="secPipelinePanel">
+          <div class="sec-pipe-head">
+            <div class="sec-pipe-title-wrap">
+              <div class="sec-pipe-title" id="secPipeTitle">🛡️ 实时纵深防御过程追踪器（5 层防线逐级联动）</div>
+              <div class="sec-pipe-sub" id="secPipeSub">支持外部终端真实探测实时推流，或点击下方任意拦截审计记录回放完整 5 步防御链路</div>
+            </div>
+            <div class="sec-pipe-meta" id="secPipeMeta"></div>
+          </div>
+          <div class="sec-defense-flow" id="secDefenseFlow"></div>
+          <div class="sec-window-meters" id="secWindowMeters"></div>
+        </div>
+
         <div class="sec-action-bar">
           <button type="button" class="btn-sec-runall" id="btnSecRunAll">🚀 一键全链安全合规自检（越权 403 + 非法接入 401 + 爆破 429 + 高频限流 429）</button>
           <button type="button" class="btn-secondary" id="btnSecUnblockAll">🔓 当前无活跃封禁</button>
@@ -1490,7 +1528,7 @@
 
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="js/config.js?v=20261224d"></script>
-  <script type="module" src="js/app.js?v=20261224d"></script>
+  <script src="js/config.js?v=20261224e"></script>
+  <script type="module" src="js/app.js?v=20261224g"></script>
 </body>
 </html>

@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>云端服务器实时监控与运维台 — 精密激光柔性微制造工业互联网平台</title>
+  <style>
+    :root {
+      --bg: #070d19;
+      --panel: #0f172a;
+      --panel-2: #111c33;
+      --card: #16223b;
+      --border: rgba(148, 163, 184, 0.22);
+      --border-strong: rgba(56, 189, 248, 0.45);
+      --cyan: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --mono: Consolas, "Courier New", monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at top right, rgba(56, 189, 248, 0.10), transparent 42%),
+        radial-gradient(circle at bottom left, rgba(34, 197, 94, 0.07), transparent 40%),
+        var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      padding: 14px 16px 28px;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1380px; margin: 0 auto; }
+
+    /* 顶部导航栏 */
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 12px 16px; border-radius: 12px;
+      background: var(--panel); border: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .brand-col { display: flex; flex-direction: column; gap: 3px; }
+    .brand-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 16px; font-weight: 800; color: #f8fafc; }
+    .brand-sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 2px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+      border: 1px solid rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.14); color: #86efac;
+    }
+    .status-pill.warn { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.16); color: #fde68a; }
+    .status-pill.critical { border-color: rgba(239, 68, 68, 0.65); background: rgba(239, 68, 68, 0.18); color: #fecaca; }
+    .pulse-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: pulseDot 1.6s infinite; }
+    @keyframes pulseDot { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    .nav-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .nav-btn {
+      padding: 6px 11px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--panel-2); color: var(--text); text-decoration: none;
+      font-size: 12px; font-weight: 600; cursor: pointer; transition: border-color 0.15s, color 0.15s;
+    }
+    .nav-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+    .nav-btn.active { border-color: rgba(34, 197, 94, 0.55); color: #86efac; background: rgba(34, 197, 94, 0.12); }
+    .nav-btn.danger:hover { border-color: var(--red); color: #fca5a5; }
+
+    /* 告警条 */
+    .alert-strip {
+      padding: 9px 13px; border-radius: 10px; margin-bottom: 12px;
+      border: 1px solid rgba(245, 158, 11, 0.55); background: rgba(120, 53, 15, 0.25);
+      color: #fde68a; font-size: 12.5px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .alert-strip.critical { border-color: rgba(239, 68, 68, 0.65); background: rgba(127, 29, 29, 0.32); color: #fecaca; }
+
+    /* 登录框（未登录时显示） */
+    .login-card {
+      max-width: 440px; margin: 48px auto; padding: 22px; border-radius: 14px;
+      background: var(--panel); border: 1px solid var(--border);
+    }
+    .login-card h2 { margin: 0 0 6px; font-size: 17px; color: var(--cyan); }
+    .login-card p { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
+    .field { margin-bottom: 11px; }
+    .field label { display: block; font-size: 12px; color: #cbd5e1; margin-bottom: 4px; font-weight: 600; }
+    .field input {
+      width: 100%; padding: 9px 11px; border-radius: 8px;
+      border: 1px solid var(--border); background: #070d19; color: var(--text); font-size: 13px;
+    }
+    .field input:focus { outline: none; border-color: var(--cyan); }
+    .btn-primary {
+      width: 100%; padding: 10px 14px; border: none; border-radius: 9px;
+      background: linear-gradient(135deg, #0284c7, #1d4ed8); color: #fff;
+      font-size: 13.5px; font-weight: 700; cursor: pointer;
+    }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .err-msg { color: #fca5a5; font-size: 12px; margin-top: 8px; min-height: 18px; }
+
+    /* 核心资源 4 列 KPI */
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
+      margin-bottom: 12px;
+    }
+    @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { .kpi-grid { grid-template-columns: 1fr; } }
+    .kpi-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 13px 14px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .kpi-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); font-weight: 600; }
+    .kpi-val { font-size: 24px; font-weight: 800; color: #f8fafc; font-family: var(--mono); line-height: 1.15; }
+    .kpi-sub { font-size: 11.5px; color: #cbd5e1; font-family: var(--mono); }
+    .meter-track { height: 7px; border-radius: 999px; background: rgba(148, 163, 184, 0.16); overflow: hidden; }
+    .meter-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #22c55e, #38bdf8); transition: width 0.35s ease; }
+    .meter-fill.warn { background: linear-gradient(90deg, #f59e0b, #fb923c); }
+    .meter-fill.err { background: linear-gradient(90deg, #ef4444, #f97316); }
+
+    /* 实时曲线双栏 */
+    .charts-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+      margin-bottom: 12px;
+    }
+    @media (max-width: 900px) { .charts-grid { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 13px 14px;
+    }
+    .panel-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      margin-bottom: 9px;
+    }
+    .panel-title { font-size: 13.5px; font-weight: 700; color: #f8fafc; }
+    .legend { display: flex; align-items: center; gap: 10px; font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+    canvas.spark { width: 100%; height: 175px; display: block; border-radius: 8px; background: rgba(2, 6, 23, 0.55); border: 1px solid rgba(148, 163, 184, 0.14); }
+
+    /* 运维主体双栏 */
+    .main-grid {
+      display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 10px;
+      margin-bottom: 12px;
+    }
+    @media (max-width: 980px) { .main-grid { grid-template-columns: 1fr; } }
+
+    .svc-row { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 10px; }
+    .svc-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 8px; font-size: 11.5px; font-family: var(--mono);
+      background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border); color: #e2e8f0;
+    }
+    .svc-chip.ok { border-color: rgba(34, 197, 94, 0.48); color: #86efac; }
+    .svc-chip.bad { border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
+
+    .rt-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px;
+      margin-bottom: 10px;
+    }
+    @media (max-width: 620px) { .rt-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .rt-item {
+      padding: 8px 10px; border-radius: 8px;
+      background: rgba(2, 6, 23, 0.52); border: 1px solid rgba(148, 163, 184, 0.16);
+    }
+    .rt-k { font-size: 11px; color: var(--muted); }
+    .rt-v { font-size: 14px; font-weight: 700; color: #f8fafc; font-family: var(--mono); margin-top: 2px; }
+    .rt-s { font-size: 10.5px; color: #94a3b8; margin-top: 2px; }
+
+    .tbl-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tbl-chip {
+      font-size: 11px; font-family: var(--mono); color: #bae6fd;
+      padding: 3px 8px; border-radius: 6px;
+      background: rgba(14, 116, 144, 0.18); border: 1px solid rgba(56, 189, 248, 0.28);
+    }
+
+    /* 一键安全运维工具箱 */
+    .ops-btn-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+      margin-bottom: 10px;
+    }
+    @media (max-width: 560px) { .ops-btn-grid { grid-template-columns: 1fr; } }
+    .ops-btn {
+      padding: 10px 12px; border-radius: 9px; text-align: left;
+      border: 1px solid rgba(56, 189, 248, 0.34); background: rgba(15, 23, 42, 0.82);
+      color: #f8fafc; cursor: pointer; display: flex; flex-direction: column; gap: 3px;
+      transition: border-color 0.15s, background 0.15s, transform 0.08s;
+    }
+    .ops-btn:hover:not(:disabled) { border-color: var(--cyan); background: rgba(14, 116, 144, 0.22); }
+    .ops-btn:active:not(:disabled) { transform: scale(0.99); }
+    .ops-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .ops-btn.primary { border-color: rgba(34, 197, 94, 0.55); background: rgba(22, 163, 74, 0.16); }
+    .ops-btn strong { font-size: 12.8px; }
+    .ops-btn span { font-size: 11px; color: var(--muted); }
+
+    .ops-result-box {
+      padding: 9px 11px; border-radius: 8px; margin-bottom: 9px;
+      border: 1px solid rgba(34, 197, 94, 0.42); background: rgba(22, 163, 74, 0.12);
+      color: #bbf7d0; font-size: 12px;
+    }
+    .ops-result-box.err { border-color: rgba(239, 68, 68, 0.55); background: rgba(127, 29, 29, 0.28); color: #fecaca; }
+
+    .health-list { display: flex; flex-direction: column; gap: 5px; max-height: 220px; overflow-y: auto; }
+    .health-row {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+      padding: 6px 8px; border-radius: 7px; font-size: 11.5px;
+      background: rgba(2, 6, 23, 0.55); border-left: 3px solid var(--green);
+    }
+    .health-row.warn { border-left-color: var(--amber); }
+    .health-row.fail { border-left-color: var(--red); }
+    .health-name { font-weight: 700; color: #f8fafc; }
+    .health-detail { color: #cbd5e1; font-size: 11px; margin-top: 2px; }
+    .badge {
+      padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 700; flex-shrink: 0;
+      background: rgba(34, 197, 94, 0.18); color: #86efac;
+    }
+    .badge.warn { background: rgba(245, 158, 11, 0.22); color: #fde68a; }
+    .badge.fail { background: rgba(239, 68, 68, 0.25); color: #fecaca; }
+
+    /* 实时日志流 */
+    .filter-pills { display: flex; gap: 5px; flex-wrap: wrap; }
+    .pill {
+      padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); cursor: pointer;
+    }
+    .pill.active { border-color: var(--cyan); color: var(--cyan); background: rgba(56, 189, 248, 0.14); }
+    .log-box {
+      max-height: 240px; overflow-y: auto; padding: 8px; border-radius: 8px;
+      background: rgba(2, 6, 23, 0.65); border: 1px solid rgba(148, 163, 184, 0.16);
+      font-family: var(--mono); font-size: 11.5px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .log-row { display: flex; gap: 8px; align-items: baseline; padding: 3px 5px; border-radius: 4px; }
+    .log-row:hover { background: rgba(30, 41, 59, 0.6); }
+    .log-ts { color: #64748b; flex-shrink: 0; }
+    .log-lv { font-weight: 700; width: 46px; flex-shrink: 0; }
+    .log-lv.INFO { color: #38bdf8; }
+    .log-lv.WARN { color: #fbbf24; }
+    .log-lv.ERROR { color: #f87171; }
+    .log-msg { color: #e2e8f0; word-break: break-word; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="brand-col">
+        <div class="brand-title">
+          <span>🖥️ 工业云平台服务器实时监控与运维台</span>
+          <span class="status-pill" id="overallBadge"><span class="pulse-dot"></span><span>检测中…</span></span>
+        </div>
+        <div class="brand-sub" id="nodeSubLine">节点：-- ｜ 系统：-- ｜ 时钟：--</div>
+      </div>
+      <div class="nav-row">
+        <button type="button" class="nav-btn active" id="btnTogglePoll">⏸ 2s 自动刷新</button>
+        <button type="button" class="nav-btn" id="btnManualRefresh">🔄 立即刷新</button>
+        <a class="nav-btn" href="/dashboard.html" target="_blank" rel="noopener">SCADA 大屏 ↗</a>
+        <a class="nav-btn" href="/admin.html" target="_blank" rel="noopener">管理员台 ↗</a>
+        <a class="nav-btn danger" href="/ops/outage" target="_blank" rel="noopener">💥 503 容灾切换 ↗</a>
+      </div>
+    </header>
+
+    <!-- 未登录提示与内嵌管理员登录 -->
+    <section class="login-card hidden" id="loginCard">
+      <h2>🔐 管理员运维鉴权</h2>
+      <p>服务器硬件监控与维护操作仅对产线管理员开放（RBAC 强隔离，普通工艺员无权访问）。即使处于 503 容灾演练态亦可直接登录排查。</p>
+      <form id="opsLoginForm">
+        <div class="field">
+          <label for="inpUser">管理员账号</label>
+          <input type="text" id="inpUser" autocomplete="username" placeholder="请输入管理员账号" required />
+        </div>
+        <div class="field">
+          <label for="inpPass">密码</label>
+          <input type="password" id="inpPass" autocomplete="current-password" placeholder="请输入密码" required />
+        </div>
+        <button type="submit" class="btn-primary">安全登录并进入监控台</button>
+        <div class="err-msg" id="loginErr"></div>
+      </form>
+    </section>
+
+    <!-- 监控主视图 -->
+    <main id="monitorMain" class="hidden">
+      <div class="alert-strip hidden" id="alertStrip"></div>
+
+      <!-- 4 列核心资源卡片 -->
+      <section class="kpi-grid">
+        <article class="kpi-card">
+          <div class="kpi-head"><span>CPU 实时使用率</span><span id="cpuCoresBadge">-- 核</span></div>
+          <div class="kpi-val" id="cpuVal">--%</div>
+          <div class="meter-track"><div class="meter-fill" id="cpuBar" style="width:0%"></div></div>
+          <div class="kpi-sub" id="cpuSub">Load Avg: -- / -- / --</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-head"><span>物理内存占用</span><span id="memAvailBadge">可用 -- MB</span></div>
+          <div class="kpi-val" id="memVal">--%</div>
+          <div class="meter-track"><div class="meter-fill" id="memBar" style="width:0%"></div></div>
+          <div class="kpi-sub" id="memSub">-- / -- MB · Swap -- MB</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-head"><span>根分区磁盘空间</span><span id="diskFreeBadge">剩余 -- GB</span></div>
+          <div class="kpi-val" id="diskVal">--%</div>
+          <div class="meter-track"><div class="meter-fill" id="diskBar" style="width:0%"></div></div>
+          <div class="kpi-sub" id="diskSub">已用 -- / -- GB · 上传 -- MB</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-head"><span>服务进程 &amp; 事件循环</span><span id="procPyBadge">Python --</span></div>
+          <div class="kpi-val" id="lagVal">-- ms</div>
+          <div class="meter-track"><div class="meter-fill" id="lagBar" style="width:0%"></div></div>
+          <div class="kpi-sub" id="procSub">RSS -- MB · 线程 -- · 服务运行 --</div>
+        </article>
+      </section>
+
+      <!-- 实时趋势双图 -->
+      <section class="charts-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <div class="panel-title">📈 CPU 与物理内存实时趋势（近 4 分钟）</div>
+            <div class="legend">
+              <span><i class="dot" style="background:#38bdf8"></i>CPU <strong id="legCpu">--%</strong></span>
+              <span><i class="dot" style="background:#a78bfa"></i>内存 <strong id="legMem">--%</strong></span>
+            </div>
+          </div>
+          <canvas class="spark" id="cvCpuMem"></canvas>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div class="panel-title">🌐 网络吞吐 (KB/s) &amp; 事件循环延迟 (ms)</div>
+            <div class="legend">
+              <span><i class="dot" style="background:#22c55e"></i>RX <strong id="legRx">--</strong></span>
+              <span><i class="dot" style="background:#f59e0b"></i>TX <strong id="legTx">--</strong></span>
+              <span><i class="dot" style="background:#f472b6"></i>Lag <strong id="legLag">--</strong></span>
+            </div>
+          </div>
+          <canvas class="spark" id="cvNetLag"></canvas>
+        </article>
+      </section>
+
+      <!-- 核心中间件态 + 安全运维工具箱 -->
+      <section class="main-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <div class="panel-title">🧩 平台服务、边缘链路与 SQLite 存储态</div>
+            <span class="brand-sub" id="hostUptimeLbl">宿主机已运行 --</span>
+          </div>
+          <div class="svc-row" id="svcRow"></div>
+          <div class="rt-grid" id="rtGrid"></div>
+          <div class="panel-head" style="margin:6px 0 6px;">
+            <div class="panel-title" style="font-size:12px;color:#cbd5e1;">SQLite 实时表规模与 WAL 日志</div>
+            <span class="brand-sub" id="sqliteSizeLbl">主库 -- KB · WAL -- KB</span>
+          </div>
+          <div class="tbl-chips" id="tblChips"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div class="panel-title">🛠️ 一键安全运维工具箱（零停机 · 绝不中断加工）</div>
+            <span class="brand-sub">全部操作写入 audit_logs</span>
+          </div>
+          <div class="ops-btn-grid">
+            <button type="button" class="ops-btn primary" data-action="health_check">
+              <strong>🩺 全面健康体检</strong>
+              <span>核查 SQLite 完整性、资源余量与边缘链路并评分</span>
+            </button>
+            <button type="button" class="ops-btn" data-action="db_checkpoint">
+              <strong>🗄️ SQLite WAL 落盘整理</strong>
+              <span>执行 PRAGMA wal_checkpoint(TRUNCATE) 归档缩容</span>
+            </button>
+            <button type="button" class="ops-btn" data-action="cleanup_temp">
+              <strong>🧹 清理临时缓存与超期遥测</strong>
+              <span>仅清 5 分钟前残留 .tmp 与 7 天前遥测，保留订单/视频</span>
+            </button>
+            <button type="button" class="ops-btn" data-action="gc_collect">
+              <strong>♻️ 释放 Python 内存缓存</strong>
+              <span>触发全代垃圾回收并对比 RSS 前后变化</span>
+            </button>
+            <button type="button" class="ops-btn" data-action="prune_stale_ws">
+              <strong>🔌 清理僵尸连接</strong>
+              <span>扫描并回收已断开或心跳超时的 WS / 桥接会话</span>
+            </button>
+            <button type="button" class="ops-btn" id="btnExportSnapshot">
+              <strong>📥 导出运维巡检快照 (JSON)</strong>
+              <span>保存当前完整资源、存储与体检档案备查</span>
+            </button>
+          </div>
+          <div class="ops-result-box hidden" id="opsResultBox"></div>
+          <div class="health-list" id="healthList"></div>
+        </article>
+      </section>
+
+      <!-- 实时审计日志尾流 -->
+      <section class="panel">
+        <div class="panel-head">
+          <div class="panel-title">📜 实时系统审计与运行日志流（最新 60 条）</div>
+          <div class="filter-pills" id="logFilters">
+            <button type="button" class="pill active" data-lv="ALL">全部</button>
+            <button type="button" class="pill" data-lv="WARN">仅 WARN</button>
+            <button type="button" class="pill" data-lv="ERROR">仅 ERROR</button>
+            <button type="button" class="pill" data-lv="INFO">仅 INFO</button>
+          </div>
+        </div>
+        <div class="log-box" id="logBox">正在加载审计日志…</div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let pollTimer = null;
+    let autoPoll = true;
+    let logFilter = 'ALL';
+    let lastMonitor = null;
+    let busyAction = false;
+
+    function esc(s) {
+      return String(s ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;');
+    }
+
+    function setMeter(barId, pct) {
+      const el = $(barId);
+      if (!el) return;
+      const v = Math.max(0, Math.min(100, Number(pct) || 0));
+      el.style.width = v.toFixed(1) + '%';
+      el.className = 'meter-fill' + (v >= 85 ? ' err' : (v >= 68 ? ' warn' : ''));
+    }
+
+    function drawChart(canvasId, seriesList, yMaxFixed, unit) {
+      const cv = $(canvasId);
+      if (!cv) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const rect = cv.getBoundingClientRect();
+      const w = Math.max(240, Math.floor(rect.width));
+      const h = Math.max(140, Math.floor(rect.height));
+      if (cv.width !== w * dpr || cv.height !== h * dpr) {
+        cv.width = w * dpr;
+        cv.height = h * dpr;
+      }
+      const ctx = cv.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const pad = { l: 38, r: 10, t: 12, b: 22 };
+      const cw = w - pad.l - pad.r;
+      const ch = h - pad.t - pad.b;
+
+      let yMax = yMaxFixed || 10;
+      if (!yMaxFixed) {
+        for (const s of seriesList) {
+          for (const v of s.data) {
+            if (Number.isFinite(v) && v > yMax) yMax = v;
+          }
+        }
+        yMax = Math.max(10, Math.ceil(yMax * 1.2 / 5) * 5);
+      }
+
+      // 网格与 Y 轴刻度
+      ctx.strokeStyle = 'rgba(148,163,184,0.14)';
+      ctx.fillStyle = '#64748b';
+      ctx.font = '10px Consolas, monospace';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i++) {
+        const y = pad.t + (ch * i) / 4;
+        ctx.beginPath();
+        ctx.moveTo(pad.l, y);
+        ctx.lineTo(w - pad.r, y);
+        ctx.stroke();
+        const label = Math.round(yMax * (1 - i / 4)) + (unit || '');
+        ctx.fillText(label, 4, y + 3);
+      }
+
+      const clocks = seriesList[0]?.clocks || [];
+      const n = Math.max(2, clocks.length);
+      if (clocks.length >= 2) {
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(clocks[0], pad.l, h - 6);
+        ctx.fillText(clocks[Math.floor(clocks.length / 2)], pad.l + cw / 2 - 22, h - 6);
+        ctx.fillText(clocks[clocks.length - 1], w - pad.r - 48, h - 6);
+      }
+
+      for (const s of seriesList) {
+        const arr = s.data || [];
+        if (arr.length < 2) continue;
+        ctx.beginPath();
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 2;
+        for (let i = 0; i < arr.length; i++) {
+          const x = pad.l + (cw * i) / (n - 1);
+          const v = Math.max(0, Math.min(yMax, Number(arr[i]) || 0));
+          const y = pad.t + ch - (v / yMax) * ch;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+    }
+
+    function renderMonitor(m) {
+      lastMonitor = m;
+      const node = m.node || {};
+      const cpu = m.cpu || {};
+      const mem = m.memory || {};
+      const disk = m.disk || {};
+      const net = m.network || {};
+      const proc = m.process || {};
+      const rt = m.runtime || {};
+      const stg = m.storage || {};
+      const sq = stg.sqlite || {};
+
+      $('nodeSubLine').textContent =
+        `节点：${node.label || '--'} ｜ 系统：${node.os || '--'} (${node.arch || '--'}) ｜ 服务端时间：${node.server_clock || '--'}`;
+      $('hostUptimeLbl').textContent = `宿主机已运行 ${node.host_uptime_text || '--'}`;
+
+      const badge = $('overallBadge');
+      const st = m.overall_status || 'ok';
+      badge.className = 'status-pill' + (st === 'critical' ? ' critical' : (st === 'warn' ? ' warn' : ''));
+      badge.innerHTML = `<span class="pulse-dot"></span><span>${st === 'critical' ? '需要立即处置' : (st === 'warn' ? '存在预警项' : '云端运行健康')}</span>`;
+
+      const alertEl = $('alertStrip');
+      const alerts = Array.isArray(m.alerts) ? m.alerts : [];
+      if (alerts.length) {
+        alertEl.className = 'alert-strip' + (st === 'critical' ? ' critical' : '');
+        alertEl.innerHTML = `<strong>⚠️ 运维提醒：</strong><span>${alerts.map(esc).join(' ｜ ')}</span>`;
+      } else {
+        alertEl.className = 'alert-strip hidden';
+      }
+
+      // 4 KPI
+      $('cpuCoresBadge').textContent = `${cpu.cores || 1} 核`;
+      $('cpuVal').textContent = `${Number(cpu.used_pct || 0).toFixed(1)}%`;
+      setMeter('cpuBar', cpu.used_pct);
+      $('cpuSub').textContent = Array.isArray(cpu.loadavg)
+        ? `Load Avg: ${cpu.loadavg.join(' / ')}`
+        : `实时采样周期 2.0s · PID ${proc.pid || '--'}`;
+
+      $('memAvailBadge').textContent = `可用 ${mem.avail_mb ?? '--'} MB`;
+      $('memVal').textContent = `${Number(mem.used_pct || 0).toFixed(1)}%`;
+      setMeter('memBar', mem.used_pct);
+      $('memSub').textContent = `${mem.used_mb ?? '--'} / ${mem.total_mb ?? '--'} MB · Swap ${mem.swap_used_mb ?? 0} MB`;
+
+      $('diskFreeBadge').textContent = `剩余 ${disk.free_gb ?? '--'} GB`;
+      $('diskVal').textContent = `${Number(disk.used_pct || 0).toFixed(1)}%`;
+      setMeter('diskBar', disk.used_pct);
+      $('diskSub').textContent = `已用 ${disk.used_gb ?? '--'} / ${disk.total_gb ?? '--'} GB · 上传 ${(stg.uploads?.mb ?? 0)} MB`;
+
+      $('procPyBadge').textContent = `Python ${proc.python_version || '--'}`;
+      $('lagVal').textContent = `${Number(proc.loop_lag_ms || 0).toFixed(1)} ms`;
+      setMeter('lagBar', Math.min(100, (Number(proc.loop_lag_ms || 0) / 150) * 100));
+      const fdTxt = proc.open_fds != null ? ` · FD ${proc.open_fds}` : '';
+      $('procSub').textContent = `RSS ${proc.rss_mb ?? '--'} MB · 线程 ${proc.threads ?? '--'}${fdTxt} · 运行 ${proc.uptime_text || '--'}`;
+
+      // 图表
+      const hist = Array.isArray(m.history) ? m.history : [];
+      const clocks = hist.map((p) => p.clock || '');
+      $('legCpu').textContent = `${Number(cpu.used_pct || 0).toFixed(1)}%`;
+      $('legMem').textContent = `${Number(mem.used_pct || 0).toFixed(1)}%`;
+      $('legRx').textContent = `${Number(net.rx_kbps || 0).toFixed(1)} KB/s`;
+      $('legTx').textContent = `${Number(net.tx_kbps || 0).toFixed(1)} KB/s`;
+      $('legLag').textContent = `${Number(proc.loop_lag_ms || 0).toFixed(1)} ms`;
+
+      drawChart('cvCpuMem', [
+        { color: '#38bdf8', data: hist.map((p) => p.cpu_pct), clocks },
+        { color: '#a78bfa', data: hist.map((p) => p.mem_pct), clocks },
+      ], 100, '%');
+      drawChart('cvNetLag', [
+        { color: '#22c55e', data: hist.map((p) => p.net_rx_kbps), clocks },
+        { color: '#f59e0b', data: hist.map((p) => p.net_tx_kbps), clocks },
+        { color: '#f472b6', data: hist.map((p) => p.loop_lag_ms), clocks },
+      ], null, '');
+
+      // 服务列表
+      const svcs = Array.isArray(m.services) ? m.services : [];
+      $('svcRow').innerHTML = svcs.map((s) => {
+        const ok = s.status === 'active';
+        return `<span class="svc-chip ${ok ? 'ok' : 'bad'}">${ok ? '●' : '▲'} ${esc(s.name)}：<strong>${esc(s.status)}</strong> (${esc(s.mode)})</span>`;
+      }).join('');
+
+      // 运行时网格
+      const rtCards = [
+        { k: 'WebSocket 在线', v: `${rt.ws_total ?? 0} 路`, s: `管理 ${rt.ws_admin ?? 0} · 工艺员 ${rt.ws_user ?? 0}` },
+        { k: 'RDK 桥接 / 视频', v: `${rt.bridge_online_count ?? 0} 台在线`, s: `实况观看 ${rt.camera_viewers ?? 0} 路` },
+        { k: 'MQTT 物联中枢', v: rt.mqtt_enabled ? (rt.mqtt_connected ? '已连 Broker' : '重连中') : '未启用', s: `MQTT 在线设备 ${rt.mqtt_online_count ?? 0} 台` },
+        { k: 'Modbus TCP 适配', v: rt.modbus_online ? `${rt.modbus_rtt_ms ?? 0} ms` : '待采集', s: `累计轮询 ${rt.modbus_poll_count ?? 0} 次` },
+        { k: '主动安全防线', v: `拦 ${rt.security_total_blocked ?? 0} 次`, s: `活跃黑名单 ${rt.security_active_blocks ?? 0} 条` },
+        { k: '演练与容灾态', v: rt.outage_active ? '503 演练中' : '对外正常', s: `故障演练 ${rt.fault_drills_active ?? 0} · 仿真集群 ${rt.demo_fleet_enabled ? '开' : '关'}` },
+      ];
+      $('rtGrid').innerHTML = rtCards.map((c) => `
+        <div class="rt-item">
+          <div class="rt-k">${esc(c.k)}</div>
+          <div class="rt-v">${esc(c.v)}</div>
+          <div class="rt-s">${esc(c.s)}</div>
+        </div>
+      `).join('');
+
+      $('sqliteSizeLbl').textContent = `主库 ${sq.db_kb ?? 0} KB · WAL ${sq.wal_kb ?? 0} KB · 合计 ${sq.total_mb ?? 0} MB`;
+      const tbls = sq.tables || {};
+      const tblNames = {
+        orders: '工单', telemetry_series: '时序遥测', device_events: '设备告警',
+        audit_logs: '审计日志', devices: '设备档案', users: '用户', firmware_releases: '固件仓库',
+      };
+      $('tblChips').innerHTML = Object.entries(tbls).map(([k, v]) =>
+        `<span class="tbl-chip">${esc(tblNames[k] || k)}: <strong>${v}</strong></span>`
+      ).join('');
+
+      // 体检结果与上次动作回执
+      renderHealthReport(m.last_health_report);
+      if (m.last_action_result && $('opsResultBox').classList.contains('hidden')) {
+        showActionResult(m.last_action_result.summary, false);
+      }
+
+      // 日志
+      renderLogs(m.recent_logs || []);
+    }
+
+    function renderHealthReport(rep) {
+      const box = $('healthList');
+      if (!rep || !Array.isArray(rep.checks)) {
+        box.innerHTML = '<div class="brand-sub" style="padding:6px 2px;">点击上方「🩺 全面健康体检」即可运行 6 项深度诊断并给出服务器健康评分。</div>';
+        return;
+      }
+      box.innerHTML = rep.checks.map((c) => {
+        const lv = c.level || 'ok';
+        const txt = lv === 'ok' ? '正常' : (lv === 'warn' ? '注意' : '异常');
+        return `
+          <div class="health-row ${esc(lv)}">
+            <div>
+              <div class="health-name">${esc(c.name)}</div>
+              <div class="health-detail">${esc(c.detail)}</div>
+            </div>
+            <span class="badge ${esc(lv)}">${txt}</span>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function showActionResult(text, isErr) {
+      const box = $('opsResultBox');
+      box.className = 'ops-result-box' + (isErr ? ' err' : '');
+      box.textContent = (isErr ? '❌ ' : '✅ ') + text;
+    }
+
+    function renderLogs(logs) {
+      const box = $('logBox');
+      const filtered = logFilter === 'ALL'
+        ? logs
+        : logs.filter((l) => String(l.level || '').toUpperCase() === logFilter);
+      if (!filtered.length) {
+        box.innerHTML = '<div style="color:#64748b;padding:4px;">当前筛选条件下暂无日志记录。</div>';
+        return;
+      }
+      box.innerHTML = filtered.map((l) => {
+        const lv = String(l.level || 'INFO').toUpperCase();
+        return `<div class="log-row"><span class="log-ts">${esc(l.ts)}</span><span class="log-lv ${esc(lv)}">${esc(lv)}</span><span class="log-msg">${esc(l.msg)}</span></div>`;
+      }).join('');
+    }
+
+    async function fetchMetrics() {
+      try {
+        const resp = await fetch('/api/v1/ops/server_metrics?logs=60', { credentials: 'include', cache: 'no-store' });
+        if (resp.status === 401 || resp.status === 403) {
+          const errData = await resp.json().catch(() => ({}));
+          $('monitorMain').classList.add('hidden');
+          $('loginCard').classList.remove('hidden');
+          stopPolling();
+          if (errData?.code === 'CONCURRENT_IP_KICK') {
+            $('loginErr').textContent = '⚠️ ' + (errData.error || '检测到您的账号在不同 IP 同时在线，系统已强制将该账号踢下线，请联系管理员！');
+          } else if (resp.status === 403 && errData?.error) {
+            $('loginErr').textContent = errData.error;
+          }
+          return;
+        }
+        const data = await resp.json();
+        if (data && data.ok && data.monitor) {
+          $('loginErr').textContent = '';
+          $('loginCard').classList.add('hidden');
+          $('monitorMain').classList.remove('hidden');
+          renderMonitor(data.monitor);
+        }
+      } catch (err) {
+        $('overallBadge').className = 'status-pill critical';
+        $('overallBadge').innerHTML = '<span class="pulse-dot"></span><span>拉取失联</span>';
+      }
+    }
+
+    function startPolling() {
+      stopPolling();
+      if (!autoPoll) return;
+      pollTimer = setInterval(fetchMetrics, 2000);
+    }
+    function stopPolling() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+
+    $('btnTogglePoll').addEventListener('click', () => {
+      autoPoll = !autoPoll;
+      $('btnTogglePoll').textContent = autoPoll ? '⏸ 2s 自动刷新' : '▶ 已暂停刷新';
+      $('btnTogglePoll').classList.toggle('active', autoPoll);
+      if (autoPoll) { fetchMetrics(); startPolling(); } else { stopPolling(); }
+    });
+
+    $('btnManualRefresh').addEventListener('click', () => fetchMetrics());
+
+    document.querySelectorAll('.ops-btn[data-action]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (busyAction) return;
+        const action = btn.dataset.action;
+        busyAction = true;
+        document.querySelectorAll('.ops-btn[data-action]').forEach((b) => (b.disabled = true));
+        try {
+          const resp = await fetch('/api/v1/ops/maintenance', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.status === 401 && data?.code === 'CONCURRENT_IP_KICK') {
+            $('monitorMain').classList.add('hidden');
+            $('loginCard').classList.remove('hidden');
+            stopPolling();
+            $('loginErr').textContent = '⚠️ ' + (data.error || '检测到您的账号在不同 IP 同时在线，系统已强制将该账号踢下线，请联系管理员！');
+          } else if (!resp.ok || !data.ok) {
+            showActionResult(data.error || `执行失败 (HTTP ${resp.status})`, true);
+          } else {
+            showActionResult(data.result?.summary || '运维任务执行完成', false);
+            if (data.monitor) renderMonitor(data.monitor);
+          }
+        } catch (err) {
+          showActionResult(`网络异常：${err.message || err}`, true);
+        } finally {
+          busyAction = false;
+          document.querySelectorAll('.ops-btn[data-action]').forEach((b) => (b.disabled = false));
+        }
+      });
+    });
+
+    $('btnExportSnapshot').addEventListener('click', () => {
+      if (!lastMonitor) return;
+      const blob = new Blob([JSON.stringify(lastMonitor, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      a.href = url;
+      a.download = `cloud_ops_snapshot_${stamp}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showActionResult('已导出当前服务器完整运维巡检报告 (JSON)', false);
+    });
+
+    $('logFilters').addEventListener('click', (e) => {
+      const btn = e.target.closest('.pill[data-lv]');
+      if (!btn) return;
+      logFilter = btn.dataset.lv;
+      $('logFilters').querySelectorAll('.pill').forEach((p) => p.classList.toggle('active', p === btn));
+      if (lastMonitor) renderLogs(lastMonitor.recent_logs || []);
+    });
+
+    $('opsLoginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      $('loginErr').textContent = '';
+      try {
+        const resp = await fetch('/api/v1/auth/login', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: $('inpUser').value.trim(), password: $('inpPass').value }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          const msg = data.error || '登录失败';
+          $('loginErr').textContent = data?.code === 'CONCURRENT_IP_KICK' ? ('⚠️ ' + msg) : msg;
+          return;
+        }
+        if (data.user?.role !== 'admin') {
+          $('loginErr').textContent = '仅产线管理员账号可访问服务器运维监控台';
+          return;
+        }
+        $('inpPass').value = '';
+        await fetchMetrics();
+        startPolling();
+      } catch (err) {
+        $('loginErr').textContent = '请求失败，请检查网络连接';
+      }
+    });
+
+    window.addEventListener('resize', () => { if (lastMonitor) renderMonitor(lastMonitor); });
+
+    (async () => {
+      await fetchMetrics();
+      if (!$('monitorMain').classList.contains('hidden')) startPolling();
+    })();
+  </script>
+</body>
+</html>

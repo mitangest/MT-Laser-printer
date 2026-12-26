@@ -9,6 +9,8 @@
  */
 
 const STORAGE_KEY = 'mt_laser_web_console_cfg_v2';
+const KICKED_NOTICE_KEY = 'mt_session_kicked_notice';
+const DEFAULT_KICKED_MSG = '检测到您的账号存在不同设备或异常 IP 同时在线风险，系统已强制将该账号踢下线，请联系管理员！';
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -512,8 +514,10 @@ export class DeviceAPI {
     this.backendKind = this.runtime.transportMode === 'rdk' ? 'rdk' : 'auto';
     this.ws = null;
     this.wsHandlers = new Set();
+    this.securityAlertHandlers = new Set();
     this.wsReconnectTimer = null;
     this.selectedDeviceId = '';
+    this._sessionKicked = false;
   }
 
   setSelectedDeviceId(deviceId) {
@@ -643,11 +647,17 @@ export class DeviceAPI {
         const msg = data?.error || data?.message || `HTTP_${resp.status}`;
         const err = new Error(msg);
         err.status = resp.status;
+        err.code = data?.code || '';
+        err.kicked = Boolean(data?.kicked);
         err.serverMessage = msg;
         if ((resp.status === 503 || resp.status === 504) && data?.outage === true) {
           this._redirectToCloudOutagePage();
         }
-        if (resp.status === 401 && redirectOn401 && !window.location.pathname.endsWith('/index.html') && window.location.pathname !== '/') {
+        if (resp.status === 401 && data?.code === 'CONCURRENT_IP_KICK') {
+          if (!this._isLoginPage()) {
+            this._handleSessionKicked(msg, { redirect: Boolean(redirectOn401) });
+          }
+        } else if (resp.status === 401 && redirectOn401 && !this._isLoginPage()) {
           window.location.replace('/');
         }
         throw err;
@@ -1090,6 +1100,30 @@ export class DeviceAPI {
     return () => this.wsHandlers.delete(fn);
   }
 
+  onSecurityAlert(fn) {
+    this.securityAlertHandlers.add(fn);
+    return () => this.securityAlertHandlers.delete(fn);
+  }
+
+  _isLoginPage() {
+    if (typeof window === 'undefined') return false;
+    const p = String(window.location.pathname || '/');
+    return p === '/' || p.endsWith('/index.html');
+  }
+
+  _handleSessionKicked(message, { redirect = true } = {}) {
+    const finalMsg = String(message || DEFAULT_KICKED_MSG).trim() || DEFAULT_KICKED_MSG;
+    this._sessionKicked = true;
+    this.disconnectWebSocket();
+    if (typeof window === 'undefined') return;
+    try {
+      sessionStorage.setItem(KICKED_NOTICE_KEY, finalMsg);
+    } catch {}
+    if (redirect && !this._isLoginPage()) {
+      window.location.replace('/?kicked=1');
+    }
+  }
+
   _redirectToCloudOutagePage() {
     if (typeof window === 'undefined') return;
     const p = String(window.location.pathname || '/');
@@ -1099,6 +1133,7 @@ export class DeviceAPI {
   }
 
   connectWebSocket() {
+    if (this._sessionKicked) return;
     if (['mock', 'rest'].includes(this.runtime.transportMode)) return;
     if (window.location.protocol === 'file:' && !this.runtime.wsUrl && !this.runtime.apiBaseUrl) return;
     this.disconnectWebSocket();
@@ -1109,8 +1144,18 @@ export class DeviceAPI {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data || ''));
+          if (msg?.type === 'session_kicked') {
+            this._handleSessionKicked(msg.message, { redirect: true });
+            return;
+          }
           if (msg?.type === 'cloud_outage' && msg.active) {
             this._redirectToCloudOutagePage();
+            return;
+          }
+          if (msg?.type === 'security_alert') {
+            this.securityAlertHandlers.forEach((h) => {
+              try { h(msg); } catch {}
+            });
             return;
           }
           const payload = msg?.type === 'status' ? msg.data : msg;
@@ -1118,7 +1163,11 @@ export class DeviceAPI {
           if (norm) this.wsHandlers.forEach((h) => h(norm));
         } catch {}
       };
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (this._sessionKicked || ev?.code === 4001) {
+          if (!this._sessionKicked) this._handleSessionKicked(DEFAULT_KICKED_MSG, { redirect: true });
+          return;
+        }
         if (['rdk', 'ws'].includes(this.runtime.transportMode)) {
           this.activeSource = 'offline';
           this.wsReconnectTimer = setTimeout(() => this.connectWebSocket(), 3000);

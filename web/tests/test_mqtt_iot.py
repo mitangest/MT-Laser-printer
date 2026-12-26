@@ -502,6 +502,30 @@ class TestMqttIoTPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(t.endswith("/service/invoke") for t in tr_topics))
         self.assertTrue(any(t.endswith("/service/reply") for t in tr_topics))
 
+    async def test_lwt_session_id_and_grace_suppress_reconnect_flap(self) -> None:
+        """回归验证：旧会话迟到 LWT 与短宽限期内瞬时重连均不会触发误报离线，真离线仍可靠感知。"""
+        hub = self.cloud.mqtt_hub
+        assert hub is not None
+        did = "mt-laser-flap"
+
+        # 1. 新会话 s2 已上线，随后旧半开连接 s1 的迟到 LWT 到达 -> 直接忽略，保持在线
+        hub._handle_lwt(did, {"online": True, "session_id": "s2", "lan_ip": "172.26.44.128", "reason": "connect"})
+        self.assertTrue(hub.is_device_online(did))
+        hub._handle_lwt(did, {"online": False, "session_id": "s1", "reason": "lwt_disconnect"})
+        self.assertTrue(hub.is_device_online(did))
+
+        # 2. 同一会话 s2 触发 lwt_disconnect，但 0.2s 后新会话 s3 立刻上线（< lwt_grace_s）-> 取消离线计时，不闪断
+        hub._handle_lwt(did, {"online": False, "session_id": "s2", "reason": "lwt_disconnect"})
+        await asyncio.sleep(0.2)
+        hub._handle_lwt(did, {"online": True, "session_id": "s3", "lan_ip": "172.26.44.128", "reason": "connect"})
+        await asyncio.sleep(1.0)
+        self.assertTrue(hub.is_device_online(did))
+
+        # 3. s3 真正断网（lwt_grace_s 后无重连）-> 可靠转离线
+        hub._handle_lwt(did, {"online": False, "session_id": "s3", "reason": "lwt_disconnect"})
+        await self._wait_until(lambda: not hub.is_device_online(did), "真断网 LWT 未按期落地离线", timeout_s=2.5)
+        self.assertFalse(hub.is_device_online(did))
+
 
 if __name__ == "__main__":
     unittest.main()

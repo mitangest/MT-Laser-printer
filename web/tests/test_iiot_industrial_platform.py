@@ -32,6 +32,7 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
         tmp = Path(self._tmp.name)
         self.srv = CloudWebServer(web_root=WEB_ROOT, db_path=tmp / "iiot.db", uploads_dir=tmp / "uploads")
         self.srv.db.upsert_user("adm", "AdmPass!99", "admin", "产线管理员")
+        self.srv.db.upsert_user("adm_ops", "AdmOps!99", "admin", "运维管理员")
         self.srv.db.upsert_user("op1", "OpPass!11", "user", "工艺员甲")
         self.srv.demo_fleet.set_enabled(True)
         self.server = TestServer(self.srv.build_app())
@@ -527,8 +528,8 @@ class TestIIoTIndustrialPlatform(unittest.IsolatedAsyncioTestCase):
                 r_hlth = await self.anon.get("/api/v1/health")
                 self.assertEqual(r_hlth.status, 200)
                 self.assertTrue((await r_hlth.json())["outage_active"])
-                # 宕机期间匿名新手机仍可在 /ops/outage 登录管理员账号
-                r_relogin = await self.anon.post("/api/v1/auth/login", json={"username": "adm", "password": "AdmPass!99"})
+                # 宕机期间匿名新手机仍可在 /ops/outage 登录运维管理员账号（不影响主控端已在线的 adm 会话）
+                r_relogin = await self.anon.post("/api/v1/auth/login", json={"username": "adm_ops", "password": "AdmOps!99"})
                 self.assertEqual(r_relogin.status, 200)
 
                 # 6. 一键恢复云服务器正常 -> 全端立即归绿 200，RDK 同步收到 clear 复原绿光

@@ -120,6 +120,7 @@
         <div class="sub">用于验证广域网中断或云端异常时，边缘自治与本地应急服务器接管链路 · 本页永不被宕机拦截</div>
       </div>
       <div class="nav-row">
+        <a class="nav-btn" href="/ops/monitor">🖥️ 服务器监控</a>
         <a class="nav-btn" href="/outage.html" target="_blank" rel="noopener">预览宕机页 ↗</a>
         <a class="nav-btn" href="/dashboard.html">SCADA 大屏</a>
         <a class="nav-btn" href="/admin.html">MES 调度台</a>
@@ -233,6 +234,8 @@
         if (!resp.ok) {
           const err = new Error(data.error || `HTTP ${resp.status}`);
           err.status = resp.status;
+          err.code = data.code || '';
+          err.kicked = Boolean(data.kicked);
           throw err;
         }
         return data;
@@ -268,8 +271,11 @@
           if (err.status === 401 || err.status === 403) {
             $('opsPanel').classList.add('hidden');
             $('loginCard').classList.remove('hidden');
-            if (err.status === 403) {
-              const el = $('opsLoginErr');
+            const el = $('opsLoginErr');
+            if (err.code === 'CONCURRENT_IP_KICK') {
+              el.textContent = `⚠️ ${err.message || '检测到您的账号在不同 IP 同时在线，系统已强制将该账号踢下线，请联系管理员！'}`;
+              el.classList.remove('hidden');
+            } else if (err.status === 403) {
               el.textContent = '当前账号非管理员，请使用管理员账号登录';
               el.classList.remove('hidden');
             }
@@ -294,7 +300,8 @@
           }
           await refreshOpsState();
         } catch (err) {
-          $('opsLoginErr').textContent = err.message || '登录失败';
+          const msg = err.message || '登录失败';
+          $('opsLoginErr').textContent = err.code === 'CONCURRENT_IP_KICK' ? `⚠️ ${msg}` : msg;
           $('opsLoginErr').classList.remove('hidden');
         }
       });
@@ -313,7 +320,14 @@
           const rdkTxt = res.rdk_synced_count > 0 ? `，已同步联动 ${res.rdk_synced_count} 台 RDK 亮紫红离线灯环` : '';
           showToast(`💥 已启动云服务器宕机演练（全端页面即时切 503 宕机页${rdkTxt}）`);
         } catch (err) {
-          showToast(`启动失败：${err.message}`, true);
+          if (err.status === 401 && err.code === 'CONCURRENT_IP_KICK') {
+            $('opsPanel').classList.add('hidden');
+            $('loginCard').classList.remove('hidden');
+            $('opsLoginErr').textContent = `⚠️ ${err.message}`;
+            $('opsLoginErr').classList.remove('hidden');
+          } else {
+            showToast(`启动失败：${err.message}`, true);
+          }
         } finally {
           $('btnStartOutage').disabled = false;
         }
@@ -327,7 +341,14 @@
           const rdkTxt = res.rdk_recovered_count > 0 ? `，已同步恢复 ${res.rdk_recovered_count} 台 RDK 灯环归绿` : '';
           showToast(`✅ 云服务器已恢复正常（所有宕机页 1~2 秒内自动返回工作台${rdkTxt}）`);
         } catch (err) {
-          showToast(`恢复失败：${err.message}`, true);
+          if (err.status === 401 && err.code === 'CONCURRENT_IP_KICK') {
+            $('opsPanel').classList.add('hidden');
+            $('loginCard').classList.remove('hidden');
+            $('opsLoginErr').textContent = `⚠️ ${err.message}`;
+            $('opsLoginErr').classList.remove('hidden');
+          } else {
+            showToast(`恢复失败：${err.message}`, true);
+          }
         }
       });
 

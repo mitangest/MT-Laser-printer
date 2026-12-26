@@ -160,18 +160,23 @@ class MqttRelayAdapter(TransportAdapter):
         self.device_id = str(device_id or hub.pairing.device_id).strip()
         raw_ka = max(3, min(120, int(keepalive_s or 30)))
         if self.url.lower().startswith(("wss://", "ws://", "https://", "http://")):
-            # 仅对经公网域名隧道（如 Cloudflare Tunnel: wss://example.com/mqtt）保底 30s 防假超时；
-            # 直连服务器 IPv4（如 wss://<ip>:8443/mqtt）或局域网直连不经 Cloudflare 代理，尊重实配 keepalive 实现快速真离线感知
+            # 1) 经公网域名隧道（如 Cloudflare Tunnel: wss://example.com/mqtt）保底 30s 防假超时；
+            # 2) 非本机环回的直连 WSS（如 wss://<server_ip>:8443/mqtt）保底 15s，抵御 Wi-Fi/5G 热点短时抖动（原 6s 极易误触发 LWT 闪断）；
+            # 3) 仅本机环回（127.0.0.1 / ::1）保留低 keepalive 供本地测试。
             host_is_ip = False
+            host_is_loopback = False
             try:
                 import ipaddress
                 parsed_host = parse_mqtt_url(self.url).get("host") or ""
-                ipaddress.ip_address(parsed_host)
+                ip_obj = ipaddress.ip_address(parsed_host)
                 host_is_ip = True
+                host_is_loopback = bool(ip_obj.is_loopback)
             except Exception:
                 host_is_ip = False
             if not host_is_ip:
                 raw_ka = max(30, raw_ka)
+            elif not host_is_loopback:
+                raw_ka = max(15, raw_ka)
         self.keepalive_s = raw_ka
         self.property_interval_s = max(0.2, min(10.0, float(property_interval_s or 1.0)))
         self.shadow_path = Path(shadow_path) if shadow_path else DEFAULT_SHADOW_PATH
@@ -182,6 +187,7 @@ class MqttRelayAdapter(TransportAdapter):
         self.offline_prop_interval_s = max(1.0, min(60.0, float(offline_prop_interval_s or 5.0)))
         self.tls_insecure = bool(tls_insecure)
         self.client_id = str(client_id or f"{self.device_id}-{secrets.token_hex(3)}")
+        self._conn_session_id = secrets.token_hex(6)
 
         self._lock = threading.RLock()
         self._client = None
@@ -430,18 +436,8 @@ class MqttRelayAdapter(TransportAdapter):
         if self.username:
             client.username_pw_set(self.username, self.password)
 
-        # 连接前注册 LWT 离线遗嘱：设备掉电/断网时 Broker 自动向云端发布离线状态
-        lwt_payload = json.dumps(
-            {
-                "msg_id": "lwt",
-                "ts": 0,
-                "device_id": self.device_id,
-                "online": False,
-                "reason": "lwt_disconnect",
-            },
-            ensure_ascii=False,
-        )
-        client.will_set(topic_status_lwt(self.device_id), lwt_payload, qos=1, retain=True)
+        # 连接前注册带 session_id 的 LWT 离线遗嘱：设备掉电/断网时 Broker 自动向云端发布离线状态，重连顶替旧连接时云端可精准忽略过期 LWT
+        self._arm_lwt(client)
         # 缩短重连退避上限（1~5s），确保开机校时或双网恢复后秒级上线
         client.reconnect_delay_set(min_delay=1, max_delay=5)
         client.max_queued_messages_set(24)
@@ -597,6 +593,54 @@ class MqttRelayAdapter(TransportAdapter):
             except Exception:
                 pass
 
+    def _arm_lwt(self, client, *, rotate: bool = False) -> None:
+        """为当前连接注册携带独立 session_id 的 LWT 遗嘱，避免半开旧连接被顶替后误报离线。"""
+        with self._lock:
+            if rotate or not self._conn_session_id:
+                self._conn_session_id = secrets.token_hex(6)
+            sid = self._conn_session_id
+        lwt_payload = json.dumps(
+            {
+                "msg_id": "lwt",
+                "ts": 0,
+                "device_id": self.device_id,
+                "session_id": sid,
+                "online": False,
+                "reason": "lwt_disconnect",
+            },
+            ensure_ascii=False,
+        )
+        try:
+            client.will_set(topic_status_lwt(self.device_id), lwt_payload, qos=1, retain=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _tune_tcp_keepalive(raw_sock) -> None:
+        """开启内核级 TCP Keepalive 与 TCP_NODELAY，加快半开连接收敛并降低小包延迟。"""
+        sock = raw_sock
+        for _ in range(4):
+            if sock is None or hasattr(sock, "setsockopt"):
+                break
+            sock = getattr(sock, "_socket", None) or getattr(sock, "socket", None)
+        if sock is None or not hasattr(sock, "setsockopt"):
+            return
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        for opt_name, val in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 4), ("TCP_KEEPCNT", 3)):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except OSError:
+                    pass
+
     def _on_connect(self, client, _userdata, _flags, reason_code, _properties=None) -> None:
         if getattr(reason_code, "is_failure", False):
             with self._lock:
@@ -604,9 +648,14 @@ class MqttRelayAdapter(TransportAdapter):
                 self._last_error = f"MQTT 连接被拒绝：{reason_code}"
             self._notify_hub_link_changed()
             return
+        try:
+            self._tune_tcp_keepalive(client.socket())
+        except Exception:
+            pass
         with self._lock:
             self._connected = True
             self._last_error = ""
+            sid = self._conn_session_id
         self._notify_hub_link_changed()
 
         # 订阅云端期望影子与服务调用
@@ -617,7 +666,7 @@ class MqttRelayAdapter(TransportAdapter):
             ]
         )
 
-        # 发布上线状态（覆盖历史离线 LWT）
+        # 发布上线状态（携带本次连接 session_id，覆盖历史离线 LWT）
         status_now = self.hub.status_payload()
         fw = _extract_fw_version(status_now)
         self._publish_json(
@@ -626,6 +675,7 @@ class MqttRelayAdapter(TransportAdapter):
                 "msg_id": secrets.token_hex(6),
                 "ts": round(time.time(), 3),
                 "device_id": self.device_id,
+                "session_id": sid,
                 "name": self.device_id,
                 "model": "MT-Laser-STM32F407",
                 "fw_version": fw,
@@ -652,13 +702,16 @@ class MqttRelayAdapter(TransportAdapter):
             executor.submit(_delayed_flush)
         self._wake_event.set()
 
-    def _on_disconnect(self, _client, _userdata, _disconnect_flags, reason_code, _properties=None) -> None:
+    def _on_disconnect(self, client, _userdata, _disconnect_flags, reason_code, _properties=None) -> None:
         with self._lock:
             self._connected = False
             if getattr(reason_code, "is_failure", False):
                 self._last_error = f"MQTT 连接断开：{reason_code}"
             elif not self._stopping:
                 self._last_error = "MQTT 链路意外中断"
+        # 下次自动重连前轮换 session_id，避免旧半开连接的滞后 LWT 误伤新连接
+        if not self._stopping and client is not None:
+            self._arm_lwt(client, rotate=True)
         self._notify_hub_link_changed()
 
     def _on_message(self, _client, _userdata, msg) -> None:

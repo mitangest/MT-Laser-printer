@@ -260,7 +260,7 @@ class H264StreamerTests(unittest.TestCase):
         self.assertFalse(enc.snapshot()["running"])
 
     def test_mqtt_wss_enforces_safe_keepalive_floor(self):
-        """回归验证：公网 WSS MQTT 隧道强制 keepalive_s >= 30，避免 Cloudflare 抖动误触发 LWT 频繁离线。"""
+        """回归验证：公网 WSS 隧道强制 >= 30s、非环回直连 WSS 强制 >= 15s，环回与 TCP 保留实配值。"""
         from mt_laser_device.mqtt_bridge import MqttRelayAdapter
 
         class FakePairing:
@@ -273,7 +273,9 @@ class H264StreamerTests(unittest.TestCase):
         adp_wss = MqttRelayAdapter(FakeHub(), url="wss://example.com/mqtt", keepalive_s=10)
         self.assertGreaterEqual(adp_wss.keepalive_s, 30)
         adp_direct_wss = MqttRelayAdapter(FakeHub(), url="wss://10.42.0.1:8443/mqtt", keepalive_s=6)
-        self.assertEqual(adp_direct_wss.keepalive_s, 6)
+        self.assertGreaterEqual(adp_direct_wss.keepalive_s, 15)
+        adp_loopback_wss = MqttRelayAdapter(FakeHub(), url="wss://127.0.0.1:8443/mqtt", keepalive_s=6)
+        self.assertEqual(adp_loopback_wss.keepalive_s, 6)
         adp_tcp = MqttRelayAdapter(FakeHub(), url="mqtt://127.0.0.1:1883", keepalive_s=10)
         self.assertEqual(adp_tcp.keepalive_s, 10)
 

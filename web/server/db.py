@@ -79,6 +79,13 @@ class WebDatabase:
                     role TEXT NOT NULL,
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
+                    login_ip TEXT NOT NULL DEFAULT '',
+                    login_ipv4 TEXT NOT NULL DEFAULT '',
+                    login_ipv6 TEXT NOT NULL DEFAULT '',
+                    client_id TEXT NOT NULL DEFAULT '',
+                    ua_sig TEXT NOT NULL DEFAULT '',
+                    device_label TEXT NOT NULL DEFAULT '',
+                    last_seen REAL NOT NULL DEFAULT 0,
                     FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
                 );
 
@@ -220,6 +227,23 @@ class WebDatabase:
             if "dispatch_note" not in cols:
                 conn.execute("ALTER TABLE orders ADD COLUMN dispatch_note TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_product_sn ON orders(product_sn)")
+            # 兼容既有数据库，平滑补齐 sessions 扩展字段（双栈 IPv4/IPv6、浏览器终端标识、设备特征签名与最近活跃时间）
+            s_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "login_ip" not in s_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN login_ip TEXT NOT NULL DEFAULT ''")
+            if "login_ipv4" not in s_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN login_ipv4 TEXT NOT NULL DEFAULT ''")
+            if "login_ipv6" not in s_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN login_ipv6 TEXT NOT NULL DEFAULT ''")
+            if "client_id" not in s_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN client_id TEXT NOT NULL DEFAULT ''")
+            if "ua_sig" not in s_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN ua_sig TEXT NOT NULL DEFAULT ''")
+            if "device_label" not in s_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN device_label TEXT NOT NULL DEFAULT ''")
+            if "last_seen" not in s_cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN last_seen REAL NOT NULL DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username)")
             conn.commit()
 
     # ==================== 用户与会话 ====================
@@ -272,26 +296,51 @@ class WebDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def create_session(self, user: dict[str, Any], ttl_sec: int = SESSION_TTL_SEC) -> str:
+    def create_session(
+        self,
+        user: dict[str, Any],
+        ttl_sec: int = SESSION_TTL_SEC,
+        login_ip: str = "",
+        *,
+        login_ipv4: str = "",
+        login_ipv6: str = "",
+        client_id: str = "",
+        ua_sig: str = "",
+        device_label: str = "",
+    ) -> str:
         token = secrets.token_urlsafe(32)
         now = time.time()
+        ip = str(login_ip or "").strip()
+        v4 = str(login_ipv4 or "").strip()
+        v6 = str(login_ipv6 or "").strip()
+        cid = str(client_id or "").strip()
+        usig = str(ua_sig or "").strip()
+        dlbl = str(device_label or "").strip()[:64]
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
             conn.execute(
-                "INSERT INTO sessions(token, username, role, created_at, expires_at) VALUES(?, ?, ?, ?, ?)",
-                (token, user["username"], user["role"], now, now + ttl_sec),
+                """
+                INSERT INTO sessions(
+                    token, username, role, created_at, expires_at,
+                    login_ip, login_ipv4, login_ipv6, client_id, ua_sig, device_label, last_seen
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (token, user["username"], user["role"], now, now + ttl_sec, ip, v4, v6, cid, usig, dlbl, now),
             )
             conn.commit()
         return token
 
-    def get_session_user(self, token: str | None) -> dict[str, Any] | None:
+    def get_session_user(self, token: str | None, *, touch: bool = True) -> dict[str, Any] | None:
         if not token:
             return None
         now = time.time()
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT s.token, s.expires_at, u.username, u.role, u.display_name, u.enabled
+                SELECT s.token, s.created_at, s.expires_at,
+                       s.login_ip, s.login_ipv4, s.login_ipv6, s.client_id, s.ua_sig, s.device_label, s.last_seen,
+                       u.username, u.role, u.display_name, u.enabled
                 FROM sessions s
                 JOIN users u ON u.username = s.username
                 WHERE s.token = ?
@@ -304,12 +353,225 @@ class WebDatabase:
                 conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
                 conn.commit()
                 return None
+            last_seen = float(row["last_seen"] or 0.0) or float(row["created_at"] or 0.0)
+            if touch and (now - last_seen) >= 15.0:
+                conn.execute("UPDATE sessions SET last_seen = ? WHERE token = ?", (now, token))
+                conn.commit()
+                last_seen = now
             return {
                 "username": row["username"],
                 "role": row["role"],
                 "display_name": row["display_name"],
                 "token": row["token"],
+                "login_ip": str(row["login_ip"] or "").strip(),
+                "login_ipv4": str(row["login_ipv4"] or "").strip(),
+                "login_ipv6": str(row["login_ipv6"] or "").strip(),
+                "client_id": str(row["client_id"] or "").strip(),
+                "ua_sig": str(row["ua_sig"] or "").strip(),
+                "device_label": str(row["device_label"] or "").strip(),
+                "last_seen": last_seen,
             }
+
+    def bind_session_ip(
+        self,
+        token: str | None,
+        *,
+        ipv4: str = "",
+        ipv6: str = "",
+        client_id: str = "",
+        ua_sig: str = "",
+        device_label: str = "",
+        replace_ip: bool = False,
+    ) -> None:
+        """为同设备会话补绑或刷新最新 IP（支持双栈伴生绑定及 5G CGNAT/切网 IP 漂移续绑）。"""
+        if not token:
+            return
+        now = time.time()
+        v4 = str(ipv4 or "").strip()
+        v6 = str(ipv6 or "").strip()
+        cid = str(client_id or "").strip()
+        usig = str(ua_sig or "").strip()
+        dlbl = str(device_label or "").strip()[:64]
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT login_ip, login_ipv4, login_ipv6, client_id, ua_sig, device_label FROM sessions WHERE token = ?",
+                (token,),
+            ).fetchone()
+            if not row:
+                return
+            cur_v4 = str(row["login_ipv4"] or "").strip()
+            cur_v6 = str(row["login_ipv6"] or "").strip()
+            new_v4 = (v4 or cur_v4) if replace_ip else (cur_v4 or v4)
+            new_v6 = (v6 or cur_v6) if replace_ip else (cur_v6 or v6)
+            new_cid = str(row["client_id"] or "").strip() or cid
+            new_usig = str(row["ua_sig"] or "").strip() or usig
+            new_dlbl = str(row["device_label"] or "").strip() or dlbl
+            if replace_ip and (v4 or v6):
+                new_ip = v4 or v6
+            else:
+                new_ip = str(row["login_ip"] or "").strip() or v4 or v6
+            conn.execute(
+                """
+                UPDATE sessions
+                SET login_ip = ?, login_ipv4 = ?, login_ipv6 = ?, client_id = ?, ua_sig = ?, device_label = ?, last_seen = ?
+                WHERE token = ?
+                """,
+                (new_ip, new_v4, new_v6, new_cid, new_usig, new_dlbl, now, token),
+            )
+            conn.commit()
+
+    def touch_session(
+        self,
+        token: str | None,
+        *,
+        login_ip: str = "",
+        login_ipv4: str = "",
+        login_ipv6: str = "",
+        client_id: str = "",
+        ua_sig: str = "",
+        device_label: str = "",
+        min_interval_s: float = 15.0,
+    ) -> None:
+        """节流刷新会话活跃时间戳，并在老会话缺失 IP/设备信息时平滑回填。"""
+        if not token:
+            return
+        now = time.time()
+        ip = str(login_ip or "").strip()
+        v4 = str(login_ipv4 or "").strip()
+        v6 = str(login_ipv6 or "").strip()
+        cid = str(client_id or "").strip()
+        usig = str(ua_sig or "").strip()
+        dlbl = str(device_label or "").strip()[:64]
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT login_ip, login_ipv4, login_ipv6, client_id, ua_sig, device_label, last_seen, created_at FROM sessions WHERE token = ?",
+                (token,),
+            ).fetchone()
+            if not row:
+                return
+            cur_ip = str(row["login_ip"] or "").strip()
+            cur_v4 = str(row["login_ipv4"] or "").strip()
+            cur_v6 = str(row["login_ipv6"] or "").strip()
+            cur_cid = str(row["client_id"] or "").strip()
+            cur_usig = str(row["ua_sig"] or "").strip()
+            cur_dlbl = str(row["device_label"] or "").strip()
+            last_seen = float(row["last_seen"] or 0.0) or float(row["created_at"] or 0.0)
+            need_meta = (
+                (bool(ip) and not cur_ip)
+                or (bool(v4) and not cur_v4)
+                or (bool(v6) and not cur_v6)
+                or (bool(cid) and not cur_cid)
+                or (bool(usig) and not cur_usig)
+                or (bool(dlbl) and not cur_dlbl)
+            )
+            need_ts = (now - last_seen) >= float(min_interval_s)
+            if need_meta:
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET login_ip = ?, login_ipv4 = ?, login_ipv6 = ?, client_id = ?, ua_sig = ?, device_label = ?, last_seen = ?
+                    WHERE token = ?
+                    """,
+                    (
+                        cur_ip or ip,
+                        cur_v4 or v4,
+                        cur_v6 or v6,
+                        cur_cid or cid,
+                        cur_usig or usig,
+                        cur_dlbl or dlbl,
+                        now if need_ts else last_seen,
+                        token,
+                    ),
+                )
+                conn.commit()
+            elif need_ts:
+                conn.execute("UPDATE sessions SET last_seen = ? WHERE token = ?", (now, token))
+                conn.commit()
+
+    def list_active_sessions(self, username: str, *, active_within_s: float | None = None) -> list[dict[str, Any]]:
+        """列出指定账号未过期（且在活跃窗口内）的在线会话列表。"""
+        uname = str(username or "").strip()
+        if not uname:
+            return []
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+            if active_within_s is not None:
+                cutoff = now - max(0.0, float(active_within_s))
+                rows = conn.execute(
+                    """
+                    SELECT token, username, role, created_at, expires_at,
+                           login_ip, login_ipv4, login_ipv6, client_id, ua_sig, device_label,
+                           CASE WHEN last_seen > 0 THEN last_seen ELSE created_at END AS eff_last_seen
+                    FROM sessions
+                    WHERE username = ? AND expires_at >= ?
+                      AND (CASE WHEN last_seen > 0 THEN last_seen ELSE created_at END) >= ?
+                    ORDER BY eff_last_seen DESC
+                    """,
+                    (uname, now, cutoff),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT token, username, role, created_at, expires_at,
+                           login_ip, login_ipv4, login_ipv6, client_id, ua_sig, device_label,
+                           CASE WHEN last_seen > 0 THEN last_seen ELSE created_at END AS eff_last_seen
+                    FROM sessions
+                    WHERE username = ? AND expires_at >= ?
+                    ORDER BY eff_last_seen DESC
+                    """,
+                    (uname, now),
+                ).fetchall()
+            conn.commit()
+        return [
+            {
+                "token": r["token"],
+                "username": r["username"],
+                "role": r["role"],
+                "created_at": float(r["created_at"] or 0.0),
+                "expires_at": float(r["expires_at"] or 0.0),
+                "login_ip": str(r["login_ip"] or "").strip(),
+                "login_ipv4": str(r["login_ipv4"] or "").strip(),
+                "login_ipv6": str(r["login_ipv6"] or "").strip(),
+                "client_id": str(r["client_id"] or "").strip(),
+                "ua_sig": str(r["ua_sig"] or "").strip(),
+                "device_label": str(r["device_label"] or "").strip(),
+                "last_seen": float(r["eff_last_seen"] or 0.0),
+            }
+            for r in rows
+        ]
+
+    def delete_user_sessions(self, username: str) -> list[str]:
+        """吊销指定账号全部在线会话并返回被撤销的 token 列表。"""
+        uname = str(username or "").strip()
+        if not uname:
+            return []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT token FROM sessions WHERE username = ?", (uname,)).fetchall()
+            tokens = [str(r["token"]) for r in rows if r["token"]]
+            if tokens:
+                conn.execute("DELETE FROM sessions WHERE username = ?", (uname,))
+                conn.commit()
+        return tokens
+
+    def prune_stale_user_sessions(self, username: str, *, active_within_s: float) -> int:
+        """清理指定账号已过期或超过活跃窗口的陈旧会话。"""
+        uname = str(username or "").strip()
+        if not uname:
+            return 0
+        now = time.time()
+        cutoff = now - max(0.0, float(active_within_s))
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM sessions
+                WHERE username = ?
+                  AND (expires_at < ? OR (CASE WHEN last_seen > 0 THEN last_seen ELSE created_at END) < ?)
+                """,
+                (uname, now, cutoff),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
 
     def delete_session(self, token: str | None) -> None:
         if not token:
@@ -1585,3 +1847,59 @@ class WebDatabase:
                 }
             )
         return out
+
+    def get_storage_stats(self) -> dict[str, Any]:
+        """返回 SQLite 主库、WAL/SHM 体积与核心业务表真实行数（供云端运维监控台展示）。"""
+        def _fsize(p: Path) -> int:
+            try:
+                return int(p.stat().st_size) if p.is_file() else 0
+            except OSError:
+                return 0
+
+        db_b = _fsize(self.db_path)
+        wal_b = _fsize(Path(f"{self.db_path}-wal"))
+        shm_b = _fsize(Path(f"{self.db_path}-shm"))
+        tables: dict[str, int] = {}
+        with self._lock, self._connect() as conn:
+            for tbl in ("users", "orders", "devices", "device_events", "telemetry_series", "audit_logs", "firmware_releases"):
+                try:
+                    row = conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
+                    tables[tbl] = int(row["c"]) if row else 0
+                except sqlite3.Error:
+                    tables[tbl] = 0
+        tot = db_b + wal_b + shm_b
+        return {
+            "db_kb": round(db_b / 1024.0, 1),
+            "wal_kb": round(wal_b / 1024.0, 1),
+            "shm_kb": round(shm_b / 1024.0, 1),
+            "total_mb": round(tot / (1024.0 * 1024.0), 2),
+            "tables": tables,
+        }
+
+    def wal_checkpoint(self) -> dict[str, Any]:
+        """执行 SQLite WAL 截断落盘整理（零停机安全归档 WAL 日志）。"""
+        wal_path = Path(f"{self.db_path}-wal")
+        before_b = int(wal_path.stat().st_size) if wal_path.is_file() else 0
+        with self._lock, self._connect() as conn:
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy = int(row[0]) if row else 0
+            log_frames = int(row[1]) if row else 0
+            ckpt_frames = int(row[2]) if row else 0
+        after_b = int(wal_path.stat().st_size) if wal_path.is_file() else 0
+        return {
+            "busy": busy,
+            "log_frames": log_frames,
+            "checkpointed_frames": ckpt_frames,
+            "wal_before_bytes": before_b,
+            "wal_after_bytes": after_b,
+        }
+
+    def quick_check(self) -> tuple[bool, str]:
+        """执行 SQLite PRAGMA quick_check 完整性校验。"""
+        try:
+            with self._lock, self._connect() as conn:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                val = str(row[0]) if row else "unknown"
+                return (val.lower() == "ok"), val
+        except sqlite3.Error as exc:
+            return False, str(exc)

@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -40,13 +41,26 @@ from modbus_tcp_adapter import ModbusTcpGatewayAdapter
 from mqtt_hub import MqttIoTHub
 from notifier import AlertNotifier
 from security_defense import SecurityDefenseManager
+from server_monitor import ServerMonitorService
 import web_slicer
 
 SESSION_COOKIE_NAME = "mt_laser_session"
+CLIENT_ID_COOKIE_NAME = "mt_client_id"
+CLIENT_ID_REQ_KEY = "_mt_client_id"
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 STM32_APP_BASE = 0x08010000
 STM32_APP_MIN_BYTES = 512
 STM32_APP_MAX_BYTES = 448 * 1024  # 458752 B，与 STM32 双区 Bootloader 分区及 protocol.py 对齐
+
+# 同账号设备与 IP 双校验守卫参数（单账号单设备互斥，同设备允许切网/5G 漂移/双栈；冲突时全端踢下线并提示联系管理员）
+CONCURRENT_ONLINE_WINDOW_S = float(os.environ.get("MT_CONCURRENT_ONLINE_WINDOW_S") or 180.0)
+KICKED_TOKEN_TTL_S = 600.0
+CONCURRENT_IP_KICK_CODE = "CONCURRENT_IP_KICK"
+CONCURRENT_IP_KICK_MSG = "检测到您的账号存在不同设备或异常 IP 同时在线风险，系统已强制将该账号踢下线，请联系管理员！"
+# 边缘网关 WSS / MQTT 心跳超时阈值（兼顾无线/5G 抖动容错与真实断网秒级感知）
+WSS_BRIDGE_STALE_S = 20.0
+MQTT_STALE_TIMEOUT_S = 24.0
+MQTT_LWT_GRACE_S = 0.9
 
 # 工业故障一键演练台预设（仅管理员端 /admin.html 可见；除网关失联外均触发硬件急停锁定电机与激光，并联动灯环/风扇/触屏表现）
 FAULT_DRILL_DEFAULT_TTL_S = 600.0
@@ -546,6 +560,7 @@ class CloudWebServer:
         mqtt_username: str | None = None,
         mqtt_password: str | None = None,
         mqtt_enabled: bool | None = None,
+        concurrent_online_window_s: float | None = None,
     ):
         self.web_root = Path(web_root)
         self.uploads_dir = Path(uploads_dir)
@@ -563,14 +578,30 @@ class CloudWebServer:
         self._login_attempts: dict[str, list[float]] = {}
         # 工业互联网主动安全防线（防弱口令爆破 429 / 异常高频限流 429 / 越权 403 / 非法接入 401 / 急停锁 423 实时态势）
         self.security_defense = SecurityDefenseManager()
+        self.security_defense.set_listener(self._on_security_defense_update)
         # 工业互联网低代码规则编排器 & 异构标准 Modbus TCP 适配器（纯标准库实现 FC=0x03）
         self.rule_orchestrator = iiot_platform_hub.RuleOrchestrator(self.db)
         self.modbus_adapter = ModbusTcpGatewayAdapter(
             port=int(os.environ.get("MT_MODBUS_PORT") or 0),
             telemetry_provider=self._modbus_telemetry_provider,
         )
+        # 工业云平台服务器实时监控与运维服务（CPU/内存/磁盘/网络/进程/SQLite/一键安全运维）
+        self.server_monitor = ServerMonitorService(
+            db=self.db,
+            uploads_dir=self.uploads_dir,
+            firmware_dir=self.firmware_dir,
+            runtime_provider=self._collect_server_runtime_stats,
+        )
         # ws -> (user_dict, device_id)（使用 dict 避免 user dict 无法哈希进入 set 触发 TypeError）
         self._ws_clients: dict[web.WebSocketResponse, tuple[dict[str, Any], str]] = {}
+        # 摄像头 H.264 WS 观众索引：ws -> {"username": str, "token": str, "ip": str}
+        self._camera_ws_clients: dict[web.WebSocketResponse, dict[str, Any]] = {}
+        # 同账号跨 IP 并发在线踢下线守卫：活跃判定窗口与已吊销令牌短期提示缓存
+        self.concurrent_online_window_s: float = max(
+            1.0,
+            float(concurrent_online_window_s if concurrent_online_window_s is not None else CONCURRENT_ONLINE_WINDOW_S),
+        )
+        self._kicked_tokens: dict[str, dict[str, Any]] = {}
         self._http_client: ClientSession | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task] = set()
@@ -612,7 +643,8 @@ class CloudWebServer:
                 on_event=self._on_mqtt_event_threadsafe,
                 on_property=self._on_mqtt_property_threadsafe,
                 on_offline=self._on_mqtt_offline_threadsafe,
-                stale_timeout_s=12.0,
+                stale_timeout_s=MQTT_STALE_TIMEOUT_S,
+                lwt_grace_s=MQTT_LWT_GRACE_S,
             )
             if use_mqtt
             else None
@@ -630,8 +662,8 @@ class CloudWebServer:
 
     def _get_wss_session(self, device_id: str | None = None) -> dict[str, Any] | None:
         now = time.monotonic()
-        # RDK 每 3s 发送保活帧，10s 无任何上下行即判为离线（既容忍 Cloudflare 抖动又秒级感知掉线）
-        wss_stale_s = 10.0
+        # RDK 每 3s 发送保活帧，20s 无任何上下行即判为离线（吸收 Wi-Fi/5G 短时抖动同时保持真断网快速感知）
+        wss_stale_s = WSS_BRIDGE_STALE_S
         if device_id:
             sess = self._bridge_sessions.get(device_id)
             if sess and sess.get("ws") is not None and not sess["ws"].closed and (now - sess.get("last_seen", 0.0)) < wss_stale_s:
@@ -975,22 +1007,613 @@ class CloudWebServer:
         qtok = request.query.get("token")
         return qtok.strip() if qtok else None
 
+    @staticmethod
+    def _parse_ip_info(raw: str | None) -> tuple[str, str, str]:
+        """解析并归一化客户端 IP，返回 (规范展示 IP, 协议族 ipv4/ipv6/unknown, 冲突比对键)。
+
+        说明：
+          - IPv4 映射 IPv6（::ffff:a.b.c.d）归并至标准 IPv4；
+          - IPv6 环回 ::1 与 IPv4 环回 127.0.0.1 统一归并，避免本机双栈冲突；
+          - IPv6 按 /64 子网前缀归一，兼容 RFC 4941 隐私临时地址后 64 位轮换，同时严格区分不同网络。
+        """
+        s = str(raw or "").strip()
+        if not s:
+            return ("", "unknown", "")
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1].strip()
+        if "%" in s:
+            s = s.split("%", 1)[0].strip()
+        s = s.lower()
+        if not s or s == "unknown":
+            return ("unknown", "unknown", "")
+        try:
+            addr = ipaddress.ip_address(s)
+        except ValueError:
+            if s.startswith("::ffff:") and "." in s:
+                return CloudWebServer._parse_ip_info(s[7:])
+            return (s, "unknown", s)
+        if isinstance(addr, ipaddress.IPv6Address):
+            if addr.ipv4_mapped is not None:
+                v4 = str(addr.ipv4_mapped)
+                return (v4, "ipv4", v4)
+            if addr.is_loopback:
+                return ("127.0.0.1", "ipv4", "127.0.0.1")
+            net = ipaddress.IPv6Network(f"{addr.compressed}/64", strict=False)
+            return (addr.compressed, "ipv6", str(net))
+        v4 = str(addr)
+        return (v4, "ipv4", v4)
+
+    @classmethod
+    def _normalize_ip(cls, raw: str | None) -> str:
+        disp, _fam, _key = cls._parse_ip_info(raw)
+        return disp
+
+    @classmethod
+    def _extract_bound_ips(cls, rec: dict[str, Any]) -> tuple[str, str, str, str]:
+        """提取会话/WS 记录绑定的双栈 IP 信息：(v4_disp, v4_key, v6_disp, v6_key)。"""
+        v4_disp = v4_key = v6_disp = v6_key = ""
+        for field in ("login_ipv4", "login_ipv6", "ws_ip", "ip", "login_ip"):
+            raw = str(rec.get(field) or "").strip()
+            if not raw:
+                continue
+            disp, fam, key = cls._parse_ip_info(raw)
+            if fam == "ipv4" and key and not v4_key:
+                v4_disp, v4_key = disp, key
+            elif fam == "ipv6" and key and not v6_key:
+                v6_disp, v6_key = disp, key
+        return v4_disp, v4_key, v6_disp, v6_key
+
+    @classmethod
+    def _client_ip(cls, request: web.Request) -> str:
+        cf_ip = request.headers.get("CF-Connecting-IP", "").strip()
+        xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        return cls._normalize_ip(cf_ip or xff or request.remote) or "unknown"
+
+    @staticmethod
+    def _parse_device_signature(request: web.Request) -> tuple[str, str]:
+        """提取粗粒度设备特征签名与可读标签（兼容同设备浏览器小版本升级，区分跨 OS/浏览器/脚本）。"""
+        ua = str(request.headers.get("User-Agent") or "").strip()
+        ua_l = ua.lower()
+        ch_plat = str(request.headers.get("Sec-CH-UA-Platform") or "").strip().strip('"').lower()
+        ch_mob = str(request.headers.get("Sec-CH-UA-Mobile") or "").strip()
+
+        if "iphone" in ua_l or "ipad" in ua_l or "ios" in ch_plat:
+            os_fam = "iOS"
+        elif "android" in ua_l or "android" in ch_plat:
+            os_fam = "Android"
+        elif "harmonyos" in ua_l or "openharmony" in ua_l:
+            os_fam = "HarmonyOS"
+        elif "windows" in ua_l or "windows" in ch_plat:
+            os_fam = "Windows"
+        elif "mac os" in ua_l or "macintosh" in ua_l or "macos" in ch_plat:
+            os_fam = "macOS"
+        elif "linux" in ua_l or "linux" in ch_plat:
+            os_fam = "Linux"
+        else:
+            os_fam = "OtherOS"
+
+        if "edg/" in ua_l or "edga/" in ua_l or "edgios/" in ua_l:
+            br_fam = "Edge"
+        elif "micromessenger" in ua_l:
+            br_fam = "WeChat"
+        elif "firefox/" in ua_l or "fxios/" in ua_l:
+            br_fam = "Firefox"
+        elif "opr/" in ua_l or "opera" in ua_l:
+            br_fam = "Opera"
+        elif "chrome/" in ua_l or "crios/" in ua_l:
+            br_fam = "Chrome"
+        elif "safari/" in ua_l:
+            br_fam = "Safari"
+        elif "python" in ua_l or "aiohttp" in ua_l or "httpx" in ua_l or "requests" in ua_l:
+            br_fam = "PythonClient"
+        elif "curl/" in ua_l:
+            br_fam = "curl"
+        else:
+            br_fam = "Client"
+
+        is_mob = "1" if (ch_mob == "?1" or os_fam in ("iOS", "Android", "HarmonyOS") or "mobile" in ua_l) else "0"
+        raw_sig = f"{os_fam}|{br_fam}|{is_mob}"
+        ua_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:16]
+        label = f"{os_fam} · {br_fam}" if os_fam != "OtherOS" else br_fam
+        return ua_sig, label
+
+    @staticmethod
+    def _cookie_client_id(request: web.Request) -> str:
+        return str(request.cookies.get(CLIENT_ID_COOKIE_NAME) or "").strip()
+
+    @staticmethod
+    def _request_client_id(request: web.Request) -> str:
+        cid = str(request.get(CLIENT_ID_REQ_KEY) or request.cookies.get(CLIENT_ID_COOKIE_NAME) or "").strip()
+        if not cid:
+            cid = secrets.token_urlsafe(18)
+            request[CLIENT_ID_REQ_KEY] = cid
+        return cid
+
+    def _sync_ws_dual_stack_ip(
+        self,
+        username: str,
+        *,
+        token: str = "",
+        client_id: str = "",
+        ipv4: str = "",
+        ipv6: str = "",
+        ua_sig: str = "",
+        device_label: str = "",
+        replace_ip: bool = False,
+    ) -> None:
+        """同步将同设备的最新双栈/切网 IP 与设备特征写入内存中的活跃 WS 记录。"""
+        for ws, (usr, _did) in list(self._ws_clients.items()):
+            if ws.closed or usr.get("username") != username:
+                continue
+            same_tok = bool(token and usr.get("token") == token)
+            same_cid = bool(client_id and usr.get("client_id") == client_id)
+            if not (same_tok or same_cid):
+                continue
+            if ipv4 and (replace_ip or not usr.get("login_ipv4")):
+                usr["login_ipv4"] = ipv4
+            if ipv6 and (replace_ip or not usr.get("login_ipv6")):
+                usr["login_ipv6"] = ipv6
+            if replace_ip and (ipv4 or ipv6):
+                usr["login_ip"] = ipv4 or ipv6
+                usr["ws_ip"] = ipv4 or ipv6
+            if client_id and not usr.get("client_id"):
+                usr["client_id"] = client_id
+            if ua_sig and not usr.get("ua_sig"):
+                usr["ua_sig"] = ua_sig
+            if device_label and not usr.get("device_label"):
+                usr["device_label"] = device_label
+        for ws, meta in list(self._camera_ws_clients.items()):
+            if ws.closed or meta.get("username") != username:
+                continue
+            same_tok = bool(token and meta.get("token") == token)
+            same_cid = bool(client_id and meta.get("client_id") == client_id)
+            if not (same_tok or same_cid):
+                continue
+            if ipv4 and (replace_ip or not meta.get("login_ipv4")):
+                meta["login_ipv4"] = ipv4
+            if ipv6 and (replace_ip or not meta.get("login_ipv6")):
+                meta["login_ipv6"] = ipv6
+            if replace_ip and (ipv4 or ipv6):
+                meta["ip"] = ipv4 or ipv6
+            if client_id and not meta.get("client_id"):
+                meta["client_id"] = client_id
+            if ua_sig and not meta.get("ua_sig"):
+                meta["ua_sig"] = ua_sig
+            if device_label and not meta.get("device_label"):
+                meta["device_label"] = device_label
+
+    def _prune_kicked_tokens(self, now: float | None = None) -> None:
+        t = time.time() if now is None else float(now)
+        expired = [k for k, v in self._kicked_tokens.items() if (t - float(v.get("ts") or 0.0)) > KICKED_TOKEN_TTL_S]
+        for k in expired:
+            self._kicked_tokens.pop(k, None)
+
+    def _record_kicked_tokens(self, tokens: list[str], username: str, message: str = CONCURRENT_IP_KICK_MSG) -> None:
+        now = time.time()
+        self._prune_kicked_tokens(now)
+        for tok in tokens:
+            t = str(tok or "").strip()
+            if not t:
+                continue
+            self._kicked_tokens[t] = {
+                "code": CONCURRENT_IP_KICK_CODE,
+                "message": message,
+                "username": username,
+                "ts": now,
+            }
+
+    def _get_kicked_notice(self, token: str | None) -> dict[str, Any] | None:
+        if not token:
+            return None
+        self._prune_kicked_tokens()
+        return self._kicked_tokens.get(str(token).strip())
+
+    def _find_concurrent_device_ip_conflicts(
+        self,
+        username: str,
+        current_ip: str,
+        *,
+        cookie_client_id: str = "",
+        ua_sig: str = "",
+    ) -> tuple[list[str], dict[str, str], list[str]]:
+        """设备与 IP 双校验（单账号单设备互斥）：
+          - 同一设备（mt_client_id 与设备特征均匹配）：允许同设备多标签页重登、5G CGNAT IP 漂移、切网及 IPv4/IPv6 双栈切换；
+          - 不同设备（即使连同一 Wi-Fi/热点、公网 IP 相同）：一律判定冲突并强制全端踢下线。
+
+        返回:
+          (conflict_descriptors, inherited_dual_ips{"ipv4":..., "ipv6":...}, same_device_tokens)
+        """
+        uname = str(username or "").strip()
+        cur_disp, cur_fam, cur_key = self._parse_ip_info(current_ip)
+        cid = str(cookie_client_id or "").strip()
+        usig = str(ua_sig or "").strip()
+        if not uname:
+            return [], {}, []
+
+        records: list[dict[str, Any]] = []
+        for ws, (usr, _did) in list(self._ws_clients.items()):
+            if ws.closed:
+                self._ws_clients.pop(ws, None)
+                continue
+            if usr.get("username") == uname:
+                records.append(usr)
+        for ws, meta in list(self._camera_ws_clients.items()):
+            if ws.closed:
+                self._camera_ws_clients.pop(ws, None)
+                continue
+            if meta.get("username") == uname:
+                records.append(meta)
+        records.extend(self.db.list_active_sessions(uname, active_within_s=self.concurrent_online_window_s))
+
+        conflicts: list[str] = []
+        seen_conflicts: set[str] = set()
+        inherited: dict[str, str] = {}
+        same_device_tokens: list[str] = []
+
+        for rec in records:
+            v4_disp, v4_key, v6_disp, v6_key = self._extract_bound_ips(rec)
+            rec_cid = str(rec.get("client_id") or "").strip()
+            rec_ua = str(rec.get("ua_sig") or "").strip()
+            rec_dev = str(rec.get("device_label") or "").strip() or "已在线设备"
+            rec_ip_disp = v4_disp or v6_disp or str(rec.get("login_ip") or rec.get("ws_ip") or rec.get("ip") or "unknown")
+            ua_ok = (not rec_ua) or (not usig) or (rec_ua == usig)
+
+            same_device = bool(cid and rec_cid and cid == rec_cid and ua_ok)
+            if not rec_cid:
+                # 兼容升级前尚未写入 client_id 的老会话：仅当同族 IP 且设备特征一致时视作同设备
+                ip_matched = bool(
+                    (cur_fam == "ipv4" and cur_key and v4_key == cur_key)
+                    or (cur_fam == "ipv6" and cur_key and v6_key == cur_key)
+                )
+                same_device = ip_matched and ua_ok
+
+            if same_device:
+                if v4_disp and "ipv4" not in inherited:
+                    inherited["ipv4"] = v4_disp
+                if v6_disp and "ipv6" not in inherited:
+                    inherited["ipv6"] = v6_disp
+                tok = str(rec.get("token") or "").strip()
+                if tok and tok not in same_device_tokens:
+                    same_device_tokens.append(tok)
+                continue
+
+            desc = f"{rec_dev} @ {rec_ip_disp}"
+            if desc not in seen_conflicts:
+                seen_conflicts.add(desc)
+                conflicts.append(desc)
+
+        return conflicts, inherited, same_device_tokens
+
+    def _has_active_ws_for_user(self, username: str) -> bool:
+        uname = str(username or "").strip()
+        if not uname:
+            return False
+        for ws, (usr, _did) in list(self._ws_clients.items()):
+            if ws.closed:
+                self._ws_clients.pop(ws, None)
+                continue
+            if usr.get("username") == uname:
+                return True
+        for ws, meta in list(self._camera_ws_clients.items()):
+            if ws.closed:
+                self._camera_ws_clients.pop(ws, None)
+                continue
+            if meta.get("username") == uname:
+                return True
+        return False
+
+    async def _close_user_websockets(
+        self,
+        username: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        token_only: str | None = None,
+    ) -> int:
+        """向指定账号的在线 WebSocket 推送下线通知并断开连接。"""
+        uname = str(username or "").strip()
+        closed_cnt = 0
+        for ws, (usr, _did) in list(self._ws_clients.items()):
+            if usr.get("username") != uname:
+                continue
+            if token_only and usr.get("token") != token_only:
+                continue
+            self._ws_clients.pop(ws, None)
+            if not ws.closed:
+                if payload is not None:
+                    try:
+                        await ws.send_json(payload)
+                    except Exception:
+                        pass
+                try:
+                    await ws.close(code=4001 if payload else 1000, message=b"CONCURRENT_IP_KICK" if payload else b"LOGOUT")
+                except Exception:
+                    pass
+                closed_cnt += 1
+        for ws, meta in list(self._camera_ws_clients.items()):
+            if meta.get("username") != uname:
+                continue
+            if token_only and meta.get("token") != token_only:
+                continue
+            self._camera_ws_clients.pop(ws, None)
+            if not ws.closed:
+                try:
+                    await ws.close(code=4001 if payload else 1000, message=b"CONCURRENT_IP_KICK" if payload else b"LOGOUT")
+                except Exception:
+                    pass
+                closed_cnt += 1
+        return closed_cnt
+
+    def _prepare_concurrent_ip_kick(
+        self,
+        *,
+        username: str,
+        existing_ips: list[str],
+        trigger_ip: str,
+        path: str,
+        method: str,
+        http_status: int = 403,
+        extra_tokens: list[str] | None = None,
+        trigger_device: str = "",
+        reason_label: str = "不同设备同时在线冲突",
+    ) -> tuple[list[str], dict[str, Any]]:
+        """同步执行设备与 IP 双校验冲突处置：吊销全端会话、缓存被踢提示、写入审计日志与安全态势。"""
+        revoked = self.db.delete_user_sessions(username)
+        all_tokens = list(dict.fromkeys([t for t in (revoked + list(extra_tokens or [])) if t]))
+        self._record_kicked_tokens(all_tokens, username, CONCURRENT_IP_KICK_MSG)
+        existing_str = ", ".join(existing_ips) if existing_ips else "unknown"
+        cur_desc = f"{trigger_device} @ {trigger_ip}" if trigger_device else trigger_ip
+        self.db.append_log(
+            "WARN",
+            username,
+            f"设备与 IP 双校验强制踢下线（{reason_label}）：已在线 [{existing_str}] 与当前 [{cur_desc}] 冲突，"
+            f"已吊销 {len(all_tokens)} 条会话并向用户发出“请联系管理员”告警",
+        )
+        self.security_defense.record_event(
+            category="illegal_access_401",
+            http_status=http_status,
+            source_ip=trigger_ip,
+            actor=username,
+            method=method,
+            path=path,
+            attack_label=f"设备与 IP 双校验拦截：{reason_label}（{existing_str} vs {cur_desc}）",
+            defense_action="单账号单设备双校验守卫强制吊销该账号全部在线会话、断开 WebSocket 并提示联系管理员",
+            engine="会话安全守卫 · 设备 + IP 双校验",
+            zone="身份会话与账号安全边界",
+            rule_expr=f"device_id('{username}')/ua_sig/ip 双校验不匹配 ⇒ KICK_ALL_SESSIONS",
+            isolation_scope="立即吊销该账号全部令牌并断开在线终端，提示用户联系管理员核查",
+        )
+        ws_payload = {
+            "type": "session_kicked",
+            "code": CONCURRENT_IP_KICK_CODE,
+            "reason": "device_ip_dual_check",
+            "username": username,
+            "message": CONCURRENT_IP_KICK_MSG,
+            "ts": int(time.time()),
+        }
+        return all_tokens, ws_payload
+
+    async def _kick_user_for_concurrent_ip(
+        self,
+        *,
+        username: str,
+        existing_ips: list[str],
+        trigger_ip: str,
+        path: str,
+        method: str,
+        http_status: int = 403,
+        extra_tokens: list[str] | None = None,
+        trigger_device: str = "",
+        reason_label: str = "不同设备同时在线冲突",
+    ) -> dict[str, Any]:
+        all_tokens, ws_payload = self._prepare_concurrent_ip_kick(
+            username=username,
+            existing_ips=existing_ips,
+            trigger_ip=trigger_ip,
+            path=path,
+            method=method,
+            http_status=http_status,
+            extra_tokens=extra_tokens,
+            trigger_device=trigger_device,
+            reason_label=reason_label,
+        )
+        ws_closed = await self._close_user_websockets(username, payload=ws_payload)
+        return {"revoked_sessions": len(all_tokens), "ws_closed": ws_closed}
+
     def _current_user(self, request: web.Request) -> dict[str, Any] | None:
         return self.db.get_session_user(self._extract_token(request))
 
+    @staticmethod
+    def _raise_kicked_401(message: str = CONCURRENT_IP_KICK_MSG) -> None:
+        exc = web.HTTPUnauthorized(
+            text=json.dumps(
+                {"ok": False, "code": CONCURRENT_IP_KICK_CODE, "kicked": True, "error": message},
+                ensure_ascii=False,
+            ),
+            content_type="application/json",
+        )
+        exc.del_cookie(SESSION_COOKIE_NAME, path="/")
+        raise exc
+
     def _require_user(self, request: web.Request) -> dict[str, Any]:
-        user = self._current_user(request)
+        tok = self._extract_token(request)
+        kicked = self._get_kicked_notice(tok)
+        if kicked is not None:
+            self._raise_kicked_401(str(kicked.get("message") or CONCURRENT_IP_KICK_MSG))
+
+        user = self.db.get_session_user(tok, touch=False)
         if not user:
             raise web.HTTPUnauthorized(
                 text=json.dumps({"ok": False, "error": "请先登录账号"}, ensure_ascii=False),
                 content_type="application/json",
             )
-        return user
 
-    @staticmethod
-    def _client_ip(request: web.Request) -> str:
-        xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        return request.headers.get("CF-Connecting-IP") or xff or request.remote or "unknown"
+        ip = self._client_ip(request)
+        cur_disp, cur_fam, cur_key = self._parse_ip_info(ip)
+        v4_disp, v4_key, v6_disp, v6_key = self._extract_bound_ips(user)
+        sess_cid = str(user.get("client_id") or "").strip()
+        sess_ua = str(user.get("ua_sig") or "").strip()
+        sess_dev = str(user.get("device_label") or "").strip() or "原设备"
+        cookie_cid = self._cookie_client_id(request)
+        cur_ua, cur_dev = self._parse_device_signature(request)
+
+        cid_exact = bool(sess_cid and cookie_cid and cookie_cid == sess_cid)
+        cid_conflict = bool(sess_cid and cookie_cid and cookie_cid != sess_cid)
+        ua_conflict = bool(sess_ua and cur_ua and sess_ua != cur_ua)
+        same_fam_key = v4_key if cur_fam == "ipv4" else (v6_key if cur_fam == "ipv6" else "")
+        same_fam_disp = v4_disp if cur_fam == "ipv4" else (v6_disp if cur_fam == "ipv6" else "")
+        other_fam_key = v6_key if cur_fam == "ipv4" else (v4_key if cur_fam == "ipv6" else "")
+        other_fam_disp = v6_disp if cur_fam == "ipv4" else (v4_disp if cur_fam == "ipv6" else "")
+        orig_ip_disp = same_fam_disp or other_fam_disp or str(user.get("login_ip") or "unknown")
+
+        def _reject_or_kick(reason_label: str) -> None:
+            now = time.time()
+            last_seen = float(user.get("last_seen") or 0.0)
+            is_concurrent = (now - last_seen) <= self.concurrent_online_window_s or self._has_active_ws_for_user(
+                user["username"]
+            )
+            if is_concurrent:
+                _tokens, ws_payload = self._prepare_concurrent_ip_kick(
+                    username=user["username"],
+                    existing_ips=[f"{sess_dev} @ {orig_ip_disp}"],
+                    trigger_ip=cur_disp or ip,
+                    path=request.path,
+                    method=request.method,
+                    http_status=401,
+                    extra_tokens=[tok] if tok else [],
+                    trigger_device=cur_dev,
+                    reason_label=reason_label,
+                )
+                self._spawn_bg(self._close_user_websockets(user["username"], payload=ws_payload))
+                self._raise_kicked_401(CONCURRENT_IP_KICK_MSG)
+            self.db.delete_session(tok)
+            exc = web.HTTPUnauthorized(
+                text=json.dumps({"ok": False, "error": "登录会话已失效，请重新登录"}, ensure_ascii=False),
+                content_type="application/json",
+            )
+            exc.del_cookie(SESSION_COOKIE_NAME, path="/")
+            raise exc
+
+        # 1. 明确的设备身份冲突（不同设备 Cookie 或不同设备指纹盗用会话，即便同 Wi-Fi/同 IP 也拦截）
+        if cid_conflict or ua_conflict:
+            _reject_or_kick("不同设备复用会话令牌")
+
+        # 2. 已确认是同一设备（mt_client_id + 设备特征均匹配）：允许双栈切换、5G CGNAT 漂移与 Wi-Fi/5G 切网并自动续绑最新 IP
+        if cid_exact and not ua_conflict:
+            if cur_fam in ("ipv4", "ipv6") and cur_key:
+                if same_fam_key and same_fam_key != cur_key:
+                    new_v4 = cur_disp if cur_fam == "ipv4" else ""
+                    new_v6 = cur_disp if cur_fam == "ipv6" else ""
+                    self.db.bind_session_ip(
+                        tok,
+                        ipv4=new_v4,
+                        ipv6=new_v6,
+                        client_id=sess_cid,
+                        ua_sig=cur_ua,
+                        device_label=cur_dev,
+                        replace_ip=True,
+                    )
+                    if cur_fam == "ipv4":
+                        user["login_ipv4"] = cur_disp
+                    else:
+                        user["login_ipv6"] = cur_disp
+                    user["login_ip"] = cur_disp
+                    self._sync_ws_dual_stack_ip(
+                        user["username"],
+                        token=str(tok or ""),
+                        client_id=sess_cid,
+                        ipv4=new_v4,
+                        ipv6=new_v6,
+                        ua_sig=cur_ua,
+                        device_label=cur_dev,
+                        replace_ip=True,
+                    )
+                    self.db.append_log(
+                        "INFO",
+                        user["username"],
+                        f"同设备网络续绑：设备 [{cur_dev}] 的 {cur_fam.upper()} 由 [{same_fam_disp}] 变更为 [{cur_disp}]，设备校验通过免误踢",
+                    )
+                    return user
+                if (not same_fam_key) and other_fam_key:
+                    new_v4 = cur_disp if cur_fam == "ipv4" else v4_disp
+                    new_v6 = cur_disp if cur_fam == "ipv6" else v6_disp
+                    self.db.bind_session_ip(
+                        tok,
+                        ipv4=new_v4,
+                        ipv6=new_v6,
+                        client_id=sess_cid,
+                        ua_sig=cur_ua,
+                        device_label=cur_dev,
+                        replace_ip=False,
+                    )
+                    user["login_ipv4"] = new_v4
+                    user["login_ipv6"] = new_v6
+                    self._sync_ws_dual_stack_ip(
+                        user["username"],
+                        token=str(tok or ""),
+                        client_id=sess_cid,
+                        ipv4=new_v4,
+                        ipv6=new_v6,
+                        ua_sig=cur_ua,
+                        device_label=cur_dev,
+                    )
+                    self.db.append_log(
+                        "INFO",
+                        user["username"],
+                        f"双栈伴生绑定：同设备 [{cur_dev}] 自动关联 {cur_fam.upper()} [{cur_disp}] 与原 [{other_fam_disp}]，免跨栈误踢",
+                    )
+                    return user
+
+        # 3. 无 mt_client_id Cookie（如外部脚本盗用 Bearer 令牌）或升级前无 client_id 老会话：结合 IP 严格校验防跨端盗用
+        elif cur_fam in ("ipv4", "ipv6") and cur_key:
+            if same_fam_key and same_fam_key != cur_key:
+                _reject_or_kick("无设备凭证跨 IP 复用令牌")
+            if (not same_fam_key) and other_fam_key:
+                if not sess_cid:
+                    # 升级前老会话首次双栈请求：平滑回填伴生 IP 与设备凭证
+                    new_v4 = cur_disp if cur_fam == "ipv4" else v4_disp
+                    new_v6 = cur_disp if cur_fam == "ipv6" else v6_disp
+                    self.db.bind_session_ip(
+                        tok,
+                        ipv4=new_v4,
+                        ipv6=new_v6,
+                        client_id=cookie_cid,
+                        ua_sig=cur_ua,
+                        device_label=cur_dev,
+                    )
+                    user["login_ipv4"] = new_v4
+                    user["login_ipv6"] = new_v6
+                    if cookie_cid:
+                        user["client_id"] = cookie_cid
+                    user["ua_sig"] = cur_ua
+                    user["device_label"] = cur_dev
+                    return user
+                _reject_or_kick("无设备凭证跨协议族复用令牌")
+
+        backfill_v4 = cur_disp if (cur_fam == "ipv4" and not user.get("login_ipv4")) else ""
+        backfill_v6 = cur_disp if (cur_fam == "ipv6" and not user.get("login_ipv6")) else ""
+        backfill_cid = cookie_cid if (not sess_cid and cookie_cid) else ""
+        backfill_ua = cur_ua if (not sess_ua and cur_ua) else ""
+        backfill_dev = cur_dev if (not user.get("device_label") and cur_dev) else ""
+        self.db.touch_session(
+            tok,
+            login_ip=(cur_disp if (not user.get("login_ip") and cur_fam in ("ipv4", "ipv6")) else ""),
+            login_ipv4=backfill_v4,
+            login_ipv6=backfill_v6,
+            client_id=backfill_cid,
+            ua_sig=backfill_ua,
+            device_label=backfill_dev,
+        )
+        if backfill_v4:
+            user["login_ipv4"] = backfill_v4
+        if backfill_v6:
+            user["login_ipv6"] = backfill_v6
+        if backfill_cid:
+            user["client_id"] = backfill_cid
+        if backfill_ua:
+            user["ua_sig"] = backfill_ua
+        if backfill_dev:
+            user["device_label"] = backfill_dev
+        return user
 
     def _require_admin(self, request: web.Request) -> dict[str, Any]:
         user = self._require_user(request)
@@ -1372,6 +1995,86 @@ class CloudWebServer:
         """管理员专用云端容灾故障注入与恢复控制台（永不被宕机态拦截，内置登录防锁死）。"""
         return web.FileResponse(self.web_root / "ops_outage.html", headers={"Cache-Control": "no-store"})
 
+    async def handle_ops_monitor_page(self, _request: web.Request) -> web.StreamResponse:
+        """管理员专用云端服务器实时监控与运维台（支持表演空窗期巡检维护，永不被宕机态拦截）。"""
+        return web.FileResponse(self.web_root / "ops_monitor.html", headers={"Cache-Control": "no-store"})
+
+    def _collect_server_runtime_stats(self) -> dict[str, Any]:
+        """汇总工业平台运行时关键连接与中间件状态（供服务器运维监控台实时消费）。"""
+        admin_ws = 0
+        user_ws = 0
+        for ws, (usr, _did) in list(self._ws_clients.items()):
+            if ws.closed:
+                continue
+            if str((usr or {}).get("role") or "") == "admin":
+                admin_ws += 1
+            else:
+                user_ws += 1
+        online_bridge_ids = [k for k in list(self._bridge_sessions.keys()) if self._wss_is_online(k)]
+        cam_viewers = sum(len(s.get("camera_viewers") or {}) + len(s.get("h264_viewers") or {}) for s in self._bridge_sessions.values())
+        mqtt_sum = self.mqtt_hub.summary() if self.mqtt_hub is not None else {"enabled": False, "connected": False, "online_count": 0}
+        mb_snap = self.modbus_adapter.last_snapshot() if hasattr(self, "modbus_adapter") else {}
+        sec_snap = self.security_defense.snapshot(limit=1)
+        outage = self._get_active_cloud_outage()
+        return {
+            "ws_admin": admin_ws,
+            "ws_user": user_ws,
+            "ws_total": admin_ws + user_ws,
+            "bridge_online_count": len(online_bridge_ids),
+            "bridge_device_ids": online_bridge_ids,
+            "camera_viewers": cam_viewers,
+            "mqtt_enabled": bool(mqtt_sum.get("enabled")),
+            "mqtt_connected": bool(mqtt_sum.get("connected")),
+            "mqtt_online_count": int(mqtt_sum.get("online_count") or 0),
+            "modbus_online": bool(mb_snap.get("online")),
+            "modbus_rtt_ms": float(mb_snap.get("rtt_ms") or 0.0),
+            "modbus_poll_count": int(mb_snap.get("poll_count") or 0),
+            "fault_drills_active": len(self._fault_drills),
+            "demo_fleet_enabled": bool(self.demo_fleet.is_enabled()),
+            "outage_active": outage is not None,
+            "security_total_blocked": int(sec_snap.get("total_blocked") or 0),
+            "security_active_blocks": len(sec_snap.get("active_blocks") or []),
+            "security_counters": dict(sec_snap.get("counters") or {}),
+        }
+
+    def _reap_stale_ws_count(self) -> int:
+        before = len(self._ws_clients) + len(self._bridge_sessions)
+        self._reap_stale_connections()
+        for ws in list(self._ws_clients.keys()):
+            if ws.closed:
+                self._ws_clients.pop(ws, None)
+        after = len(self._ws_clients) + len(self._bridge_sessions)
+        return max(0, before - after)
+
+    async def handle_ops_server_metrics_get(self, request: web.Request) -> web.Response:
+        """管理员专用：获取云端服务器真实硬件资源、进程状态、中间件指标与审计日志流。"""
+        self._require_admin(request)
+        try:
+            log_limit = max(10, min(120, int(request.query.get("logs", "50"))))
+        except (TypeError, ValueError):
+            log_limit = 50
+        snap = self.server_monitor.snapshot(include_logs=log_limit)
+        return web.json_response({"ok": True, "monitor": snap}, headers={"Cache-Control": "no-store"})
+
+    async def handle_ops_maintenance_post(self, request: web.Request) -> web.Response:
+        """管理员专用：执行零停机、零硬件风险的安全服务器运维动作（全面体检 / WAL整理 / 清缓存 / GC / 清僵尸连接）。"""
+        admin = self._require_admin(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        action = str((body or {}).get("action") or "").strip()
+        try:
+            result = self.server_monitor.run_maintenance(
+                action,
+                actor=admin["username"],
+                reap_ws_fn=self._reap_stale_ws_count,
+            )
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        snap = self.server_monitor.snapshot(include_logs=50)
+        return web.json_response({"ok": True, "result": result, "monitor": snap}, headers={"Cache-Control": "no-store"})
+
     # ==================== 云服务器宕机一键演练与恢复（仅管理员 RBAC） ====================
 
     _CLOUD_OUTAGE_PRESETS: dict[str, dict[str, Any]] = {
@@ -1435,8 +2138,12 @@ class CloudWebServer:
         if p in (
             "/ops/outage",
             "/ops/outage.html",
+            "/ops/monitor",
+            "/ops/monitor.html",
             "/outage.html",
             "/api/v1/ops/outage",
+            "/api/v1/ops/server_metrics",
+            "/api/v1/ops/maintenance",
             "/api/v1/public/outage_status",
             "/api/v1/health",
             "/api/v1/auth/login",
@@ -1456,6 +2163,31 @@ class CloudWebServer:
         for ws in list(self._ws_clients.keys()):
             if ws.closed:
                 self._ws_clients.pop(ws, None)
+                continue
+            try:
+                await ws.send_json(pkt)
+            except Exception:
+                self._ws_clients.pop(ws, None)
+
+    def _on_security_defense_update(self, payload: dict[str, Any]) -> None:
+        """收到攻击探测、滑动窗口爬升或成功拦截时，实时异步推送给所有已登录管理员 WebSocket。"""
+        if not self._ws_clients:
+            return
+        pkt = {
+            "type": "security_alert",
+            **payload,
+            "security": self.security_defense.snapshot(limit=30),
+        }
+        self._spawn_bg(self._broadcast_admin_security(pkt))
+
+    async def _broadcast_admin_security(self, pkt: dict[str, Any]) -> None:
+        if not self._ws_clients:
+            return
+        for ws, (user, _req_did) in list(self._ws_clients.items()):
+            if ws.closed:
+                self._ws_clients.pop(ws, None)
+                continue
+            if str((user or {}).get("role") or "") != "admin":
                 continue
             try:
                 await ws.send_json(pkt)
@@ -1647,8 +2379,69 @@ class CloudWebServer:
             return web.json_response({"ok": False, "error": "账号或密码错误"}, status=401)
 
         self.security_defense.record_login_success(ip, username)
-        token = self.db.create_session(user)
-        self.db.append_log("INFO", user["username"], f"登录成功（角色：{user['role']}）")
+        cookie_cid = self._cookie_client_id(request)
+        eff_cid = self._request_client_id(request)
+        cur_ua, cur_dev = self._parse_device_signature(request)
+        conflicts, inherited_ips, same_device_tokens = self._find_concurrent_device_ip_conflicts(
+            user["username"], ip, cookie_client_id=cookie_cid, ua_sig=cur_ua
+        )
+        if conflicts:
+            await self._kick_user_for_concurrent_ip(
+                username=user["username"],
+                existing_ips=conflicts,
+                trigger_ip=ip,
+                path=request.path,
+                method="POST",
+                http_status=403,
+                trigger_device=cur_dev,
+                reason_label="不同设备同时在线冲突",
+            )
+            resp = web.json_response(
+                {
+                    "ok": False,
+                    "code": CONCURRENT_IP_KICK_CODE,
+                    "kicked": True,
+                    "error": CONCURRENT_IP_KICK_MSG,
+                },
+                status=403,
+            )
+            resp.del_cookie(SESSION_COOKIE_NAME, path="/")
+            return resp
+
+        self.db.prune_stale_user_sessions(user["username"], active_within_s=self.concurrent_online_window_s)
+        cur_disp, cur_fam, _cur_key = self._parse_ip_info(ip)
+        sess_v4 = cur_disp if cur_fam == "ipv4" else inherited_ips.get("ipv4", "")
+        sess_v6 = cur_disp if cur_fam == "ipv6" else inherited_ips.get("ipv6", "")
+        if same_device_tokens:
+            for old_tok in same_device_tokens:
+                self.db.bind_session_ip(
+                    old_tok,
+                    ipv4=(cur_disp if cur_fam == "ipv4" else ""),
+                    ipv6=(cur_disp if cur_fam == "ipv6" else ""),
+                    client_id=eff_cid,
+                    ua_sig=cur_ua,
+                    device_label=cur_dev,
+                    replace_ip=True,
+                )
+            self._sync_ws_dual_stack_ip(
+                user["username"],
+                client_id=eff_cid,
+                ipv4=(cur_disp if cur_fam == "ipv4" else ""),
+                ipv6=(cur_disp if cur_fam == "ipv6" else ""),
+                ua_sig=cur_ua,
+                device_label=cur_dev,
+                replace_ip=True,
+            )
+        token = self.db.create_session(
+            user,
+            login_ip=cur_disp or ip,
+            login_ipv4=sess_v4,
+            login_ipv6=sess_v6,
+            client_id=eff_cid,
+            ua_sig=cur_ua,
+            device_label=cur_dev,
+        )
+        self.db.append_log("INFO", user["username"], f"登录成功（角色：{user['role']}，设备：{cur_dev}，IP：{cur_disp or ip}）")
         resp = web.json_response(
             {
                 "ok": True,
@@ -1667,6 +2460,16 @@ class CloudWebServer:
             secure=is_https,
             path="/",
         )
+        if not cookie_cid:
+            resp.set_cookie(
+                CLIENT_ID_COOKIE_NAME,
+                eff_cid,
+                max_age=365 * 24 * 3600,
+                httponly=True,
+                samesite="Lax",
+                secure=is_https,
+                path="/",
+            )
         return resp
 
     # ==================== 工业网络安全主动防御与红蓝攻防演练 API ====================
@@ -1798,7 +2601,7 @@ class CloudWebServer:
         def _run_bruteforce_429() -> dict[str, Any]:
             probe_acct = "attacker_probe"
             # 先清旧态，再真实执行 6 次连续口令失败直到第 5/6 次触发真实 429 封禁
-            self.security_defense.unblock(f"login:{sim_ip}:{probe_acct}")
+            self.security_defense.unblock(f"login:{sim_ip}:{probe_acct}", emit=False)
             lock_s = int(self.security_defense.login_lock_s)
             attempts = self.security_defense.login_max_failures + 1
             hit_429 = False
@@ -1808,7 +2611,9 @@ class CloudWebServer:
                     hit_429 = True
                     lock_s = rem
                     break
-                trig, _cnt, ls = self.security_defense.record_login_failure(sim_ip, probe_acct, simulated_drill=True)
+                trig, _cnt, ls = self.security_defense.record_login_failure(
+                    sim_ip, probe_acct, simulated_drill=True, emit_progress=False
+                )
                 if trig:
                     hit_429 = True
                     lock_s = ls
@@ -1840,13 +2645,14 @@ class CloudWebServer:
             }
 
         def _run_flood_scan_429() -> dict[str, Any]:
-            self.security_defense.unblock(f"probe:{sim_ip}")
+            self.security_defense.unblock(f"probe:{sim_ip}", emit=False)
             hit_429 = False
             rem_s = int(self.security_defense.probe_lock_s)
+            win_s = int(self.security_defense.probe_window_s)
             total_sent = self.security_defense.probe_max_requests + 2
             for _ in range(total_sent):
                 ok_p, _hits, r_s = self.security_defense.check_probe_rate(
-                    sim_ip, "/api/v1/security/probe", simulated_drill=True
+                    sim_ip, "/api/v1/security/probe", simulated_drill=True, emit_progress=False
                 )
                 if not ok_p:
                     hit_429 = True
@@ -1855,7 +2661,7 @@ class CloudWebServer:
             self.db.append_log(
                 "WARN",
                 "scanner",
-                f"高频扫描限流 429：红蓝演练 5s 内突发 {total_sent} 次扫描探测触发封禁 {rem_s}s（源 {sim_ip}）",
+                f"高频扫描限流 429：红蓝演练 {win_s}s 内突发 {total_sent} 次扫描探测触发封禁 {rem_s}s（源 {sim_ip}）",
             )
             ev = self.security_defense.record_event(
                 category="rate_limit_429",
@@ -1864,17 +2670,17 @@ class CloudWebServer:
                 actor="scanner",
                 method="GET",
                 path="/api/v1/security/probe",
-                attack_label=f"异常高频路径扫描 / CC 突发流量（{total_sent} 次/5s）",
+                attack_label=f"异常高频路径扫描 / CC 突发流量（{total_sent} 次/{win_s}s）",
                 defense_action=f"触发异常流量滑动窗口限流返回 HTTP 429，封禁异常源 {rem_s}s",
                 simulated_drill=True,
             )
             return {
                 "scenario": "flood_scan_429",
                 "title": "异常高频扫描 / CC 流量攻击",
-                "attack": f"模拟黑客 5 秒内连续发送 {total_sent} 次敏感路径扫描请求",
+                "attack": f"模拟黑客 {win_s} 秒内连续发送 {total_sent} 次敏感路径扫描请求",
                 "http_status": 429 if hit_429 else 401,
                 "blocked": hit_429,
-                "defense": f"超阈值 ({self.security_defense.probe_max_requests}次/5s) 立即返回 429 限流封禁 {rem_s}s 并留痕",
+                "defense": f"超阈值 ({self.security_defense.probe_max_requests}次/{win_s}s) 立即返回 429 限流封禁 {rem_s}s 并留痕",
                 "event_id": ev["id"],
             }
 
@@ -1910,9 +2716,10 @@ class CloudWebServer:
 
     async def handle_logout(self, request: web.Request) -> web.Response:
         tok = self._extract_token(request)
-        user = self.db.get_session_user(tok)
+        user = self.db.get_session_user(tok, touch=False)
         if user:
             self.db.append_log("INFO", user["username"], "主动退出登录")
+            await self._close_user_websockets(user["username"], token_only=tok)
         self.db.delete_session(tok)
         resp = web.json_response({"ok": True})
         resp.del_cookie(SESSION_COOKIE_NAME, path="/")
@@ -2702,6 +3509,8 @@ class CloudWebServer:
 
     async def handle_ws(self, request: web.Request) -> web.StreamResponse:
         user = self._require_user(request)
+        user = dict(user)
+        user["ws_ip"] = self._client_ip(request)
         req_did = request.query.get("device_id", "").strip()
         ws = web.WebSocketResponse(heartbeat=None)
         await ws.prepare(request)
@@ -2803,7 +3612,8 @@ class CloudWebServer:
 
     async def handle_ws_camera(self, request: web.Request) -> web.StreamResponse:
         """面向浏览器的超低延迟 H.264 fMP4 WebSocket 直播端点（配合 MSE 秒开、GOP 续播与桥接瞬断自愈）。"""
-        self._require_user(request)
+        user = self._require_user(request)
+        cam_ip = self._client_ip(request)
         mode = request.query.get("mode", "live").lower()
         if mode not in ("live", "hd"):
             mode = "live"
@@ -2811,14 +3621,26 @@ class CloudWebServer:
 
         ws = web.WebSocketResponse(heartbeat=None)
         await ws.prepare(request)
+        self._camera_ws_clients[ws] = {
+            "username": user["username"],
+            "token": user.get("token", ""),
+            "ip": cam_ip,
+            "login_ipv4": user.get("login_ipv4", ""),
+            "login_ipv6": user.get("login_ipv6", ""),
+            "client_id": user.get("client_id", ""),
+            "ua_sig": user.get("ua_sig", ""),
+            "device_label": user.get("device_label", ""),
+        }
 
         if req_did and self.demo_fleet.is_demo_device(req_did):
+            self._camera_ws_clients.pop(ws, None)
             await ws.send_json({"type": "error", "error": "演示机台无实机摄像头，切回真实机台可观看实时画面"})
             await ws.close()
             return ws
 
         sess = self._get_wss_session(req_did or None)
         if sess is None:
+            self._camera_ws_clients.pop(ws, None)
             await ws.send_json({"type": "fallback", "reason": "offline", "error": "实机视频桥接未在线"})
             await ws.close()
             return ws
@@ -2927,6 +3749,7 @@ class CloudWebServer:
         except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
             pass
         finally:
+            self._camera_ws_clients.pop(ws, None)
             rx_task.cancel()
             sess.get("h264_viewers", {}).pop(viewer_id, None)
             await self._schedule_camera_demand_update(sess)
@@ -5495,11 +6318,14 @@ class CloudWebServer:
             self.mqtt_hub.start(self._loop)
         await self.modbus_adapter.start()
         self._broadcast_task = asyncio.create_task(self._ws_broadcast_loop())
+        self._monitor_task = asyncio.create_task(self.server_monitor.run_sampler_loop())
 
     async def _on_shutdown(self, _app: web.Application) -> None:
         """优雅关停钩子：在 aiohttp 等待连接结束前主动关闭全部长连接 WS 与 MQTT，防止 systemd 重启 SIGTERM 超时强杀。"""
         if hasattr(self, "_broadcast_task"):
             self._broadcast_task.cancel()
+        if hasattr(self, "_monitor_task"):
+            self._monitor_task.cancel()
         for t in list(self._bg_tasks):
             t.cancel()
         if self.mqtt_hub is not None and hasattr(self.mqtt_hub, "stop"):
@@ -5533,10 +6359,19 @@ class CloudWebServer:
                 except Exception:
                     pass
         self._ws_clients.clear()
+        for ws in list(self._camera_ws_clients.keys()):
+            if not ws.closed:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+        self._camera_ws_clients.clear()
 
     async def _on_cleanup(self, _app: web.Application) -> None:
         if hasattr(self, "_broadcast_task"):
             self._broadcast_task.cancel()
+        if hasattr(self, "_monitor_task"):
+            self._monitor_task.cancel()
         for t in list(self._bg_tasks):
             t.cancel()
         if self._bg_tasks:
@@ -5556,13 +6391,17 @@ class CloudWebServer:
         now = time.monotonic()
         for did, sess in list(self._bridge_sessions.items()):
             ws = sess.get("ws")
-            if ws is None or ws.closed or (now - float(sess.get("last_seen", 0.0))) >= 10.0:
+            if ws is None or ws.closed or (now - float(sess.get("last_seen", 0.0))) >= WSS_BRIDGE_STALE_S:
                 if not sess.get("_stale_marked"):
                     sess["_stale_marked"] = True
                     changed = True
                     if not self._mqtt_is_online(did):
                         self.db.mark_device_offline(did)
-                        self.db.append_log("WARN", "rdk-bridge", f"RDK 实机 WSS 心跳超时（10s 无响应），已判定离线 ({did})")
+                        self.db.append_log(
+                            "WARN",
+                            "rdk-bridge",
+                            f"RDK 实机 WSS 心跳超时（{WSS_BRIDGE_STALE_S:.0f}s 无响应），已判定离线 ({did})",
+                        )
             else:
                 sess["_stale_marked"] = False
         return changed
@@ -5659,9 +6498,35 @@ class CloudWebServer:
                 return web.json_response({"ok": False, "error": "拒绝非法路径探测"}, status=403)
             return await handler(request)
 
+        @web.middleware
+        async def client_id_middleware(request: web.Request, handler):
+            raw_cid = str(request.cookies.get(CLIENT_ID_COOKIE_NAME) or "").strip()
+            has_cookie = bool(raw_cid)
+            eff_cid = raw_cid if has_cookie else secrets.token_urlsafe(18)
+            request[CLIENT_ID_REQ_KEY] = eff_cid
+            resp = await handler(request)
+            if (
+                not has_cookie
+                and isinstance(resp, web.StreamResponse)
+                and not isinstance(resp, web.WebSocketResponse)
+                and not resp.prepared
+                and CLIENT_ID_COOKIE_NAME not in resp.cookies
+            ):
+                is_https = (request.headers.get("X-Forwarded-Proto", "").lower() == "https") or request.secure
+                resp.set_cookie(
+                    CLIENT_ID_COOKIE_NAME,
+                    eff_cid,
+                    max_age=365 * 24 * 3600,
+                    httponly=True,
+                    samesite="Lax",
+                    secure=is_https,
+                    path="/",
+                )
+            return resp
+
         app = web.Application(
             client_max_size=MAX_UPLOAD_BYTES,
-            middlewares=[cloud_outage_middleware, security_probe_middleware],
+            middlewares=[cloud_outage_middleware, security_probe_middleware, client_id_middleware],
         )
         app.on_startup.append(self._on_startup)
         app.on_shutdown.append(self._on_shutdown)
@@ -5680,11 +6545,15 @@ class CloudWebServer:
         app.router.add_get("/outage.html", self.handle_outage_page)
         app.router.add_get("/ops/outage", self.handle_ops_outage_page)
         app.router.add_get("/ops/outage.html", self.handle_ops_outage_page)
+        app.router.add_get("/ops/monitor", self.handle_ops_monitor_page)
+        app.router.add_get("/ops/monitor.html", self.handle_ops_monitor_page)
 
-        # 云服务器宕机演练控制（管理员 RBAC）与免登录探活接口
+        # 云服务器宕机演练控制（管理员 RBAC）、免登录探活与云端服务器实时监控运维接口
         app.router.add_get("/api/v1/public/outage_status", self.handle_public_outage_status)
         app.router.add_get("/api/v1/ops/outage", self.handle_ops_outage_get)
         app.router.add_post("/api/v1/ops/outage", self.handle_ops_outage_post)
+        app.router.add_get("/api/v1/ops/server_metrics", self.handle_ops_server_metrics_get)
+        app.router.add_post("/api/v1/ops/maintenance", self.handle_ops_maintenance_post)
 
         # 工业网络安全主动防御、红蓝攻防演练与高频扫描靶点
         app.router.add_get("/api/v1/security/status", self.handle_security_status_get)

@@ -1,11 +1,13 @@
 /**
  * MT Laser printer 统一登录入口脚本
  */
-import { DeviceAPI } from './api.js?v=20261221c';
+import { DeviceAPI } from './api.js?v=20261224g';
 
 const cfg = window.APP_CONFIG;
 const api = new DeviceAPI(cfg);
 const $ = (id) => document.getElementById(id);
+const KICKED_NOTICE_KEY = 'mt_session_kicked_notice';
+const DEFAULT_KICKED_MSG = '检测到您的账号存在不同设备或异常 IP 同时在线风险，系统已强制将该账号踢下线，请联系管理员！';
 
 function getSafeNextPath() {
   const raw = new URLSearchParams(window.location.search).get('next') || '';
@@ -27,6 +29,25 @@ function showError(msg) {
   el.classList.remove('hidden');
 }
 
+function consumeKickedNotice() {
+  let stored = '';
+  try {
+    stored = sessionStorage.getItem(KICKED_NOTICE_KEY) || '';
+    if (stored) sessionStorage.removeItem(KICKED_NOTICE_KEY);
+  } catch {}
+  const params = new URLSearchParams(window.location.search);
+  const hasKickedParam = params.get('kicked') === '1';
+  if (stored || hasKickedParam) {
+    showError(`⚠️ ${stored || DEFAULT_KICKED_MSG}`);
+  }
+  if (hasKickedParam) {
+    params.delete('kicked');
+    const q = params.toString();
+    const cleanUrl = `${window.location.pathname}${q ? `?${q}` : ''}`;
+    try { window.history.replaceState(null, '', cleanUrl); } catch {}
+  }
+}
+
 async function checkExistingSession() {
   try {
     const me = await api.getMe();
@@ -35,7 +56,10 @@ async function checkExistingSession() {
       window.location.replace(nxt || (me.user.role === 'admin' ? '/admin.html' : '/user.html'));
       return true;
     }
-  } catch {
+  } catch (err) {
+    if (err?.code === 'CONCURRENT_IP_KICK') {
+      showError(`⚠️ ${err.serverMessage || DEFAULT_KICKED_MSG}`);
+    }
     // 未登录保持在登录页
   }
   return false;
@@ -86,7 +110,8 @@ function bindEvents() {
       }
       showError(res?.error || '登录失败，请重试');
     } catch (err) {
-      showError(err?.serverMessage || err?.message || '无法连接到认证服务器');
+      const msg = err?.serverMessage || err?.message || '无法连接到认证服务器';
+      showError(err?.code === 'CONCURRENT_IP_KICK' ? `⚠️ ${msg}` : msg);
     } finally {
       btn.disabled = false;
       btn.textContent = '安全登录';
@@ -96,6 +121,7 @@ function bindEvents() {
 
 (async function init() {
   bindEvents();
+  consumeKickedNotice();
   checkServiceHealth();
   await checkExistingSession();
 })();

@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -551,7 +552,7 @@ class CloudRelayAdapter(TransportAdapter):
         hd_fps: float = 2.0,
         jpeg_quality: int = 68,
         video_only: bool = False,
-        receive_timeout_s: float = 10.0,
+        receive_timeout_s: float = 20.0,
     ):
         self.hub = hub
         self.server_url = str(server_url or "").strip().rstrip("/")
@@ -786,6 +787,20 @@ class CloudRelayAdapter(TransportAdapter):
             heartbeat=None,
             max_msg_size=25 * 1024 * 1024,
         ) as ws:
+            # 启用底层 TCP Keepalive + TCP_NODELAY，降低无线网络微抖动导致的半开假死
+            try:
+                resp_conn = getattr(getattr(ws, "_response", None), "connection", None)
+                tr = getattr(resp_conn, "transport", None)
+                raw_sock = tr.get_extra_info("socket") if tr is not None else None
+                if raw_sock is not None:
+                    raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    for opt_name, val in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 4), ("TCP_KEEPCNT", 3)):
+                        opt = getattr(socket, opt_name, None)
+                        if opt is not None:
+                            raw_sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+            except Exception:
+                pass
             self._ws_send_lock = asyncio.Lock()
             self._last_rx_mono = time.monotonic()
             with self._lock:
